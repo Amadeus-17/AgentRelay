@@ -1,0 +1,2882 @@
+package local.deskduo.app
+
+import android.app.NotificationManager
+import android.content.Context
+import android.graphics.BitmapFactory
+import android.net.ConnectivityManager
+import android.net.LinkAddress
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.os.Build
+import android.os.SystemClock
+import android.util.Base64
+import android.util.Log
+import com.getcapacitor.JSObject
+import com.getcapacitor.PluginCall
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.ConnectionPool
+import okhttp3.Cookie
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.IOException
+import java.io.InterruptedIOException
+import java.net.ConnectException
+import java.net.NoRouteToHostException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import java.util.UUID
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * Process-level single owner of all AgentRelay networking, routing, WebSocket lifecycle,
+ * async HTTP execution, and background task watching.
+ */
+internal class GatewayConnectionEngine private constructor(context: Context) {
+    interface ForegroundBridge {
+        fun onConnectionState(state: JSObject)
+        fun onRouteChanged(payload: JSObject)
+        fun onChatFrame(frame: String)
+    }
+
+    private class ResumeCheck(val call: PluginCall, val socket: WebSocket, val epoch: Long, val started: Long) {
+        var timer: ScheduledFuture<*>? = null
+    }
+
+    private data class AddressRefreshResult(
+        val session: GatewaySession,
+        val needsLanPairing: Boolean?,
+        val succeeded: Boolean,
+    )
+
+    private data class WorkRead(
+        val thread: String,
+        val turns: Boolean,
+        val revision: Long = 0,
+        val issued: Long = 0,
+    )
+
+    private val appContext = context.applicationContext
+    private val actor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "AgentRelay-Actor").apply { isDaemon = true }
+    }
+    private val scheduler = Executors.newSingleThreadScheduledExecutor { runnable ->
+        Thread(runnable, "AgentRelay-Timer").apply { isDaemon = true }
+    }
+    private val coordPool = ThreadPoolExecutor(
+        4,
+        4,
+        30L,
+        TimeUnit.SECONDS,
+        LinkedBlockingQueue(),
+    ) { runnable ->
+        Thread(runnable, "AgentRelay-Coord").apply { isDaemon = true }
+    }.apply { allowCoreThreadTimeOut(true) }
+    private val probePool = ThreadPoolExecutor(
+        6,
+        6,
+        30L,
+        TimeUnit.SECONDS,
+        LinkedBlockingQueue(),
+    ) { runnable ->
+        Thread(runnable, "AgentRelay-Probe").apply { isDaemon = true }
+    }.apply { allowCoreThreadTimeOut(true) }
+
+    private val json = "application/json".toMediaType()
+    private val client: OkHttpClient = newGatewayHttpClient()
+    private val phoneNetwork = PhoneNetwork(client)
+    private val secureStore = SecureTokenStore(appContext)
+    private val diagnostics = appContext.getSharedPreferences("agentrelay_network_counts", 0)
+    private val diagnosticsLock = Any()
+    private val timerLock = Any()
+    private val connectivity = appContext.getSystemService(ConnectivityManager::class.java)
+    private val routeMemory = PhoneRouteMemory(appContext.getSharedPreferences("agentrelay_route_memory", 0))
+    private val lanDiscovery by lazy { LanDiscovery(appContext) }
+    private val lanDiscoveryLock = Any()
+    private val runningReads = ConcurrentHashMap.newKeySet<Call>()
+    private val knownNetworks = ConcurrentHashMap.newKeySet<Network>()
+    private val notificationLookup = NotificationThreadLookup()
+    private val heartbeat = LinkHeartbeat()
+    private val retention = ForegroundSocketRetention()
+    private val watchGate = SyncWatchGate()
+    private val recoveryCoalescer = RecoveryCoalescer<GatewaySession>(1_500L) { SystemClock.elapsedRealtime() }
+
+    @Volatile private var foregroundBridge: ForegroundBridge? = null
+    @Volatile private var uiForeground = false
+    @Volatile private var backgroundServiceActive = false
+    @Volatile private var topology = ""
+    @Volatile private var pairingGeneration = 0
+    @Volatile private var defaultNetworkBlocked = false
+    @Volatile private var needsLanPairing = false
+    @Volatile private var socket: WebSocket? = null
+    @Volatile private var lastHttpSuccessAt = 0L
+    @Volatile private var discoveredLanCache: Pair<String, List<String>>? = null
+
+    private val lanProbeRunning = AtomicBoolean(false)
+    private val routeRefreshRunning = AtomicBoolean(false)
+
+    // Actor-owned mutable state.
+    private var connection = "offline"
+    private var connectionVersion = 0
+    private var foregroundSocketWanted = false
+    private var socketSession: GatewaySession? = null
+    private var socketOpened = false
+    private var connectedRoute: String? = null
+    private var disconnectedAt: Long? = null
+    private var connectedAt: Long? = null
+    private var checkedRoutesAt: Long? = null
+    private var lastSocketFrameAt: Long? = null
+    private var lastPingSentAt: Long? = null
+    private var lastPingSocket: WebSocket? = null
+    private var lanEligibleAt = Long.MAX_VALUE
+    private var lanProbeRoute: String? = null
+    private var lanStreak = 0
+    private var reconnectCause = "started"
+    private var failedRoute: GatewaySession? = null
+    private var backgroundBackoff = 1000L
+    private var backgroundSecurityError: GatewayError? = null
+    private var resumeCheck: ResumeCheck? = null
+    private var networkDebounce: ScheduledFuture<*>? = null
+    private var routeVerifyTimer: ScheduledFuture<*>? = null
+    private var routeVerifySocket: WebSocket? = null
+    private var backgroundRetry: ScheduledFuture<*>? = null
+    private var connectInFlight: MutableList<(GatewaySession?, Throwable?) -> Unit>? = null
+    private var connectInFlightTask: Future<*>? = null
+
+    // Unified background watcher state (actor-owned).
+    private var backgroundWatcherActive = false
+    private var bgWatched = linkedSetOf<String>()
+    private var bgEpoch: String? = null
+    private var bgSequence = 0L
+    private var bgSynced = false
+    private var bgApprovalSnapshot: JSONObject? = null
+    private var bgReconcile = false
+    private val bgStatusChecks = mutableMapOf<String, WorkRead>()
+    private var bgRecheckTask: ScheduledFuture<*>? = null
+    private var bgClaudeRefreshTask: ScheduledFuture<*>? = null
+    private var claudeReading = false
+    private var claudeReadGeneration = 0
+
+    private val changes = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            submit {
+                if (connectivity.activeNetwork == network) defaultNetworkBlocked = false
+            }
+            routesChanged("network_changed")
+        }
+
+        override fun onLost(network: Network) {
+            routesChanged("network_changed")
+        }
+
+        override fun onBlockedStatusChanged(network: Network, blocked: Boolean) {
+            submit {
+                if (connectivity.activeNetwork != network) return@submit
+                if (defaultNetworkBlocked == blocked) return@submit
+                defaultNetworkBlocked = blocked
+                recordNetwork(if (blocked) "network_blocked" else "network_unblocked")
+                if (blocked) {
+                    routeVerifyTimer?.cancel(false)
+                    routeVerifyTimer = null
+                    routeVerifySocket = null
+                } else {
+                    heartbeat.reset()
+                    backgroundBackoff = 1000L
+                    val current = socket
+                    if (current != null && connection == "connected") {
+                        val now = SystemClock.elapsedRealtime()
+                        if (sendPing(current, now)) {
+                            heartbeat.probed(now)
+                        } else {
+                            val session = secureStore.session()
+                            if (session != null) {
+                                recordNetwork("socket_fail " + routeName(session) + " send_rejected")
+                                endSocket(current, session, false, "send_rejected")
+                            }
+                        }
+                    } else if (current == null && !uiForeground && backgroundActive()) {
+                        backgroundRetry?.cancel(false)
+                        backgroundRetry = null
+                        scheduleBackgroundConnect(0)
+                    }
+                }
+            }
+        }
+    }
+
+    private val underlyingChanges = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            knownNetworks.add(network)
+            routesChanged("transport_available")
+        }
+
+        override fun onLost(network: Network) {
+            knownNetworks.remove(network)
+            routesChanged("transport_lost")
+        }
+
+        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+            routesChanged("network_changed")
+        }
+    }
+
+    init {
+        topology = pathSignature()
+        connectivity.registerDefaultNetworkCallback(changes)
+        connectivity.registerNetworkCallback(
+            NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                .build(),
+            underlyingChanges,
+        )
+        BackgroundMonitor.listen { submit { onBackgroundMonitorChanged() } }
+        val cadence = LinkHeartbeat.PROBE_INTERVAL_MS
+        scheduler.scheduleWithFixedDelay({ submit { checkLink() } }, cadence, cadence, TimeUnit.MILLISECONDS)
+    }
+
+    // --- Lifecycle & Bridge Attachment ---
+
+    fun attachForeground(bridge: ForegroundBridge) {
+        foregroundBridge = bridge
+        submit {
+            if (foregroundBridge !== bridge) return@submit
+            if (!retention.isBackground()) {
+                uiForeground = true
+                foregroundSocketWanted = true
+            }
+        }
+    }
+
+    fun detachForeground(bridge: ForegroundBridge) {
+        if (foregroundBridge !== bridge) return
+        foregroundBridge = null
+        submit {
+            if (foregroundBridge != null) return@submit
+            if (uiForeground) {
+                uiForeground = false
+                retention.background(SystemClock.elapsedRealtime())
+                BackgroundMonitor.activity(appContext, false)
+            }
+            parkForeground()
+        }
+    }
+
+    private fun parkForeground() {
+        foregroundSocketWanted = false
+        cancelResume()
+        watchGate.parkPendingSync()
+        if (backgroundActive()) onBackgroundMonitorChanged() else releaseIfUnused()
+    }
+
+    private fun releaseIfUnused() {
+        if (socket != null && retention.shouldRelease(foregroundBridge != null, backgroundActive())) {
+            stopSocket("background")
+            emitConnectionState()
+        }
+    }
+
+    fun onActivityResume() {
+        val resumedAt = SystemClock.elapsedRealtime()
+        val backgroundMs = retention.foreground(resumedAt)
+        uiForeground = true
+        defaultNetworkBlocked = false
+        recordNetwork("foreground_return")
+        val resumeEpoch = retention.epoch()
+        submit {
+            if (!retention.isCurrentForeground(resumeEpoch)) return@submit
+            foregroundSocketWanted = true
+            heartbeat.reset()
+            backgroundRetry?.cancel(false)
+            backgroundRetry = null
+            backgroundBackoff = 1000L
+            defaultNetworkBlocked = false
+            deactivateBackgroundWatcher()
+            val now = SystemClock.elapsedRealtime()
+            val staleFrame = lastSocketFrameAt?.let { now - it > STALE_POOL_MS } == true
+            if (backgroundMs >= STALE_POOL_MS || staleFrame) {
+                client.connectionPool.evictAll()
+            }
+            val current = socket
+            if (current != null && connection == "connected" &&
+                retention.resume(true, lastSocketFrameAt, now) == ForegroundSocketRetention.Resume.PING &&
+                recentPingAge(current, now) == null
+            ) {
+                sendPing(current, now)
+            }
+        }
+        BackgroundMonitor.activity(appContext, true)
+    }
+
+    fun onActivityPause() {
+        val pausedAt = SystemClock.elapsedRealtime()
+        uiForeground = false
+        val epoch = retention.background(pausedAt)
+        recordNetwork("foreground_departure")
+        BackgroundMonitor.activity(appContext, false)
+        submit {
+            if (!uiForeground && retention.isCurrentBackground(epoch)) parkForeground()
+        }
+    }
+
+    fun setBackgroundServiceActive(active: Boolean, persistent: Boolean) {
+        backgroundServiceActive = active
+        if (active) recordNetwork(if (persistent) "bg_service_messaging" else "bg_service_sync")
+        submit {
+            if (backgroundServiceActive) {
+                onBackgroundMonitorChanged()
+            } else {
+                backgroundRetry?.cancel(false)
+                backgroundRetry = null
+                deactivateBackgroundWatcher()
+                releaseIfUnused()
+            }
+        }
+    }
+
+    private fun backgroundActive(): Boolean =
+        backgroundServiceActive && BackgroundMonitor.needsService(appContext)
+
+    private fun shouldMaintainSocket(): Boolean =
+        (uiForeground && foregroundSocketWanted) || (!uiForeground && backgroundActive())
+
+    private fun onBackgroundMonitorChanged() {
+        if (uiForeground) return
+        if (backgroundActive()) {
+            val current = socket
+            if (current != null && connection == "connected") {
+                if (!backgroundWatcherActive) activateBackgroundWatcher()
+                else updateBackgroundWatch()
+            } else if (current == null) {
+                scheduleBackgroundConnect(0)
+            }
+        }
+    }
+
+    // --- Network Topology & Reachability ---
+
+    private fun hasLocalTransport(caps: NetworkCapabilities): Boolean =
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
+            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && caps.hasTransport(NetworkCapabilities.TRANSPORT_USB))
+
+    private fun localLinks(lanOnly: Boolean = false): List<LinkAddress> {
+        val available = buildSet {
+            addAll(knownNetworks)
+            addAll(connectivity.allNetworks)
+            connectivity.activeNetwork?.let(::add)
+        }
+        val networks = available.mapNotNull { network ->
+            val caps = connectivity.getNetworkCapabilities(network) ?: return@mapNotNull null
+            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) return@mapNotNull null
+            val isLocal = hasLocalTransport(caps)
+            if (lanOnly) {
+                if (!isLocal) return@mapNotNull null
+            } else {
+                if (!isLocal && !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return@mapNotNull null
+            }
+            val priority = if (isLocal) 1 else 0
+            priority to connectivity.getLinkProperties(network)?.linkAddresses.orEmpty()
+        }
+        if (lanOnly) return networks.flatMap { it.second }.distinct()
+        val ipv4 = networks.filter { (_, addresses) -> addresses.any { it.address.address.size == 4 } }
+        val priority = ipv4.maxOfOrNull { it.first }
+        return ipv4.filter { it.first == priority }.flatMap { it.second }.filter { it.address.address.size == 4 }.distinct()
+    }
+
+    private fun pathSignature(): String =
+        localLinks().map { it.address.hostAddress.orEmpty() + "/" + it.prefixLength }
+            .distinct().sorted().joinToString(",") + ":active=" + connectivity.activeNetwork?.toString() +
+            ":vpn=" + connectivity.activeNetwork?.let {
+                connectivity.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+            }
+
+    private fun routesChanged(reason: String) {
+        synchronized(timerLock) {
+            networkDebounce?.cancel(false)
+            if (scheduler.isShutdown) return
+            try {
+                networkDebounce = scheduler.schedule({
+                    submit {
+                        val next = pathSignature()
+                        if (next == topology) return@submit
+                        topology = next
+                        onNetworkTopologyChanged(reason)
+                    }
+                }, 450, TimeUnit.MILLISECONDS)
+            } catch (_: RejectedExecutionException) {
+                /* Engine shutting down. */
+            }
+        }
+    }
+
+    private fun onNetworkTopologyChanged(reason: String) {
+        recordNetwork(reason)
+        lanStreak = 0
+        lanProbeRoute = null
+        checkedRoutesAt = null
+        discoveredLanCache = null
+        client.connectionPool.evictAll()
+        val current = socket
+        // Wi-Fi, cellular and VPN callbacks arrive separately. Test the authenticated
+        // socket before retiring it, even when Android briefly reports no active VPN.
+        if (current != null && connection == "connected") {
+            if (defaultNetworkBlocked) return
+            if (connectedRoute == "tailscale" && lanEligibleAt == Long.MAX_VALUE) {
+                lanEligibleAt = SystemClock.elapsedRealtime() + TimeUnit.MINUTES.toMillis(5)
+            }
+            verifyRouteAfterNetworkChange(current)
+            socketSession?.let(::scheduleAddressRefresh)
+            emitConnectionState()
+            return
+        }
+        tearDownAfterNetworkChange()
+    }
+
+    private fun verifyRouteAfterNetworkChange(current: WebSocket) {
+        routeVerifyTimer?.cancel(false)
+        routeVerifyTimer = null
+        routeVerifySocket = null
+        recordNetwork("${connectedRoute}_roam_probe")
+        val now = SystemClock.elapsedRealtime()
+        if (!sendPing(current, now)) {
+            tearDownAfterNetworkChange()
+            return
+        }
+        routeVerifySocket = current
+        routeVerifyTimer = scheduleOnActor(ROUTE_VERIFY_TIMEOUT_MS) {
+            if (routeVerifySocket !== current || socket !== current || connection != "connected") return@scheduleOnActor
+            routeVerifyTimer = null
+            routeVerifySocket = null
+            if (defaultNetworkBlocked) return@scheduleOnActor
+            recordNetwork("${connectedRoute}_roam_timeout")
+            tearDownAfterNetworkChange()
+        }
+    }
+
+    private fun tearDownAfterNetworkChange() {
+        routeVerifyTimer?.cancel(false)
+        routeVerifyTimer = null
+        routeVerifySocket = null
+        reconnectCause = "network_changed"
+        // A probe on the old network must not hold up the new VPN or commit a stale route.
+        cancelConnectInFlight(IOException("Network changed"))
+        failedRoute = null
+        lanEligibleAt = Long.MAX_VALUE
+        lanStreak = 0
+        stopSocket("network_changed")
+        backgroundBackoff = 1000L
+        backgroundRetry?.cancel(false)
+        backgroundRetry = null
+        scheduleBackgroundConnect(0)
+        runningReads.forEach(Call::cancel)
+        emitConnectionState()
+        emitRouteChanged(JSObject().put("interrupted", true))
+    }
+
+    private fun routeName(session: GatewaySession) = if (session.lanRoute != null) "lan" else "tailscale"
+
+    private fun probeKind(session: GatewaySession) = when {
+        session.lanRoute != null -> "lan"
+        session.useFallback -> "tailnet_ip"
+        else -> "tailnet_dns"
+    }
+
+    private fun routeNetworkKey() = phoneRouteNetworkKey(localLinks(lanOnly = true).map { it.address to it.prefixLength })
+
+    private fun gatewayHost(url: String): String = url.toHttpUrlOrNull()?.host.orEmpty()
+
+    private fun sameSubnet(host: String): Boolean {
+        if (!isPrivateIp(host)) return false
+        val target = host.split('.').fold(0) { value, byte -> (value shl 8) or byte.toInt() }
+        return localLinks(lanOnly = true).any { address ->
+            if (address.address.address.size != 4) return@any false
+            val prefix = address.prefixLength
+            if (prefix !in 1..32) return@any false
+            val local = address.address.address.fold(0) { value, byte -> (value shl 8) or (byte.toInt() and 255) }
+            (local xor target) ushr (32 - prefix) == 0
+        }
+    }
+
+    // --- Diagnostics (Lock Decoupled from ConnectivityManager IPC) ---
+
+    private fun linkHistory(): JSONArray =
+        runCatching { JSONArray(diagnostics.getString("linkHistory", "[]")) }.getOrDefault(JSONArray())
+
+    private fun recordLink(kind: String, route: String, reason: String, duration: Long?) {
+        val entry = JSONObject().put("at", System.currentTimeMillis()).put("kind", kind).put("route", route)
+            .put("reason", reason).put("durationMs", duration)
+        synchronized(diagnosticsLock) {
+            val history = linkHistory()
+            val next = JSONArray()
+            for (index in (history.length() - 49).coerceAtLeast(0) until history.length()) next.put(history.opt(index))
+            next.put(entry)
+            diagnostics.edit().putString("linkHistory", next.toString()).apply()
+        }
+    }
+
+    private fun failureHistory(): JSONArray =
+        runCatching { JSONArray(diagnostics.getString("readFailureHistory", "[]")) }.getOrDefault(JSONArray())
+
+    private fun recordReadFailure(session: GatewaySession, failure: IOException, reason: String, duration: Long) {
+        // Compute ConnectivityManager links OUTSIDE diagnosticsLock.
+        val phone = runCatching { localLinks().joinToString(", ") { it.address.hostAddress.orEmpty() } }.getOrDefault("")
+        val message = failure.message.orEmpty().replace(Regex("https?://[^\\s]+"), "[URL]")
+            .replace(Regex("[\\r\\n\\t]"), " ").take(160)
+        val endpoint = runCatching { gatewayEndpoint(session).host }.getOrDefault("")
+        val address = if (session.lanRoute == null && session.useFallback) session.fallbackIp ?: endpoint else endpoint
+        val entry = JSONObject().put("at", System.currentTimeMillis()).put("route", routeName(session))
+            .put("reason", reason).put("durationMs", duration).put("type", failure.javaClass.simpleName)
+            .put("message", message).put("phone", phone).put("computer", address)
+        synchronized(diagnosticsLock) {
+            val previous = failureHistory()
+            val next = JSONArray()
+            for (index in (previous.length() - 49).coerceAtLeast(0) until previous.length()) next.put(previous.opt(index))
+            next.put(entry)
+            diagnostics.edit().putString("readFailureHistory", next.toString()).apply()
+        }
+    }
+
+    private fun recordNetwork(event: String, elapsedMs: Long? = null, detail: String? = null) {
+        synchronized(diagnosticsLock) {
+            val value = diagnostics.getLong(event, 0)
+            diagnostics.edit().putLong(event, value + 1).apply()
+        }
+        Log.i("AgentRelayNetwork", event + (detail?.let { " $it" } ?: "") + (elapsedMs?.let { " ${it}ms" } ?: ""))
+    }
+
+    private fun recordHistoryTiming(provider: String, startedAt: Long) {
+        val readMs = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
+        val timing = JSONObject().put("provider", provider).put("at", System.currentTimeMillis())
+            .put("queueMs", 0L).put("readMs", readMs)
+        synchronized(diagnosticsLock) {
+            diagnostics.edit().putString("historyTiming_$provider", timing.toString()).apply()
+        }
+        Log.i("AgentRelayHistory", "$provider queueMs=0 readMs=$readMs")
+    }
+
+    fun networkDiagnostics(call: PluginCall) {
+        val reply = synchronized(diagnosticsLock) {
+            val counts = JSObject()
+            for ((name, value) in diagnostics.all) if (value is Long) counts.put(name, value)
+            val timings = JSONArray()
+            for (provider in listOf("codex", "antigravity", "claude")) {
+                diagnostics.getString("historyTiming_$provider", null)?.let { raw ->
+                    runCatching { timings.put(JSONObject(raw)) }
+                }
+            }
+            JSObject().put("counts", counts).put("events", linkHistory())
+                .put("readFailures", failureHistory()).put("historyTimings", timings)
+        }
+        call.resolve(reply)
+    }
+
+    private fun failureReason(error: Throwable) = when {
+        phonePinMismatch(error) -> "pin"
+        error is SocketTimeoutException || error is InterruptedIOException -> "timeout"
+        error is UnknownHostException -> "dns"
+        error is ConnectException || error is NoRouteToHostException -> "unreachable"
+        else -> "io"
+    }
+
+    // --- Pairing, Session, Connect & Resume ---
+
+    fun pair(call: PluginCall) {
+        val raw = call.getString("qr") ?: ""
+        val routes: GatewaySession
+        val code: String
+        try {
+            if (raw.length > 2048) throw invalidPairing()
+            val pairing = try { JSONObject(raw.trim()) } catch (_: Exception) { throw invalidPairing() }
+            val name = pairing.optString("name").trim()
+            code = pairing.optString("code")
+            if (pairing.optInt("v") != 1 || name.isBlank() || name.length > 100 ||
+                !code.matches(Regex("[A-Za-z0-9_-]{32}"))
+            ) throw invalidPairing()
+            routes = try { readPhoneRoutes(pairing, name = name) }
+                catch (failure: PairingUpgradeRequired) { throw failure }
+                catch (_: Exception) { throw invalidPairing() }
+        } catch (error: Throwable) {
+            rejectGatewayError(call, error)
+            return
+        }
+        try {
+            coordPool.execute {
+                val redeemed = try {
+                    // Test the route before submitting the one-time code. Never retry a redemption with an uncertain result.
+                    val route = chooseRoute(routes, remember = false) { candidate, probe ->
+                        val request = Request.Builder()
+                            .url(gatewayEndpoint(candidate).newBuilder().addPathSegment("health").build()).build()
+                        val check = probe.newCall(phoneNetwork.forRoute(candidate, probe = true), request)
+                        check.execute().use {
+                            if (!it.isSuccessful || !JSONObject(it.body?.string().orEmpty()).optBoolean("ok")) {
+                                throw IOException()
+                            }
+                            true
+                        }
+                    } ?: throw IOException()
+                    redeem(route, code)
+                } catch (error: Throwable) {
+                    rejectGatewayError(call, error)
+                    return@execute
+                }
+                submitOrReject(call) {
+                    backgroundSecurityError = null
+                    watchGate.resetPairing()
+                    recoveryCoalescer.reset()
+                    cancelConnectInFlight()
+                    bgEpoch = null
+                    bgSequence = 0L
+                    bgWatched.clear()
+                    pairingGeneration++
+                    routeMemory.clear()
+                    discoveredLanCache = null
+                    stopSocket()
+                    val session = secureStore.savePairedSession(redeemed)
+                    routeMemory.remember(routeNetworkKey(), phoneRouteKey(session))
+                    BackgroundMonitor.session(appContext, null)
+                    topology = pathSignature()
+                    checkedRoutesAt = SystemClock.elapsedRealtime()
+                    needsLanPairing = false
+                    if (uiForeground) {
+                        foregroundSocketWanted = true
+                        startSocket(session)
+                    }
+                    call.resolve(state(session))
+                }
+            }
+        } catch (_: RejectedExecutionException) {
+            call.reject("连接已关闭。", "OFFLINE")
+        }
+    }
+
+    private fun redeem(route: GatewaySession, code: String): GatewaySession {
+        val origin = gatewayEndpoint(route)
+        val request = Request.Builder().url(origin.newBuilder().addPathSegments("api/app/pair").build())
+            .header("X-DeskDuo-Install", secureStore.installId())
+            .post(JSONObject().put("code", code).toString().toRequestBody(json))
+            .build()
+        return phoneNetwork.forRoute(route).newCall(request).execute().use { response ->
+            if (!response.isSuccessful) {
+                throw when (response.code) {
+                    410 -> GatewayError("PAIR_USED", "二维码已使用或过期，请在电脑上生成一个新的。")
+                    429 -> GatewayError("RATE_LIMIT", "尝试次数过多，请稍后再试。")
+                    else -> invalidPairing()
+                }
+            }
+            route.copy(cookie = sessionCookie(response), issuedAt = System.currentTimeMillis())
+        }
+    }
+
+    fun restorePairing(call: PluginCall) = submitOrReject(call) {
+        val session = secureStore.session()
+        val recovery = secureStore.recoveryReason()
+        if (session == null && recovery != null) forgetSession()
+        if (session != null) {
+            try {
+                requireSecurePhoneSession(session)
+            } catch (_: PairingUpgradeRequired) {
+                call.resolve(state(null).apply { put("recoveryReason", "PAIRING_UPGRADE_REQUIRED") })
+                return@submitOrReject
+            }
+        }
+        call.resolve(state(session).apply { recovery?.let { put("recoveryReason", it) } })
+    }
+
+    fun connect(call: PluginCall) {
+        val reselect = call.getBoolean("reselect", false) == true
+        submitOrReject(call) {
+            if (reselect) backgroundSecurityError = null
+            backgroundSecurityError?.let {
+                call.reject(it.message, it.kind)
+                return@submitOrReject
+            }
+            foregroundSocketWanted = true
+            connectGatewayAsync(force = reselect) { session, error ->
+                resolveSessionCall(call, session, error)
+            }
+        }
+    }
+
+    fun resumeConnection(call: PluginCall) {
+        submitOrReject(call) {
+            cancelResume()
+            val started = SystemClock.elapsedRealtime()
+            val epoch = retention.epoch()
+            if (!uiForeground || !retention.isCurrentForeground(epoch)) {
+                call.reject("应用已切到后台。", "OFFLINE")
+                return@submitOrReject
+            }
+            backgroundSecurityError?.let {
+                call.reject(it.message, it.kind)
+                return@submitOrReject
+            }
+            foregroundSocketWanted = true
+            // A handshake already in progress owns its timeout and connection event.
+            // A second resume must not cancel it just because onOpen has not run yet.
+            if (socket != null && connection == "connecting") {
+                resolveSessionCall(call, secureStore.session(), null)
+                return@submitOrReject
+            }
+            val current = socket
+            when (retention.resume(current != null && connection == "connected", lastSocketFrameAt, started)) {
+                ForegroundSocketRetention.Resume.REUSE -> resumeReused(call, started)
+                ForegroundSocketRetention.Resume.RESELECT -> reselectAfterResume(call, epoch, started)
+                ForegroundSocketRetention.Resume.PING -> {
+                    val awaiting = ResumeCheck(call, checkNotNull(current), epoch, started)
+                    resumeCheck = awaiting
+                    val pingAge = recentPingAge(awaiting.socket, started)
+                    val sentOrInFlight = pingAge != null || sendPing(awaiting.socket, started)
+                    if (!sentOrInFlight) {
+                        resumeCheck = null
+                        reselectAfterResume(call, epoch, started)
+                    } else {
+                        val budget = if (socketSession?.lanRoute == null) TAILNET_PING_MS else ForegroundSocketRetention.PING_TIMEOUT_MS
+                        val timeoutMs = if (pingAge != null) {
+                            (budget - pingAge)
+                                .coerceIn(1_000L, budget)
+                        } else budget
+                        awaiting.timer = scheduleOnActor(timeoutMs) {
+                            if (resumeCheck !== awaiting) return@scheduleOnActor
+                            resumeCheck = null
+                            reselectAfterResume(call, epoch, started)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun resumeReused(call: PluginCall, started: Long) {
+        try {
+            val session = secureStore.session()
+            recordNetwork("resume_reuse " + (connectedRoute ?: "unknown"), SystemClock.elapsedRealtime() - started)
+            call.resolve(state(session))
+        } catch (error: Throwable) {
+            rejectGatewayError(call, error)
+        }
+    }
+
+    private fun reselectAfterResume(call: PluginCall, epoch: Long, started: Long) {
+        if (!uiForeground || !retention.isCurrentForeground(epoch)) {
+            call.reject("应用已切到后台。", "OFFLINE")
+            return
+        }
+        recordNetwork("resume_reselect " + (connectedRoute ?: "unknown"), SystemClock.elapsedRealtime() - started)
+        if (socket != null) {
+            stopSocket("resume_reselect")
+            emitConnectionState()
+        }
+        reconnectCause = "resume_reselect"
+        connectGatewayAsync(force = false, attemptStarted = started) { session, error ->
+            resolveSessionCall(call, session, error)
+        }
+    }
+
+    private fun cancelResume() {
+        val check = resumeCheck ?: return
+        resumeCheck = null
+        check.timer?.cancel(false)
+        check.call.reject("连接正在恢复。", "OFFLINE")
+    }
+
+    fun disconnect(call: PluginCall) {
+        val backgroundOnly = call.getBoolean("backgroundOnly", false) == true
+        submitOrReject(call) {
+            if (backgroundOnly && !retention.shouldRelease(foregroundBridge != null, backgroundActive())) {
+                call.resolve(state(secureStore.session()))
+                return@submitOrReject
+            }
+            foregroundSocketWanted = false
+            stopSocket("background")
+            val next = state(secureStore.session())
+            emitConnectionState(next)
+            call.resolve(next)
+        }
+    }
+
+    fun setVisibleThread(call: PluginCall) {
+        val provider = call.getString("provider", "codex")
+        val gateway = call.getString("gateway")
+        val session = if (gateway != null) runCatching { secureStore.session() }.getOrNull() else null
+        if (gateway != null && (session == null || gateway != displayedGateway(session))) {
+            call.resolve()
+            return
+        }
+        val id = call.getString("threadId")?.takeIf {
+            provider == "codex" && it.matches(Regex("[A-Za-z0-9_-]{1,180}")) ||
+                provider == "claude" && it.matches(claudeId)
+        }
+        BackgroundMonitor.visibleConversation(provider ?: "codex", id)
+        call.resolve()
+    }
+
+    fun forget(call: PluginCall) {
+        try {
+            coordPool.execute {
+                val session = runCatching { secureStore.session() }.getOrNull()
+                if (session != null) {
+                    runCatching {
+                        val request = gatewayRequest(session, "api/auth/logout")
+                            .post("{}".toRequestBody(json)).build()
+                        phoneNetwork.forRoute(session).newCall(request).execute().close()
+                    }
+                }
+                submitOrReject(call) {
+                    forgetSession(forgetPairing = true)
+                    call.resolve(state(null))
+                }
+            }
+        } catch (_: RejectedExecutionException) {
+            call.reject("连接已关闭。", "OFFLINE")
+        }
+    }
+
+    fun probeLanAddress(call: PluginCall) {
+        val rawIp = call.getString("ip").orEmpty()
+        val port = if (call.data.has("port") && !call.data.isNull("port")) {
+            call.getInt("port") ?: -1
+        } else {
+            4547
+        }
+        val normalized = normalizeManualLanOrigin(rawIp, port)
+        val lanOrigin = normalized?.toHttpUrlOrNull()?.toString()
+        if (lanOrigin == null) {
+            call.reject("请输入有效的局域网 IPv4 地址（例如 10.181.65.171）。", "INVALID_IP")
+            return
+        }
+        val session: GatewaySession
+        try {
+            session = secureStore.session()
+                ?: throw GatewayError("SESSION_EXPIRED", "会话已失效，请重新扫码配对。")
+            requireSecurePhoneSession(session)
+        } catch (error: Throwable) {
+            rejectGatewayError(call, error)
+            return
+        }
+        val generation = pairingGeneration
+        val started = SystemClock.elapsedRealtime()
+        val stable = session.copy(identityOrigin = displayedGateway(session))
+        val candidate = stable.copy(
+            lanRoute = lanOrigin,
+            lanUrls = (listOf(lanOrigin) + stable.lanUrls).distinct().take(12),
+        )
+        try {
+            coordPool.execute {
+                val authenticated = try {
+                    isAuthenticated(candidate, budget = 3_000L)
+                } catch (error: Throwable) {
+                    when {
+                        phonePinMismatch(error) -> {
+                            recordNetwork("manual_lan_probe_fail pin", SystemClock.elapsedRealtime() - started)
+                            call.reject("该地址的电脑证书指纹与已配对电脑不符，连接已拒绝。", "LAN_PIN_MISMATCH")
+                        }
+                        error is IOException -> {
+                            recordNetwork(
+                                "manual_lan_probe_fail " + failureReason(error),
+                                SystemClock.elapsedRealtime() - started,
+                            )
+                            call.reject("无法连接该局域网地址，请确认电脑 AgentRelay 已启动且在同一网络。", "OFFLINE")
+                        }
+                        else -> rejectGatewayError(call, error)
+                    }
+                    return@execute
+                }
+                if (!authenticated) {
+                    recordNetwork("manual_lan_probe_fail rejected", SystemClock.elapsedRealtime() - started)
+                    call.reject("该电脑已拒绝当前登录状态，请重新扫码配对。", "SESSION_EXPIRED")
+                    return@execute
+                }
+                recordNetwork("manual_lan_probe_ok", SystemClock.elapsedRealtime() - started)
+                val refreshed = fetchAddresses(candidate)
+                submitOrReject(call) {
+                    if (pairingGeneration != generation) {
+                        call.reject("配对已更新，请重试。", "OFFLINE")
+                        return@submitOrReject
+                    }
+                    val latest = secureStore.session()
+                    if (latest == null || latest.cookie != session.cookie) {
+                        call.reject("会话已失效，请重新扫码配对。", "SESSION_EXPIRED")
+                        return@submitOrReject
+                    }
+                    val mergedLanUrls = (listOf(lanOrigin) + refreshed.session.lanUrls + latest.lanUrls)
+                        .distinct()
+                        .take(12)
+                    val updated = latest.copy(
+                        identityOrigin = displayedGateway(latest),
+                        tailnetOrigin = refreshed.session.tailnetOrigin,
+                        fallbackIp = refreshed.session.fallbackIp,
+                        useFallback = if (refreshed.session.tailnetOrigin != latest.tailnetOrigin || refreshed.session.fallbackIp == null) {
+                            refreshed.session.useFallback
+                        } else latest.useFallback,
+                        lanUrls = mergedLanUrls,
+                        lanRoute = lanOrigin,
+                    )
+                    backgroundSecurityError = null
+                    failedRoute = null
+                    lanStreak = 0
+                    lanProbeRoute = null
+                    if (refreshed.succeeded) {
+                        checkedRoutesAt = SystemClock.elapsedRealtime()
+                        refreshed.needsLanPairing?.let { needsLanPairing = it }
+                    }
+                    val pendingCallbacks = connectInFlight
+                    connectInFlight = null
+                    connectInFlightTask?.cancel(true)
+                    connectInFlightTask = null
+                    if (uiForeground) {
+                        foregroundSocketWanted = true
+                    }
+                    secureStore.saveSession(updated)
+                    routeMemory.remember(routeNetworkKey(), phoneRouteKey(updated))
+                    reconnectCause = "manual_lan_probe"
+                    if (socket != null) {
+                        stopSocket(reconnectCause)
+                        emitConnectionState(state(updated))
+                    }
+                    startSocket(updated, started)
+                    val nextState = state(updated)
+                    emitConnectionState(nextState)
+                    pendingCallbacks?.forEach { it(updated, null) }
+                    call.resolve(nextState)
+                }
+            }
+        } catch (_: RejectedExecutionException) {
+            call.reject("连接已关闭。", "OFFLINE")
+        }
+    }
+
+    // --- Non-Blocking Route Selection & Recovery ---
+
+    private fun connectGatewayAsync(
+        force: Boolean,
+        attemptStarted: Long = SystemClock.elapsedRealtime(),
+        onComplete: (GatewaySession?, Throwable?) -> Unit,
+    ) {
+        backgroundSecurityError?.let {
+            onComplete(null, it)
+            return
+        }
+        val saved = try {
+            secureStore.session()
+        } catch (error: Throwable) {
+            onComplete(null, error)
+            return
+        } ?: run {
+            onComplete(null, null)
+            return
+        }
+        try {
+            requireSecurePhoneSession(saved)
+        } catch (error: PairingUpgradeRequired) {
+            onComplete(null, error)
+            return
+        }
+        if (socket != null) {
+            // Do not cancel the current handshake when a delayed HTTP failure
+            // or a second press of Reconnect arrives during TLS setup.
+            if (!force || connection == "connecting") {
+                onComplete(saved, null)
+                return
+            }
+            reconnectCause = "manual_reconnect"
+            stopSocket(reconnectCause)
+            emitConnectionState(state(saved))
+        }
+        connectInFlight?.let { pending ->
+            pending.add(onComplete)
+            return
+        }
+        val stable = saved.copy(identityOrigin = displayedGateway(saved))
+        // Start fresh. An idle pooled HTTPS connection may have expired while parked.
+        client.connectionPool.evictAll()
+        if (force) {
+            checkedRoutesAt = null
+            discoveredLanCache = null
+        }
+        val networkKey = routeNetworkKey()
+        val cellular = networkKey == CELLULAR_NETWORK_KEY
+        if ((!force || cellular) && (failedRoute == null || (force && cellular)) &&
+            System.currentTimeMillis() - stable.issuedAt < TimeUnit.DAYS.toMillis(1)) {
+            val preferred = routeMemory.remembered(networkKey)
+            val ordered = orderPhoneRoutes(
+                phoneCandidates(stable), preferred, stable.lanRoute, failedRoute,
+                onCellular = cellular,
+            ) { sameSubnet(gatewayHost(it)) }
+            // A paired WebSocket authenticates the same cookie and certificate. On mobile
+            // data avoid opening two extra TLS connections just to preflight that socket.
+            val direct = directRememberedRoute(ordered, networkKey, preferred) { sameSubnet(gatewayHost(it)) }
+                ?: if (cellular) directTailnetRoute(ordered) else null
+            if (direct != null) {
+                recordNetwork("route_direct " + routeName(direct), detail = probeKind(direct))
+                if (direct != saved) secureStore.saveSession(direct)
+                if (socket == null && shouldMaintainSocket()) {
+                    startSocket(direct, attemptStarted, directFallback = true)
+                }
+                onComplete(direct, null)
+                return
+            }
+        }
+        val callbacks = mutableListOf(onComplete)
+        connectInFlight = callbacks
+        val generation = pairingGeneration
+        val avoid = failedRoute
+        try {
+            connectInFlightTask = coordPool.submit {
+                var selected: GatewaySession? = null
+                var failure: Throwable? = null
+                try {
+                    selected = chooseRoute(stable, avoid) { candidate, probe ->
+                        isAuthenticated(candidate, probe = probe)
+                    }
+                    if (selected != null && System.currentTimeMillis() - selected.issuedAt >= TimeUnit.DAYS.toMillis(1)) {
+                        selected = renew(selected)
+                    }
+                } catch (error: Throwable) {
+                    failure = error
+                }
+                submit {
+                    if (connectInFlight !== callbacks) return@submit
+                    connectInFlight = null
+                    connectInFlightTask = null
+                    if (pairingGeneration != generation) {
+                        callbacks.forEach { it(null, null) }
+                        return@submit
+                    }
+                    if (failure != null) {
+                        callbacks.forEach { it(null, failure) }
+                        return@submit
+                    }
+                    val resolved = selected
+                    if (resolved == null) {
+                        forgetSession()
+                        emitConnectionState(state(null))
+                        callbacks.forEach { it(null, null) }
+                        return@submit
+                    }
+                    val latest = secureStore.session()
+                    val discoveredNewLan = resolved.lanUrls != saved.lanUrls
+                    if (latest != null && latest.cookie == saved.cookie && resolved != latest) {
+                        secureStore.saveSession(resolved)
+                    }
+                    if (socket == null && shouldMaintainSocket()) {
+                        if (discoveredNewLan) checkedRoutesAt = null
+                        startSocket(resolved, attemptStarted)
+                    } else if (force || discoveredNewLan) {
+                        scheduleAddressRefresh(resolved)
+                    }
+                    callbacks.forEach { it(resolved, null) }
+                }
+            }
+        } catch (error: RejectedExecutionException) {
+            if (connectInFlight === callbacks) {
+                connectInFlight = null
+                connectInFlightTask = null
+            }
+            callbacks.forEach { it(null, IOException("Route probe pool unavailable", error)) }
+        }
+    }
+
+    private fun cancelConnectInFlight(failure: IOException? = null) {
+        val callbacks = connectInFlight
+        connectInFlight = null
+        connectInFlightTask?.cancel(true)
+        connectInFlightTask = null
+        callbacks?.forEach { it(null, failure) }
+    }
+
+    private fun discoverLanUrlsForNetwork(
+        networkKey: String,
+        fingerprint: String,
+        avoid: GatewaySession?,
+    ): List<String> {
+        val avoidedLan = avoid?.lanRoute
+        discoveredLanCache?.takeIf { (key, urls) ->
+            key == networkKey && (avoidedLan == null || avoidedLan !in urls)
+        }?.let { return it.second }
+        return synchronized(lanDiscoveryLock) {
+            discoveredLanCache?.takeIf { (key, urls) ->
+                key == networkKey && (avoidedLan == null || avoidedLan !in urls)
+            }?.let { return@synchronized it.second }
+            val generationBefore = pairingGeneration
+            val startedAt = SystemClock.elapsedRealtime()
+            val discovered = lanDiscovery.discoverMatchingUrls(fingerprint, 2_200L)
+                .mapNotNull { it.toHttpUrlOrNull()?.toString() }
+                .filter { sameSubnet(gatewayHost(it)) }
+                .distinct()
+            val elapsed = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
+            recordNetwork(if (discovered.isNotEmpty()) "lan_mdns_found" else "lan_mdns_miss", elapsed)
+            if (pairingGeneration == generationBefore && routeNetworkKey() == networkKey) {
+                discoveredLanCache = networkKey to discovered
+            }
+            discovered
+        }
+    }
+
+    private fun chooseRoute(
+        session: GatewaySession,
+        avoid: GatewaySession? = null,
+        remember: Boolean = true,
+        check: (GatewaySession, PhoneRouteProbe) -> Boolean,
+    ): GatewaySession? {
+        val networkKey = routeNetworkKey()
+        var effectiveSession = session
+        if (networkKey != CELLULAR_NETWORK_KEY &&
+            session.lanUrls.none { it != avoid?.lanRoute && sameSubnet(gatewayHost(it)) } &&
+            session.fingerprint != null
+        ) {
+            val discovered = discoverLanUrlsForNetwork(networkKey, session.fingerprint, avoid)
+            if (discovered.isNotEmpty()) {
+                effectiveSession = session.copy(
+                    lanUrls = (discovered + session.lanUrls).distinct().take(12),
+                )
+            }
+        }
+        val preferred = if (remember) routeMemory.remembered(networkKey) else null
+        val ordered = orderPhoneRoutes(
+            phoneCandidates(effectiveSession), preferred, effectiveSession.lanRoute, avoid,
+            onCellular = networkKey == CELLULAR_NETWORK_KEY,
+        ) { url ->
+            sameSubnet(gatewayHost(url))
+        }
+        val first = ordered.firstOrNull()
+        recordNetwork("route_select " + (first?.let(::routeName) ?: "unknown"), detail = first?.let(::probeKind))
+        val route = try {
+            racePhoneRoutes(
+                ordered,
+                probePool,
+                { it.lanRoute != null },
+                check,
+                onProbeFinished = { candidate, accepted, error, elapsed ->
+                    val name = routeName(candidate)
+                    if (accepted == true) recordNetwork("probe_ok $name", elapsed, probeKind(candidate))
+                    else recordNetwork(
+                        "probe_fail $name " + (error?.let(::failureReason) ?: "rejected"),
+                        elapsed,
+                        probeKind(candidate),
+                    )
+                },
+            )
+        } catch (error: IOException) {
+            if (discoveredLanCache?.first == networkKey && discoveredLanCache?.second?.isEmpty() == true) {
+                discoveredLanCache = null
+            }
+            if (phonePinMismatch(error)) {
+                throw GatewayError("LAN_PIN_MISMATCH", "电脑证书指纹不符，连接已拒绝。请核对电脑并重新扫描配对码。", error)
+            }
+            throw error
+        }
+        if (remember && route != null) routeMemory.remember(networkKey, phoneRouteKey(route))
+        return route
+    }
+
+    private fun isAuthenticated(session: GatewaySession, budget: Long? = null, probe: PhoneRouteProbe? = null): Boolean {
+        val transport = phoneNetwork.forRoute(session, probe = true, budgetMs = budget)
+        val request = gatewayRequest(session, "api/auth/status").build()
+        val call = probe?.newCall(transport, request) ?: transport.newCall(request)
+        return call.execute().use { response ->
+            if (response.code == 401) return false
+            if (!response.isSuccessful) throw IOException()
+            JSONObject(response.body?.string() ?: "").optBoolean("authenticated")
+        }
+    }
+
+    private fun renew(session: GatewaySession): GatewaySession? {
+        val request = gatewayRequest(session, "api/app/renew").post("{}".toRequestBody(json)).build()
+        return phoneNetwork.forRoute(session).newCall(request).execute().use { response ->
+            if (response.code == 401) return null
+            if (!response.isSuccessful) throw IOException()
+            session.copy(cookie = sessionCookie(response), issuedAt = System.currentTimeMillis())
+        }
+    }
+
+    private fun fetchAddresses(session: GatewaySession): AddressRefreshResult {
+        return try {
+            phoneNetwork.forRoute(session, probe = true).newCall(gatewayRequest(session, "api/app/routes").build())
+                .execute().use { parseAddressRefresh(session, it) }
+        } catch (_: IOException) {
+            AddressRefreshResult(session, null, succeeded = false)
+        } catch (_: IllegalArgumentException) {
+            AddressRefreshResult(session, null, succeeded = false)
+        } catch (_: org.json.JSONException) {
+            AddressRefreshResult(session, null, succeeded = false)
+        }
+    }
+
+    private fun parseAddressRefresh(session: GatewaySession, response: Response): AddressRefreshResult {
+        if (!response.isSuccessful) {
+            return AddressRefreshResult(session, response.code == 404 && session.fingerprint == null, succeeded = true)
+        }
+        val payload = JSONObject(response.body?.string().orEmpty())
+        val pin = payload.optString("fingerprint")
+        val lanPairingNeeded = session.fingerprint != null && pin.isNotEmpty() && pin != session.fingerprint
+        if (lanPairingNeeded) {
+            return AddressRefreshResult(session, true, succeeded = true)
+        }
+        return AddressRefreshResult(readPhoneRoutes(payload, session), false, succeeded = true)
+    }
+
+    private fun scheduleAddressRefresh(session: GatewaySession) {
+        if (!routeRefreshRunning.compareAndSet(false, true)) return
+        val generation = pairingGeneration
+        val call = try {
+            phoneNetwork.forRoute(session, probe = true).newCall(gatewayRequest(session, "api/app/routes").build())
+        } catch (_: Exception) {
+            routeRefreshRunning.set(false)
+            return
+        }
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                routeRefreshRunning.set(false)
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                val result = try {
+                    response.use { parseAddressRefresh(session, it) }
+                } catch (_: Exception) {
+                    AddressRefreshResult(session, null, succeeded = false)
+                } finally {
+                    routeRefreshRunning.set(false)
+                }
+                submit {
+                    if (pairingGeneration != generation) return@submit
+                    val saved = secureStore.session() ?: return@submit
+                    if (saved.cookie != session.cookie) return@submit
+                    if (result.succeeded) checkedRoutesAt = SystemClock.elapsedRealtime()
+                    var changed = false
+                    result.needsLanPairing?.let { nextNeeds ->
+                        if (needsLanPairing != nextNeeds) {
+                            needsLanPairing = nextNeeds
+                            changed = true
+                        }
+                    }
+                    val refreshed = result.session
+                    val updated = saved.copy(
+                        tailnetOrigin = refreshed.tailnetOrigin,
+                        fallbackIp = refreshed.fallbackIp,
+                        useFallback = if (refreshed.tailnetOrigin != saved.tailnetOrigin || refreshed.fallbackIp == null) {
+                            refreshed.useFallback
+                        } else saved.useFallback,
+                        lanUrls = refreshed.lanUrls,
+                    )
+                    if (updated != saved) {
+                        secureStore.saveSession(updated)
+                        changed = true
+                    }
+                    if (changed) emitConnectionState()
+                }
+            }
+        })
+    }
+
+    private fun requestRouteRecovery(session: GatewaySession, generation: Int): CompletableFuture<GatewaySession?> {
+        val result = CompletableFuture<GatewaySession?>()
+        if (!submit {
+            val current = secureStore.session()
+            if (generation != pairingGeneration || current == null || displayedGateway(current) != displayedGateway(session)) {
+                result.complete(null)
+                return@submit
+            }
+            val coalesced = recoveryCoalescer.request(
+                current = current,
+                shouldReuseWithoutRecovery = {
+                    socket != null || (!uiForeground && !backgroundActive())
+                },
+                startRecovery = { done ->
+                    failedRoute = session
+                    connectGatewayAsync(force = true) { recovered, error ->
+                        if (error != null) {
+                            recordNetwork("route_recovery_fail " + failureReason(error))
+                            if (phonePinMismatch(error) || error is PairingUpgradeRequired) {
+                                handleBackgroundConnectError(error)
+                            }
+                            emitConnectionState()
+                            if (phonePinMismatch(error)) done(null, error) else done(null, null)
+                        } else {
+                            done(recovered, null)
+                        }
+                    }
+                },
+            )
+            coalesced.whenComplete { route, error ->
+                if (error != null) result.completeExceptionally(error) else result.complete(route)
+            }
+        }) {
+            result.complete(null)
+        }
+        return result
+    }
+
+    private fun <T> recoverableRequestAsync(
+        session: GatewaySession,
+        readOnly: Boolean,
+        requestBuilder: (GatewaySession) -> Request,
+        consume: (GatewaySession, Response) -> T,
+        onSuccess: (T) -> Unit,
+        onFailure: (Throwable) -> Unit,
+    ) {
+        val generation = pairingGeneration
+        fun attemptAsync(route: GatewaySession, retry: Boolean, ok: (T) -> Unit, fail: (Throwable) -> Unit) {
+            val httpRequest = try { requestBuilder(route) } catch (error: Throwable) {
+                if (error is IOException && !readOnly) client.connectionPool.evictAll()
+                fail(error)
+                return
+            }
+            val transport = try { phoneNetwork.forRoute(route, readOnly = readOnly) } catch (error: Throwable) {
+                if (error is IOException && !readOnly) client.connectionPool.evictAll()
+                fail(error)
+                return
+            }
+            enqueuePoolGuardedAttempt(
+                transport = transport,
+                pool = client.connectionPool,
+                httpRequest = httpRequest,
+                readOnly = readOnly,
+                evictIfStaleBeforeSend = !retry,
+                lastHttpSuccessAt = { lastHttpSuccessAt },
+                recordHttpSuccessAt = { lastHttpSuccessAt = it },
+                clock = SystemClock::elapsedRealtime,
+                onCallStarted = { call -> if (readOnly) runningReads.add(call) },
+                onCallFinished = { call -> runningReads.remove(call) },
+                onIoFailure = { call, error, started ->
+                    val reason = if (call.isCanceled()) "network_change" else failureReason(error)
+                    recordNetwork((if (readOnly) "read_fail " else "write_fail ") + routeName(route) + " " + reason)
+                    if (readOnly) recordReadFailure(route, error, reason, SystemClock.elapsedRealtime() - started)
+                },
+                consume = { response -> consume(route, response) },
+                ok = { value ->
+                    if (retry) recordNetwork("retry_ok " + routeName(route))
+                    ok(value)
+                },
+                fail = fail,
+            )
+        }
+        recoverPhoneRequestAsync(
+            readOnly = readOnly,
+            scheduler = scheduler,
+            pairingStillCurrent = { generation == pairingGeneration },
+            initialAttempt = { ok, fail -> attemptAsync(session, retry = false, ok = ok, fail = fail) },
+            recoverRoute = { requestRouteRecovery(session, generation) },
+            retryAttempt = { route, ok, fail -> attemptAsync(route, retry = true, ok = ok, fail = fail) },
+            onResult = onSuccess,
+            onFailure = onFailure,
+            timeoutMs = ASYNC_RECOVERY_TIMEOUT_MS,
+        )
+    }
+
+    // --- Provider & Codex Async HTTP APIs ---
+
+    fun antigravityCall(call: PluginCall, action: AntigravityAction) {
+        fun reject(failure: AntigravityFailure) {
+            call.reject(failure.message, failure.code, JSObject().apply {
+                put("definite", failure.definite)
+                failure.httpStatus?.let { put("httpStatus", it) }
+            })
+        }
+        val request: AntigravityRequest
+        val session: GatewaySession
+        try {
+            request = AntigravityRequest(action, call.data)
+            if ((request.writes || action == AntigravityAction.UPLOAD_IMAGE) && (!uiForeground || retention.isBackground())) {
+                throw AntigravityFailure("NOT_SENT", "应用已切到后台，操作没有发出。")
+            }
+            session = secureStore.session()
+                ?: throw AntigravityFailure("SESSION_EXPIRED", "会话已失效，请重新配对。")
+            if (displayedGateway(session) != request.gateway) {
+                throw AntigravityFailure("GATEWAY_CHANGED", "配对电脑已变化，请重新打开原对话。")
+            }
+        } catch (error: AntigravityFailure) {
+            reject(error)
+            return
+        } catch (_: Exception) {
+            reject(AntigravityFailure("READ_FAILED", "暂时无法读取 Antigravity。"))
+            return
+        }
+        val trackHistory = action == AntigravityAction.HISTORY &&
+            call.getString("before") == null && call.getInt("limit") != 1
+        val startedAt = if (trackHistory) SystemClock.elapsedRealtime() else 0L
+        recoverableRequestAsync(
+            session = session,
+            readOnly = !request.writes,
+            requestBuilder = request::request,
+            consume = { usedSession, response ->
+                val source = response.body?.source()
+                if (!response.isSuccessful) {
+                    val payload = runCatching {
+                        source?.takeUnless { it.request(16L * 1024 + 1) }?.let { JSONObject(it.readUtf8()) }
+                    }.getOrNull()
+                    if (response.code == 401) clearExpiredSessionAsync(usedSession.cookie)
+                    throw request.httpError(response.code, payload)
+                }
+                val payload = source?.takeUnless { it.request(4L * 1024 * 1024 + 1) }?.let {
+                    runCatching { JSObject(it.readUtf8()) }.getOrNull()
+                }
+                if (payload == null || !request.validates(payload)) {
+                    if (request.writes) throw request.unknownOperation(response.code)
+                    throw AntigravityFailure("READ_FAILED", "Antigravity 返回了无法识别的数据。", httpStatus = response.code)
+                }
+                if (runCatching { secureStore.session()?.let(::displayedGateway) }.getOrNull() != displayedGateway(session)) {
+                    if (request.writes) throw request.unknownOperation(response.code)
+                    throw AntigravityFailure("GATEWAY_CHANGED", "配对电脑已变化，请重新打开原对话。")
+                }
+                payload
+            },
+            onSuccess = { payload ->
+                if (trackHistory) recordHistoryTiming("antigravity", startedAt)
+                call.resolve(payload)
+            },
+            onFailure = { error ->
+                if (trackHistory) recordHistoryTiming("antigravity", startedAt)
+                when (error) {
+                    is AntigravityFailure -> reject(error)
+                    is IOException -> reject(
+                        when {
+                            phonePinMismatch(error) ->
+                                AntigravityFailure("LAN_PIN_MISMATCH", "电脑证书指纹不符，操作没有发出。请核对后重新扫码。")
+                            request.writes && !phoneRequestDefinitelyNotSent(error) -> request.unknownOperation()
+                            else -> AntigravityFailure(
+                                "OFFLINE",
+                                if (request.writes) "连接暂不可用，操作没有发出。" else "连接正在恢复。",
+                            )
+                        },
+                    )
+                    else -> reject(AntigravityFailure("READ_FAILED", "暂时无法读取 Antigravity。"))
+                }
+            },
+        )
+    }
+
+    fun claudeCall(call: PluginCall, action: ClaudeAction) {
+        fun reject(failure: ClaudeFailure) = call.reject(failure.message, failure.code, JSObject().apply {
+            put("definite", failure.definite)
+            failure.httpStatus?.let { put("httpStatus", it) }
+        })
+        val request: ClaudeRequest
+        val session: GatewaySession
+        try {
+            request = ClaudeRequest(action, call.data)
+            if (request.writes && (!uiForeground || retention.isBackground())) {
+                throw ClaudeFailure("NOT_SENT", "应用已切到后台，操作没有发出。")
+            }
+            session = secureStore.session() ?: throw ClaudeFailure("SESSION_EXPIRED", "会话已失效，请重新配对。")
+            if (displayedGateway(session) != request.gateway) {
+                throw ClaudeFailure("GATEWAY_CHANGED", "配对电脑已变化，请重新打开对话。")
+            }
+        } catch (error: ClaudeFailure) {
+            reject(error)
+            return
+        } catch (_: Exception) {
+            reject(ClaudeFailure("INVALID_REQUEST", "Claude 请求无法处理，尚未发送。"))
+            return
+        }
+        val trackHistory = action == ClaudeAction.HISTORY &&
+            call.getString("before") == null && call.getInt("limit") != 1
+        val startedAt = if (trackHistory) SystemClock.elapsedRealtime() else 0L
+        recoverableRequestAsync(
+            session = session,
+            readOnly = !request.writes,
+            requestBuilder = request::request,
+            consume = { usedSession, response ->
+                val source = response.body?.source()
+                if (!response.isSuccessful) {
+                    val payload = runCatching {
+                        source?.takeUnless { it.request(16L * 1024 + 1) }?.let { JSONObject(it.readUtf8()) }
+                    }.getOrNull()
+                    if (response.code == 401) clearExpiredSessionAsync(usedSession.cookie)
+                    throw request.httpError(response.code, payload)
+                }
+                val payload = source?.takeUnless { it.request(request.maxResponseBytes + 1) }?.let {
+                    runCatching { JSObject(it.readUtf8()) }.getOrNull()
+                }
+                if (payload == null || !request.validates(payload)) {
+                    if (request.writes) throw request.unknownOperation(response.code)
+                    throw ClaudeFailure("READ_FAILED", "Claude 返回了无法识别的数据。", httpStatus = response.code)
+                }
+                if (runCatching { secureStore.session()?.let(::displayedGateway) }.getOrNull() != displayedGateway(session)) {
+                    if (request.writes) throw request.unknownOperation(response.code)
+                    throw ClaudeFailure("GATEWAY_CHANGED", "配对电脑已变化，请重新打开对话。")
+                }
+                if (request.action == ClaudeAction.FILE && payload.opt("kind") == "image") validateClaudeImage(payload)
+                BackgroundMonitor.readClaudePayload(appContext, payload)
+                payload
+            },
+            onSuccess = { payload ->
+                if (trackHistory) recordHistoryTiming("claude", startedAt)
+                call.resolve(payload)
+            },
+            onFailure = { error ->
+                if (trackHistory) recordHistoryTiming("claude", startedAt)
+                when (error) {
+                    is ClaudeFailure -> reject(error)
+                    is IOException -> reject(
+                        when {
+                            phonePinMismatch(error) ->
+                                ClaudeFailure("LAN_PIN_MISMATCH", "电脑证书指纹不符，操作没有发出。请核对后重新扫码。")
+                            request.writes && !phoneRequestDefinitelyNotSent(error) -> request.unknownOperation()
+                            else -> ClaudeFailure("OFFLINE", "暂时无法连接电脑，请确认 AgentRelay 网关在线。")
+                        },
+                    )
+                    else -> reject(
+                        if (request.writes) request.unknownOperation()
+                        else ClaudeFailure("READ_FAILED", "暂时无法读取 Claude 会话。"),
+                    )
+                }
+            },
+        )
+    }
+
+    private fun validateClaudeImage(payload: JSObject) {
+        val url = payload.optString("url")
+        val mime = historyImageMime(url.substringAfter("data:").substringBefore(';'))
+            ?: throw ClaudeFailure("IMAGE_FORMAT", "图片格式无效。")
+        val bytes = try { Base64.decode(url.substringAfter(','), Base64.NO_WRAP) }
+            catch (_: IllegalArgumentException) { throw ClaudeFailure("IMAGE_FORMAT", "图片编码无效。") }
+        if (bytes.size > MAX_HISTORY_IMAGE_BYTES) throw ClaudeFailure("IMAGE_TOO_LARGE", "图片太大，请在电脑查看。")
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        if (historyImageMime(bounds.outMimeType) != mime) throw ClaudeFailure("IMAGE_FORMAT", "图片格式与内容不符。")
+        if (!historyImageWithinDecodeBounds(bounds.outWidth, bounds.outHeight)) {
+            throw ClaudeFailure("IMAGE_TOO_LARGE", "图片尺寸超出预览上限，请在电脑查看。")
+        }
+        val preview = historyImagePreview(bytes, mime, bounds.outWidth, bounds.outHeight)
+        payload.put("url", preview.getString("url"))
+        payload.put("preview", preview.optBoolean("preview"))
+    }
+
+    fun readLocalUsage(call: PluginCall) {
+        val origin = call.getString("gateway")
+            ?: return call.reject("用量统计请求无效。", "INVALID_USAGE")
+        val from = call.getString("from")
+        val hours = call.getInt("hours")
+        if ((from == null) != (hours == null) || from != null &&
+            (!from.matches(Regex("[0-9]{1,16}")) || hours == null || hours !in 1..26)
+        ) {
+            return call.reject("用量统计日期无效。", "INVALID_USAGE")
+        }
+        readPageAsync(
+            call = call,
+            endpoint = "api/local-usage",
+            query = mapOf(
+                "from" to from,
+                "hours" to hours?.toString(),
+                "refresh" to if (call.getBoolean("refresh", false) == true) "1" else null,
+            ),
+            errorMessage = "暂时无法读取用量统计。",
+            origin = origin,
+        )
+    }
+
+    fun listThreads(call: PluginCall) {
+        val cursor = call.getString("cursor")
+        if (cursor != null && cursor.length !in 1..2048) {
+            return call.reject("对话列表分页标记无效，请刷新。", "INVALID_CURSOR")
+        }
+        readPageAsync(
+            call = call,
+            endpoint = "api/threads",
+            query = mapOf(
+                "cursor" to cursor,
+                "fresh" to if (cursor == null && call.getBoolean("fresh", false) == true) "1" else null,
+            ),
+            errorMessage = "暂时无法读取 Codex 对话列表。",
+        )
+    }
+
+    fun readHistory(call: PluginCall) {
+        val threadId = call.getString("threadId") ?: ""
+        val before = call.getString("before")
+        if (!threadId.matches(Regex("[A-Za-z0-9_-]{1,180}")) || (before != null && before.length !in 1..4096)) {
+            return call.reject("对话或分页标记无效。", "INVALID_HISTORY")
+        }
+        val limit = call.getInt("limit", 40)?.coerceIn(1, 100) ?: 40
+        val trackHistory = before == null && !call.data.has("limit")
+        readPageAsync(
+            call = call,
+            endpoint = "api/thread/history",
+            query = mapOf(
+                "threadId" to threadId,
+                "before" to before,
+                "limit" to limit.toString(),
+                "conversation" to if (before == null) null else "1",
+            ),
+            errorMessage = "暂时无法读取这条 Codex 对话。",
+            historyProvider = if (trackHistory) "codex" else null,
+        )
+    }
+
+    fun readHistoryItem(call: PluginCall) {
+        val threadId = call.getString("threadId") ?: ""
+        val turnId = call.getString("turnId") ?: ""
+        val itemId = call.getString("itemId") ?: ""
+        if (!threadId.matches(Regex("[A-Za-z0-9_-]{1,180}")) || turnId.isBlank() || itemId.isBlank() ||
+            turnId.length > 512 || itemId.length > 512
+        ) {
+            return call.reject("对话或记录标识无效。", "INVALID_HISTORY")
+        }
+        readPageAsync(
+            call = call,
+            endpoint = "api/thread/item",
+            query = mapOf("threadId" to threadId, "turnId" to turnId, "itemId" to itemId),
+            errorMessage = "暂时无法读取这条活动的详情。",
+        )
+    }
+
+    fun listCodexModels(call: PluginCall) {
+        readPageAsync(
+            call = call,
+            endpoint = "api/metadata",
+            query = mapOf("kind" to "models", "fresh" to if (call.getBoolean("fresh", false) == true) "1" else null),
+            errorMessage = "暂时无法读取 Codex 模型列表。",
+        )
+    }
+
+    fun readCodexModelDefaults(call: PluginCall) {
+        val cwd = call.getString("cwd")
+        if (cwd != null && (cwd.isBlank() || cwd.length > 4096 || '\u0000' in cwd)) {
+            return call.reject("对话目录无效，无法读取桌面默认设置。", "INVALID_DIRECTORY")
+        }
+        readPageAsync(
+            call = call,
+            endpoint = "api/permissions",
+            query = mapOf("cwd" to cwd),
+            errorMessage = "暂时无法读取 Codex 桌面默认设置。",
+            transform = { result -> JSObject().apply { put("defaults", result.optJSONObject("defaults")) } },
+        )
+    }
+
+    private fun readPageAsync(
+        call: PluginCall,
+        endpoint: String,
+        query: Map<String, String?>,
+        errorMessage: String,
+        origin: String? = null,
+        historyProvider: String? = null,
+        transform: (JSObject) -> JSObject = { it },
+    ) {
+        val session = try {
+            secureStore.session() ?: throw GatewayError("SESSION_EXPIRED", "请重新配对。")
+        } catch (error: Throwable) {
+            rejectGatewayError(call, error)
+            return
+        }
+        if (origin != null && displayedGateway(session) != origin) {
+            call.reject("连接已切换，请刷新。", "SESSION_CHANGED")
+            return
+        }
+        val observed = BackgroundMonitor.revision()
+        val startedAt = if (historyProvider != null) SystemClock.elapsedRealtime() else 0L
+        recoverableRequestAsync(
+            session = session,
+            readOnly = true,
+            requestBuilder = { candidate ->
+                val url = gatewayEndpoint(candidate).newBuilder().addPathSegments(endpoint)
+                for ((key, value) in query) if (value != null) url.addQueryParameter(key, value)
+                Request.Builder().url(url.build()).header("Cookie", candidate.cookie).build()
+            },
+            consume = { candidate, response ->
+                if (response.code == 401) {
+                    clearExpiredSessionAsync(candidate.cookie)
+                    throw GatewayError("SESSION_EXPIRED", "会话已失效，请重新配对。")
+                }
+                if (!response.isSuccessful) throw GatewayError("READ_FAILED", errorMessage)
+                val source = response.body?.source() ?: throw GatewayError("READ_FAILED", errorMessage)
+                if (source.request(4L * 1024 * 1024 + 1)) {
+                    throw GatewayError("PAGE_TOO_LARGE", "这页对话数据过大，请在电脑端查看。")
+                }
+                val result = JSObject(source.readUtf8())
+                if (endpoint == "api/threads" && result.optJSONObject("snapshot")?.optBoolean("stale") != true) {
+                    result.optJSONArray("data")?.let { BackgroundMonitor.readList(appContext, it, observed) }
+                }
+                if (endpoint == "api/thread/history" && query["before"] == null) {
+                    val id = query["threadId"]
+                    val turn = result.opt("activeTurnId") as? String
+                    if (id != null && turn != null) BackgroundMonitor.activeTurn(appContext, id, turn, observed)
+                }
+                transform(result)
+            },
+            onSuccess = { result ->
+                if (historyProvider != null) recordHistoryTiming(historyProvider, startedAt)
+                call.resolve(result)
+            },
+            onFailure = { error ->
+                if (historyProvider != null) recordHistoryTiming(historyProvider, startedAt)
+                rejectGatewayError(call, error)
+            },
+        )
+    }
+
+    fun readHistoryMedia(call: PluginCall, media: HistoryMedia) {
+        val mediaRequest: HistoryMediaRequest
+        val session: GatewaySession
+        try {
+            mediaRequest = HistoryMediaRequest(
+                call.getString("gateway").orEmpty(),
+                call.getString("path").orEmpty(),
+                media,
+            )
+            session = secureStore.session()
+                ?: throw HistoryMediaFailure("SESSION_EXPIRED", "会话已失效，请重新配对。")
+        } catch (failure: HistoryMediaFailure) {
+            call.reject(failure.message, failure.code)
+            return
+        } catch (_: Exception) {
+            call.reject("暂时无法显示这个附件。", "ATTACHMENT_READ_FAILED")
+            return
+        }
+        recoverableRequestAsync(
+            session = session,
+            readOnly = true,
+            requestBuilder = mediaRequest::request,
+            consume = { current, response -> readHistoryMediaData(current, mediaRequest, response) },
+            onSuccess = { result ->
+                if (runCatching { secureStore.session()?.let(::displayedGateway) }.getOrNull() != displayedGateway(session)) {
+                    call.reject("配对电脑已变化，请重新打开对话。", "GATEWAY_CHANGED")
+                } else {
+                    call.resolve(result)
+                }
+            },
+            onFailure = { error ->
+                when (error) {
+                    is HistoryMediaFailure -> call.reject(error.message, error.code)
+                    is IOException -> if (phonePinMismatch(error)) {
+                        call.reject("电脑证书指纹不符，请核对后重新扫码。", "LAN_PIN_MISMATCH")
+                    } else {
+                        call.reject("暂时无法读取附件，请检查网关连接后重试。", "OFFLINE")
+                    }
+                    else -> call.reject("暂时无法显示这个附件。", "ATTACHMENT_READ_FAILED")
+                }
+            },
+        )
+    }
+
+    private fun readHistoryMediaData(session: GatewaySession, request: HistoryMediaRequest, response: Response): JSObject {
+        if (response.code == 401) {
+            clearExpiredSessionAsync(session.cookie)
+            throw HistoryMediaFailure("SESSION_EXPIRED", "会话已失效，请重新配对。")
+        }
+        if (response.code != 200) throw HistoryMediaFailure("ATTACHMENT_READ_FAILED", "暂时无法读取电脑上的附件。")
+        val body = response.body ?: throw HistoryMediaFailure("ATTACHMENT_READ_FAILED", "电脑没有返回附件。")
+        if (request.media == HistoryMedia.DOCUMENT) {
+            val source = body.source()
+            if (body.contentType()?.type != "application" || body.contentType()?.subtype != "json") {
+                throw HistoryMediaFailure("DOCUMENT_FORMAT", "电脑返回的附件不是可预览的文本。")
+            }
+            if (body.contentLength() > MAX_HISTORY_DOCUMENT_RESPONSE || source.request(MAX_HISTORY_DOCUMENT_RESPONSE + 1)) {
+                throw HistoryMediaFailure("DOCUMENT_TOO_LARGE", "文件预览太大，请在电脑上查看。")
+            }
+            val document = request.document(JSONObject(source.readUtf8()))
+            return JSObject().apply {
+                put("name", document.name)
+                put("text", document.text)
+                put("truncated", document.truncated)
+            }
+        }
+        val mime = historyImageMime(body.contentType()?.toString())
+            ?: throw HistoryMediaFailure("IMAGE_FORMAT", "不支持这张图片的格式。")
+        val source = body.source()
+        if (body.contentLength() > MAX_HISTORY_IMAGE_BYTES || source.request(MAX_HISTORY_IMAGE_BYTES + 1)) {
+            throw HistoryMediaFailure("IMAGE_TOO_LARGE", "图片太大，请在电脑上查看原图。")
+        }
+        val data = source.readByteArray()
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(data, 0, data.size, bounds)
+        if (historyImageMime(bounds.outMimeType) != mime) {
+            throw HistoryMediaFailure("IMAGE_FORMAT", "图片格式有误，暂时无法显示。")
+        }
+        if (!historyImageWithinDecodeBounds(bounds.outWidth, bounds.outHeight)) {
+            throw HistoryMediaFailure("IMAGE_TOO_LARGE", "图片尺寸太大，请在电脑上查看原图。")
+        }
+        return historyImagePreview(data, mime, bounds.outWidth, bounds.outHeight)
+    }
+
+    // --- Chat WebSocket Frame Sending ---
+
+    fun sendChatFrame(call: PluginCall) = submitOrReject(call) {
+        try {
+            if (!uiForeground || retention.isBackground()) {
+                throw GatewayError("NOT_SENT", "应用已切到后台，操作没有发出。")
+            }
+            val raw = call.getString("frame") ?: ""
+            val frame = validateChatFrame(raw)
+            val connectionSocket = socket
+            if (connection != "connected" || connectionSocket == null) {
+                throw GatewayError("NOT_SENT", "当前连接不可用，本次操作没有发出。")
+            }
+            val sent = if (frame.optString("type") == "sync.resume") {
+                watchGate.send(false) { connectionSocket.send(raw) }
+            } else {
+                connectionSocket.send(raw)
+            }
+            if (!sent) {
+                failedRoute = socketSession
+                stopSocket("send_rejected")
+                emitConnectionState()
+                throw GatewayError("NOT_SENT", "当前连接不可用，本次操作没有发出。")
+            }
+            watchGate.sent(frame)
+            call.resolve(JSObject())
+        } catch (error: Throwable) {
+            rejectGatewayError(call, error)
+        }
+    }
+
+    // --- Heartbeat, LAN Return & Background Reconnect ---
+
+    private fun sendPing(current: WebSocket, now: Long): Boolean {
+        if (!current.send("""{"type":"ping"}""")) return false
+        lastPingSentAt = now
+        lastPingSocket = current
+        return true
+    }
+
+    private fun recentPingAge(current: WebSocket, now: Long): Long? {
+        if (lastPingSocket !== current) return null
+        val sentAt = lastPingSentAt ?: return null
+        val age = now - sentAt
+        return age.takeIf { it in 0 until PING_DEDUP_MS }
+    }
+
+    private fun observeSocketFrame(current: WebSocket) {
+        lastSocketFrameAt = SystemClock.elapsedRealtime()
+        if (lastPingSocket === current) {
+            lastPingSentAt = null
+            lastPingSocket = null
+        }
+        heartbeat.reply()
+        if (routeVerifySocket === current) {
+            routeVerifyTimer?.cancel(false)
+            routeVerifyTimer = null
+            routeVerifySocket = null
+            recordNetwork("${connectedRoute}_roam_ok")
+        }
+        val check = resumeCheck ?: return
+        if (check.socket !== current) return
+        if (!uiForeground || !retention.isCurrentForeground(check.epoch)) {
+            cancelResume()
+            return
+        }
+        resumeCheck = null
+        check.timer?.cancel(false)
+        resumeReused(check.call, check.started)
+    }
+
+    private fun scheduleBackgroundConnect(delay: Long = backgroundBackoff) {
+        if (defaultNetworkBlocked || uiForeground || !backgroundActive() || socket != null ||
+            backgroundSecurityError != null || backgroundRetry != null || connectInFlight != null ||
+            scheduler.isShutdown
+        ) return
+        backgroundRetry = scheduleOnActor(delay) {
+            backgroundRetry = null
+            if (defaultNetworkBlocked || uiForeground || !backgroundActive() || socket != null ||
+                backgroundSecurityError != null
+            ) return@scheduleOnActor
+            connectGatewayAsync(force = false) { _, error ->
+                if (error != null) handleBackgroundConnectError(error)
+            }
+        }
+    }
+
+    private fun handleBackgroundConnectError(error: Throwable) {
+        if (error is GatewayError && error.kind == "LAN_PIN_MISMATCH" ||
+            phonePinMismatch(error) || error is PairingUpgradeRequired
+        ) {
+            val upgrade = error is PairingUpgradeRequired
+            val security = GatewayError(
+                if (upgrade) "PAIRING_UPGRADE_REQUIRED" else "LAN_PIN_MISMATCH",
+                if (upgrade) "请重新扫码配对。" else "电脑证书指纹不符，连接已拒绝。",
+                error,
+            )
+            backgroundSecurityError = security
+            if (!uiForeground && backgroundActive()) {
+                BackgroundMonitor.blockUntilForeground(appContext, security.kind)
+                BackgroundMonitor.reevaluate(appContext)
+            }
+        } else {
+            backgroundBackoff = (backgroundBackoff * 2).coerceAtMost(30_000L)
+            scheduleBackgroundConnect()
+        }
+    }
+
+    private fun checkLink() {
+        val now = SystemClock.elapsedRealtime()
+        if (defaultNetworkBlocked) return
+        scheduleBackgroundConnect()
+        val current = socket ?: return
+        if (connection != "connected") return
+        if (!uiForeground && backgroundActive() && socketSession?.let {
+                System.currentTimeMillis() - it.issuedAt >= TimeUnit.DAYS.toMillis(1)
+            } == true
+        ) {
+            stopSocket("renewal")
+            scheduleBackgroundConnect(0)
+            return
+        }
+        when (heartbeat.check(now, lastSocketFrameAt, !uiForeground, defaultNetworkBlocked)) {
+            LinkHeartbeat.Action.SKIP -> Unit
+            LinkHeartbeat.Action.PING -> {
+                if (!sendPing(current, now)) {
+                    val session = secureStore.session() ?: return
+                    recordNetwork("socket_fail " + routeName(session) + " heartbeat")
+                    endSocket(current, session, false, "heartbeat")
+                    return
+                }
+            }
+            LinkHeartbeat.Action.EXPIRED -> {
+                val session = secureStore.session() ?: return
+                recordNetwork("socket_fail " + routeName(session) + " heartbeat")
+                endSocket(current, session, false, "heartbeat")
+                return
+            }
+        }
+        val session = secureStore.session() ?: return
+        if (uiForeground && connectedRoute == "tailscale" && now >= lanEligibleAt) {
+            probeLanReturn(current, session)
+        }
+    }
+
+    private fun probeLanReturn(current: WebSocket, session: GatewaySession) {
+        val action = decideLanReturnAction(
+            hasLocalLink = localLinks(lanOnly = true).isNotEmpty(),
+            hasSameSubnetSavedLan = session.lanUrls.any { sameSubnet(gatewayHost(it)) },
+            lastRouteRefreshAt = checkedRoutesAt,
+            now = SystemClock.elapsedRealtime(),
+        )
+        if (action == LanReturnAction.SKIP || !lanProbeRunning.compareAndSet(false, true)) return
+        val network = topology
+        val generation = pairingGeneration
+        try {
+            coordPool.execute {
+                try {
+                    val refreshed = fetchAddresses(session)
+                    val route = refreshed.session.lanUrls.firstOrNull { sameSubnet(gatewayHost(it)) }
+                        ?.let { refreshed.session.copy(lanRoute = it) }
+                    val healthy = route != null && runCatching { isAuthenticated(route, 1500) }.getOrDefault(false)
+                    submit {
+                        if (pairingGeneration != generation) return@submit
+                        val latestSaved = secureStore.session()
+                        if (latestSaved != null && latestSaved.cookie == session.cookie && refreshed.succeeded) {
+                            if (network == topology) {
+                                checkedRoutesAt = SystemClock.elapsedRealtime()
+                            }
+                            var changed = false
+                            refreshed.needsLanPairing?.let { nextNeeds ->
+                                if (needsLanPairing != nextNeeds) {
+                                    needsLanPairing = nextNeeds
+                                    changed = true
+                                }
+                            }
+                            val updatedSaved = latestSaved.copy(
+                                tailnetOrigin = refreshed.session.tailnetOrigin,
+                                fallbackIp = refreshed.session.fallbackIp,
+                                useFallback = if (refreshed.session.tailnetOrigin != latestSaved.tailnetOrigin || refreshed.session.fallbackIp == null) {
+                                    refreshed.session.useFallback
+                                } else latestSaved.useFallback,
+                                lanUrls = refreshed.session.lanUrls,
+                            )
+                            if (updatedSaved != latestSaved) {
+                                secureStore.saveSession(updatedSaved)
+                                changed = true
+                            }
+                            if (changed) emitConnectionState()
+                        }
+                        if (!uiForeground || current !== socket || network != topology) {
+                            return@submit
+                        }
+                        if (route == null && action == LanReturnAction.REFRESH_ROUTES_ONLY) {
+                            lanStreak = 0
+                            lanProbeRoute = null
+                            recordNetwork("lan_routes_refresh")
+                            return@submit
+                        }
+                        if (!healthy) {
+                            lanStreak = 0
+                            lanProbeRoute = null
+                            recordNetwork("lan_return_fail")
+                            return@submit
+                        }
+                        val selected = route!!.lanRoute
+                        if (lanProbeRoute != selected) {
+                            lanProbeRoute = selected
+                            lanStreak = 0
+                        }
+                        lanStreak++
+                        recordNetwork("lan_return_ok")
+                        if (lanStreak < 3) return@submit
+                        val saved = secureStore.session() ?: return@submit
+                        if (saved.cookie != route.cookie) return@submit
+                        val switchedRoute = saved.copy(lanRoute = selected)
+                        reconnectCause = "lan_stable"
+                        lanStreak = 0
+                        stopSocket(reconnectCause)
+                        // Fix P0-1: immediately notify JS of offline + incremented connectionVersion before switching to LAN.
+                        emitConnectionState()
+                        secureStore.saveSession(switchedRoute)
+                        startSocket(switchedRoute)
+                    }
+                } catch (_: Exception) {
+                    recordNetwork("lan_return_fail")
+                } finally {
+                    lanProbeRunning.set(false)
+                }
+            }
+        } catch (_: RejectedExecutionException) {
+            lanProbeRunning.set(false)
+        }
+    }
+
+    // --- Single WebSocket Ownership ---
+
+    private fun startSocket(
+        session: GatewaySession,
+        attemptStarted: Long = SystemClock.elapsedRealtime(),
+        directFallback: Boolean = false,
+    ) {
+        BackgroundMonitor.session(appContext, session.origin)
+        socketSession = session
+        socketOpened = false
+        socket = phoneNetwork.forRoute(session).newWebSocket(
+            gatewayRequest(session, "ws").build(),
+            object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    submit {
+                        if (socket !== webSocket) return@submit
+                        socketOpened = true
+                        val previousRoute = connectedRoute
+                        updateConnection("connected")
+                        val route = routeName(session)
+                        connectedRoute = route
+                        heartbeat.reset()
+                        val now = SystemClock.elapsedRealtime()
+                        lastSocketFrameAt = now
+                        lastPingSentAt = null
+                        lastPingSocket = null
+                        backgroundBackoff = 1000L
+                        routeMemory.remember(routeNetworkKey(), phoneRouteKey(session))
+                        if (!uiForeground && backgroundActive()) {
+                            activateBackgroundWatcher()
+                        }
+                        if (route == "tailscale" && (previousRoute != route || lanEligibleAt == Long.MAX_VALUE)) {
+                            lanEligibleAt = now + TimeUnit.MINUTES.toMillis(5)
+                        }
+                        if (previousRoute != null && previousRoute != route) {
+                            recordNetwork("route_switch $previousRoute $route")
+                        }
+                        recordLink("up", route, reconnectCause, disconnectedAt?.let { now - it })
+                        reconnectCause = "recovered"
+                        failedRoute = null
+                        connectedAt = now
+                        disconnectedAt = null
+                        recordNetwork("socket_ok " + routeName(session), now - attemptStarted)
+                        emitConnectionState()
+                        if (checkedRoutesAt == null || now - checkedRoutesAt!! >= 45_000L) {
+                            scheduleAddressRefresh(session)
+                        }
+                    }
+                }
+
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    if (!phoneFrameWithinLimit(text)) {
+                        recordNetwork("frame_too_large")
+                        webSocket.close(1009, "Frame exceeds phone limit")
+                        endSocket(webSocket, session, false, "frame_too_large")
+                        return
+                    }
+                    submit {
+                        if (socket !== webSocket) return@submit
+                        val message = runCatching { JSONObject(text) }.getOrNull() ?: return@submit
+                        observeSocketFrame(webSocket)
+                        val type = message.optString("type")
+                        if (type == "pong") {
+                            recordNetwork("heartbeat_ok " + routeName(session))
+                            return@submit
+                        }
+                        when (
+                            routeGatedSocketFrame(
+                                watchGate = watchGate,
+                                message = message,
+                                uiForeground = uiForeground,
+                                onBackgroundParkedFrame = { parkedMessage ->
+                                    if (backgroundServiceActive && backgroundWatcherActive) {
+                                        handleBackgroundFrame(webSocket, parkedMessage)
+                                    } else if (BackgroundMonitor.enabled(appContext)) {
+                                        BackgroundMonitor.readFrame(appContext, parkedMessage)
+                                    }
+                                },
+                            )
+                        ) {
+                            GatedFrameDisposition.DROP -> return@submit
+                            GatedFrameDisposition.FORWARD_RECEIPT_WITHOUT_CURSOR -> {
+                                emitChatFrame(stripJournalCursor(message))
+                                return@submit
+                            }
+                            GatedFrameDisposition.FORWARD_FULL -> Unit
+                        }
+                        if (notificationLookup.receive(appContext, message)) {
+                            if (BackgroundMonitor.enabled(appContext) && BackgroundMonitor.hasPermission(appContext)) {
+                                notificationLookup.request(webSocket)
+                            }
+                            return@submit
+                        }
+                        val provider = message.optString("provider")
+                        if ((provider.isNotEmpty() && provider != "codex") || message.optString("method").startsWith("provider/")) {
+                            if (provider == "claude") BackgroundMonitor.readFrame(appContext, message)
+                            emitChatFrame(text)
+                            return@submit
+                        }
+                        if (type != "server.request.snapshot" || !BackgroundMonitor.connected) {
+                            if (BackgroundMonitor.readFrame(appContext, message) &&
+                                BackgroundMonitor.enabled(appContext) && BackgroundMonitor.hasPermission(appContext)
+                            ) {
+                                notificationLookup.request(webSocket)
+                            }
+                        }
+                        emitChatFrame(text)
+                    }
+                }
+
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    webSocket.close(1000, null)
+                    endSocket(webSocket, session, code == 1008, if (code == 1008) "auth" else "closed", directFallback)
+                }
+
+                override fun onFailure(webSocket: WebSocket, error: Throwable, response: Response?) {
+                    if (socket === webSocket) recordNetwork("socket_fail " + routeName(session) + " " + failureReason(error))
+                    endSocket(webSocket, session, response?.code == 401, failureReason(error), directFallback)
+                }
+            },
+        )
+        updateConnection("connecting")
+    }
+
+    private fun endSocket(
+        openSocket: WebSocket,
+        session: GatewaySession,
+        unauthorized: Boolean,
+        reason: String,
+        directFallback: Boolean = false,
+    ) {
+        submit {
+            if (socket !== openSocket) return@submit
+            if (reason == "frame_too_large") {
+                bgEpoch = null
+                bgSequence = 0L
+            }
+            val fallbackDirect = directFallback && !socketOpened && !unauthorized && reason != "pin"
+            reconnectCause = if (unauthorized) "auth" else reason
+            if (fallbackDirect || shouldMarkFailedRoute(reason, !uiForeground && !backgroundActive(), socketOpened)) {
+                failedRoute = session
+            }
+            stopSocket(reason)
+            if (unauthorized) {
+                if (secureStore.session()?.cookie == session.cookie) {
+                    secureStore.clearSession()
+                    routeMemory.clear()
+                }
+                BackgroundMonitor.session(appContext, null)
+                emitConnectionState(state(null))
+                return@submit
+            }
+            if (fallbackDirect && !defaultNetworkBlocked && shouldMaintainSocket()) {
+                recordNetwork("route_direct_fallback " + routeName(session) + " " + reason)
+                connectGatewayAsync(force = false) { _, error ->
+                    if (error != null) handleBackgroundConnectError(error)
+                    if (socket == null) emitConnectionState()
+                }
+                return@submit
+            }
+            if (reason == "pin") {
+                backgroundSecurityError = GatewayError("LAN_PIN_MISMATCH", "电脑证书指纹不符，连接已拒绝。")
+                if (!uiForeground && backgroundActive()) {
+                    BackgroundMonitor.blockUntilForeground(appContext, "LAN_PIN_MISMATCH")
+                    BackgroundMonitor.reevaluate(appContext)
+                }
+            } else {
+                scheduleBackgroundConnect()
+            }
+            emitConnectionState()
+            if (reason == "frame_too_large") {
+                emitRouteChanged(JSObject().put("interrupted", true).put("reason", "FRAME_TOO_LARGE"))
+            }
+        }
+    }
+
+    private fun stopSocket(reason: String = "route_switch") {
+        if (socket != null && reason == "manual_reconnect") {
+            recordNetwork("socket_stop ${connectedRoute ?: "unknown"} $reason")
+        }
+        if (socket != null && connection == "connected") {
+            recordDisconnection(reason, SystemClock.elapsedRealtime())
+        }
+        deactivateBackgroundWatcher()
+        notificationLookup.clear()
+        cancelResume()
+        routeVerifyTimer?.cancel(false)
+        routeVerifyTimer = null
+        routeVerifySocket = null
+        socket?.cancel()
+        socket = null
+        socketSession = null
+        socketOpened = false
+        lastPingSentAt = null
+        lastPingSocket = null
+        watchGate.clear()
+        lastSocketFrameAt = null
+        updateConnection("offline")
+    }
+
+    private fun updateConnection(phase: String) {
+        connection = phase
+        connectionVersion++
+        BackgroundMonitor.engineConnection(phase == "connected")
+    }
+
+    private fun recordDisconnection(reason: String, at: Long) {
+        if (disconnectedAt != null) return
+        recordLink("down", connectedRoute ?: "", reason, connectedAt?.let { (at - it).coerceAtLeast(0) })
+        connectedAt = null
+        disconnectedAt = at
+    }
+
+    // --- Unified Background Watcher (Runs on the SAME Single WebSocket) ---
+
+    private fun activateBackgroundWatcher() {
+        val current = socket ?: return
+        if (connection != "connected" || uiForeground || !backgroundActive()) return
+        if (backgroundWatcherActive) return
+        backgroundWatcherActive = true
+        watchGate.park()
+        bgSynced = false
+        bgApprovalSnapshot = null
+        bgStatusChecks.clear()
+        refreshBgWatched()
+        sendBgWatch(current, resume = true)
+        if (BackgroundMonitor.enabled(appContext)) readClaudeTasksAsync()
+        scheduleClaudeRefresh()
+    }
+
+    private fun deactivateBackgroundWatcher() {
+        backgroundWatcherActive = false
+        bgSynced = false
+        bgApprovalSnapshot = null
+        bgStatusChecks.clear()
+        bgRecheckTask?.cancel(false)
+        bgRecheckTask = null
+        bgClaudeRefreshTask?.cancel(false)
+        bgClaudeRefreshTask = null
+        BackgroundMonitor.connection(false)
+    }
+
+    private fun handleBackgroundFrame(current: WebSocket, message: JSONObject) {
+        if (!BackgroundMonitor.isCurrentOrigin(socketSession?.origin)) return
+        if (notificationLookup.receive(appContext, message)) {
+            notificationLookup.request(current)
+            updateBackgroundWatch()
+            return
+        }
+        val type = message.optString("type")
+        val eventEpoch = message.optString("epoch").takeIf { it.isNotBlank() }
+        if (eventEpoch != null && eventEpoch != bgEpoch) {
+            if (bgSynced) {
+                bgSynced = false
+                bgStatusChecks.clear()
+                BackgroundMonitor.connection(false)
+                sendBgWatch(current, resume = true)
+            }
+            bgEpoch = eventEpoch
+            bgSequence = 0
+        }
+        bgSequence = maxOf(bgSequence, message.optLong("sequence", 0))
+        when (type) {
+            "server.request.snapshot" -> {
+                if (bgSynced) deliverBackgroundFrame(current, message) else bgApprovalSnapshot = message
+            }
+            "server.request", "server.request.resolved" -> {
+                if (bgSynced) deliverBackgroundFrame(current, message)
+            }
+            "sync.ready" -> {
+                bgSynced = true
+                BackgroundMonitor.connection(true)
+                BackgroundMonitor.readFrame(appContext, message)
+                bgApprovalSnapshot?.let { deliverBackgroundFrame(current, it) }
+                bgApprovalSnapshot = null
+                bgReconcile = !message.optBoolean("resumed")
+                readActiveStatus(current)
+                updateBackgroundWatch()
+            }
+            "bridge.status" -> if (bgSynced && bgReconcile && message.optString("status") == "ready") {
+                readActiveStatus(current)
+            }
+            "rpc.result", "rpc.error" -> {
+                val check = bgStatusChecks.remove(message.optString("id")) ?: return
+                handleWorkRead(current, check, message.optJSONObject("result"))
+            }
+            "event" -> {
+                if (deliverBackgroundFrame(current, message)) updateBackgroundWatch()
+            }
+        }
+    }
+
+    private fun deliverBackgroundFrame(current: WebSocket, message: JSONObject): Boolean {
+        if (!BackgroundMonitor.readFrame(appContext, message)) return false
+        notificationLookup.request(current)
+        return true
+    }
+
+    private fun refreshBgWatched(): Boolean {
+        val next = LinkedHashSet(BackgroundMonitor.threadIds())
+        if (next == bgWatched) return false
+        bgWatched = next
+        return true
+    }
+
+    private fun sendBgWatch(current: WebSocket, resume: Boolean) {
+        val message = JSONObject()
+            .put("type", if (resume) "sync.resume" else "thread.watch")
+            .put("threadId", JSONObject.NULL)
+            .put("additionalThreadIds", JSONArray(bgWatched.toList()))
+            .put("background", true)
+        if (resume) {
+            message.put("epoch", bgEpoch ?: JSONObject.NULL).put("after", bgSequence)
+            watchGate.send(background = true) { current.send(message.toString()) }
+        } else {
+            current.send(message.toString())
+        }
+    }
+
+    private fun updateBackgroundWatch() {
+        if (uiForeground || !backgroundActive() || !backgroundWatcherActive) return
+        val current = socket ?: return
+        val previous = bgWatched
+        if (bgSynced && refreshBgWatched()) {
+            sendBgWatch(current, resume = false)
+            for (id in (bgWatched - previous).intersect(BackgroundMonitor.activeThreads())) {
+                readWork(current, WorkRead(id, turns = true))
+            }
+        }
+        if (bgSynced && BackgroundMonitor.settlingThreads().isNotEmpty() && bgRecheckTask == null) {
+            bgRecheckTask = scheduleOnActor(RECHECK_DELAY_MS) {
+                bgRecheckTask = null
+                val sock = socket
+                if (!uiForeground && backgroundWatcherActive && sock != null && bgSynced) {
+                    for (id in BackgroundMonitor.settlingThreads()) {
+                        readWork(sock, WorkRead(id, turns = true))
+                    }
+                }
+                updateBackgroundWatch()
+            }
+        }
+    }
+
+    private fun readActiveStatus(current: WebSocket) {
+        for (thread in BackgroundMonitor.activeThreads().intersect(bgWatched)) {
+            readWork(current, WorkRead(thread, turns = true))
+        }
+    }
+
+    private fun readWork(current: WebSocket, check: WorkRead) {
+        val now = SystemClock.elapsedRealtime()
+        if (bgStatusChecks.values.any { it.thread == check.thread && now - it.issued < 16_000 }) return
+        val id = "background-status-" + UUID.randomUUID()
+        val params = JSONObject().put("threadId", check.thread)
+        val method = if (check.turns) {
+            params.put("limit", 20).put("itemsView", "notLoaded")
+            "thread/turns/list"
+        } else {
+            params.put("includeTurns", false)
+            "thread/read"
+        }
+        val message = JSONObject().put("type", "rpc").put("id", id).put("method", method).put("params", params)
+        bgStatusChecks.entries.removeAll { it.value.thread == check.thread }
+        val revision = BackgroundMonitor.revision()
+        if (current.send(message.toString())) bgStatusChecks[id] = check.copy(revision = revision, issued = now)
+    }
+
+    private fun handleWorkRead(current: WebSocket, check: WorkRead, result: JSONObject?) {
+        if (check.turns) {
+            val turns = result?.optJSONArray("data")
+            if (turns == null || turns.length() == 0) {
+                readWork(current, check.copy(turns = false))
+            } else {
+                BackgroundMonitor.readTurns(appContext, check.thread, turns, check.revision)
+            }
+        } else {
+            val thread = result?.optJSONObject("thread") ?: return
+            if (thread.optString("id") == check.thread) {
+                BackgroundMonitor.readStatus(appContext, check.thread, thread.optJSONObject("status"), check.revision)
+            }
+        }
+    }
+
+    private fun scheduleClaudeRefresh() {
+        if (bgClaudeRefreshTask != null) return
+        bgClaudeRefreshTask = scheduleOnActor(CLAUDE_REFRESH_MS) {
+            bgClaudeRefreshTask = null
+            if (!uiForeground && backgroundActive() && backgroundWatcherActive) {
+                if (BackgroundMonitor.enabled(appContext)) readClaudeTasksAsync()
+                scheduleClaudeRefresh()
+            }
+        }
+    }
+
+    /** Non-blocking read-only Claude task reconciliation on the shared root OkHttpClient. */
+    private fun readClaudeTasksAsync() {
+        val session = socketSession ?: return
+        val ids = BackgroundMonitor.claudeTargets().take(100)
+        if (claudeReading || ids.isEmpty() || uiForeground || !backgroundActive()) return
+        val transport = runCatching { phoneNetwork.forRoute(session, readOnly = true) }.getOrNull() ?: return
+        claudeReading = true
+        val readGen = ++claudeReadGeneration
+        val generation = pairingGeneration
+        val unavailable = mutableListOf<String>()
+        val snapshots = mutableListOf<JSONObject>()
+
+        fun finish() = submit {
+            if (claudeReadGeneration == readGen) claudeReading = false
+            if (!uiForeground && backgroundActive() && pairingGeneration == generation &&
+                socketSession == session && BackgroundMonitor.isCurrentOrigin(session.origin)
+            ) {
+                BackgroundMonitor.removeClaudeTargets(appContext, unavailable)
+                snapshots.forEach { BackgroundMonitor.readClaudePayload(appContext, it) }
+                updateBackgroundWatch()
+            }
+        }
+
+        fun fetchNext(index: Int) {
+            if (index >= ids.size || uiForeground || !backgroundActive() || pairingGeneration != generation) {
+                finish()
+                return
+            }
+            val id = ids[index]
+            val request = runCatching {
+                ClaudeRequest(
+                    ClaudeAction.HISTORY,
+                    JSONObject().put("gateway", displayedGateway(session)).put("conversationId", id).put("limit", 1),
+                )
+            }.getOrNull()
+            val httpRequest = request?.let { runCatching { it.request(session) }.getOrNull() }
+            if (request == null || httpRequest == null) {
+                fetchNext(index + 1)
+                return
+            }
+            transport.newCall(httpRequest).enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    fetchNext(index + 1)
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    try {
+                        response.use {
+                            if (it.code == 403 || it.code == 404) unavailable.add(id)
+                            if (it.isSuccessful) {
+                                val source = it.body?.source()
+                                if (source != null && !source.request(4L * 1024 * 1024 + 1)) {
+                                    runCatching { JSONObject(source.readUtf8()).takeIf(request::validates) }
+                                        .getOrNull()?.let(snapshots::add)
+                                }
+                            }
+                        }
+                    } catch (_: Throwable) {
+                        // Body read errors mid-stream must never strand claudeReading = true.
+                    } finally {
+                        fetchNext(index + 1)
+                    }
+                }
+            })
+        }
+
+        fetchNext(0)
+    }
+
+    // --- Session & Helpers ---
+
+    private fun clearExpiredSessionAsync(expiredCookie: String) {
+        submit {
+            if (secureStore.session()?.cookie == expiredCookie) {
+                forgetSession()
+                emitConnectionState(state(null))
+            }
+        }
+    }
+
+    private fun forgetSession(forgetPairing: Boolean = false) {
+        backgroundSecurityError = null
+        watchGate.resetPairing()
+        recoveryCoalescer.reset()
+        cancelConnectInFlight()
+        bgEpoch = null
+        bgSequence = 0L
+        bgWatched.clear()
+        stopSocket()
+        pairingGeneration++
+        routeMemory.clear()
+        secureStore.clearSession(forgetPairing)
+        synchronized(diagnosticsLock) { diagnostics.edit().clear().apply() }
+        NotificationTargets.consume()
+        appContext.getSystemService(NotificationManager::class.java).cancelAll()
+        connectedRoute = null
+        checkedRoutesAt = null
+        discoveredLanCache = null
+        lanStreak = 0
+        lanProbeRoute = null
+        lastHttpSuccessAt = 0L
+        needsLanPairing = false
+        BackgroundMonitor.session(appContext, null)
+    }
+
+    private fun state(session: GatewaySession?): JSObject = JSObject().apply {
+        if (watchGate.needsForegroundSync) put("resumeSyncNeeded", true)
+        put("phase", if (session == null) "unpaired" else connection)
+        put("connectionVersion", connectionVersion)
+        if (session != null) {
+            put("name", session.name)
+            put("origin", displayedGateway(session))
+            val links = (listOfNotNull(session.origin, session.tailnetOrigin, session.lanRoute) + session.lanUrls).distinct()
+            put("linkOrigins", JSONArray(links))
+            put("route", connectedRoute ?: if (session.lanRoute != null) "lan" else "tailscale")
+            put("needsLanPairing", needsLanPairing)
+            if (connection != "connected") {
+                val phoneIps = runCatching {
+                    localLinks(lanOnly = true).mapNotNull { it.address.hostAddress }.filter(::isPrivateIp).distinct()
+                }.getOrDefault(emptyList())
+                val hasMatchingLan = session.lanUrls.any { sameSubnet(gatewayHost(it)) }
+                if (phoneIps.isNotEmpty() && !hasMatchingLan) {
+                    put("lanMismatch", true)
+                    put("phoneIp", phoneIps.first())
+                    put("savedLanHosts", JSONArray(session.lanUrls.map(::gatewayHost).filter { it.isNotEmpty() }.distinct()))
+                } else if (phoneIps.isEmpty()) {
+                    val active = connectivity.activeNetwork?.let(connectivity::getNetworkCapabilities)
+                    val cellular = active?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true ||
+                        knownNetworks.any { network ->
+                            connectivity.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true
+                        }
+                    if (cellular) {
+                        val hasTailnet = session.tailnetOrigin != null || !isPrivateIp(gatewayHost(session.origin))
+                        put("cellularStatus", when {
+                            !hasTailnet -> "no-route"
+                            active?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true -> "vpn"
+                            else -> "no-vpn"
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    private fun emitConnectionState(payload: JSObject = state(runCatching { secureStore.session() }.getOrNull())) {
+        foregroundBridge?.onConnectionState(payload)
+    }
+
+    private fun emitRouteChanged(payload: JSObject) {
+        foregroundBridge?.onRouteChanged(payload)
+    }
+
+    private fun emitChatFrame(frame: String) {
+        foregroundBridge?.onChatFrame(frame)
+    }
+
+    private fun invalidPairing() = GatewayError("INVALID_QR", "请扫描电脑管理页上的 AgentRelay 配对二维码。")
+
+    private fun sessionCookie(response: Response): String {
+        val cookies = Cookie.parseAll(response.request.url, response.headers)
+        val value = cookies.singleOrNull {
+            it.name == "codex_remote_session" && it.secure && response.request.url.isHttps &&
+                it.httpOnly && it.hostOnly && it.path == "/" && it.expiresAt > System.currentTimeMillis()
+        } ?: throw GatewayError("COOKIE_MISSING", "网关没有返回可用的会话，请检查电脑端版本。")
+        return value.name + "=" + value.value
+    }
+
+    private fun resolveSessionCall(call: PluginCall, session: GatewaySession?, error: Throwable?) {
+        if (error != null) rejectGatewayError(call, error)
+        else call.resolve(state(session))
+    }
+
+    private fun rejectGatewayError(call: PluginCall, failure: Throwable) {
+        when (failure) {
+            is GatewayError -> call.reject(failure.message, failure.kind)
+            is PairingUpgradeRequired -> call.reject(failure.message, "PAIRING_UPGRADE_REQUIRED")
+            is IOException -> if (phonePinMismatch(failure)) {
+                call.reject("电脑证书指纹不符，请核对后重新扫码。", "LAN_PIN_MISMATCH")
+            } else {
+                call.reject("连接正在恢复。", "OFFLINE")
+            }
+            else -> call.reject("无法恢复本机配对，请清除配对后重新扫码。", "LOCAL_STATE")
+        }
+    }
+
+    private fun submitOrReject(call: PluginCall, task: () -> Unit) {
+        if (!submit(task)) call.reject("连接已关闭。", "OFFLINE")
+    }
+
+    private fun submit(task: () -> Unit): Boolean {
+        return try {
+            actor.execute {
+                runCatching(task).onFailure {
+                    Log.w("AgentRelayNetwork", "Connection callback failed: " + it.javaClass.simpleName)
+                }
+            }
+            true
+        } catch (_: RejectedExecutionException) {
+            false
+        }
+    }
+
+    private fun scheduleOnActor(delayMs: Long, task: () -> Unit): ScheduledFuture<*>? {
+        if (scheduler.isShutdown) return null
+        return try {
+            scheduler.schedule({ submit(task) }, delayMs, TimeUnit.MILLISECONDS)
+        } catch (_: RejectedExecutionException) {
+            null
+        }
+    }
+
+    companion object {
+        @Volatile private var instance: GatewayConnectionEngine? = null
+
+        fun get(context: Context): GatewayConnectionEngine =
+            instance ?: synchronized(this) {
+                instance ?: GatewayConnectionEngine(context.applicationContext).also { instance = it }
+            }
+
+        internal val chatMethods = setOf(
+            "account/rateLimits/read",
+            "thread/start", "thread/name/set", "thread/resume", "turn/start",
+            "thread/queue/add", "turn/steer", "turn/interrupt",
+            "provider/antigravity/send",
+            "provider/antigravity/stopNext",
+            "provider/antigravity/create",
+            "provider/antigravity/control/submit",
+            "provider/antigravity/operation/get",
+            "provider/antigravity/control/operation/get",
+            "provider/claude/create",
+            "provider/claude/send",
+            "provider/claude/stop",
+            "provider/claude/respond",
+            "provider/claude/release",
+            "provider/claude/operation/get",
+        )
+
+        internal val claudeTextMethods = setOf(
+            "provider/claude/create",
+            "provider/claude/send",
+            "provider/claude/respond",
+        )
+
+        private const val TAILNET_PING_MS = 12_000L
+        private const val ROUTE_VERIFY_TIMEOUT_MS = TAILNET_PING_MS
+        private const val PING_DEDUP_MS = 1_000L
+        private const val STALE_POOL_MS = 15_000L
+        private const val CLAUDE_REFRESH_MS = 60_000L
+        private const val RECHECK_DELAY_MS = 5_000L
+        private const val ASYNC_RECOVERY_TIMEOUT_MS = 45_000L
+    }
+}
+
+internal class GatewayError(val kind: String, message: String, cause: Throwable? = null) : Exception(message, cause)
+
+internal const val MAX_CHAT_FRAME_CHARS = 65_536
+internal const val MAX_CLAUDE_TEXT_CHARS = 98_304
+internal const val MAX_CLAUDE_TEXT_BYTES = 131_072
+
+internal fun validateChatFrame(raw: String): JSONObject {
+    if (raw.length !in 2..MAX_IMAGE_FRAME) {
+        throw GatewayError("INVALID_FRAME", "消息过大，请减少图片或文字。")
+    }
+    val frame = try {
+        JSONObject(raw)
+    } catch (error: org.json.JSONException) {
+        throw GatewayError("INVALID_FRAME", "此操作不是安卓对话功能。", error)
+    }
+    val type = frame.optString("type")
+    val method = frame.optString("method")
+    val allowed = when (type) {
+        "thread.watch", "sync.resume", "server.request.respond" -> true
+        "rpc" -> when (method) {
+            "thread/read" -> frame.optJSONObject("params")?.opt("includeTurns") == false
+            "getAuthStatus" -> frame.optJSONObject("params")?.let {
+                it.opt("includeToken") == false && it.opt("refreshToken") == false
+            } == true
+            else -> method in GatewayConnectionEngine.chatMethods
+        }
+        else -> false
+    }
+    if (!allowed) throw GatewayError("INVALID_FRAME", "此操作不是安卓对话功能。")
+    val withinSizeLimit = when {
+        type == "rpc" && method in GatewayConnectionEngine.claudeTextMethods ->
+            raw.length <= MAX_CLAUDE_TEXT_CHARS && raw.toByteArray(Charsets.UTF_8).size <= MAX_CLAUDE_TEXT_BYTES
+        raw.length <= MAX_CHAT_FRAME_CHARS -> true
+        else -> raw.toByteArray(Charsets.UTF_8).size <= MAX_IMAGE_FRAME && isBoundedImageMessage(frame)
+    }
+    if (!withinSizeLimit) {
+        throw GatewayError("INVALID_FRAME", "图片或消息过大，请减少图片或文字。")
+    }
+    return frame
+}
+
+internal const val WRITE_STALE_POOL_MS = 12_000L
+
+internal fun shouldEvictStaleWritePool(
+    readOnly: Boolean,
+    lastHttpSuccessAt: Long,
+    now: Long,
+): Boolean = !readOnly && lastHttpSuccessAt > 0L && now - lastHttpSuccessAt > WRITE_STALE_POOL_MS
+
+internal fun <T> enqueuePoolGuardedAttempt(
+    transport: OkHttpClient,
+    pool: ConnectionPool,
+    httpRequest: Request,
+    readOnly: Boolean,
+    evictIfStaleBeforeSend: Boolean = true,
+    lastHttpSuccessAt: () -> Long,
+    recordHttpSuccessAt: (Long) -> Unit,
+    clock: () -> Long,
+    onCallStarted: (Call) -> Unit = {},
+    onCallFinished: (Call) -> Unit = {},
+    onIoFailure: (Call, IOException, Long) -> Unit = { _, _, _ -> },
+    consume: (Response) -> T,
+    ok: (T) -> Unit,
+    fail: (Throwable) -> Unit,
+) {
+    if (evictIfStaleBeforeSend && shouldEvictStaleWritePool(readOnly, lastHttpSuccessAt(), clock())) {
+        pool.evictAll()
+    }
+    val exchange = PhoneHttpAttempt(transport, httpRequest)
+    val call = exchange.call
+    val started = clock()
+    onCallStarted(call)
+    exchange.enqueue(
+        onResponse = { response ->
+            onCallFinished(call)
+            try {
+                val value = response.use(consume)
+                recordHttpSuccessAt(clock())
+                ok(value)
+            } catch (error: Throwable) {
+                if (error is IOException) {
+                    if (!readOnly) pool.evictAll()
+                    onIoFailure(call, error, started)
+                } else {
+                    recordHttpSuccessAt(clock())
+                }
+                fail(error)
+            }
+        },
+        onFailure = { failure ->
+            onCallFinished(call)
+            if (!readOnly) pool.evictAll()
+            onIoFailure(call, failure, started)
+            fail(failure)
+        },
+    )
+}
+
+internal enum class GatedFrameDisposition {
+    DROP,
+    FORWARD_RECEIPT_WITHOUT_CURSOR,
+    FORWARD_FULL,
+}
+
+internal fun routeGatedSocketFrame(
+    watchGate: SyncWatchGate,
+    message: JSONObject,
+    uiForeground: Boolean,
+    onBackgroundParkedFrame: (JSONObject) -> Unit = {},
+): GatedFrameDisposition {
+    val type = message.optString("type")
+    // Fix P2-2: track unsolicited sync.ready following FRAME_TOO_LARGE error.
+    if (type == "error" && message.optJSONObject("error")?.optString("code") == "FRAME_TOO_LARGE") {
+        watchGate.expectUnsolicitedSyncReady()
+    }
+    val backgroundAck = type == "sync.ready" && watchGate.backgroundReply()
+    val receipt = watchGate.consumeReceipt(message)
+    if (!uiForeground) {
+        watchGate.park()
+        onBackgroundParkedFrame(message)
+        // Fix P2-1: never forward ordinary streaming frames to backgrounded WebView; pass in-flight receipts only.
+        return if (receipt) GatedFrameDisposition.FORWARD_RECEIPT_WITHOUT_CURSOR else GatedFrameDisposition.DROP
+    }
+    if (backgroundAck || watchGate.holdJournal()) {
+        return if (receipt) GatedFrameDisposition.FORWARD_RECEIPT_WITHOUT_CURSOR else GatedFrameDisposition.DROP
+    }
+    return GatedFrameDisposition.FORWARD_FULL
+}
+
+internal fun stripJournalCursor(message: JSONObject): String {
+    message.remove("epoch")
+    message.remove("sequence")
+    return message.toString()
+}
+
+internal enum class LanReturnAction {
+    SKIP,
+    REFRESH_ROUTES_ONLY,
+    PROBE_LAN,
+}
+
+internal fun decideLanReturnAction(
+    hasLocalLink: Boolean,
+    hasSameSubnetSavedLan: Boolean,
+    lastRouteRefreshAt: Long?,
+    now: Long,
+    refreshCooldownMs: Long = 60_000L,
+): LanReturnAction {
+    if (!hasLocalLink) return LanReturnAction.SKIP
+    if (hasSameSubnetSavedLan) return LanReturnAction.PROBE_LAN
+    if (lastRouteRefreshAt == null || now - lastRouteRefreshAt >= refreshCooldownMs) {
+        return LanReturnAction.REFRESH_ROUTES_ONLY
+    }
+    return LanReturnAction.SKIP
+}
+
+private val manualIpv4HostRegex = Regex("""(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})""")
+
+internal fun normalizeManualLanOrigin(rawIp: String, port: Int = 4547): String? {
+    if (port !in 1..65535) return null
+    val trimmed = rawIp.trim()
+    if (trimmed.isEmpty() || trimmed.length > 128) return null
+    val withoutScheme = if (trimmed.startsWith("https://", ignoreCase = true)) {
+        val rest = trimmed.substring(8)
+        if (rest.endsWith("/")) rest.dropLast(1) else rest
+    } else {
+        if (trimmed.contains("://") || trimmed.contains('/')) return null
+        trimmed
+    }
+    if (withoutScheme.isEmpty() ||
+        withoutScheme.any { it == '/' || it == '?' || it == '#' || it == '@' || it.isWhitespace() }
+    ) {
+        return null
+    }
+    val host: String
+    val resolvedPort: Int
+    val colonIndex = withoutScheme.indexOf(':')
+    if (colonIndex >= 0) {
+        if (withoutScheme.indexOf(':', colonIndex + 1) >= 0) return null
+        host = withoutScheme.substring(0, colonIndex)
+        val portStr = withoutScheme.substring(colonIndex + 1)
+        if (!portStr.matches(Regex("""[1-9]\d{0,4}"""))) return null
+        resolvedPort = portStr.toIntOrNull() ?: return null
+        if (resolvedPort !in 1..65535) return null
+    } else {
+        host = withoutScheme
+        resolvedPort = port
+    }
+    if (!manualIpv4HostRegex.matches(host) || !isPrivateIp(host)) return null
+    return "https://$host:$resolvedPort"
+}

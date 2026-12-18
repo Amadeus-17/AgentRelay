@@ -1,0 +1,28 @@
+{
+  "name": "deskduo-mobile",
+  "version": "0.6.64",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc --noEmit && vite build",
+    "sync:android": "npm run build && cap sync android",
+    "test": "node --import ../gateway/node_modules/tsx/dist/loader.mjs --test tests/*.test.ts tests/*.test.mjs"
+  },
+  "dependencies": {
+    "@capacitor-mlkit/barcode-scanning": "7.5.0",
+    "@capacitor/android": "7.6.11",
+    "@capacitor/app": "7.1.2",
+    "@capacitor/core": "7.6.11",
+    "@capacitor/network": "7.0.4",
+    "@tanstack/react-virtual": "3.14.26",
+    "react": "19.2.4",
+    "react-dom": "19.2.4"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "7.6.11",
+    "@types/react": "19.2.7",
+    "@types/react-dom": "19.2.3",
+    "typescript": "5.9.3",
+    "vite": "7.3.8"
+  }
+}

@@ -1,0 +1,136 @@
+package local.deskduo.app
+
+import android.content.SharedPreferences
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import org.json.JSONArray
+import java.net.InetAddress
+
+private const val MAX_NETWORKS = 12
+private const val MAX_SUBNETS = 12
+private const val MEMORY_KEY = "routes_by_network"
+internal const val CELLULAR_NETWORK_KEY = "cellular"
+private const val CELLULAR_KEY = CELLULAR_NETWORK_KEY
+private val localKey = Regex("local:[a-fA-F0-9:.]+/[0-9]{1,3}(?:,[a-fA-F0-9:.]+/[0-9]{1,3})*")
+private val nonRouteFailureReasons = setOf("heartbeat", "background", "resume_reselect", "closed", "timeout")
+
+/** The caller passes only Wi-Fi/Ethernet links. Mobile leases never contribute to the key. */
+internal fun phoneRouteNetworkKey(wifiEthernet: Iterable<Pair<InetAddress, Int>>): String {
+    val subnets = wifiEthernet.mapNotNull { (address, prefix) ->
+        val bytes = address.address
+        if (prefix !in 1..(bytes.size * 8) || address.isAnyLocalAddress || address.isLinkLocalAddress ||
+            address.isLoopbackAddress || address.isMulticastAddress ||
+            bytes.size == 4 && isTailnetIp(address.hostAddress.orEmpty())) return@mapNotNull null
+
+        val masked = ByteArray(bytes.size) { index ->
+            val bits = (prefix - index * 8).coerceIn(0, 8)
+            (bytes[index].toInt() and (255 shl (8 - bits))).toByte()
+        }
+        val host = InetAddress.getByAddress(masked).hostAddress.orEmpty()
+        "$host/$prefix"
+    }.distinct().sorted().take(MAX_SUBNETS)
+    return if (subnets.isEmpty()) CELLULAR_KEY else subnets.joinToString(",", prefix = "local:")
+}
+
+internal fun phoneRouteKey(session: GatewaySession): String = session.lanRoute ?: "tailnet:${session.useFallback}"
+
+internal fun orderPhoneRoutes(
+    candidates: List<GatewaySession>,
+    remembered: String?,
+    preferredLan: String?,
+    avoid: GatewaySession?,
+    onCellular: Boolean = false,
+    isOnLocalSubnet: (String) -> Boolean,
+): List<GatewaySession> {
+    val unique = candidates.distinctBy(::phoneRouteKey)
+    val avoidKey = avoid?.let(::phoneRouteKey)
+    if (onCellular && unique.any { it.lanRoute == null }) {
+        val tailnetOnly = unique.filter { it.lanRoute == null }
+        val (deferred, available) = tailnetOnly.partition { phoneRouteKey(it) == avoidKey }
+        val sortedTailnet = available.sortedByDescending { it.useFallback }
+        val (first, rest) = sortedTailnet.partition { phoneRouteKey(it) == remembered }
+        return first + rest + deferred
+    }
+    val (deferred, available) = unique.partition { phoneRouteKey(it) == avoidKey }
+    val (lan, tailnet) = available.partition { it.lanRoute != null }
+    val sortedLan = lan.sortedWith(compareByDescending<GatewaySession> { isOnLocalSubnet(requireNotNull(it.lanRoute)) }
+        .thenByDescending { it.lanRoute == preferredLan })
+    // Try the best LAN first, then give Tailnet both of its chances before spare LAN addresses.
+    val defaultOrder = sortedLan.take(1) + tailnet.sortedByDescending { it.useFallback } + sortedLan.drop(1)
+    val (first, rest) = defaultOrder.partition { phoneRouteKey(it) == remembered }
+    return first + rest + deferred
+}
+
+internal fun directTailnetRoute(ordered: List<GatewaySession>): GatewaySession? =
+    ordered.firstOrNull { it.lanRoute == null && it.useFallback }
+        ?: ordered.firstOrNull { it.lanRoute == null }
+
+internal fun directRememberedRoute(
+    ordered: List<GatewaySession>,
+    networkKey: String,
+    remembered: String?,
+    isOnLocalSubnet: (String) -> Boolean,
+): GatewaySession? {
+    if (remembered == null) return null
+    val candidate = ordered.firstOrNull { phoneRouteKey(it) == remembered } ?: return null
+    return when {
+        networkKey == CELLULAR_NETWORK_KEY -> candidate.takeIf { it.lanRoute == null }
+        candidate.lanRoute != null && isOnLocalSubnet(candidate.lanRoute) -> candidate
+        else -> null
+    }
+}
+
+// Android can reclaim established TCP sockets when the process becomes cached.
+// Do not penalize that address until an actual connection attempt fails.
+internal fun shouldMarkFailedRoute(reason: String, parked: Boolean = false, established: Boolean = false): Boolean =
+    reason !in nonRouteFailureReasons && !(parked && established && reason == "io")
+
+private fun validNetworkKey(value: String): Boolean = value == CELLULAR_KEY ||
+    value.length <= 600 && localKey.matches(value)
+
+private fun validRouteKey(value: String): Boolean {
+    if (value == "tailnet:true" || value == "tailnet:false") return true
+    if (value.length > 128) return false
+    val url = value.toHttpUrlOrNull() ?: return false
+    return value == url.toString() && url.isHttps && isPrivateIp(url.host) && url.username.isEmpty() && url.password.isEmpty() &&
+        url.encodedPath == "/" && url.query == null && url.fragment == null
+}
+
+/** Route preference is not route authorization. It carries no session or credential material. */
+internal class PhoneRouteMemory(read: () -> String?, private val write: (String?) -> Unit) {
+    constructor(preferences: SharedPreferences) : this(
+        { preferences.getString(MEMORY_KEY, null) },
+        { value -> preferences.edit().putString(MEMORY_KEY, value).apply() },
+    )
+
+    private val entries = linkedMapOf<String, String>().apply {
+        val encoded = runCatching(read).getOrNull()
+        if (encoded != null && encoded.length <= MAX_NETWORKS * 800) {
+            val rows = runCatching { JSONArray(encoded) }.getOrNull()
+            if (rows != null) for (index in maxOf(0, rows.length() - MAX_NETWORKS) until rows.length()) {
+                val row = rows.optJSONArray(index) ?: continue
+                if (row.length() != 2) continue
+                val key = row.opt(0) as? String ?: continue
+                val route = row.opt(1) as? String ?: continue
+                if (validNetworkKey(key) && validRouteKey(route)) put(key, route)
+            }
+        }
+    }
+
+    @Synchronized fun remembered(networkKey: String): String? = entries[networkKey]
+
+    @Synchronized fun remember(networkKey: String, routeKey: String) {
+        if (!validNetworkKey(networkKey) || !validRouteKey(routeKey)) return
+        if (entries[networkKey] == routeKey && entries.keys.lastOrNull() == networkKey) return
+        entries.remove(networkKey)
+        entries[networkKey] = routeKey
+        if (entries.size > MAX_NETWORKS) entries.remove(entries.keys.first())
+        val rows = JSONArray()
+        entries.forEach { (key, route) -> rows.put(JSONArray().put(key).put(route)) }
+        write(rows.toString())
+    }
+
+    @Synchronized fun clear() {
+        entries.clear()
+        write(null)
+    }
+}

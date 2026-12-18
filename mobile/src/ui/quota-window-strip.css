@@ -1,0 +1,47 @@
+.dd-compact-quota-strip {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  align-items: start;
+  column-gap: 6px;
+  min-width: 0;
+}
+
+.dd-compact-quota-window {
+  display: grid;
+  grid-template-columns: max-content minmax(12px, 1fr) max-content;
+  align-items: center;
+  column-gap: 3px;
+  row-gap: 2px;
+  min-width: 0;
+  white-space: nowrap;
+  color: var(--muted);
+  font-size: var(--dd-detail-size);
+}
+
+.dd-compact-quota-window[data-empty="true"] {
+  grid-template-columns: max-content max-content;
+}
+
+.dd-compact-quota-window b {
+  color: var(--text);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.dd-quota-row:has(> .dd-quota-reset) {
+  row-gap: 2px;
+}
+
+.dd-quota-reset {
+  grid-column: 1 / -1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: right;
+  font-size: 10px;
+  line-height: 1.2;
+  color: var(--dim);
+  font-variant-numeric: tabular-nums;
+}

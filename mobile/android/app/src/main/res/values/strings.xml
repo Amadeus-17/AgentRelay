@@ -1,0 +1,13 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">AgentRelay</string>
+    <string name="title_activity_main">AgentRelay</string>
+    <string name="notification_connection">AgentRelay 后台连接</string>
+    <string name="notification_task_channel">AgentRelay 任务与审批</string>
+    <string name="notification_approval">AgentRelay · 等待审批</string>
+    <string name="notification_complete">AgentRelay · 任务完成</string>
+    <string name="notification_approval_hint">打开 AgentRelay 查看 %1$s 的审批请求。</string>
+    <string name="notification_complete_hint">打开 AgentRelay 查看 %1$s 的回复。</string>
+    <string name="package_name">local.deskduo.app</string>
+    <string name="custom_url_scheme">local.deskduo.app</string>
+</resources>
