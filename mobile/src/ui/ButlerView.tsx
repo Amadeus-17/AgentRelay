@@ -1,22 +1,32 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   useButler,
-  useButlerAvatarPack,
-  useButlerSpeech,
   type ButlerActionProposal,
   type ButlerBrainMode,
   type ButlerMood,
   type ButlerProvider,
   type ButlerThreadCard,
 } from '../butler';
+import {
+  VOICE_CLIP_SLOTS,
+  useAmadeusVoiceClips,
+  type VoiceClipSlot,
+} from '../butler-audio';
 import type { ConversationRef } from '../conversation-ref';
 import { startVoiceRecorder, transcribeVoiceStream, type Recorder } from '../voice';
-import { ButlerAvatar } from './ButlerAvatar';
+import { Live2dStage } from './Live2dStage';
 import { AgentGlyph, ChevronLeft, MicIcon, RefreshIcon, SendIcon } from './icons';
 import { relativeTime } from './format';
 import './butler.css';
 
-function useButlerVoice(origin: string | undefined, connected: boolean, onResult: (text: string) => void) {
+const providerNames: Record<ButlerProvider, string> = {
+  codex: 'Codex',
+  antigravity: 'Antigravity',
+  claude: 'Claude',
+  chatgpt: 'ChatGPT',
+};
+
+function useButlerVoiceInput(origin: string | undefined, connected: boolean, onResult: (text: string) => void) {
   const [recording, setRecording] = useState(false);
   const [transcribing, setTranscribing] = useState(false);
   const [elapsedSec, setElapsedSec] = useState(0);
@@ -77,13 +87,6 @@ function useButlerVoice(origin: string | undefined, connected: boolean, onResult
   const secs = String(elapsedSec % 60).padStart(2, '0');
   return { recording, transcribing, durationLabel: `${mins}:${secs}`, error, start, stop };
 }
-
-const providerNames: Record<ButlerProvider, string> = {
-  codex: 'Codex',
-  antigravity: 'Antigravity',
-  claude: 'Claude',
-  chatgpt: 'ChatGPT',
-};
 
 function ProposalCard({
   proposal,
@@ -200,6 +203,7 @@ function ProposalCard({
   </div>;
 }
 
+type DrawerMode = null | 'overview' | 'history' | 'clips';
 type OverviewTab = 'approvals' | 'running' | 'recentCompleted' | 'attention';
 
 export function ButlerView({
@@ -214,52 +218,94 @@ export function ButlerView({
   onOpenConversation: (ref: ConversationRef) => void;
 }) {
   const butler = useButler(origin, connected);
-  const speech = useButlerSpeech();
-  const avatar = useButlerAvatarPack();
+  const mouthLevelRef = useRef(0);
+  const clips = useAmadeusVoiceClips(level => { mouthLevelRef.current = level; });
+
   const [input, setInput] = useState('');
   const [brainMode, setBrainMode] = useState<ButlerBrainMode>('auto');
-  const [openTab, setOpenTab] = useState<OverviewTab | null>(null);
-  const listRef = useRef<HTMLDivElement>(null);
+  const [bubbleOpen, setBubbleOpen] = useState(true);
+  const [drawer, setDrawer] = useState<DrawerMode>(null);
+  const [overviewTab, setOverviewTab] = useState<OverviewTab>('approvals');
+  const [typedLen, setTypedLen] = useState(0);
+  const [clipNotice, setClipNotice] = useState('');
+  const clipInputRef = useRef<HTMLInputElement>(null);
+  const clipSlotRef = useRef<VoiceClipSlot | undefined>(undefined);
+  const greetedRef = useRef(false);
 
-  const voice = useButlerVoice(origin, connected, text => {
+  const voice = useButlerVoiceInput(origin, connected, text => {
     setInput(prev => prev ? `${prev}\n${text}` : text);
   });
 
   const turns = butler.state?.turns ?? [];
   const overview = butler.state?.overview;
   const config = butler.state?.config;
-
-  useEffect(() => {
-    const el = listRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [turns.length, butler.asking]);
-
   const lastAssistant = [...turns].reverse().find(t => t.role === 'assistant');
+  const lastUserBeforeAssistant = lastAssistant
+    ? turns[turns.findIndex(t => t.id === lastAssistant.id) - 1]
+    : undefined;
+
+  // Play greeting or approval_alert clip once on entry if clips are loaded.
+  useEffect(() => {
+    if (greetedRef.current || !overview || clips.totalClips === 0) return;
+    greetedRef.current = true;
+    const slot: VoiceClipSlot = overview.sections.approvals.length > 0 ? 'approval_alert' : 'greeting';
+    void clips.play(slot);
+  }, [overview, clips]);
+
+  // Smooth typewriter effect for the active side bubble (never replays when revisiting old text).
+  const lastAnimatedId = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (!lastAssistant) { setTypedLen(0); return; }
+    if (lastAnimatedId.current === undefined) {
+      // Initial mount: show existing latest reply immediately without re-typing old history.
+      lastAnimatedId.current = lastAssistant.id;
+      setTypedLen(lastAssistant.text.length);
+      return;
+    }
+    if (lastAnimatedId.current === lastAssistant.id) return;
+    lastAnimatedId.current = lastAssistant.id;
+    setTypedLen(0);
+    const total = lastAssistant.text.length;
+    const step = Math.max(2, Math.ceil(total / 42));
+    const timer = window.setInterval(() => {
+      setTypedLen(prev => {
+        if (prev + step >= total) {
+          window.clearInterval(timer);
+          return total;
+        }
+        return prev + step;
+      });
+    }, 28);
+    return () => window.clearInterval(timer);
+  }, [lastAssistant?.id, lastAssistant?.text]);
+
+  const bubbleTyping = Boolean(lastAssistant && typedLen < lastAssistant.text.length);
+
   const mood: ButlerMood = voice.recording ? 'listening'
     : butler.asking ? 'thinking'
+    : clips.playingSlot || bubbleTyping ? 'speaking'
     : (overview?.sections.approvals.length ?? 0) > 0 ? 'alert'
     : lastAssistant?.mood ?? 'idle';
 
-  const brainLabel = brainMode === 'antigravity' ? 'Antigravity 锁定'
-    : brainMode === 'claude' ? 'Claude Opus 锁定'
-    : lastAssistant?.brain === 'antigravity' ? '自动 · 上轮 Antigravity'
-    : lastAssistant?.brain === 'claude' ? `自动 · Claude ${lastAssistant.effort ?? 'low'}`
-    : '自动 · Claude / AG';
-
   const jump = (provider: ButlerProvider, conversationId: string) => {
     if (!origin) return;
-    void speech.stop();
+    clips.stop();
     onOpenConversation({ gateway: origin, provider, conversationId });
   };
 
   const send = async (overrideText?: string, overrideMode?: ButlerBrainMode) => {
     const text = (overrideText ?? input).trim();
     if (!text || butler.asking) return;
-    void speech.stop();
+    setBubbleOpen(true);
+    setDrawer(null);
     if (!overrideText) setInput('');
+    void clips.play('thinking');
     const reply = await butler.ask(text, overrideMode ?? brainMode);
-    if (reply && config?.ttsEnabled && speech.available) {
-      void speech.speak(reply.id, reply.text);
+    if (reply) {
+      if (reply.proposal) void clips.play('dispatch_ready');
+      else if (reply.mood === 'uncertain' || reply.mood === 'alert') void clips.play('reply_uncertain');
+      else if (reply.brain === 'antigravity' || reply.effort === 'medium') void clips.play('reply_experiment');
+      else void clips.play('reply_normal');
     }
   };
 
@@ -270,185 +316,295 @@ export function ButlerView({
     ['attention', '需核对', overview?.sections.attention ?? []],
   ];
 
-  const expandedCards = openTab ? (overview?.sections[openTab] ?? []) : [];
+  const activeText = lastAssistant ? lastAssistant.text.slice(0, typedLen) : '';
+  const pendingCount = overview?.sections.approvals.length ?? 0;
+  const runningCount = overview?.sections.running.length ?? 0;
 
-  return <div className="dd-butler-page">
-    <header className="dd-butler-head">
-      <button type="button" className="dd-icon-btn" aria-label="返回工作台" onClick={() => { void speech.stop(); onBack(); }}>
-        <ChevronLeft />
+  return <div className="dd-amadeus-root">
+    {/* Full-Screen Animated Makise Kurisu Live2D Stage */}
+    <Live2dStage
+      origin={origin}
+      connected={connected}
+      mood={mood}
+      mouthLevelRef={mouthLevelRef}
+      bubbleTyping={bubbleTyping}
+      bubbleOpen={bubbleOpen}
+      onTapCharacter={() => { void clips.play('tap'); }}
+    />
+
+    {/* Top Translucent Amadeus HUD Bar */}
+    <header className="dd-amadeus-hud">
+      <button type="button" className="dd-amadeus-hud-btn" aria-label="返回工作台" onClick={() => { clips.stop(); onBack(); }}>
+        <ChevronLeft size={18} />
       </button>
-      <div className="dd-butler-head-title">
-        <strong>Amadeus 管家</strong>
+      <div className="dd-amadeus-hud-title">
+        <strong>AMADEUS</strong>
         <small>
-          {overview ? `已索引 ${overview.indexedConversations} 对话 · ${overview.indexedMessages} 片段` : '正在加载索引…'}
+          {lastAssistant?.brain === 'antigravity' ? 'Antigravity'
+            : lastAssistant?.brain === 'claude' ? `Claude Opus · ${lastAssistant.effort ?? 'low'}`
+            : 'Claude / AG 双脑'}
+          {overview ? ` · ${overview.indexedConversations} 会话` : ''}
         </small>
       </div>
-      <div className="dd-butler-head-tools">
-        <button type="button" className="dd-butler-mini-btn"
-          onClick={() => avatar.setShellEnabled(!avatar.shellEnabled)}>
-          {avatar.shellEnabled ? '极简' : 'Amadeus'}
-        </button>
-        {speech.available && (
-          <button type="button" className="dd-butler-mini-btn"
-            data-active={config?.ttsEnabled ? 'true' : undefined}
-            onClick={() => void butler.updateConfig({ ttsEnabled: !config?.ttsEnabled })}>
-            {config?.ttsEnabled ? '播报:开' : '播报:关'}
+      <div className="dd-amadeus-hud-pills">
+        {pendingCount > 0 && (
+          <button type="button" className="dd-amadeus-alert-pill" onClick={() => { setOverviewTab('approvals'); setDrawer('overview'); }}>
+            审批 {pendingCount}
           </button>
         )}
-        <button type="button" className="dd-icon-btn" aria-label="刷新四端索引" disabled={butler.loading}
+        <button type="button" className="dd-amadeus-hud-chip" onClick={() => setDrawer(d => d === 'overview' ? null : 'overview')}>
+          总览{runningCount > 0 ? `(${runningCount})` : ''}
+        </button>
+        <button type="button" className="dd-amadeus-hud-chip" onClick={() => setDrawer(d => d === 'clips' ? null : 'clips')}>
+          语音{clips.totalClips > 0 ? `(${clips.totalClips})` : ''}
+        </button>
+        <button type="button" className="dd-amadeus-hud-btn" aria-label="刷新索引" disabled={butler.loading}
           onClick={() => void butler.load(true)}>
-          <RefreshIcon size={16} />
+          <RefreshIcon size={15} />
         </button>
       </div>
     </header>
 
-    {avatar.shellEnabled && (
-      <ButlerAvatar
-        mood={mood}
-        brainLabel={brainLabel}
-        speaking={Boolean(speech.speakingId)}
-        mouthPulse={speech.mouthPulse}
-        personaEnabled={config?.personaEnabled ?? true}
-        pack={avatar.pack}
-        onImportImage={avatar.importImage}
-        onClearPack={avatar.clearPack}
-        onTogglePersona={() => void butler.updateConfig({ personaEnabled: !(config?.personaEnabled ?? true) })}
-      />
-    )}
-
-    <div className="dd-butler-tabs">
-      {tabCounts.map(([key, label, items]) => (
-        <button key={key} type="button" className="dd-butler-tab"
-          data-open={openTab === key ? 'true' : undefined}
-          data-alert={key === 'approvals' && items.length > 0 ? 'true' : undefined}
-          onClick={() => setOpenTab(prev => prev === key ? null : key)}>
-          <span>{label}</span>
-          <b>{items.length}</b>
-        </button>
-      ))}
-    </div>
-
-    {openTab && (
-      <div className="dd-butler-drawer-cards">
-        {expandedCards.length ? expandedCards.map(card => (
-          <button key={`${card.provider}:${card.conversationId}`} type="button" className="dd-butler-overview-row"
-            onClick={() => jump(card.provider, card.conversationId)}>
-            <AgentGlyph agent={card.provider} size={15} />
-            <span className="dd-butler-overview-main">
-              <strong>{card.title}</strong>
-              <small>{card.project ? `${card.project} · ` : ''}{card.summary || relativeTime(Date.parse(card.updatedAt) || Date.now())}</small>
-            </span>
-          </button>
-        )) : <div className="dd-butler-empty-mini">这一栏当前没有需要处理的会话。</div>}
-      </div>
-    )}
-
-    <div className="dd-butler-messages" ref={listRef}>
-      {turns.length === 0 && (
-        <div className="dd-butler-welcome">
-          <p><strong>我是你的 Amadeus 总管家。</strong></p>
-          <p>日常汇总、查历史对话与跨端派单固定走同一条隐藏 <code>Claude Opus 5.6</code> 会话（普通问题 <code>low</code> / 实验查证 <code>medium</code>），大模型科研问题自动切到唯一隐藏 <code>Antigravity</code> 会话，绝不污染你的日常列表。</p>
-          <div className="dd-butler-quick-chips">
-            {['汇总今天所有对话的进展和卡点', '现在有没有正在等我审批的任务？', '帮我查一下最近实验的关键结果', '帮我在 Codex 新开一个对话'].map(q => (
-              <button key={q} type="button" className="dd-butler-chip" onClick={() => void send(q)}>
-                {q}
+    {/* Floating Side Speech Bubble Beside Kurisu */}
+    {bubbleOpen ? (
+      <section className="dd-amadeus-bubble" aria-live="polite">
+        <div className="dd-amadeus-bubble-top">
+          <span className="dd-amadeus-bubble-speaker">
+            MAKISE KURISU
+            {lastAssistant?.brain && (
+              <em data-brain={lastAssistant.brain}>
+                {lastAssistant.brain === 'antigravity' ? 'AG' : `Opus·${lastAssistant.effort ?? 'low'}`}
+              </em>
+            )}
+          </span>
+          <div className="dd-amadeus-bubble-actions">
+            <button type="button" className="dd-amadeus-bubble-link"
+              onClick={() => void butler.updateConfig({ personaEnabled: !(config?.personaEnabled ?? true) })}>
+              {config?.personaEnabled === false ? '纯事实' : '红莉栖口吻'}
+            </button>
+            {lastAssistant && lastUserBeforeAssistant?.role === 'user' && (
+              <button type="button" className="dd-amadeus-bubble-link" disabled={butler.asking}
+                onClick={() => void send(lastUserBeforeAssistant.text, lastAssistant.brain === 'antigravity' ? 'claude' : 'antigravity')}>
+                换{lastAssistant.brain === 'antigravity' ? 'Claude' : 'AG'}
               </button>
-            ))}
+            )}
+            <button type="button" className="dd-amadeus-bubble-link" onClick={() => setBubbleOpen(false)}>收起</button>
           </div>
         </div>
-      )}
 
-      {turns.map((turn, idx) => (
-        <article key={turn.id} className="dd-butler-msg" data-role={turn.role}>
-          {turn.role === 'assistant' && (
-            <div className="dd-butler-msg-head">
-              <span className="dd-butler-brain-tag" data-brain={turn.brain}>
-                {turn.brain === 'antigravity' ? 'Antigravity' : `Claude · ${turn.effort ?? 'low'}`}
-              </span>
-              {turn.routeReason && <span className="dd-butler-route-note">{turn.routeReason}</span>}
-              <span className="dd-butler-msg-tools">
-                {speech.available && (
-                  <button type="button" className="dd-butler-tiny-link"
-                    onClick={() => void speech.speak(turn.id, turn.text)}>
-                    {speech.speakingId === turn.id ? '停止' : '朗读'}
+        <div className="dd-amadeus-bubble-body">
+          {butler.asking ? (
+            <p className="dd-amadeus-bubble-thinking">
+              正在检索四端记录并交由 {brainMode === 'antigravity' ? 'Antigravity' : brainMode === 'claude' ? 'Claude Opus 5.6' : '自动分脑'} 分析…
+            </p>
+          ) : lastAssistant ? (
+            <>
+              <div className="dd-amadeus-bubble-text">{activeText}{bubbleTyping && <span className="dd-amadeus-caret">▍</span>}</div>
+              {lastAssistant.citations && lastAssistant.citations.length > 0 && !bubbleTyping && (
+                <div className="dd-amadeus-bubble-cits">
+                  {lastAssistant.citations.map(cit => (
+                    <button key={cit.id} type="button" className="dd-amadeus-cit-chip"
+                      onClick={() => jump(cit.provider, cit.conversationId)}>
+                      <b>[{cit.id}]</b> {providerNames[cit.provider]} · {cit.title}
+                    </button>
+                  ))}
+                </div>
+              )}
+              {lastAssistant.proposal && !bubbleTyping && (
+                <ProposalCard
+                  proposal={lastAssistant.proposal}
+                  onConfirm={async patch => {
+                    const res = await butler.confirmPlan(patch);
+                    if (res.receipt.ok) void clips.play('dispatch_done');
+                  }}
+                  onCancel={butler.cancelPlan}
+                  onOpenConversation={jump}
+                />
+              )}
+            </>
+          ) : (
+            <div className="dd-amadeus-bubble-welcome">
+              <p>Amadeus 在线。问我四端进展、查实验记录，或让我去任意 Agent 开新/续老对话吧。</p>
+              <div className="dd-amadeus-quick-row">
+                {['汇总今天进展', '谁在等我审批？', '查最近实验结论'].map(q => (
+                  <button key={q} type="button" className="dd-amadeus-quick-chip" onClick={() => void send(q)}>
+                    {q}
                   </button>
-                )}
-                {idx > 0 && turns[idx - 1]?.role === 'user' && (
-                  <button type="button" className="dd-butler-tiny-link" disabled={butler.asking}
-                    onClick={() => void send(turns[idx - 1]!.text, turn.brain === 'antigravity' ? 'claude' : 'antigravity')}>
-                    改用{turn.brain === 'antigravity' ? 'Claude' : 'AG'}
-                  </button>
-                )}
-              </span>
+                ))}
+              </div>
             </div>
           )}
+          {butler.error && <p className="dd-amadeus-err">{butler.error}</p>}
+          {voice.error && <p className="dd-amadeus-err">{voice.error}</p>}
+        </div>
+      </section>
+    ) : (
+      <button type="button" className="dd-amadeus-restore-bubble" onClick={() => setBubbleOpen(true)}>
+        展开对话气泡
+      </button>
+    )}
 
-          <div className="dd-butler-msg-body">{turn.text}</div>
+    {/* Slide-Up Drawer: Overview / Full History / Short Voice-Clip Pack */}
+    {drawer && (
+      <section className="dd-amadeus-drawer">
+        <div className="dd-amadeus-drawer-bar">
+          <div className="dd-amadeus-drawer-tabs">
+            <button type="button" data-active={drawer === 'overview' ? 'true' : undefined} onClick={() => setDrawer('overview')}>四端总览</button>
+            <button type="button" data-active={drawer === 'history' ? 'true' : undefined} onClick={() => setDrawer('history')}>记录 ({turns.length})</button>
+            <button type="button" data-active={drawer === 'clips' ? 'true' : undefined} onClick={() => setDrawer('clips')}>常用语音包</button>
+          </div>
+          <button type="button" className="dd-amadeus-drawer-close" onClick={() => setDrawer(null)}>关闭</button>
+        </div>
 
-          {turn.citations && turn.citations.length > 0 && (
-            <div className="dd-butler-citations">
-              {turn.citations.map(cit => (
-                <button key={cit.id} type="button" className="dd-butler-cit"
-                  onClick={() => jump(cit.provider, cit.conversationId)}>
-                  <span className="dd-butler-cit-top">
-                    <b>[{cit.id}]</b>
-                    <span>{providerNames[cit.provider]} · {cit.title}</span>
-                  </span>
-                  <span className="dd-butler-cit-excerpt">“{cit.excerpt}”</span>
+        {drawer === 'overview' && (
+          <div className="dd-amadeus-drawer-content">
+            <div className="dd-butler-tabs">
+              {tabCounts.map(([key, label, items]) => (
+                <button key={key} type="button" className="dd-butler-tab"
+                  data-open={overviewTab === key ? 'true' : undefined}
+                  data-alert={key === 'approvals' && items.length > 0 ? 'true' : undefined}
+                  onClick={() => setOverviewTab(key)}>
+                  <span>{label}</span><b>{items.length}</b>
                 </button>
               ))}
             </div>
-          )}
+            <div className="dd-amadeus-card-list">
+              {(overview?.sections[overviewTab] ?? []).length ? (overview?.sections[overviewTab] ?? []).map(card => (
+                <button key={`${card.provider}:${card.conversationId}`} type="button" className="dd-butler-overview-row"
+                  onClick={() => jump(card.provider, card.conversationId)}>
+                  <AgentGlyph agent={card.provider} size={15} />
+                  <span className="dd-butler-overview-main">
+                    <strong>{card.title}</strong>
+                    <small>{card.project ? `${card.project} · ` : ''}{card.summary || relativeTime(Date.parse(card.updatedAt) || Date.now())}</small>
+                  </span>
+                </button>
+              )) : <div className="dd-butler-empty-mini">当前分类没有待处理会话。</div>}
+            </div>
+          </div>
+        )}
 
-          {turn.proposal && (
-            <ProposalCard
-              proposal={turn.proposal}
-              onConfirm={async patch => { await butler.confirmPlan(patch); }}
-              onCancel={butler.cancelPlan}
-              onOpenConversation={jump}
-            />
-          )}
-        </article>
-      ))}
+        {drawer === 'history' && (
+          <div className="dd-amadeus-drawer-content">
+            {turns.length > 0 && (
+              <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 6 }}>
+                <button type="button" className="dd-butler-mini-btn" disabled={butler.asking}
+                  onClick={() => { if (window.confirm('清空管家对话并重置底层单会话上下文？不影响四端其他对话。')) void butler.clearHistory(); }}>
+                  清空管家历史
+                </button>
+              </div>
+            )}
+            <div className="dd-amadeus-history-list">
+              {turns.length ? turns.map(turn => (
+                <article key={turn.id} className="dd-butler-msg" data-role={turn.role}>
+                  <div className="dd-butler-msg-body">{turn.text}</div>
+                  {turn.citations?.map(cit => (
+                    <button key={cit.id} type="button" className="dd-amadeus-cit-chip"
+                      onClick={() => jump(cit.provider, cit.conversationId)}>
+                      <b>[{cit.id}]</b> {providerNames[cit.provider]} · {cit.title}
+                    </button>
+                  ))}
+                  {turn.proposal && (
+                    <ProposalCard
+                      proposal={turn.proposal}
+                      onConfirm={async patch => {
+                        const res = await butler.confirmPlan(patch);
+                        if (res.receipt.ok) void clips.play('dispatch_done');
+                      }}
+                      onCancel={butler.cancelPlan}
+                      onOpenConversation={jump}
+                    />
+                  )}
+                </article>
+              )) : <div className="dd-butler-empty-mini">还没有对话记录。</div>}
+            </div>
+          </div>
+        )}
 
-      {butler.asking && (
-        <div className="dd-butler-thinking">
-          正在检索四端记录并交由 {brainMode === 'antigravity' ? 'Antigravity' : brainMode === 'claude' ? 'Claude Opus 5.6' : '自动分脑引擎'} 分析…
-        </div>
-      )}
-      {butler.error && <p className="dd-notice" data-tone="error">{butler.error}</p>}
-      {voice.error && <p className="dd-notice" data-tone="error">{voice.error}</p>}
-    </div>
+        {drawer === 'clips' && (
+          <div className="dd-amadeus-drawer-content">
+            <div className="dd-amadeus-clip-head">
+              <p>导入个人收藏的红莉栖短句语音（.mp3/.wav/.ogg），零 GPU / 0.05 秒发声并自动驱动 Live2D 嘴型。仅存本机手机，不上传。</p>
+              <div className="dd-amadeus-clip-actions">
+                <button type="button" className="dd-butler-btn-primary" onClick={() => {
+                  clipSlotRef.current = undefined;
+                  clipInputRef.current?.click();
+                }}>批量按文件名导入</button>
+                <button type="button" className="dd-butler-mini-btn" onClick={() => clips.setMuted(!clips.muted)}>
+                  {clips.muted ? '已静音' : '音效:开'}
+                </button>
+                {clips.totalClips > 0 && (
+                  <button type="button" className="dd-butler-mini-btn" onClick={() => void clips.clearSlot()}>全部清空</button>
+                )}
+              </div>
+              {clipNotice && <p className="dd-amadeus-clip-note">{clipNotice}</p>}
+            </div>
+            <div className="dd-amadeus-clip-grid">
+              {VOICE_CLIP_SLOTS.map(info => {
+                const count = clips.counts[info.slot] ?? 0;
+                return <div key={info.slot} className="dd-amadeus-clip-row">
+                  <div className="dd-amadeus-clip-meta">
+                    <strong>{info.label} <code>{info.fileHint}</code></strong>
+                    <small>{info.hint}</small>
+                  </div>
+                  <div className="dd-amadeus-clip-btns">
+                    {count > 0 && (
+                      <button type="button" className="dd-butler-mini-btn" onClick={() => void clips.play(info.slot)}>
+                        试听({count})
+                      </button>
+                    )}
+                    <button type="button" className="dd-butler-mini-btn" onClick={() => {
+                      clipSlotRef.current = info.slot;
+                      clipInputRef.current?.click();
+                    }}>导入</button>
+                  </div>
+                </div>;
+              })}
+            </div>
+            <input ref={clipInputRef} type="file" accept="audio/*" multiple hidden onChange={e => {
+              const files = e.target.files;
+              if (!files || !files.length) return;
+              const explicit = clipSlotRef.current;
+              void clips.importFiles(files, explicit).then(n => {
+                setClipNotice(n > 0 ? `已成功导入 ${n} 条常用语音！` : '未匹配到槽位名，请点单个槽位右侧「导入」。');
+              });
+              e.target.value = '';
+            }} />
+          </div>
+        )}
+      </section>
+    )}
 
-    <footer className="dd-butler-composer">
-      <div className="dd-butler-mode-bar">
-        {([['auto', '自动路由'], ['claude', 'Claude'], ['antigravity', 'Antigravity']] as Array<[ButlerBrainMode, string]>).map(([m, label]) => (
-          <button key={m} type="button" className="dd-butler-mode-pill" data-active={brainMode === m ? 'true' : undefined}
+    {/* Bottom Compact Dock */}
+    <footer className="dd-amadeus-dock">
+      <div className="dd-amadeus-dock-modes">
+        {([['auto', '自动'], ['claude', 'Claude'], ['antigravity', 'AG']] as Array<[ButlerBrainMode, string]>).map(([m, label]) => (
+          <button key={m} type="button" className="dd-amadeus-mode-pill" data-active={brainMode === m ? 'true' : undefined}
             onClick={() => setBrainMode(m)}>
             {label}
           </button>
         ))}
-        {turns.length > 0 && (
-          <button type="button" className="dd-butler-clear-btn" disabled={butler.asking}
-            onClick={() => { if (window.confirm('清空管家对话并重置底层单会话上下文？不会影响其他四端对话。')) void butler.clearHistory(); }}>
-            清空
-          </button>
-        )}
+        <button type="button" className="dd-amadeus-mode-pill" style={{ marginLeft: 'auto' }}
+          onClick={() => setDrawer(d => d === 'history' ? null : 'history')}>
+          历史 ({turns.length})
+        </button>
       </div>
       <div className="dd-butler-input-row">
-        <button type="button" className="dd-butler-mic-btn"
+        <button type="button" className="dd-amadeus-mic-btn"
           data-recording={voice.recording ? 'true' : undefined}
           disabled={!connected || voice.transcribing}
           aria-label={voice.recording ? '停止录音' : '语音输入'}
-          onClick={() => { void speech.stop(); void (voice.recording ? voice.stop() : voice.start()); }}>
+          onClick={() => {
+            if (!voice.recording) void clips.play('listening');
+            void (voice.recording ? voice.stop() : voice.start());
+          }}>
           <MicIcon size={18} />
         </button>
         <textarea
-          className="dd-butler-textarea"
+          className="dd-amadeus-textarea"
           rows={1}
           value={input}
           disabled={!connected || butler.asking}
-          placeholder={voice.recording ? `正在录音 ${voice.durationLabel}… 再点结束` : voice.transcribing ? '正在识别语音…' : '向 Amadeus 提问，或指令开新/续老对话…'}
+          placeholder={voice.recording ? `录音中 ${voice.durationLabel}… 再点结束` : voice.transcribing ? '正在转文字…' : '对 Amadeus 说话或输入…'}
           onChange={e => setInput(e.target.value)}
           onKeyDown={e => {
             if (e.key === 'Enter' && !e.shiftKey) {
@@ -457,7 +613,7 @@ export function ButlerView({
             }
           }}
         />
-        <button type="button" className="dd-butler-send-btn" disabled={!connected || butler.asking || !input.trim()}
+        <button type="button" className="dd-amadeus-send-btn" disabled={!connected || butler.asking || !input.trim()}
           aria-label="发送" onClick={() => void send()}>
           <SendIcon size={17} />
         </button>

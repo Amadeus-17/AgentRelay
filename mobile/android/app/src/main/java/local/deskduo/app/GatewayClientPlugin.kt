@@ -442,6 +442,90 @@ class GatewayClientPlugin : Plugin() {
     }
 
     @PluginMethod
+    fun syncButlerLive2d(call: PluginCall) = onWorker(call, voiceExecutor) {
+        val session = secureStore.session() ?: throw GatewayError("SESSION_EXPIRED", "请重新配对。")
+        if (call.getString("gateway") != displayedGateway(session)) {
+            throw GatewayError("GATEWAY_CHANGED", "配对电脑已变化，请重新打开管家。")
+        }
+        val baseDir = File(context.filesDir, "butler-live2d").apply { mkdirs() }
+        val manifestReq = request(session, "api/butler/live2d/manifest").build()
+        val network = networkFor(session).newBuilder().retryOnConnectionFailure(false)
+            .followRedirects(false).readTimeout(120L, TimeUnit.SECONDS)
+            .writeTimeout(30L, TimeUnit.SECONDS).callTimeout(180L, TimeUnit.SECONDS).build()
+        val manifest = network.newCall(manifestReq).execute().use { response ->
+            checkSession(response, session)
+            val source = response.body?.source()
+            if (!response.isSuccessful || source == null) {
+                throw GatewayError("BUTLER", "电脑端未返回 Live2D 模型清单 (${response.code})。")
+            }
+            if (source.request(2L * 1024 * 1024)) throw GatewayError("BUTLER", "Live2D 清单过大。")
+            JSObject(source.readUtf8())
+        }
+        if (!manifest.optBoolean("ready", false)) {
+            return@onWorker JSObject().apply {
+                put("ready", false)
+                put("credit", manifest.optString("credit"))
+            }
+        }
+        val files = manifest.optJSONArray("files") ?: org.json.JSONArray()
+        val totalFiles = files.length()
+        var totalBytes = 0L
+        for (i in 0 until totalFiles) {
+            totalBytes += files.optJSONObject(i)?.optLong("size", 0L) ?: 0L
+        }
+        var doneBytes = 0L
+        val canonicalBase = baseDir.canonicalPath + File.separator
+        for (i in 0 until totalFiles) {
+            val item = files.optJSONObject(i) ?: continue
+            val rel = item.optString("path").replace('\\', '/').trimStart('/')
+            val expectedSize = item.optLong("size", 0L)
+            if (rel.isEmpty() || rel.contains("..") || rel.contains('\u0000')) continue
+            val dest = File(baseDir, rel)
+            val parent = dest.parentFile ?: continue
+            parent.mkdirs()
+            if (!dest.canonicalPath.startsWith(canonicalBase)) continue
+            if (dest.isFile && dest.length() == expectedSize && expectedSize > 0L) {
+                doneBytes += expectedSize
+                continue
+            }
+            val urlBuilder = session.origin.toHttpUrl().newBuilder()
+                .addPathSegments("api/butler/live2d/file")
+            for (seg in rel.split('/')) {
+                if (seg.isNotEmpty()) urlBuilder.addPathSegment(seg)
+            }
+            val fileReq = request(session, "api/butler/live2d/file").url(urlBuilder.build()).build()
+            network.newCall(fileReq).execute().use { resp ->
+                checkSession(resp, session)
+                val body = resp.body ?: throw GatewayError("BUTLER", "下载 Live2D 资源失败: $rel")
+                if (!resp.isSuccessful) throw GatewayError("BUTLER", "下载 Live2D 资源失败 (${resp.code}): $rel")
+                val tmp = File(parent, dest.name + ".tmp")
+                tmp.outputStream().use { out ->
+                    body.byteStream().copyTo(out, 32 * 1024)
+                }
+                if (!tmp.renameTo(dest)) {
+                    tmp.copyTo(dest, overwrite = true)
+                    tmp.delete()
+                }
+            }
+            doneBytes += expectedSize
+            notifyListeners("butlerAssetProgress", JSObject().apply {
+                put("done", i + 1)
+                put("total", totalFiles)
+                put("bytesDone", doneBytes)
+                put("bytesTotal", totalBytes)
+            })
+        }
+        val coreFile = File(baseDir, manifest.optString("coreFile", "live2dcubismcore.min.js"))
+        val modelFile = File(baseDir, manifest.optString("modelEntry", "kurisu-04/Kurisu04.model3.json"))
+        JSObject().apply {
+            put("ready", coreFile.isFile && modelFile.isFile)
+            put("corePath", coreFile.absolutePath)
+            put("modelPath", modelFile.absolutePath)
+            put("credit", manifest.optString("credit"))
+        }
+    }
+
+    @PluginMethod
     fun voiceRequest(call: PluginCall) = onWorker(call, voiceExecutor) {
         val session = secureStore.session() ?: throw GatewayError("SESSION_EXPIRED", "请重新配对。")
         if (call.getString("gateway") != displayedGateway(session)) {

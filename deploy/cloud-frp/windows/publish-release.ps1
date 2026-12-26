@@ -202,8 +202,7 @@ try {
     Set-AtomicFile $manifest "$ReleaseDir\release.json"
     Get-ChildItem -LiteralPath $ReleaseDir -File | Where-Object {
         $_.Name -match '^AgentRelay-v\d+\.\d+\.\d+-b\d+\.apk$' -and $_.Name -ne $name
-    } | Sort-Object LastWriteTimeUtc -Descending | Select-Object -Skip 3 |
-        ForEach-Object { Remove-Item -LiteralPath $_.FullName }
+    } | ForEach-Object { Remove-Item -LiteralPath $_.FullName }
 
     $stage = 'gateway restart'
     Stop-ScheduledTask -TaskName AgentRelayGateway -ErrorAction SilentlyContinue | Out-Null

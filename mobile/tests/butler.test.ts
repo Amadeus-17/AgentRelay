@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { cleanTextForSpeech } from '../src/butler';
+import { inferVoiceSlotFromFilename } from '../src/butler-audio';
 
 describe('cleanTextForSpeech', () => {
   it('strips code blocks, citations, and Windows file paths while preserving spoken Chinese summary', () => {
@@ -10,5 +11,16 @@ describe('cleanTextForSpeech', () => {
     expect(cleaned).toContain('路径请看证据卡');
     expect(cleaned).not.toContain('[E1]');
     expect(cleaned).not.toContain('const x = 1');
+  });
+});
+
+describe('inferVoiceSlotFromFilename', () => {
+  it('maps exact slot prefixes and common Kurisu banter names to valid voice slots', () => {
+    expect(inferVoiceSlotFromFilename('greeting.mp3')).toBe('greeting');
+    expect(inferVoiceSlotFromFilename('tap_2.ogg')).toBe('tap');
+    expect(inferVoiceSlotFromFilename('thinking.wav')).toBe('thinking');
+    expect(inferVoiceSlotFromFilename('reply_experiment.mp3')).toBe('reply_experiment');
+    expect(inferVoiceSlotFromFilename('kurisu_tsun_01.wav')).toBe('tap');
+    expect(inferVoiceSlotFromFilename('random_noise.mp3')).toBeNull();
   });
 });

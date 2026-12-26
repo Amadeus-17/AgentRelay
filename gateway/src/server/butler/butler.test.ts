@@ -1,7 +1,12 @@
 import { randomUUID } from 'node:crypto';
+import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import type { Request, Response } from 'express';
 import { describe, expect, it, vi } from 'vitest';
 import type { CodexBridge } from '../codex-bridge.js';
 import { RecentNotifications } from '../recent-notifications.js';
+import { readLive2dManifest, serveLive2dFile } from './assets.js';
 import { routeButlerBrain } from './router-logic.js';
 import { ButlerService } from './router.js';
 import { ButlerStore, toSearchTokens } from './store.js';
@@ -96,6 +101,7 @@ describe('ButlerService end-to-end dual-brain isolation, citation verification, 
       dataDir: ':memory:',
       codexBridge: mockCodexBridge,
       recentNotifications: new RecentNotifications(),
+      antigravityConfigPath: path.join(os.tmpdir(), 'nonexistent-antigravity-config.json'),
       brainsOverride: {
         runClaudeCli: async input => {
           claudeCalls.push(input);
@@ -187,6 +193,54 @@ describe('ButlerService end-to-end dual-brain isolation, citation verification, 
       expect(claudeCalls[1]!.prompt).toContain('<cross_brain_sync>');
     } finally {
       service.close();
+    }
+  });
+});
+
+describe('Live2D asset manifest and path traversal guard', () => {
+  it('lists valid Kurisu04 files and rejects traversal or unsupported file extensions', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'agentrelay-live2d-test-'));
+    try {
+      await mkdir(path.join(root, 'kurisu-04'), { recursive: true });
+      await writeFile(path.join(root, 'live2dcubismcore.min.js'), '/* core */');
+      await writeFile(path.join(root, 'kurisu-04', 'Kurisu04.model3.json'), '{"Version":3}');
+      await writeFile(path.join(root, 'secret.env'), 'TOKEN=nope');
+
+      const manifest = await readLive2dManifest(root);
+      expect(manifest.ready).toBe(true);
+      expect(manifest.files.map(f => f.path)).toEqual([
+        'kurisu-04/Kurisu04.model3.json',
+        'live2dcubismcore.min.js',
+      ]);
+
+      const makeRes = () => {
+        const res = {
+          statusCode: 200,
+          headers: {} as Record<string, string>,
+          body: undefined as unknown,
+          sentFile: undefined as string | undefined,
+          status(code: number) { res.statusCode = code; return res; },
+          set(k: string, v: string) { res.headers[k] = v; return res; },
+          json(payload: unknown) { res.body = payload; return res; },
+          sendFile(filePath: string) { res.sentFile = filePath; return res; },
+        };
+        return res;
+      };
+
+      const traversalRes = makeRes();
+      await serveLive2dFile({} as Request, traversalRes as unknown as Response, '../secret.env', root);
+      expect(traversalRes.statusCode).toBe(400);
+
+      const badExtRes = makeRes();
+      await serveLive2dFile({} as Request, badExtRes as unknown as Response, 'secret.env', root);
+      expect(badExtRes.statusCode).toBe(403);
+
+      const okRes = makeRes();
+      await serveLive2dFile({} as Request, okRes as unknown as Response, 'kurisu-04/Kurisu04.model3.json', root);
+      expect(okRes.statusCode).toBe(200);
+      expect(okRes.sentFile).toContain('Kurisu04.model3.json');
+    } finally {
+      await rm(root, { recursive: true, force: true });
     }
   });
 });

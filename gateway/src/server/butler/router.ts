@@ -11,6 +11,7 @@ import type {
 import type { CodexBridge } from '../codex-bridge.js';
 import type { RecentNotifications } from '../recent-notifications.js';
 import { ButlerBrains, verifyCitations, type ButlerBrainsDeps } from './brains.js';
+import { readLive2dManifest, serveLive2dFile } from './assets.js';
 import { ButlerDispatcher, type ConfirmPlanPatch } from './dispatcher.js';
 import { ButlerIndexer, type ChatGptButlerHook, type ClaudeButlerHook } from './indexer.js';
 import { routeButlerBrain } from './router-logic.js';
@@ -265,6 +266,20 @@ export class ButlerService {
           ? { defaultBrainMode: body.defaultBrainMode } : {}),
       };
       res.json({ config: this.store.updateConfig(patch) });
+    });
+
+    r.get('/live2d/manifest', async (_req, res) => {
+      try {
+        res.json(await readLive2dManifest());
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : '读取 Live2D 清单失败。' });
+      }
+    });
+
+    r.get('/live2d/file/*relPath', async (req, res) => {
+      const raw = (req.params as Record<string, string | string[] | undefined>).relPath;
+      const rel = Array.isArray(raw) ? raw.join('/') : (raw ?? '');
+      await serveLive2dFile(req, res, rel);
     });
 
     r.post('/clear', (_req, res) => {

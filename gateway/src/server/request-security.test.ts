@@ -20,6 +20,14 @@ it('allows only GET for recent notifications and POST for read dismissal over re
   expect(relayDenial('/api/notifications/read', false, 'GET')).toBe(404);
 });
 
+it('allows only GET for butler Live2D manifest and static files over relay', () => {
+  expect(relayDenial('/api/butler/live2d/manifest', false, 'GET')).toBe(0);
+  expect(relayDenial('/api/butler/live2d/manifest', false, 'POST')).toBe(404);
+  expect(relayDenial('/api/butler/live2d/file/kurisu-04/Kurisu04.model3.json', false, 'GET')).toBe(0);
+  expect(relayDenial('/api/butler/live2d/file/kurisu-04/Kurisu04.model3.json', false, 'POST')).toBe(404);
+  expect(relayDenial('/api/butler/live2d/file/kurisu-04/Kurisu04.model3.json', true, 'GET')).toBe(404);
+});
+
 afterEach(() => vi.useRealTimers());
 
 it('trusts only loopback upstreams by default and accepts explicit proxy ranges', () => {
