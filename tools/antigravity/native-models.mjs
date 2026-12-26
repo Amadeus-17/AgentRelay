@@ -135,5 +135,7 @@ function buildSend(request, nativeById, currentConfig, preserve) {
     cascadeConfig.checkpointConfig = { ...checkpoint, maxTokenLimit: maxTokens,
       ...(positiveInteger(checkpoint.tokenThreshold) > maxTokens ? { tokenThreshold: maxTokens } : {}) };
   }
-  return { cascadeId: conversationId, items: [{ text }], deliveryStrategy: 2, clientMessageId: opId, cascadeConfig };
+  // deliveryStrategy: 1 delivers immediately even when a background timer/task is sleeping;
+  // deliveryStrategy: 2 silently defers without waking timer-waiting conversations.
+  return { cascadeId: conversationId, items: [{ text }], deliveryStrategy: 1, clientMessageId: opId, cascadeConfig };
 }

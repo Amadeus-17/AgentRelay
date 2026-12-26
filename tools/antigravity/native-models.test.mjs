@@ -81,7 +81,7 @@ test('builds the 2.37 next-round body for the exact model, turn and same host co
   const text = ' 汉字与换行 \n  保留原输入 🙂 ';
   const payload = buildNativeModelSend({ conversationId, opId, text, model: medium, mode: 'queue' }, nativeById, previous);
   assert.deepEqual(payload, {
-    cascadeId: conversationId, items: [{ text }], deliveryStrategy: 2, clientMessageId: opId,
+    cascadeId: conversationId, items: [{ text }], deliveryStrategy: 1, clientMessageId: opId,
     cascadeConfig: {
       executorConfig: { fast: true }, checkpointConfig: { maxTokenLimit: 186000, tokenThreshold: 186000, isSync: true },
       plannerConfig: { planModel: target, requestedModel: { model: target }, modelName: medium,
@@ -110,5 +110,5 @@ test('idle request keeps native binding and checkpoint unchanged', () => {
   const body = buildNativeIdleSend({ conversationId, opId, mode: 'queue', text: 'hello' },
     { ...config, plannerConfig: { ...plannerConfig, planExecuteConfig: {}, customModelInfoOverride: {} } });
   assert.deepEqual(body, { cascadeId: conversationId, clientMessageId: opId, items: [{ text: 'hello' }],
-    deliveryStrategy: 2, cascadeConfig: config });
+    deliveryStrategy: 1, cascadeConfig: config });
 });
