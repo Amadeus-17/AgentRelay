@@ -1,5 +1,6 @@
 import { deliverCodexMessage } from './codex-delivery';
-import { useCallback, useEffect, useMemo, useReducer, useRef, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useSyncExternalStore } from 'react';
+import { echoBubbles } from './codex-echo';
 import type { ServerMessage } from '../../gateway/src/shared/protocol';
 import { isTaskThread } from '../../gateway/src/shared/thread-source';
 import { readContextWindow, type ContextWindowUsage } from '../../gateway/src/shared/context-usage';
@@ -78,6 +79,12 @@ export function useCodexConversation(
   latest.current = context;
   const [, render] = useReducer((version: number) => version + 1, 0);
   const saved = useSyncExternalStore(draft.subscribe, draft.get);
+  const echoes = draft.echoes;
+  const pending = useSyncExternalStore(echoes.subscribe, echoes.get);
+  const localMessages = useMemo(() => echoBubbles(pending), [pending]);
+  useLayoutEffect(() => {
+    if (state.loaded) echoes.reconcile(state.messages);
+  }, [echoes, state.loaded, state.messages, pending]);
 
   const publish = useCallback((change: ConversationChange) => {
     if (latest.current.state !== state) return;
@@ -291,8 +298,12 @@ export function useCodexConversation(
     if (!connected || !state.loaded) return failAction('连接或对话尚未同步，草稿已保留。');
     const expected = timeline.activeTurnId;
     if ((mode === 'idle') !== (expected === null)) return failAction('正在执行的轮次已变化，草稿已保留。');
-    const operation = draft.begin(mode === 'stop' ? undefined : textInput);
+    const id = crypto.randomUUID();
+    const operation = draft.begin(mode === 'stop' ? undefined : textInput, mode !== 'stop');
     if (!operation) return;
+    const echo = mode === 'stop' ? undefined : echoes.begin({
+      id, mode, turn: expected, text: textInput.trim(), images: attachments.length,
+    });
     const connection = state.connection;
     state.actionError = '';
     state.actionNotice = '';
@@ -319,16 +330,18 @@ export function useCodexConversation(
       }
       const revision = timeline.turnRevision;
       const submission = {
-        ...options.nextTurnSettings, id: crypto.randomUUID(), threadId, input, turn: expected,
+        ...options.nextTurnSettings, id, threadId, input, turn: expected,
       };
       operation.dispatched();
+      echo?.dispatched();
       const turnId = await deliverCodexMessage(channel, {
         ...submission, method: mode === 'idle' ? 'turn/start' : mode === 'queue' ? 'thread/queue/add' : 'turn/steer',
       });
       if (turnId && revision === timeline.turnRevision) timeline.setActiveTurn(turnId);
-      if (mode === 'queue') state.actionNotice = '消息已排队。';
+      echo?.confirmed(turnId);
       operation.confirmed();
     } catch (failure) {
+      echo?.failed(failure instanceof ChatActionError && failure.uncertain);
       if (failure instanceof ChatActionError && failure.uncertain) operation.uncertain();
       failAction(isGatewayReadInterrupted(failure) ? '连接暂不可用，本次操作没有发出。' : detailOf(failure, '发送失败，草稿已保留。'));
     } finally {
@@ -442,10 +455,12 @@ export function useCodexConversation(
   const approvalProblem = channel.approvalProblem();
   const requests = approvalProblem ? [] : requestSession.requests.values();
   return {
-    asyncQuestions: questions, answerAsyncQuestion,
+    asyncQuestions: questions, answerAsyncQuestion, localMessages,
     messages: state.messages, cachedMessages: state.loaded ? [] : state.cachedMessages, contextUsage: state.contextUsage, loading: state.loading, loaded: state.loaded, hasOlder: Boolean(state.history.cursor),
     running: turnId !== null, turnId, turnTimings,
-    draft: saved.text, draftImages: saved.images, uncertain: saved.uncertain, working: saved.working, writable, requests,
+    draft: draft.displayingNewDraft() ? '' : saved.text,
+    draftImages: pending.some(row => row.phase === 'sending') ? undefined : saved.images,
+    uncertain: saved.uncertain, working: saved.working, writable, requests,
     requestCards: requests.map(request => requestCard(request, requestSession.requests.isUncertain(request.requestId))),
     error: approvalProblem || state.error, actionError: approvalProblem || state.actionError, actionNotice: state.actionNotice,
     refresh: () => read(), loadOlder: () => state.history.cursor ? read(state.history.cursor) : Promise.resolve(), loadActivityDetails,
@@ -468,7 +483,7 @@ export function useCodexConversation(
     stop: () => perform('', 'stop'),
     answer: (id: string | number, decision: unknown) => answer(id, decision),
     respondToRequest: (id: string | number, response: CodexRequestResponse) => answer(id, undefined, response),
-    acknowledgeDraft: () => { draft.acknowledge(); failAction(''); },
+    acknowledgeDraft: () => { echoes.clearProblem(); draft.acknowledge(); failAction(''); },
     reportActionError: (failure: unknown) => failAction(detailOf(failure, '审批或提问回复未确认，请在电脑上核对。')),
   };
 }

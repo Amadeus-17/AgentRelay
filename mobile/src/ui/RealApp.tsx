@@ -152,7 +152,10 @@ function Conversation({ thread, model, channel, connected, writable, writesReady
   const liveMessages = useMemo(() => messageModels(conv.messages, conv.turnId, conv.asyncQuestions), [conv.messages, conv.turnId, conv.asyncQuestions]);
   useChatHistoryCacheWriter(origin ? { gateway: origin, provider: 'codex', conversationId: thread.id } : undefined, conv.loaded, liveMessages);
   const hasCachedPreview = !conv.loaded && conv.cachedMessages.length > 0;
-  const shownMessages = conv.loaded || !hasCachedPreview ? liveMessages : conv.cachedMessages;
+  // Local bubbles never enter the saved desktop history.
+  const desktopMessages = conv.loaded || !hasCachedPreview ? liveMessages : conv.cachedMessages;
+  const shownMessages = useMemo(() => conv.localMessages.length
+    ? [...desktopMessages, ...conv.localMessages] : desktopMessages, [desktopMessages, conv.localMessages]);
 
   const chat: ChatModel = {
     codexDesktopStatus: desktop,

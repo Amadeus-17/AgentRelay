@@ -94,6 +94,11 @@ const Activity = memo(function Activity({ message, open, detail, loadDetails, on
   </div>;
 });
 
+const deliveryLabels = {
+  sending: '发送中…', accepted: '电脑已接收', queued: '已排队',
+  failed: '发送失败', uncertain: '结果未确认，请先核对',
+};
+
 const Prose = memo(function Prose({ message, revealed, origin, cwd, conversation }: {
   message: ChatMessageModel; revealed?: number; origin?: string; cwd?: string; conversation?: ConversationRef;
 }) {
@@ -108,6 +113,10 @@ const Prose = memo(function Prose({ message, revealed, origin, cwd, conversation
         alt={'已发送的图片 ' + (index + 1)} />)}
     </div> : null}
     {message.text}
+    {message.delivery && <small className="dd-message-delivery" data-state={message.delivery} role="status">
+      {message.delivery === 'failed' && <b aria-hidden="true">!</b>}
+      {deliveryLabels[message.delivery]}
+    </small>}
   </div></div>;
   if (message.questionHistory) {
     const { groupId, questions } = message.questionHistory;
@@ -436,7 +445,7 @@ function ChatHistoryPanel({ conversationRef, cwd, messages, agent, agentName, ha
     interacted.current = true;
     if (savedPosition && !initialPositioned.current) initialPositioned.current = true;
   };
-  const goToLatest = () => {
+  const goToLatest = (keepKeyboard = false) => {
     const pane = scroller.current;
     if (!pane) return;
     interacted.current = true;
@@ -448,8 +457,17 @@ function ChatHistoryPanel({ conversationRef, cwd, messages, agent, agentName, ha
     savePosition();
     observedTop.current = pane.scrollTop;
     virtual.scrollToEnd();
-    pane.focus({ preventScroll: true });
+    if (!keepKeyboard) pane.focus({ preventScroll: true });
   };
+  // Only the tap that sent a new message may leave an older reading position.
+  // Late acknowledgements and background activity must not take keyboard focus.
+  const latest = messages.at(-1);
+  const lastSent = useRef<string | undefined>(undefined);
+  useLayoutEffect(() => {
+    if (latest?.delivery !== 'sending' || lastSent.current === latest.key) return;
+    lastSent.current = latest.key;
+    goToLatest(true);
+  }, [latest?.delivery, latest?.key]);
   const history = <div className="dd-chat-scroll" ref={scroller} tabIndex={claude ? -1 : undefined}
     onWheel={userReading} onPointerDown={userReading} onKeyDown={userReading} onScroll={event => {
     const el = event.currentTarget;
@@ -534,7 +552,7 @@ function ChatHistoryPanel({ conversationRef, cwd, messages, agent, agentName, ha
   if (!claude) return history;
   return <div className="dd-claude-history">
     {history}
-    {!!messages.length && !followOnAppend && <button type="button" className="dd-history-latest" onClick={goToLatest}>
+    {!!messages.length && !followOnAppend && <button type="button" className="dd-history-latest" onClick={() => goToLatest()}>
       <span>回到最新</span><ChevronDown aria-hidden="true" size={15} />
     </button>}
   </div>;

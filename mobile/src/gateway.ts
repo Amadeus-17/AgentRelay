@@ -189,6 +189,13 @@ export interface GatewayConnectionEvent {
   route: string;
   reason: string;
   durationMs?: number;
+  background?: boolean;
+  lastFrameAgeMs?: number;
+  lastPingAgeMs?: number;
+  backgroundMs?: number;
+  previousBackgroundMs?: number;
+  probeLagMs?: number;
+  networkBlocked?: boolean;
 }
 
 export interface GatewayHistoryTiming {

@@ -13,6 +13,13 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.CopyOnWriteArraySet
 
+internal enum class ServiceLink(val wire: String, val notice: String) {
+    CONNECTED("connected", "消息连接已建立"),
+    CHECKING("checking", "正在核验与电脑的连接…"),
+    RECONNECTING("reconnecting", "正在恢复与电脑的连接…"),
+    BLOCKED("blocked", "当前网络受限，恢复后将自动重试"),
+}
+
 internal object BackgroundMonitor {
     private val main = Handler(Looper.getMainLooper())
     private val work = CodexWork()
@@ -33,7 +40,8 @@ internal object BackgroundMonitor {
     @Volatile var connected = false
         private set
     @Volatile private var messagingService = false
-    @Volatile private var engineOnline = false
+    @Volatile var link = ServiceLink.RECONNECTING
+        private set
 
     private fun preferences(context: Context) = context.getSharedPreferences("deskduo_background", Context.MODE_PRIVATE)
 
@@ -48,14 +56,13 @@ internal object BackgroundMonitor {
         reevaluate(context, allowStart = foreground)
     }
 
-    @Synchronized fun engineConnection(online: Boolean) {
-        if (engineOnline != online) {
-            engineOnline = online
-            publish()
-        }
+    @Synchronized fun reportLink(next: ServiceLink) {
+        if (link == next) return
+        link = next
+        publish()
     }
 
-    fun serviceConnected(context: Context): Boolean = running && (connected || engineOnline)
+    fun serviceConnected(): Boolean = running && link == ServiceLink.CONNECTED
 
     fun continuityActive(context: Context): Boolean = messagingService && !blockedUntilForeground &&
         persistentConnection(context)

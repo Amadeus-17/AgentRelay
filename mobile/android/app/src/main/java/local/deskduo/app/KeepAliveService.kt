@@ -1,6 +1,7 @@
 package local.deskduo.app
 
 import android.app.Notification
+import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
@@ -24,7 +25,23 @@ class KeepAliveService : Service() {
         idleScheduled = false
         if (!BackgroundMonitor.needsService(this)) stopSelfResult(lastStartId)
     }
-    private val monitorChanged: () -> Unit = { updateIdleTimer() }
+    private var lastNotice: String? = null
+    private val monitorChanged: () -> Unit = {
+        updateIdleTimer()
+        if (started && promotedAsPersistent && BackgroundMonitor.persistentConnection(this)) {
+            val text = BackgroundMonitor.link.notice
+            if (text != lastNotice && BackgroundMonitor.hasPermission(this)) {
+                runCatching {
+                    getSystemService(NotificationManager::class.java).notify(LOCAL_ID, ongoingNotification(text))
+                    lastNotice = text
+                }
+            }
+        }
+    }
+
+    private fun ongoingNotification(text: String): Notification =
+        notification(TaskNotifications.CONNECTION_CHANNEL, getString(R.string.notification_connection), text)
+            .setOngoing(true).setOnlyAlertOnce(true).setShowWhen(false).build()
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -42,11 +59,9 @@ class KeepAliveService : Service() {
         if (initialize || upgrade || request != 0L) {
             try {
                 TaskNotifications.registerChannels(this)
-                val foreground = notification(
-                    TaskNotifications.CONNECTION_CHANNEL,
-                    getString(R.string.notification_connection),
-                    if (persistent) "正在保持与已配对电脑的消息连接。" else "正在关注 Codex 和 Claude 的任务与审批。",
-                ).setOngoing(true).setOnlyAlertOnce(true).build()
+                val text = if (persistent) BackgroundMonitor.link.notice else "正在关注 Codex 和 Claude 的任务与审批。"
+                val foreground = ongoingNotification(text)
+                lastNotice = text
                 if (Build.VERSION.SDK_INT >= 29) {
                     val type = if (persistent && Build.VERSION.SDK_INT >= 34) {
                         ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING

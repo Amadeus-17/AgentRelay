@@ -8,12 +8,12 @@
 
 *在安卓手机上无缝接力控制电脑里的 **Codex 桌面版**、**Antigravity 桌面版** 与 **Claude Desktop / Claude Code CLI**——实时流式看进度、运行中随时引导、`∞` 持续模式、一键审批命令、原生 PDF 与安全 Markdown 预览、可选 RelayButler 管家、本机 Token 热力图，全程局域网 / Tailscale 点对点 HTTPS 加密直连。*
 
-[![Release](https://img.shields.io/badge/Release-v0.7.1-6D5BD0?style=for-the-badge&logo=github)](https://github.com/QianLei31/AgentRelay/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v0.7.3-6D5BD0?style=for-the-badge&logo=github)](https://github.com/QianLei31/AgentRelay/releases/tag/v0.7.3)
 [![Platform](https://img.shields.io/badge/Windows%20%E2%86%94%20Android-%E7%82%B9%E5%AF%B9%E7%82%B9%E5%8A%A0%E5%AF%86-2563EB?style=for-the-badge)](#系统架构与安全设计)
 [![Agents](https://img.shields.io/badge/Codex%20%7C%20Antigravity%20%7C%20Claude-%E7%BB%9F%E4%B8%80%E6%8E%A5%E5%8A%9B-10B981?style=for-the-badge)](#多智能体能力矩阵)
 [![License: MIT](https://img.shields.io/badge/License-MIT-F59E0B?style=for-the-badge)](LICENSE)
 
-[**English**](README.md) · [**简体中文**](README_CN.md) · [**下载 v0.7.1 安装包（Win + Android）**](https://github.com/QianLei31/AgentRelay/releases/latest) · [**Claude CLI 接入说明**](docs/CLAUDE-CLI.md)
+[**English**](README.md) · [**简体中文**](README_CN.md) · [**下载安卓 0.7.3 和 Windows 0.7.1**](https://github.com/QianLei31/AgentRelay/releases/tag/v0.7.3) · [**Claude CLI 接入说明**](docs/CLAUDE-CLI.md)
 
 </div>
 
@@ -56,7 +56,16 @@
 
 ---
 
-## 最新版本亮点（v0.7.1 · 涵盖 v0.6.65 – v0.7.1）
+## 安卓 0.7.3 与 Windows 0.7.1
+
+电脑已安装 Windows 网关 0.7.1 的用户只需更新安卓客户端。
+
+- **Codex 消息立即显示。** 在已有对话中点发送，手机先显示消息气泡。电脑确认后标明「已排队」或「电脑已接收」，正式记录回来后合并。回执丢失时会提醒你先核对原对话，避免重复发送。
+- **后台连接诊断。** 本版包含 0.7.2 的改进，能检查空闲连接，并在系统暂停后台任务时显示检查延迟。
+
+[安卓 0.7.3 验证记录](docs/validation/0.7.3.md) · [0.7.2 连接检查](docs/validation/0.7.2.md)
+
+## 历史版本（v0.6.65 – v0.7.1）
 
 - **v0.7.1 / v0.7.0 — 旗舰液态玻璃界面、可靠媒体续传与 Antigravity 前后台精准分离**：
   - **移动端旗舰 UI 焕新**：分离式顶栏、单行胶囊输入框、7 色主题色盘以及带呼吸光效的运行中任务卡片。
@@ -120,9 +129,9 @@ flowchart LR
 - **Claude Desktop / Claude Code CLI**（可选）：支持 Claude 桌面直连与 Windows 原生 / WSL CLI 模式（安装包已内置 Linux Node 运行时，沿用用户原有 CLI 登录态），详见 [Claude 接入说明](docs/CLAUDE-CLI.md)。
 
 ### 2. 安装与配对
-1. 前往 [**GitHub Releases (v0.7.1)**](https://github.com/QianLei31/AgentRelay/releases/latest) 下载：
+1. 前往 [**GitHub Releases (v0.7.3)**](https://github.com/QianLei31/AgentRelay/releases/tag/v0.7.3) 下载：
    - Windows 网关与托盘安装包：`AgentRelay-Windows-0.7.1-x64.exe`
-   - Android 手机客户端：`AgentRelay-Android-0.7.1.apk`
+   - Android 手机客户端：`AgentRelay-Android-0.7.3.apk`
 2. 在电脑安装并启动后，浏览器打开 `http://127.0.0.1:4545/deskduo`，首次设置管理密码并点击生成配对二维码。
 3. 手机打开 **AgentRelay** → 点击 **「扫码配对」** → 配对完成！应用会自动记住局域网与 Tailscale 双路由并在切换网络时无缝重连。
 

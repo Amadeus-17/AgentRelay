@@ -170,7 +170,7 @@ test('Workbench LanMismatchNotice renders only when offline with lanMismatch and
       onOpenSettings: () => {},
     }),
   );
-  assert.match(visibleHtml, /当前 Wi-Fi（10\.181\.65\.42）暂未找到已配对的电脑。/);
+  assert.match(visibleHtml, /当前 Wi-Fi（10\.20\.65\.42）暂未找到已配对的电脑。/);
   assert.match(visibleHtml, />去设置连接<svg/);
 });
 
@@ -214,7 +214,7 @@ test('Settings auto-opens direct LAN IP probe section on lanMismatch and keeps c
   assert.ok(mismatchHtml.includes(lanMismatchDetailText('10.20.65.42', ['192.168.1.100', '192.168.50.12'])));
   assert.match(mismatchHtml, /192\.168\.1\.100、192\.168\.50\.12/);
   assert.match(mismatchHtml, /inputMode="decimal"|inputmode="decimal"/i);
-  assert.match(mismatchHtml, /placeholder="电脑局域网 IP，如 10\.181\.65\.171"/);
+  assert.match(mismatchHtml, /placeholder="电脑局域网 IP，如 10\.20\.65\.171"/);
   assert.match(mismatchHtml, /disabled=""[^>]*>验证并连接<\/button>/);
   assert.match(mismatchHtml, /仅校验已配对电脑的证书指纹，无需重新扫码。/);
 

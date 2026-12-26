@@ -39,5 +39,11 @@ internal class ForegroundSocketRetention {
     companion object {
         const val FRESH_MS = 3_000L
         const val PING_TIMEOUT_MS = 4_500L
+        const val TAILNET_RESUME_MS = 5_000L
+
+        fun resumeBudget(tailnet: Boolean, pingAgeMs: Long?): Long {
+            val budget = if (tailnet) TAILNET_RESUME_MS else PING_TIMEOUT_MS
+            return (budget - (pingAgeMs ?: 0L)).coerceIn(1_000L, budget)
+        }
     }
 }

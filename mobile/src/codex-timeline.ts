@@ -31,6 +31,7 @@ export interface CodexActivity {
 }
 
 export interface CodexMessage {
+  clientUserMessageId?: string;
   liveBody?: boolean;
   images?: HistoryImageSource[];
   key: string;
@@ -147,6 +148,7 @@ function projectItem(key: string, entry: ItemEntry): CodexMessage | undefined {
       return [];
     }).filter(Boolean).join('\n');
     return text || images.length ? { ...identity, kind: 'user', label: '你', text,
+      ...(typeof data.clientUserMessageId === 'string' ? { clientUserMessageId: data.clientUserMessageId } : {}),
       ...(images.length ? { images } : {}) } : undefined;
   }
   if (data.type === 'agentMessage') {

@@ -2,6 +2,7 @@ import { discardDraftImages, forgetAllDraftImages, isValidDraftImageList, maxAnt
 import { conversationKey, type ProviderId } from './conversation-ref';
 import { writeCriticalStorage } from './mobile-storage';
 import { readingPositions } from './reading-positions';
+import { CodexEchoes } from './codex-echo';
 
 interface Draft {
   text: string;
@@ -50,7 +51,8 @@ interface LiveDraft {
   state: Draft;
   listeners: Set<() => void>;
   origin: string;
-  active?: { dispatched: boolean };
+  active?: { dispatched: boolean; hidden?: Draft };
+  echoes?: CodexEchoes;
 }
 
 export function createCodexDrafts(storage?: DraftStorage, now = Date.now) {
@@ -122,11 +124,17 @@ export function createCodexDrafts(storage?: DraftStorage, now = Date.now) {
       const imageLimit = provider === 'antigravity' ? maxAntigravityImages : maxImages;
       return {
         get,
+        get echoes() { return entry.echoes ??= new CodexEchoes(); },
+        // Keep the submitted text durable until a receipt arrives. An edit, even
+        // identical text for the next message, creates an independent snapshot.
+        displayingNewDraft: () => entry.active?.hidden === get(),
         subscribe(listener: () => void) {
           entry.listeners.add(listener);
           return () => { entry.listeners.delete(listener); };
         },
-        edit(text: string) { if (get().text !== text) update({ ...get(), text }); },
+        edit(text: string) {
+          if (get().text !== text || entry.active?.hidden === get()) update({ ...get(), text });
+        },
         restoreOutbox(text: string, images: DraftImage[]) {
           const current = get();
           if (current.text || current.images?.length || current.working || current.uncertain) {
@@ -175,11 +183,11 @@ export function createCodexDrafts(storage?: DraftStorage, now = Date.now) {
           }
         },
         acknowledge() { if (get().uncertain) update({ ...get(), uncertain: false }); },
-        begin(text?: string) {
+        begin(text?: string, hideSubmission = false) {
           if (live.get(key) !== entry || entry.active) return;
-          const action = { dispatched: false };
-          entry.active = action;
           const submitted = { ...get(), text: text ?? get().text, working: true };
+          const action = { dispatched: false, hidden: hideSubmission ? submitted : undefined };
+          entry.active = action;
           update(submitted);
           const active = () => entry.active === action && live.get(key) === entry;
           return {
@@ -213,6 +221,7 @@ export function createCodexDrafts(storage?: DraftStorage, now = Date.now) {
     clearAll() {
       saved.clear();
       for (const entry of live.values()) {
+        entry.echoes?.reset();
         entry.state = empty;
         entry.listeners.forEach(listener => listener());
       }
@@ -224,6 +233,7 @@ export function createCodexDrafts(storage?: DraftStorage, now = Date.now) {
       for (const [key, entry] of live) {
         if (entry.origin !== origin) continue;
         live.delete(key);
+        entry.echoes?.reset();
         entry.state = empty;
         entry.listeners.forEach(listener => listener());
       }

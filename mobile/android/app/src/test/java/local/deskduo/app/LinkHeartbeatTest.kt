@@ -7,66 +7,92 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class LinkHeartbeatTest {
-    @Test fun queuedChecksAfterSleepCannotExpireAHealthyConnection() {
-        val heartbeat = LinkHeartbeat()
-        assertEquals(Action.PING, heartbeat.check(60_000, 0, true))
-        assertEquals(Action.PING, heartbeat.check(600_000, 0, true))
-        repeat(12) { assertEquals(Action.SKIP, heartbeat.check(600_001L + it, 0, true)) }
-        heartbeat.reply()
-        assertEquals(Action.SKIP, heartbeat.check(600_300, 600_250, false))
-        heartbeat.probed(700_000)
-        assertEquals(Action.SKIP, heartbeat.check(700_010, 600_250, false))
-        assertEquals(Action.PING, heartbeat.check(715_000, 600_250, false))
-        assertEquals(Action.EXPIRED, heartbeat.check(730_000, 600_250, false))
+    @Test fun firstCheckAfterHomeDoesNotWaitForTheOld55SecondWindow() {
+        val h = LinkHeartbeat()
+        h.backgroundEntered(1_000)
+        assertEquals(6_000L, h.dueIn(1_000, 1_000, true))
+        assertEquals(Action.SKIP, h.check(6_999, 1_000, true))
+        assertEquals(Action.PING, h.check(7_000, 1_000, true))
+        assertFalse(h.isConfirming())
+        assertEquals(Action.PING, h.check(13_000, 1_000, true))
+        assertTrue(h.isConfirming())
+        assertEquals(Action.EXPIRED, h.check(19_000, 1_000, true))
     }
 
-    @Test fun requiresTwoConsecutiveMissingReplies() {
-        val heartbeat = LinkHeartbeat()
-        assertTrue(heartbeat.shouldPing())
-        assertTrue(heartbeat.shouldPing())
-        heartbeat.reply()
-        assertTrue(heartbeat.shouldPing())
-        assertTrue(heartbeat.shouldPing())
-        assertFalse(heartbeat.shouldPing())
+    @Test fun inboundDataSuppressesHandoffProbeAndAdvancesIdleDeadline() {
+        val h = LinkHeartbeat()
+        h.backgroundEntered(0)
+        h.reply()
+        assertEquals(Action.SKIP, h.check(6_000, 5_900, true))
+        assertEquals(11_900L, h.dueIn(6_000, 5_900, true))
+        assertEquals(Action.PING, h.check(17_900, 5_900, true))
+        h.reply()
+        assertFalse(h.isWaiting())
+        assertEquals(Action.SKIP, h.check(23_900, 17_990, true))
     }
 
-    @Test fun adaptiveCadenceSkipsPingsWhileTrafficIsRecentInForegroundAndBackground() {
-        val heartbeat = LinkHeartbeat()
-        assertEquals(Action.SKIP, heartbeat.check(now = 19_999, lastFrameAt = 0, background = false))
-        assertEquals(Action.PING, heartbeat.check(now = 20_000, lastFrameAt = 0, background = false))
-        assertTrue(heartbeat.isWaiting())
-        // Any inbound frame resets heartbeat state.
-        heartbeat.reply()
-        assertFalse(heartbeat.isWaiting())
-        assertEquals(Action.SKIP, heartbeat.check(now = 35_000, lastFrameAt = 25_000, background = false))
-
-        assertEquals(Action.SKIP, heartbeat.check(now = 45_000, lastFrameAt = 0, background = true))
-        assertEquals(Action.SKIP, heartbeat.check(now = 54_999, lastFrameAt = 0, background = true))
-        assertEquals(Action.PING, heartbeat.check(now = 55_000, lastFrameAt = 0, background = true))
+    @Test fun silentTailnetSocketExpiresWithin24SecondsOfLastReply() {
+        val h = LinkHeartbeat()
+        assertEquals(Action.SKIP, h.check(11_999, 0, true))
+        assertEquals(Action.PING, h.check(12_000, 0, true))
+        assertEquals(6_000L, h.dueIn(12_000, 0, true))
+        assertEquals(Action.SKIP, h.check(17_999, 0, true))
+        assertEquals(Action.PING, h.check(18_000, 0, true))
+        assertEquals(Action.SKIP, h.check(23_999, 0, true))
+        assertEquals(Action.EXPIRED, h.check(24_000, 0, true))
     }
 
-    @Test fun blockedNetworkNeverSendsPingsOrExpiresHeartbeat() {
-        val heartbeat = LinkHeartbeat()
-        assertEquals(Action.PING, heartbeat.check(now = 60_000, lastFrameAt = 0, background = true, networkBlocked = false))
-        assertTrue(heartbeat.isWaiting())
-        // Multiple Doze ticks while blocked must neither send pings nor advance misses.
-        repeat(5) { tick ->
-            assertEquals(
-                Action.SKIP,
-                heartbeat.check(now = 75_000 + tick * 15_000L, lastFrameAt = 0, background = true, networkBlocked = true),
-            )
-        }
-        // Unblocking resets cleanly and restores 2-miss tolerance.
-        heartbeat.reset()
-        assertEquals(Action.PING, heartbeat.check(now = 200_000, lastFrameAt = 0, background = true, networkBlocked = false))
-        assertEquals(Action.PING, heartbeat.check(now = 215_000, lastFrameAt = 0, background = true, networkBlocked = false))
-        assertEquals(Action.EXPIRED, heartbeat.check(now = 230_000, lastFrameAt = 0, background = true, networkBlocked = false))
+    @Test fun routeAndOptOutHaveSeparateCadences() {
+        val h = LinkHeartbeat()
+        assertEquals(20_000L, h.dueIn(0, 0, false))
+        assertEquals(20_000L, h.dueIn(0, 0, true, tailnet = false))
+        h.backgroundEntered(0)
+        assertEquals(55_000L, h.dueIn(0, 0, true, maintained = false))
+        assertEquals(Action.SKIP, h.check(54_999, 0, true, maintained = false))
+        assertEquals(Action.PING, h.check(55_000, 0, true, maintained = false))
     }
 
-    @Test fun waitingHeartbeatAdvancesMissDetectionEvenInBackground() {
-        val heartbeat = LinkHeartbeat()
-        assertEquals(Action.PING, heartbeat.check(now = 55_000, lastFrameAt = 0, background = true))
-        assertEquals(Action.PING, heartbeat.check(now = 70_000, lastFrameAt = 50_000, background = true))
-        assertEquals(Action.EXPIRED, heartbeat.check(now = 85_000, lastFrameAt = 50_000, background = true))
+    @Test fun oneLateReplyKeepsConnectionAndCancelsBothMisses() {
+        val h = LinkHeartbeat()
+        assertEquals(Action.PING, h.check(20_000, 0, false))
+        assertEquals(Action.PING, h.check(26_000, 0, false))
+        h.reply()
+        assertFalse(h.isConfirming())
+        assertEquals(Action.SKIP, h.check(32_000, 26_800, false))
+        assertEquals(Action.PING, h.check(46_800, 26_800, false))
+        assertFalse(h.isConfirming())
+    }
+
+    @Test fun blockedNetworkNeverSendsOrExpiresAndUnblockRequiresTwoFreshMisses() {
+        val h = LinkHeartbeat()
+        h.probed(500)
+        repeat(5) { i -> assertEquals(Action.SKIP, h.check(6_500L + i * 6_000L, 0, true, true)) }
+        h.probed(40_000)
+        assertEquals(Action.SKIP, h.check(40_001, 0, true))
+        assertEquals(Action.PING, h.check(46_000, 0, true))
+        assertEquals(Action.EXPIRED, h.check(52_000, 0, true))
+    }
+
+    @Test fun timerBacklogAfterSleepCannotExpireAHealthySocket() {
+        val h = LinkHeartbeat()
+        assertEquals(Action.PING, h.check(12_000, 0, true))
+        assertEquals(Action.PING, h.check(18_000, 0, true))
+        assertEquals(Action.PING, h.check(600_000, 0, true))
+        assertFalse(h.isConfirming())
+        repeat(12) { assertEquals(Action.SKIP, h.check(600_001L + it, 0, true)) }
+        h.reply()
+        assertEquals(Action.SKIP, h.check(600_300, 600_250, false))
+    }
+
+    @Test fun foregroundReuseAndTimeoutDoNotChargeForAPreviousSocket() {
+        val h = LinkHeartbeat()
+        h.backgroundEntered(1)
+        h.probed(3)
+        h.reset()
+        assertEquals(20_000L, h.dueIn(80_000, 80_000, false))
+        assertEquals(5_000L, ForegroundSocketRetention.resumeBudget(true, null))
+        assertEquals(4_250L, ForegroundSocketRetention.resumeBudget(true, 750))
+        assertEquals(4_500L, ForegroundSocketRetention.resumeBudget(false, null))
+        assertEquals(1_000L, ForegroundSocketRetention.resumeBudget(true, 9_000))
     }
 }

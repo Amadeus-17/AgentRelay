@@ -35,6 +35,10 @@
       return;
     }
     if (message.type !== 'rpc') return;
+    if (fixture.holdDelivery && ['thread/resume', 'thread/queue/add', 'turn/steer', 'turn/start'].includes(message.method)) {
+      fixture.pendingRpc = message;
+      return;
+    }
     if (message.method === 'provider/antigravity/queue/update' && sessionStorage.getItem('synthetic-queue-actions')) {
       const f = window.providerFixture;
       fixture.finishQueueUpdate = () => {

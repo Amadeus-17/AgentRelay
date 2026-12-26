@@ -8,6 +8,7 @@ export interface BackgroundNotificationsState {
   permission: 'granted' | 'prompt' | 'denied';
   running: boolean;
   connected: boolean;
+  linkState?: 'connected' | 'checking' | 'reconnecting' | 'blocked';
   activeTasks: number;
   pendingApprovals: number;
   pausedReason?: string;

@@ -62,6 +62,7 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
 
     private class ResumeCheck(val call: PluginCall, val socket: WebSocket, val epoch: Long, val started: Long) {
         var timer: ScheduledFuture<*>? = null
+        var retry: ScheduledFuture<*>? = null
     }
 
     private data class AddressRefreshResult(
@@ -191,7 +192,12 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
     private val changes = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
             submit {
-                if (connectivity.activeNetwork == network) defaultNetworkBlocked = false
+                if (connectivity.activeNetwork == network && defaultNetworkBlocked) {
+                    defaultNetworkBlocked = false
+                    heartbeat.reset()
+                    armProbeTimer()
+                    if (socket == null) scheduleBackgroundConnect(0)
+                }
             }
             routesChanged("network_changed")
         }
@@ -207,6 +213,7 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
                 defaultNetworkBlocked = blocked
                 recordNetwork(if (blocked) "network_blocked" else "network_unblocked")
                 if (blocked) {
+                    cancelResume()
                     routeVerifyTimer?.cancel(false)
                     routeVerifyTimer = null
                     routeVerifySocket = null
@@ -231,6 +238,7 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
                         scheduleBackgroundConnect(0)
                     }
                 }
+                armProbeTimer()
             }
         }
     }
@@ -261,8 +269,7 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
             underlyingChanges,
         )
         BackgroundMonitor.listen { submit { onBackgroundMonitorChanged() } }
-        val cadence = LinkHeartbeat.PROBE_INTERVAL_MS
-        scheduler.scheduleWithFixedDelay({ submit { checkLink() } }, cadence, cadence, TimeUnit.MILLISECONDS)
+        // The probe timer starts with an open socket. Background retry owns disconnected periods.
     }
 
     // --- Lifecycle & Bridge Attachment ---
@@ -296,7 +303,14 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
         foregroundSocketWanted = false
         cancelResume()
         watchGate.parkPendingSync()
+        val now = SystemClock.elapsedRealtime()
+        if (backgroundSince == null) {
+            backgroundSince = now
+            maxProbeLagMs = 0
+            heartbeat.backgroundEntered(now)
+        }
         if (backgroundActive()) onBackgroundMonitorChanged() else releaseIfUnused()
+        armProbeTimer()
     }
 
     private fun releaseIfUnused() {
@@ -316,6 +330,11 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
         submit {
             if (!retention.isCurrentForeground(resumeEpoch)) return@submit
             foregroundSocketWanted = true
+            if (backgroundMs > 0) {
+                lastReturnAt = resumedAt
+                previousBackgroundMs = backgroundMs
+            }
+            backgroundSince = null
             heartbeat.reset()
             backgroundRetry?.cancel(false)
             backgroundRetry = null
@@ -332,8 +351,9 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
                 retention.resume(true, lastSocketFrameAt, now) == ForegroundSocketRetention.Resume.PING &&
                 recentPingAge(current, now) == null
             ) {
-                sendPing(current, now)
+                if (sendPing(current, now)) heartbeat.probed(now)
             }
+            armProbeTimer()
         }
         BackgroundMonitor.activity(appContext, true)
     }
@@ -361,6 +381,7 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
                 deactivateBackgroundWatcher()
                 releaseIfUnused()
             }
+            armProbeTimer()
         }
     }
 
@@ -472,6 +493,7 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
             return
         }
         routeVerifySocket = current
+        updateLinkIndicator()
         val budget = if (socketSession?.lanRoute == null) ROUTE_VERIFY_TIMEOUT_MS else ForegroundSocketRetention.PING_TIMEOUT_MS
         routeVerifyTimer = scheduleOnActor(budget) {
             if (routeVerifySocket !== current || socket !== current || connection != "connected") return@scheduleOnActor
@@ -532,8 +554,20 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
         runCatching { JSONArray(diagnostics.getString("linkHistory", "[]")) }.getOrDefault(JSONArray())
 
     private fun recordLink(kind: String, route: String, reason: String, duration: Long?) {
+        val now = SystemClock.elapsedRealtime()
         val entry = JSONObject().put("at", System.currentTimeMillis()).put("kind", kind).put("route", route)
             .put("reason", reason).put("durationMs", duration)
+            .put("background", !uiForeground)
+        if (kind == "down") {
+            lastSocketFrameAt?.let { entry.put("lastFrameAgeMs", (now - it).coerceAtLeast(0L)) }
+            lastPingSentAt?.let { entry.put("lastPingAgeMs", (now - it).coerceAtLeast(0L)) }
+            backgroundSince?.let { entry.put("backgroundMs", (now - it).coerceAtLeast(0L)) }
+            if (uiForeground && lastReturnAt?.let { now - it in 0..10_000L } == true) {
+                entry.put("previousBackgroundMs", previousBackgroundMs)
+            }
+            if (maxProbeLagMs > 0) entry.put("probeLagMs", maxProbeLagMs)
+            entry.put("networkBlocked", defaultNetworkBlocked)
+        }
         synchronized(diagnosticsLock) {
             val history = linkHistory()
             val next = JSONArray()
@@ -760,13 +794,19 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
                         resumeCheck = null
                         reselectAfterResume(call, epoch, started)
                     } else {
-                        val budget = if (socketSession?.lanRoute == null) TAILNET_PING_MS else ForegroundSocketRetention.PING_TIMEOUT_MS
-                        val timeoutMs = if (pingAge != null) {
-                            (budget - pingAge)
-                                .coerceIn(1_000L, budget)
-                        } else budget
+                        val tailnet = socketSession?.lanRoute == null
+                        val timeoutMs = ForegroundSocketRetention.resumeBudget(tailnet, pingAge)
+                        updateLinkIndicator()
+                        // Validate only with read-only pings. Give a delayed mobile route
+                        // a second chance without replaying a command or opening two sockets.
+                        awaiting.retry = scheduleOnActor(timeoutMs / 2) {
+                            if (resumeCheck === awaiting && socket === current && uiForeground &&
+                                retention.isCurrentForeground(epoch) && !defaultNetworkBlocked
+                            ) sendPing(awaiting.socket, SystemClock.elapsedRealtime())
+                        }
                         awaiting.timer = scheduleOnActor(timeoutMs) {
                             if (resumeCheck !== awaiting) return@scheduleOnActor
+                            awaiting.retry?.cancel(false)
                             resumeCheck = null
                             reselectAfterResume(call, epoch, started)
                         }
@@ -806,6 +846,8 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
         val check = resumeCheck ?: return
         resumeCheck = null
         check.timer?.cancel(false)
+        check.retry?.cancel(false)
+        updateLinkIndicator()
         check.call.reject("连接正在恢复。", "OFFLINE")
     }
 
@@ -2173,14 +2215,19 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
             routeVerifySocket = null
             recordNetwork("${connectedRoute}_roam_ok")
         }
-        val check = resumeCheck ?: return
-        if (check.socket !== current) return
+        val check = resumeCheck
+        if (check == null || check.socket !== current) {
+            updateLinkIndicator()
+            return
+        }
         if (!uiForeground || !retention.isCurrentForeground(check.epoch)) {
             cancelResume()
             return
         }
         resumeCheck = null
         check.timer?.cancel(false)
+        check.retry?.cancel(false)
+        updateLinkIndicator()
         resumeReused(check.call, check.started)
     }
 
@@ -2221,6 +2268,58 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
         }
     }
 
+    // Only the actor schedules probes. A delayed timer from an old connection or
+    // a previous foreground/background phase must never act on the current socket.
+    private var probeTimer: ScheduledFuture<*>? = null
+    private var probeGeneration = 0L
+    private var backgroundSince: Long? = null
+    private var lastReturnAt: Long? = null
+    private var previousBackgroundMs = 0L
+    private var maxProbeLagMs = 0L
+
+    private fun cancelProbeTimer() {
+        probeGeneration++
+        probeTimer?.cancel(false)
+        probeTimer = null
+    }
+
+    private fun updateLinkIndicator() {
+        BackgroundMonitor.reportLink(
+            when {
+                defaultNetworkBlocked -> ServiceLink.BLOCKED
+                connection != "connected" -> ServiceLink.RECONNECTING
+                heartbeat.isConfirming() || resumeCheck != null || routeVerifySocket != null -> ServiceLink.CHECKING
+                else -> ServiceLink.CONNECTED
+            },
+        )
+    }
+
+    private fun armProbeTimer() {
+        cancelProbeTimer()
+        updateLinkIndicator()
+        val owner = socket ?: return
+        if (defaultNetworkBlocked || connection != "connected") return
+        val now = SystemClock.elapsedRealtime()
+        val delay = heartbeat.dueIn(now, lastSocketFrameAt, !uiForeground,
+            connectedRoute == "tailscale", backgroundServiceActive).coerceAtLeast(100L)
+        val deadline = now + delay
+        val generation = probeGeneration
+        probeTimer = scheduleOnActor(delay) {
+            if (generation != probeGeneration || socket !== owner) return@scheduleOnActor
+            probeTimer = null
+            val lag = (SystemClock.elapsedRealtime() - deadline).coerceAtLeast(0L)
+            if (lag > 2_000L) {
+                maxProbeLagMs = maxOf(maxProbeLagMs, lag)
+                recordNetwork("probe_delayed")
+            }
+            try {
+                checkLink()
+            } finally {
+                if (generation == probeGeneration && socket === owner) armProbeTimer()
+            }
+        }
+    }
+
     private fun checkLink() {
         val now = SystemClock.elapsedRealtime()
         if (defaultNetworkBlocked) return
@@ -2235,26 +2334,26 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
             scheduleBackgroundConnect(0)
             return
         }
-        when (heartbeat.check(now, lastSocketFrameAt, !uiForeground, defaultNetworkBlocked)) {
+        val activeSession = socketSession ?: return
+        when (heartbeat.check(now, lastSocketFrameAt, !uiForeground, defaultNetworkBlocked,
+            connectedRoute == "tailscale", backgroundServiceActive)) {
             LinkHeartbeat.Action.SKIP -> Unit
             LinkHeartbeat.Action.PING -> {
+                if (heartbeat.isConfirming()) recordNetwork("heartbeat_retry " + routeName(activeSession))
                 if (!sendPing(current, now)) {
-                    val session = secureStore.session() ?: return
-                    recordNetwork("socket_fail " + routeName(session) + " heartbeat")
-                    endSocket(current, session, false, "heartbeat")
+                    recordNetwork("socket_fail " + routeName(activeSession) + " send_rejected")
+                    endSocket(current, activeSession, false, "send_rejected")
                     return
                 }
             }
             LinkHeartbeat.Action.EXPIRED -> {
-                val session = secureStore.session() ?: return
-                recordNetwork("socket_fail " + routeName(session) + " heartbeat")
-                endSocket(current, session, false, "heartbeat")
+                recordNetwork("socket_fail " + routeName(activeSession) + " heartbeat")
+                endSocket(current, activeSession, false, "heartbeat")
                 return
             }
         }
-        val session = secureStore.session() ?: return
         if (uiForeground && connectedRoute == "tailscale" && now >= lanEligibleAt) {
-            refreshNearbyRoutes(session, now)
+            refreshNearbyRoutes(activeSession, now)
         }
     }
 
@@ -2290,6 +2389,9 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
                         heartbeat.reset()
                         val now = SystemClock.elapsedRealtime()
                         lastSocketFrameAt = now
+                        maxProbeLagMs = 0L
+                        if (!uiForeground) heartbeat.backgroundEntered(now)
+                        armProbeTimer()
                         lastPingSentAt = null
                         lastPingSocket = null
                         backgroundBackoff = 1000L
@@ -2403,9 +2505,17 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
                 bgEpoch = null
                 bgSequence = 0L
             }
+            // A late frame, wake-up or network restriction can race a queued expiry.
+            if (reason == "heartbeat" && (!heartbeat.isConfirming() || defaultNetworkBlocked)) return@submit
+            val retryImmediately = socketOpened && connectedAt?.let {
+                SystemClock.elapsedRealtime() - it >= LinkHeartbeat.PROBE_INTERVAL_MS
+            } == true
             val fallbackDirect = directFallback && !socketOpened && !unauthorized && reason != "pin"
             reconnectCause = if (unauthorized) "auth" else reason
-            if (fallbackDirect || shouldMarkFailedRoute(reason, !uiForeground && !backgroundActive(), socketOpened)) {
+            val justResumed = lastReturnAt?.let { SystemClock.elapsedRealtime() - it in 0 until 5_000L } == true
+            // One established socket going away in the background is not a failed
+            // connection attempt. The same pinned route gets a single direct retry.
+            if (fallbackDirect || shouldMarkFailedRoute(reason, !uiForeground || justResumed, socketOpened)) {
                 failedRoute = session
             }
             stopSocket(reason)
@@ -2433,7 +2543,10 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
                     BackgroundMonitor.reevaluate(appContext)
                 }
             } else {
-                scheduleBackgroundConnect()
+                if (retryImmediately) scheduleBackgroundConnect(0) else {
+                    backgroundBackoff = (backgroundBackoff * 2).coerceAtMost(30_000L)
+                    scheduleBackgroundConnect()
+                }
             }
             emitConnectionState()
             if (reason == "frame_too_large") {
@@ -2455,6 +2568,8 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
         routeVerifyTimer?.cancel(false)
         routeVerifyTimer = null
         routeVerifySocket = null
+        cancelProbeTimer()
+        heartbeat.reset()
         socket?.cancel()
         socket = null
         socketSession = null
@@ -2469,7 +2584,7 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
     private fun updateConnection(phase: String) {
         connection = phase
         connectionVersion++
-        BackgroundMonitor.engineConnection(phase == "connected")
+        updateLinkIndicator()
     }
 
     private fun recordDisconnection(reason: String, at: Long) {
@@ -2477,6 +2592,7 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
         recordLink("down", connectedRoute ?: "", reason, connectedAt?.let { (at - it).coerceAtLeast(0) })
         connectedAt = null
         disconnectedAt = at
+        maxProbeLagMs = 0
     }
 
     // --- Unified Background Watcher (Runs on the SAME Single WebSocket) ---

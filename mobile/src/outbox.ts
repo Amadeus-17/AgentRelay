@@ -1,4 +1,5 @@
 import { pairingResetPending } from './pairing-reset';
+import { openCodexDraft } from './codex-drafts';
 import { useEffect, useSyncExternalStore } from 'react';
 import { DurableOutbox, outboxHeads } from './durable-outbox';
 import { writeCriticalStorage } from './mobile-storage';
@@ -325,10 +326,17 @@ async function execute(item: OutboxItem, plan: Plan, channel: CodexChannel, prep
       await channel.rpc(plan.method, { threadId, turnId: plan.turn }, true, id);
     } else {
       if (!prepared.input) throw new Error('待发送消息不完整。');
-      await deliverCodexMessage(channel, {
+      // The offline outbox already shows a cancellable bubble. Keep the same
+      // write id when ownership passes to the desktop, including queued sends.
+      const handoff = intent.kind === 'message' ? openCodexDraft(ref.gateway, threadId).echoes.begin({
+        id, text: intent.text, images: intent.images.length, turn: plan.turn,
+        mode: plan.method === 'turn/start' ? 'idle' : plan.method === 'turn/steer' ? 'steer' : 'queue',
+      }, true) : undefined;
+      const turnId = await deliverCodexMessage(channel, {
         id, threadId, input: prepared.input, method: plan.method, turn: plan.turn,
         ...(intent.kind === 'message' ? { model: intent.model, effort: intent.effort } : {}),
       });
+      handoff?.confirmed(turnId);
     }
     return;
   }

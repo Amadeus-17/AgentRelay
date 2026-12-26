@@ -302,7 +302,9 @@ export function Settings({ link, actions, onBack }: { link: LinkInfo; actions: S
     dns: '域名解析失败', unreachable: '地址不可达', pin: '证书指纹不符', io: '网络错误',
     closed: '网关关闭连接', auth: '登录状态失效', route_switch: '切换线路', background: 'App 进入后台', manual_reconnect: '手动重新连接',
     network_changed: '默认网络变化', transport_lost: '当前网络断开',
-    heartbeat: '连续两次心跳未回复', lan_stable: '局域网连续三次探测成功' };
+    heartbeat: '连续两次心跳未回复', lan_stable: '局域网连续三次探测成功',
+    resume_reselect: '恢复前台时重新选路', send_rejected: '连接已不可写', renewal: '配对会话续期',
+    frame_too_large: '消息过大，正在重新同步' };
   const background = actions.background;
   const activeAccentLabel = accent === 'custom'
     ? `自定义 · ${Math.round(customHue)}°`
@@ -617,7 +619,9 @@ export function Settings({ link, actions, onBack }: { link: LinkInfo; actions: S
             <SetIconWell tone="info"><WifiRouteIcon /></SetIconWell>
             <div className="dd-set-copy"><b>后台连接</b></div>
             <span className="dd-set-val-muted">{background.state.running
-              ? background.state.connected ? '已连接' : '正在连接'
+              ? background.state.linkState === 'blocked' ? '网络受限，等待恢复'
+                : background.state.linkState === 'checking' ? '正在核验'
+                : background.state.connected ? '已连接' : '正在重连'
               : !background.state.persistentConnection && background.state.permission !== 'granted' ? '需要通知权限'
               : background.state.pausedReason ? '已暂停' : background.state.persistentConnection ? '等待后台服务' : '等待任务'}</span>
           </div>
@@ -647,7 +651,18 @@ export function Settings({ link, actions, onBack }: { link: LinkInfo; actions: S
                 <span>{entry.route === 'lan' ? '局域网' : entry.route === 'tailscale' ? 'Tailscale' : ''}</span></div>
               <small><time dateTime={new Date(entry.at).toISOString()}>{new Date(entry.at).toLocaleString('zh-CN', { hour12: false })}</time>
                 {' · '}{linkReasons[entry.reason] ?? '状态变化'}{entry.durationMs !== undefined &&
-                  ` · ${entry.kind === 'up' ? '中断' : '已连接'} ${(entry.durationMs / 1000).toFixed(1)} 秒`}</small>
+                  ` · ${entry.kind === 'up' ? '重连耗时' : '检测前连接时长'} ${(entry.durationMs / 1000).toFixed(1)} 秒`}
+                {entry.background !== undefined && (entry.background ? ' · 后台' : ' · 前台')}</small>
+              {entry.kind === 'down' && entry.lastFrameAgeMs !== undefined && <small>
+                {[
+                  `距上次收包 ${(entry.lastFrameAgeMs / 1000).toFixed(1)} 秒`,
+                  entry.lastPingAgeMs !== undefined && `距上次探测 ${(entry.lastPingAgeMs / 1000).toFixed(1)} 秒`,
+                  entry.backgroundMs !== undefined && `已在后台 ${(entry.backgroundMs / 1000).toFixed(1)} 秒`,
+                  entry.previousBackgroundMs !== undefined && `刚从后台返回，后台停留 ${(entry.previousBackgroundMs / 1000).toFixed(1)} 秒`,
+                  entry.probeLagMs !== undefined && `最大调度延迟 ${(entry.probeLagMs / 1000).toFixed(1)} 秒`,
+                  entry.networkBlocked && '系统限制网络',
+                ].filter(Boolean).join(' · ')}
+              </small>}
             </li>)}
           </ol> : networkEvents && <p className="dd-desktop-action">暂无连接记录。</p>}
         </div>
@@ -695,7 +710,9 @@ export function Settings({ link, actions, onBack }: { link: LinkInfo; actions: S
               route_select: '开始选路', resume_reuse: '复用已有连接', resume_reselect: '恢复时重新选路',
               network_changed: '默认网络变化', transport_available: '网络可用', transport_lost: '网络断开',
               route_switch: '切换线路', lan_return_ok: '回切探测成功', lan_return_fail: '回切探测失败',
-              heartbeat_ok: '心跳成功' };
+              heartbeat_ok: '心跳成功', heartbeat_retry: '心跳未回，正在复核', probe_delayed: '心跳调度延迟',
+              network_blocked: '系统暂时限制联网', network_unblocked: '联网限制解除',
+              bg_service_messaging: '保活服务启动', bg_service_sync: '任务通知服务启动' };
             const reasonLabel: Record<string, string> = { timeout: '超时', dns: '地址解析失败',
               unreachable: '不可达', pin: '证书指纹不符', io: '网络错误', network_change: '切网取消', manual_reconnect: '手动重新连接' };
             return <div className="dd-set-row dd-set-diag-row" key={key} aria-label={key + ' = ' + count}>
