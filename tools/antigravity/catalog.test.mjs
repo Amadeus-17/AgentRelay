@@ -68,6 +68,31 @@ test('a confirmed creation requests discovery before the ordinary rescan deadlin
   assert.equal((await f.snapshot()).items[0].id, id(1));
 });
 
+test('registerCreated immediately publishes new conversation to catalog and prioritizes it ahead of backlog', async t => {
+  const f = await fixture(t);
+  for (let i = 1; i <= 6; i++) await f.addBrain(id(i), '2026-12-01T10:00:00Z');
+  const queried = [];
+  const worker = f.start(async conversationId => {
+    queried.push(conversationId);
+    return metadata(conversationId);
+  }, { batchSize: 2 });
+  // Only scan first 2 of 6 so 4 remain pending in backlog
+  await worker.tick();
+  assert.equal((await f.snapshot()).indexing, true);
+
+  // Immediately register newly created id(99) BEFORE its directory even exists on disk
+  const createdId = id(99);
+  await worker.registerCreated(createdId, { id: knownProjectId, name: '示例项目' }, '2026-12-02T13:00:00Z');
+  const immediate = await f.snapshot();
+  assert.equal(immediate.items[0].id, createdId);
+
+  // Once its directory lands on disk, it is prioritized in the very next batch ahead of old backlog
+  await f.addBrain(createdId, '2026-12-02T13:00:01Z');
+  await worker.tick();
+  assert.ok(queried.includes(createdId));
+  assert.equal((await f.snapshot()).items[0].title, '示例对话 9');
+});
+
 test('deduplicates local Desktop IDs and writes only verified metadata with independent history availability', async t => {
   const f = await fixture(t);
   const withHistory = id(1);

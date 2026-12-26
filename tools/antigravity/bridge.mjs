@@ -574,7 +574,7 @@ async function attachHistory(cfg, cli, request, readMetadata) {
   });
 }
 
-export async function idleTick(cfg, cli, send = launch, readMetadata = readNativeConversationMetadata, creation, controls) {
+export async function idleTick(cfg, cli, send = launch, readMetadata = readNativeConversationMetadata, creation, controls, onCreated) {
   const { state } = cfg;
   const dispatch = await locked(state, async () => {
     if (!await enabled(cfg)) return;
@@ -642,6 +642,10 @@ export async function idleTick(cfg, cli, send = launch, readMetadata = readNativ
   if (request.mode === 'attach') return await attachHistory(cfg, cli, request, readMetadata);
   if (request.mode === 'create') {
     const result = await creation.create(request, async () => !expired(request) && await enabled(cfg));
+    if (result.status === 'applied' && result.createdConversationId) {
+      try { await onCreated?.(result.createdConversationId, request.conversationId, result.dispatchedAt); }
+      catch { /* Best-effort immediate catalog publish before emitting the receipt. */ }
+    }
     await receipt(state, request, result.status, result.code, result.dispatchedAt, result.createdConversationId);
     return result.createdConversationId;
   }
@@ -732,8 +736,19 @@ async function sidecar(cfg) {
   const timer = setInterval(() => { void beat().catch(() => {}); }, 2000);
   try {
     while (await enabled(cfg)) {
-      const created = await idleTick(cfg, cli, undefined, undefined, createProjects.length ? creation : undefined, controls);
-      if (created) catalogue?.requestScan();
+      const created = await idleTick(
+        cfg,
+        cli,
+        undefined,
+        undefined,
+        createProjects.length ? creation : undefined,
+        controls,
+        async (createdId, projectId, dispatchedAt) => {
+          const project = createProjects.find(p => p.id === projectId) ?? { id: projectId, name: 'Antigravity' };
+          await catalogue?.registerCreated(createdId, project, dispatchedAt);
+        },
+      );
+      if (created) catalogue?.requestScan(created);
       if (catalogue) void catalogue.tick().catch(() => {});
       await sleep(40);
     }

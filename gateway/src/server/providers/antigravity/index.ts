@@ -178,6 +178,7 @@ export function antigravityRouter({
   const remembered = new Set<string>();
   const awaitingHistory = new Map<string, Operation>();
   const confirmedByHistory = new Set<string>();
+  const recentlyCreated = new Map<string, { projectId: string; projectName: string; createdAt: string }>();
   const readSides = createSideIndex();
   // Reuse the list's side index across status changes. Never rescan history
   // on each step of a running conversation. A title immediately promotes it.
@@ -261,6 +262,16 @@ export function antigravityRouter({
       ...(muted && { suppressNotification: true }) });
   }
 
+  function rememberCreated(request: HostRequest, operation: Operation, transport?: HostTransport) {
+    if (request.mode !== 'create' || operation.status !== 'applied' || !operation.conversationId) return;
+    const project = transport?.createProjects.get(request.conversationId);
+    recentlyCreated.set(operation.conversationId, {
+      projectId: request.conversationId,
+      projectName: project?.name ?? 'Antigravity',
+      createdAt: operation.dispatchedAt ?? request.createdAt,
+    });
+  }
+
   function rememberSent(request: HostRequest, operation: Operation) {
     if (request.mode === 'stop_next' || request.mode === 'attach' || request.mode === 'create' || remembered.has(request.opId)
       || (operation.status !== 'accepted' && operation.status !== 'applied')) return;
@@ -287,6 +298,7 @@ export function antigravityRouter({
 
   async function currentOperation(config: ProviderConfig, request: HostRequest): Promise<Operation> {
     const operation = await readOperation(config.directory, request, clock());
+    rememberCreated(request, operation, host.transport);
     rememberSent(request, operation);
     if (operation.status !== 'accepted') return operation;
     const id = request.conversationId;
@@ -314,6 +326,7 @@ export function antigravityRouter({
         pending.set(id, request);
         if (request.mode === 'queue') reservedQueues.set(queueKey(request), request.opId);
       } else {
+        rememberCreated(request, operation);
         rememberSent(request, operation);
         // A receipt can precede the next hook, including across a gateway restart.
         const chat = conversations.get(request.conversationId);
@@ -435,7 +448,7 @@ export function antigravityRouter({
         indexedSides = undefined;
         transcripts.clear();
         initialRead = false;
-        for (const items of [pending, reservedQueues, sentByConversation, remembered, awaitingHistory, confirmedByHistory, firstUserLabels]) items.clear();
+        for (const items of [pending, reservedQueues, sentByConversation, remembered, awaitingHistory, confirmedByHistory, recentlyCreated, firstUserLabels]) items.clear();
       }
       const now = clock();
       const [records, transport, scanned] = await Promise.all([
@@ -459,9 +472,29 @@ export function antigravityRouter({
         if (request.mode === 'queue' && reservedQueues.get(queueKey(request)) === request.opId) {
           reservedQueues.delete(queueKey(request));
         }
+        rememberCreated(request, operation, transport);
         rememberSent(request, operation);
         emit('operation/changed', operation);
         if (request.mode === 'create' && operation.status === 'applied') emit('catalogue/changed', { indexing: false });
+      }
+      // Bridge the millisecond gap between a confirmed create receipt and the next
+      // catalog.json snapshot so the newly created conversation never 404s on open.
+      if (config.scope === 'global') {
+        for (const [createdId, meta] of recentlyCreated) {
+          if (scanned.items.has(createdId) || now - Date.parse(meta.createdAt) > 10 * 60_000) {
+            recentlyCreated.delete(createdId);
+            continue;
+          }
+          const project = transport?.createProjects.get(meta.projectId) ?? { id: meta.projectId, name: meta.projectName };
+          scanned.items.set(createdId, { id: createdId, project, updatedAt: meta.createdAt, hasHistory: false });
+          if (!conversations.has(createdId)) {
+            const native = observed.get(createdId);
+            conversations.set(createdId, native ?? {
+              id: createdId, status: 'running', revision: null, canSteer: false,
+              updatedAt: meta.createdAt, lastEvent: createdId,
+            });
+          }
+        }
       }
       const hiddenIds = new Set<string>();
       const grown = new Set<string>();

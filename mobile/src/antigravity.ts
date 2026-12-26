@@ -310,6 +310,10 @@ export function useAntigravityConversation(ref: ConversationRef, thread: ThreadS
   const lifetime = useRef(Symbol());
   const request = useRef<symbol | undefined>(undefined);
   const refreshAgain = useRef(false);
+  const notFoundRetries = useRef(0);
+  const notFoundTimer = useRef<number | undefined>(undefined);
+  const loadedRef = useRef(false);
+  loadedRef.current = loaded;
   const seen = useRef(new Set<string>());
   const [metrics, setMetrics] = useState<Pick<ChatModel, 'contextUsage' | 'tokensPerSecond'>>({});
   const [lastInvocation, setLastInvocation] = useState<ChatModel['lastInvocation']>();
@@ -406,13 +410,29 @@ export function useAntigravityConversation(ref: ConversationRef, thread: ThreadS
       if (before) seen.current.add(before);
       if (before || !seen.current.size) setCursor(page.nextCursor && !seen.current.has(page.nextCursor) ? page.nextCursor : null);
       setError('');
+      notFoundRetries.current = 0;
+      window.clearTimeout(notFoundTimer.current);
+      notFoundTimer.current = undefined;
       setLoaded(true);
       if (!before) {
         setVerified(true);
         void readUsage(page.items.at(-1)?.id ?? '');
       }
     } catch (failure) {
-      if (request.current === token) setError((failure as Error).message || '暂时无法读取对话。');
+      if (request.current === token) {
+        const httpStatus = (failure as AntigravityGatewayError)?.data?.httpStatus;
+        if (!before && !loadedRef.current && httpStatus === 404 && notFoundRetries.current < 4) {
+          notFoundRetries.current += 1;
+          setError('');
+          window.clearTimeout(notFoundTimer.current);
+          notFoundTimer.current = window.setTimeout(() => {
+            notFoundTimer.current = undefined;
+            void read();
+          }, 600);
+        } else {
+          setError((failure as Error).message || '暂时无法读取对话。');
+        }
+      }
     } finally {
       if (request.current === token) {
         request.current = undefined;
@@ -538,6 +558,7 @@ export function useAntigravityConversation(ref: ConversationRef, thread: ThreadS
     }, 1000) : undefined;
     return () => {
       lifetime.current = Symbol(); request.current = undefined; usageRequest.current = undefined;
+      notFoundRetries.current = 0; window.clearTimeout(notFoundTimer.current); notFoundTimer.current = undefined;
       unsubscribe(); window.clearInterval(fallback);
     };
   }, [channel, connected, conversationId, read, reconcile, canRead]);

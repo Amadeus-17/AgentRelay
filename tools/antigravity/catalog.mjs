@@ -132,10 +132,35 @@ export function createCatalogueWorker({
   const entries = new Map();
   const due = new Map();
   const pending = new Map();
+  const priorityIds = new Set();
   let scanAt = -Infinity;
   let scanRequested = false;
   let written;
   let inFlight;
+
+  async function publishEntries() {
+    const items = [...entries.values()].sort((left, right) =>
+      right.updatedAt.localeCompare(left.updatedAt) || left.id.localeCompare(right.id));
+    const data = JSON.stringify({ installationId, items, indexing: pending.size > 0 }) + '\n';
+    if (data !== written && await publish(filename, data, isAllowed)) written = data;
+  }
+
+  async function registerCreated(conversationId, project, updatedAt) {
+    if (typeof conversationId !== 'string' || !uuid.test(conversationId)) return false;
+    const id = conversationId.toLowerCase();
+    const normalizedProject = projectFor(project) ?? { id: 'outside-of-project', name: 'Antigravity' };
+    const iso = typeof updatedAt === 'string' && Number.isFinite(Date.parse(updatedAt))
+      ? new Date(Date.parse(updatedAt)).toISOString()
+      : new Date(clock()).toISOString();
+    if (!entries.has(id)) {
+      entries.set(id, { id, project: normalizedProject, updatedAt: iso, hasHistory: false });
+    }
+    due.delete(id);
+    priorityIds.add(id);
+    scanRequested = true;
+    await publishEntries();
+    return true;
+  }
 
   async function tick() {
     if (!await isAllowed()) return;
@@ -147,12 +172,31 @@ export function createCatalogueWorker({
         for (const cached of await loadSnapshot(filename, installationId)) entries.set(cached.id, cached);
       }
       for (const collection of [entries, due, pending]) {
-        for (const id of collection.keys()) if (!candidates.has(id)) collection.delete(id);
+        for (const id of collection.keys()) {
+          // Keep freshly registered creations briefly even before their transcript/db hits disk.
+          if (!candidates.has(id) && !priorityIds.has(id)) collection.delete(id);
+        }
       }
+      // Put newly created conversations first, then unseen conversations, ahead of
+      // already-indexed backlog so fresh creations are never starved by large histories.
+      const urgent = new Map();
+      const unseen = new Map();
+      const tail = new Map();
       for (const [id, candidate] of candidates) {
-        // Existing pending jobs keep their position across rescans. Long catalogues
-        // continue advancing even when an earlier batch takes longer than expected.
-        pending.set(id, candidate);
+        if (priorityIds.has(id)) urgent.set(id, candidate);
+        else if (!entries.has(id)) unseen.set(id, candidate);
+        else tail.set(id, candidate);
+      }
+      const existingTail = new Map();
+      for (const [id] of pending) {
+        if (!urgent.has(id) && !unseen.has(id) && candidates.has(id)) existingTail.set(id, candidates.get(id));
+      }
+      pending.clear();
+      for (const [id, candidate] of urgent) pending.set(id, candidate);
+      for (const [id, candidate] of unseen) pending.set(id, candidate);
+      for (const [id, candidate] of existingTail) pending.set(id, candidate);
+      for (const [id, candidate] of tail) {
+        if (!pending.has(id)) pending.set(id, candidate);
       }
       scanAt = now + rescanMs;
     }
@@ -165,8 +209,10 @@ export function createCatalogueWorker({
         try { local = await inspect(candidate); }
         catch { return; } // A single inaccessible conversation must not stop the catalogue.
         if (!local) {
-          entries.delete(id);
-          due.delete(id);
+          if (!priorityIds.has(id)) {
+            entries.delete(id);
+            due.delete(id);
+          }
           return;
         }
         const cached = entries.get(id);
@@ -178,20 +224,22 @@ export function createCatalogueWorker({
         if (found) {
           const title = found.title ?? await readDesktopSummaryTitle(path.dirname(transcriptRoot), id, found.project.id);
           entries.set(id, title ? { ...found, title } : found);
+          priorityIds.delete(id);
         }
         due.set(id, clock() + (found ? refreshMetadataMs : rescanMs));
       });
       if (jobs.length >= batchSize) break;
     }
     await Promise.all(jobs.map(job => job()));
-    const items = [...entries.values()].sort((left, right) =>
-      right.updatedAt.localeCompare(left.updatedAt) || left.id.localeCompare(right.id));
-    const data = JSON.stringify({ installationId, items, indexing: pending.size > 0 }) + '\n';
-    if (data !== written && await publish(filename, data, isAllowed)) written = data;
+    await publishEntries();
   }
 
   return {
-    requestScan() { scanRequested = true; },
+    registerCreated,
+    requestScan(id) {
+      if (typeof id === 'string' && uuid.test(id)) priorityIds.add(id.toLowerCase());
+      scanRequested = true;
+    },
     tick() {
       return inFlight ??= tick().finally(() => { inFlight = undefined; });
     },
