@@ -177,37 +177,48 @@ export function useAntigravityControl(origin: string, conversationId: string, re
   }, [enabled, origin, conversationId, pendingId, pending?.since, pending?.status, reconcile, remember]);
 
   const submit = async (action: AntigravityControlAction, draft?: Pick<PendingControl, 'text' | 'imageIds'>) => {
-    if (!scope || !revision || !snapshot || submitting.current || pendingRef.current || restoreOperation(operationKey)) {
+    const allowOnDemandIdle = action.action === 'send_model';
+    if (!scope || !revision || (!snapshot && !allowOnDemandIdle) || submitting.current || pendingRef.current || restoreOperation(operationKey)) {
       throw new Error('原对话状态尚未确认，请重新读取后再操作。');
     }
     submitting.current = true;
     const stillHere = () => mounted.current && currentOperationKey.current === operationKey;
-    let activeRevision = revision;
-    let activeStateVersion = snapshot.stateVersion;
+    let activeRevision = snapshot?.revision ?? revision;
+    let activeStateVersion = snapshot?.stateVersion;
+    let activeModel = action.action === 'send_model' ? action.model : '';
     const refreshIdleState = async (): Promise<boolean> => {
       if (action.action !== 'send_model') return false;
       const fresh = await gateway.getAntigravityControl({ gateway: origin, conversationId }).catch(() => undefined);
       if (!fresh || fresh.provider !== 'antigravity' || fresh.conversationId !== conversationId ||
-          fresh.runState !== 'idle' || !fresh.stateVersion ||
-          !fresh.models?.some(item => item.id === action.model)) return false;
+          fresh.runState !== 'idle' || !fresh.stateVersion || !Array.isArray(fresh.models) || !fresh.models.length) {
+        return false;
+      }
+      const chosen = activeModel && fresh.models.some(item => item.id === activeModel)
+        ? activeModel
+        : fresh.currentModel?.id ?? fresh.models[0]?.id;
+      if (!chosen) return false;
       activeRevision = fresh.revision;
       activeStateVersion = fresh.stateVersion;
+      activeModel = chosen;
       return true;
     };
     let operation: PendingControl | undefined;
     try {
-      if (action.action === 'send_model' && !activeStateVersion && snapshot.runState !== 'idle') {
+      if (action.action === 'send_model' && (!snapshot || !activeModel || snapshot.runState !== 'idle')) {
         const refreshed = await refreshIdleState();
-        if (!refreshed) throw new Error('原对话状态尚未就绪，草稿已保留，请稍后重试。');
+        if (!refreshed) throw new Error('原对话刚进入执行中，草稿已保留，可点排队或稍后再发。');
       }
       for (let attempt = 0; attempt < 2; attempt++) {
-        operation = { opId: crypto.randomUUID(), action: action.action, since: Date.now(), status: 'pending',
-          ...(action.action === 'send_model' ? draft ?? { text: action.text } : {}) };
+        const resolvedAction: AntigravityControlAction = action.action === 'send_model'
+          ? { ...action, model: activeModel }
+          : action;
+        operation = { opId: crypto.randomUUID(), action: resolvedAction.action, since: Date.now(), status: 'pending',
+          ...(resolvedAction.action === 'send_model' ? draft ?? { text: resolvedAction.text } : {}) };
         remember(operation);
         const stillPending = () => pendingRef.current?.opId === operation?.opId;
         try {
           const receipt = await gateway.submitAntigravityControl({
-            ...action, gateway: origin, conversationId, revision: activeRevision, opId: operation.opId,
+            ...resolvedAction, gateway: origin, conversationId, revision: activeRevision, opId: operation.opId,
             ...(activeStateVersion ? { stateVersion: activeStateVersion } : {}),
           });
           if (!stillHere()) confirm(operation, receipt);

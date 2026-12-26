@@ -49,16 +49,17 @@ test('native idle preserves a timer wait in the open chat', () => {
   assert.match(state.passiveNotice, /定时器等待中/);
 });
 
-test('continuation requires native idle, write access, a model route and no queued operation', () => {
+test('continuation allows direct send during timer wait even when queue has items or control snapshot is still loading', () => {
   for (const native of ['idle', 'running', 'waiting', 'unknown'] as const) {
     const state = antigravityRunState(session, native);
     assert.equal(state.backgroundWaiting, true);
-    for (const queued of [false, true]) {
-      assert.equal(canContinueWait(state.backgroundWaiting, true, state.waiting, native, 'send_model', queued),
-        native === 'idle' && !queued);
-    }
+    assert.equal(canContinueWait(state.backgroundWaiting, true, state.waiting, native, 'send_model', true),
+      native === 'idle');
   }
-  assert.equal(canContinueWait(true, false, false, 'idle', 'send_model', false), false);
+  // While control snapshot has not yet arrived on open, direct send stays enabled via on-demand refresh.
+  assert.equal(canContinueWait(true, true, false, undefined, undefined, true), true);
+  assert.equal(canContinueWait(true, true, false, undefined, undefined, false), false);
+  assert.equal(canContinueWait(true, false, false, 'idle', 'send_model', true), false);
   assert.equal(canContinueWait(true, true, false, 'idle', undefined, false), false);
 });
 

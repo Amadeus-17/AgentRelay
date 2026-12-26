@@ -39,8 +39,10 @@ export function antigravityRunState(session?: AntigravityConversationState, nati
 }
 
 export function canContinueWait(backgroundWaiting: boolean, write: boolean, waiting: boolean,
-  nativeState: string | undefined, action: string | undefined, queued: boolean) {
-  return backgroundWaiting && write && !waiting && nativeState === 'idle' && action === 'send_model' && !queued;
+  nativeState: string | undefined, action: string | undefined, setModel = false) {
+  if (!backgroundWaiting || !write || waiting) return false;
+  if (nativeState === 'idle') return action === 'send_model' || setModel;
+  return nativeState === undefined && setModel;
 }
 
 export function antigravitySendOptions(canSteer: boolean, canInterruptWait: boolean, canQueue: boolean) {
@@ -627,12 +629,12 @@ export function useAntigravityConversation(ref: ConversationRef, thread: ThreadS
   });
   const queued = Boolean(pending.queue || session?.queuedOperation || session?.queuedMessages?.length);
   const canInterruptWait = canContinueWait(backgroundWaiting, Boolean(write), waiting,
-    control.snapshot?.runState, idleRoute?.action, queued);
+    control.snapshot?.runState, idleRoute?.action, status?.capabilities.setModel === true);
   const queueBusy = Boolean(pending.queue && (!pending.queue.submitted || pending.queue.status === 'unknown'));
   const stopBlocked = control.working || control.uncertain || Boolean(pending.stop) ||
     !canStopImmediate && Boolean(current.working || current.uncertain || pending.message || queueBusy);
   const stopUnavailable = control.snapshot?.stopUnavailable;
-  const stopHint = (running && !canInterruptWait || waiting) && status?.capabilities.stop && !canStopImmediate
+  const stopHint = (running && !backgroundWaiting && !canInterruptWait || waiting) && status?.capabilities.stop && !canStopImmediate
     ? stopUnavailable === 'test_scope_only' ? '此对话请在电脑上立即停止。'
       : stopUnavailable === 'cancelling' ? 'Antigravity 正在停止当前执行。'
         : '电脑尚未确认当前执行轮次，暂时无法立即停止。'
@@ -766,10 +768,15 @@ export function useAntigravityConversation(ref: ConversationRef, thread: ThreadS
       setSendFailed(false);
       if (unavailable || (!clean && !current.images?.length) || pendingRef.current.message ||
           pendingRef.current.stop || queueBusy || control.working) return false;
-      if ((mode === 'idle' || (mode === 'steer' && canInterruptWait && !canSteer)) &&
-          (nextModelId || idleRoute?.action === 'send_model')) {
-        if (idleRoute?.action !== 'send_model' || waiting || (running && !canInterruptWait)) {
+      const interruptWaitSend = mode === 'steer' && canInterruptWait && !canSteer;
+      if ((mode === 'idle' && (nextModelId || idleRoute?.action === 'send_model')) || interruptWaitSend) {
+        const directModel = idleRoute?.action === 'send_model' ? idleRoute.model
+          : nextModelId || currentModelId || catalogue[0]?.id || '';
+        if (!interruptWaitSend && (idleRoute?.action !== 'send_model' || waiting || running)) {
           throw new Error('请在原对话空闲时重新确认下一轮模型，草稿已保留。');
+        }
+        if (waiting || (running && !canInterruptWait)) {
+          throw new Error('原对话当前正在处理任务，草稿已保留。');
         }
         const action = draft.begin();
         if (!action) return false;
@@ -778,7 +785,8 @@ export function useAntigravityConversation(ref: ConversationRef, thread: ThreadS
         try {
           const prompt = await photos.prompt(clean);
           if (lifetime.current !== life) return false;
-          await control.submit({ ...idleRoute, text: prompt }, { text: clean, imageIds: current.images?.map(image => image.id) });
+          await control.submit({ action: 'send_model', model: directModel, text: prompt },
+            { text: clean, imageIds: current.images?.map(image => image.id) });
         }
         finally { action.finish(); }
         return false;
@@ -852,8 +860,14 @@ export function useAntigravityConversation(ref: ConversationRef, thread: ThreadS
     uncertain: current.uncertain || control.uncertain || unsettled.some(op => op.status === 'unknown'),
     capabilities: { send: !waiting && Boolean(!running && (canSendIdle || canSendNative || idleRoute) || canInterruptWait || canSteer || canQueue), steer, queue,
       stop: canStopImmediate || canStopNext, approve: Boolean(nativeRequests?.length) },
-    error, notice: activeNotices || (canInterruptWait && !queued
-      ? session?.runtime?.waitingKind === 'timer' ? '当前对话处于定时器等待中，可排队或直接立即发送继续。' : '当前对话有后台任务等待中，可排队或直接立即发送继续。'
+    error, notice: activeNotices || (canInterruptWait
+      ? queued
+        ? (session?.runtime?.waitingKind === 'timer'
+          ? '当前对话处于定时器等待中；直接发送可立即打断，队列内消息将在结束后按顺序发送。'
+          : '当前对话有后台任务等待中；直接发送可立即继续，队列内消息将在结束后按顺序发送。')
+        : (session?.runtime?.waitingKind === 'timer'
+          ? '当前对话处于定时器等待中，可直接发送立即打断，或点排队等待。'
+          : '当前对话有后台任务等待中，可直接发送立即继续，或点排队等待。')
       : backgroundWaiting && queued ? '后台任务结束后将按顺序发送。'
       : running && !canSteer && !canQueue ? passiveNotice : undefined),
   } };
