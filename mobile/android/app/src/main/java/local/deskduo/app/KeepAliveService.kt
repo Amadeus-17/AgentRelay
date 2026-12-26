@@ -1,6 +1,13 @@
 package local.deskduo.app
 
+import android.app.AlarmManager
 import android.app.Notification
+import android.app.NotificationManager
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.IntentFilter
+import android.net.wifi.WifiManager
+import androidx.core.content.ContextCompat
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
@@ -11,6 +18,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import android.os.SystemClock
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Response
@@ -19,6 +27,20 @@ import okhttp3.WebSocketListener
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+
+internal fun keepAliveForegroundServiceType(sdkInt: Int): Int = when {
+    sdkInt >= 34 -> ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING
+    sdkInt >= 29 -> ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+    else -> 0
+}
+
+internal fun connectionBody(connected: Boolean, counts: Pair<Int, Int>): String = when {
+    !connected -> "正在重新连接电脑…"
+    counts.first > 0 || counts.second > 0 -> "已连接 · 运行中 ${counts.first} 个任务 · ${counts.second} 项待审批"
+    else -> "已连接 · 后台保活中"
+}
 
 class KeepAliveService : Service() {
     private data class WorkRead(val thread: String, val turns: Boolean, val revision: Long = 0, val issued: Long = 0)
@@ -26,17 +48,28 @@ class KeepAliveService : Service() {
     private val notificationLookup = NotificationThreadLookup()
     private val handler = Handler(Looper.getMainLooper())
     private val client = newGatewayHttpClient()
+    private val socketClient = newGatewayWebSocketClient()
+    private val reconcileExecutor = Executors.newSingleThreadExecutor()
+    private var lastFetch: Long? = null
+    private var fetching = 0
+    private var probing = false
     private val sessions by lazy { SecureTokenStore(applicationContext) }
     private val connectivity by lazy { getSystemService(ConnectivityManager::class.java) }
     private var network: Network? = null
     private var networkBlocked = false
     private var activeSocket: WebSocket? = null
     private var watched = linkedSetOf<String>()
-    private var started = false
+    @Volatile private var started = false
     private var failures = 0
     private var epoch: String? = null
     private var sequence = 0L
     private var synced = false
+    private var opened = false
+    private var openedAt = 0L
+    private var handshake: Runnable? = null
+    private var initialSync: Runnable? = null
+    private var retriedUnauthorized = false
+    private var waitingForRenewal = false
     private var approvalSnapshot: JSONObject? = null
     private var reconcile = false
     private val statusChecks = mutableMapOf<String, WorkRead>()
@@ -53,11 +86,171 @@ class KeepAliveService : Service() {
         updateWatch()
     }
     private var recheckScheduled = false
-    private var idleScheduled = false
-    private val stopIdle = Runnable {
-        idleScheduled = false
-        if (!BackgroundMonitor.needsService(this)) stopSelf()
+    private var wifi: WifiManager.WifiLock? = null
+    private var receiverRegistered = false
+    private var lastBody = ""
+    private val alarmManager by lazy { getSystemService(AlarmManager::class.java) }
+    private val heartbeatIntent by lazy {
+        PendingIntent.getBroadcast(this, 0, Intent(ACTION_HEARTBEAT).setPackage(packageName),
+            PendingIntent.FLAG_IMMUTABLE)
     }
+    private val eventLocks = mutableSetOf<PowerManager.WakeLock>()
+    private var activeWorkLock: PowerManager.WakeLock? = null
+
+    private fun syncActiveWorkLock() {
+        if (started && BackgroundMonitor.hasActiveWork()) {
+            if (activeWorkLock?.isHeld == true) return
+            activeWorkLock = wake("AgentRelay:active-work", 45 * 60_000L)
+        } else {
+            val lock = activeWorkLock ?: return
+            if (lock.isHeld) lock.release()
+            activeWorkLock = null
+        }
+        scheduleHeartbeat()
+    }
+
+    private var heartbeatLock: PowerManager.WakeLock? = null
+    private val pongTimeout = Runnable {
+        recordDrop("probe_timeout")
+        lost(false, immediate = true)
+    }
+
+    private fun recordDrop(reason: String) {
+        lastDropHeader = formatDropHeader("bg", reason, if (opened) SystemClock.elapsedRealtime() - openedAt else 0L)
+    }
+
+    private fun cancelDeadlines() {
+        handshake?.let { handler.removeCallbacks(it) }
+        handshake = null
+        initialSync?.let { handler.removeCallbacks(it) }
+        initialSync = null
+    }
+
+    private fun wake(tag: String, timeout: Long) =
+        getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, tag).apply {
+            setReferenceCounted(false)
+            acquire(timeout)
+        }
+
+    private fun finishProbe() {
+        handler.removeCallbacks(pongTimeout)
+        probing = false
+        releaseIfReady()
+    }
+
+    private fun releaseIfReady() {
+        if (started && (!synced || probing || fetching > 0)) return
+        heartbeatLock?.release()
+        heartbeatLock = null
+    }
+
+    private fun reconcileRecentNotifications(force: Boolean = false) {
+        if (!started || network == null || networkBlocked) return
+        val now = SystemClock.elapsedRealtime()
+        if (!force && lastFetch?.let { now - it < 15_000L } == true) return
+        val session = runCatching { sessions.session() }.getOrNull() ?: return
+        val useFallback = fallback ?: session.useFallback
+        val cursor = BackgroundMonitor.notificationCursor(this)
+        val since = recentNotificationSince(cursor)
+        lastFetch = now
+        fetching++
+        reconcileExecutor.execute {
+            try {
+                val request = gatewayRequest(session, "api/notifications/recent").build()
+                val url = request.url.newBuilder().addQueryParameter("since", since.toString()).build()
+                val source = tailnetNetwork(client, session, useFallback)
+                source.newCall(request.newBuilder().url(url).build()).execute().use { response ->
+                    if (!response.isSuccessful) return@use
+                    val result = JSONObject(response.body?.string() ?: return@use)
+                    val items = result.getJSONArray("items")
+                    val dismissed = result.optJSONArray("dismissed")
+                    val serverNow = result.getLong("now")
+                    synchronized(BackgroundMonitor) {
+                        if (started && BackgroundMonitor.isCurrentOrigin(session.origin)) {
+                            BackgroundMonitor.updateServerActiveCount(result.optInt("activeCount", -1))
+                            BackgroundMonitor.deliverRecent(this, items, serverNow, seedOnly = cursor == null, dismissed = dismissed)
+                        }
+                    }
+                }
+            } catch (_: IOException) {
+                // Keep the cursor intact and retry on the next wake.
+            } catch (_: org.json.JSONException) {
+                // Older gateways may not serve this endpoint.
+            } catch (_: IllegalArgumentException) {
+                // Invalid network configuration.
+            } finally {
+                handler.post {
+                    fetching--
+                    syncActiveWorkLock()
+                    releaseIfReady()
+                }
+            }
+        }
+    }
+
+    private fun scheduleHeartbeat() {
+        if (!started || !receiverRegistered) return
+        val interval = if (BackgroundMonitor.hasActiveWork()) 30_000L else 45_000L
+        val at = SystemClock.elapsedRealtime() + interval
+        try {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || alarmManager.canScheduleExactAlarms()) {
+                alarmManager.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, at, heartbeatIntent)
+                return
+            }
+        } catch (_: SecurityException) {
+            // Exact alarm access may be revoked between checking and scheduling.
+        }
+        alarmManager.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, at, heartbeatIntent)
+    }
+
+    private fun probeSocket(timeout: Long) {
+        val socket = activeSocket ?: return
+        if (probing) return
+        probing = true
+        if (socket.send("""{"type":"ping"}""")) handler.postDelayed(pongTimeout, timeout)
+        else {
+            recordDrop("probe_send_failed")
+            lost(false, immediate = true)
+        }
+    }
+
+    private val screenOn = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (!started) return
+            val heartbeat = intent.action == ACTION_HEARTBEAT
+            if (heartbeat) scheduleHeartbeat()
+            updateNetwork()
+            if (network == null || networkBlocked) return
+            heartbeatLock?.release()
+            heartbeatLock = wake("AgentRelay:heartbeat", 15_000L)
+            reconcileRecentNotifications(force = true)
+            if (activeSocket != null && synced) {
+                probeSocket(12_000L)
+            } else if (activeSocket == null) {
+                handler.removeCallbacks(reconnect)
+                failures = 0
+                open()
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun watchScreen() {
+        wifi = runCatching {
+            val mode = if (Build.VERSION.SDK_INT >= 29) WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                else WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            applicationContext.getSystemService(WifiManager::class.java)
+                .createWifiLock(mode, "AgentRelay:connection").apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+        }.getOrNull()
+        receiverRegistered = runCatching {
+            ContextCompat.registerReceiver(this, screenOn, IntentFilter(Intent.ACTION_SCREEN_ON).apply { addAction(ACTION_HEARTBEAT) },
+                ContextCompat.RECEIVER_NOT_EXPORTED)
+        }.isSuccess
+    }
+
     private val networkChanges = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) { handler.post { updateNetwork() } }
         override fun onLost(network: Network) { handler.post { updateNetwork() } }
@@ -77,11 +270,10 @@ class KeepAliveService : Service() {
         if (!started) {
             try {
                 TaskNotifications.registerChannels(this)
-                val foreground = notification(TaskNotifications.CONNECTION_CHANNEL,
-                    getString(R.string.notification_connection), "正在关注 Codex 的任务和审批。")
-                    .setOngoing(true).setOnlyAlertOnce(true).build()
+                lastBody = connectionBody(false, BackgroundMonitor.counts())
+                val foreground = connectionNotification(lastBody)
                 if (Build.VERSION.SDK_INT >= 29) {
-                    startForeground(LOCAL_ID, foreground, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+                    startForeground(LOCAL_ID, foreground, keepAliveForegroundServiceType(Build.VERSION.SDK_INT))
                 } else {
                     startForeground(LOCAL_ID, foreground)
                 }
@@ -94,18 +286,23 @@ class KeepAliveService : Service() {
                 stopSelf()
                 return START_NOT_STICKY
             }
+            BackgroundMonitor.restoreOrigin(runCatching { sessions.session()?.origin }.getOrNull())
+            if (!BackgroundMonitor.needsService(this)) { stopSelf(); return START_NOT_STICKY }
             started = true
+            syncActiveWorkLock()
+            watchScreen()
+            scheduleHeartbeat()
             BackgroundMonitor.listen(workChanged)
             BackgroundMonitor.running(true)
             network = connectivity.activeNetwork
             connectivity.registerDefaultNetworkCallback(networkChanges)
             open()
         }
-        return START_NOT_STICKY
+        return START_STICKY
     }
 
     private fun open() {
-        if (!started) return
+        if (!started || waitingForRenewal) return
         if (!BackgroundMonitor.needsService(this)) { stopSelf(); return }
         if (network == null || networkBlocked || activeSocket != null) return
         val session = runCatching { sessions.session() }.getOrNull()
@@ -113,45 +310,89 @@ class KeepAliveService : Service() {
         if (serviceSession != session) fallback = null
         serviceSession = session
         val useFallback = fallback ?: session.useFallback
-        val source = try { tailnetNetwork(client, session, useFallback) } catch (_: IllegalArgumentException) {
+        val source = try { tailnetNetwork(socketClient, session, useFallback) } catch (_: IllegalArgumentException) {
             stopSelf()
             return
         }
-        activeSocket = source.newWebSocket(gatewayRequest(session, "ws").build(), object : WebSocketListener() {
+        val upgrade = gatewayRequest(session, "ws")
+        lastDropHeader?.let { upgrade.header("X-DeskDuo-Last-Drop", it) }
+        val ws = source.newWebSocket(upgrade.build(), object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) = onOwner(webSocket) {
+                opened = true
+                openedAt = SystemClock.elapsedRealtime()
+                lastDropHeader = null
+                cancelDeadlines()
                 fallback = useFallback
                 refreshWatched()
-                sendWatch(webSocket, resume = true)
+                if (!sendWatch(webSocket, resume = true)) {
+                    recordDrop("watch_send_failed")
+                    lost(false, immediate = false)
+                    return@onOwner
+                }
+                initialSync = Runnable {
+                    if (owns(webSocket) && !synced) {
+                        recordDrop("sync_timeout")
+                        lost(false, immediate = false)
+                    }
+                }.also { handler.postDelayed(it, 15_000L) }
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
                 if (text.length > 1_048_576) return
-                onOwner(webSocket) { handle(webSocket, text) }
+                synchronized(eventLocks) {
+                    if (!started) return
+                    val lock = wake("AgentRelay:event", 4_000L)
+                    eventLocks.add(lock)
+                    handler.post {
+                        try {
+                            if (owns(webSocket)) handle(webSocket, text)
+                        } finally {
+                            synchronized(eventLocks) { eventLocks.remove(lock) }
+                            lock.release()
+                        }
+                    }
+                }
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                 webSocket.close(1000, null)
-                onOwner(webSocket) { lost(code == 1008) }
+                onOwner(webSocket) {
+                    recordDrop("close_$code")
+                    lost(code == 1008)
+                }
             }
 
             override fun onFailure(webSocket: WebSocket, error: Throwable, response: Response?) {
                 onOwner(webSocket) {
-                    val magicDns = !session.origin.toHttpUrl().host.endsWith(".deskduo.ts.net")
+                    val magicDns = !session.origin.startsWith("https://") && !session.origin.toHttpUrl().host.endsWith(".deskduo.ts.net")
                     if (response == null && error is IOException && !synced && session.fallbackIp != null && magicDns) {
                         fallback = !useFallback
                     }
+                    recordDrop(error.javaClass.simpleName)
                     lost(response?.code == 401)
                 }
             }
         })
+        activeSocket = ws
+        handshake = Runnable {
+            if (owns(ws) && !opened) {
+                recordDrop("handshake_timeout")
+                lost(false, immediate = false)
+            }
+        }.also { handler.postDelayed(it, 20_000L) }
     }
 
+    private fun owns(socket: WebSocket) =
+        started && activeSocket === socket && BackgroundMonitor.isCurrentOrigin(serviceSession?.origin)
+
     private fun onOwner(socket: WebSocket, run: () -> Unit) {
-        handler.post { if (started && activeSocket === socket && BackgroundMonitor.isCurrentOrigin(serviceSession?.origin)) run() }
+        handler.post { if (owns(socket)) run() }
     }
 
     private fun handle(socket: WebSocket, text: String) {
         val message = runCatching { JSONObject(text) }.getOrNull() ?: return
+        if (probing) finishProbe()
+        if (message.optString("type") == "pong") return
         if (notificationLookup.receive(this, message)) { notificationLookup.request(socket); updateWatch(); return }
         val type = message.optString("type")
         val eventEpoch = message.optString("epoch").takeIf { it.isNotBlank() }
@@ -167,6 +408,20 @@ class KeepAliveService : Service() {
         }
         sequence = maxOf(sequence, message.optLong("sequence", 0))
         when (type) {
+            "notification.event" -> {
+                val item = message.optJSONObject("item") ?: return
+                BackgroundMonitor.deliverSingle(this, item)
+                syncActiveWorkLock()
+                if (synced && BackgroundMonitor.hasActiveWork()) reconcileRecentNotifications(force = true)
+            }
+            "notification.dismiss" -> {
+                val provider = message.optString("provider")
+                val conversationId = message.optString("conversationId")
+                val at = message.optLong("at", 0L)
+                if (provider.isNotBlank() && conversationId.isNotBlank()) {
+                    BackgroundMonitor.dismissConversation(this, provider, conversationId, at)
+                }
+            }
             "server.request.snapshot" -> {
                 if (synced) deliver(message) else approvalSnapshot = message
             }
@@ -174,6 +429,8 @@ class KeepAliveService : Service() {
                 if (synced) deliver(message)
             }
             "sync.ready" -> {
+                cancelDeadlines()
+                retriedUnauthorized = false
                 synced = true
                 failures = 0
                 BackgroundMonitor.connection(true)
@@ -181,6 +438,8 @@ class KeepAliveService : Service() {
                 approvalSnapshot?.let(::deliver)
                 approvalSnapshot = null
                 reconcile = !message.optBoolean("resumed")
+                reconcileRecentNotifications(force = reconcile)
+                releaseIfReady()
                 readActiveStatus(socket)
                 updateWatch()
             }
@@ -222,6 +481,10 @@ class KeepAliveService : Service() {
     }
 
     private fun handleWorkRead(socket: WebSocket, check: WorkRead, result: JSONObject?) {
+        if (result?.optBoolean("suppressNotification") == true ||
+            result?.optJSONObject("thread")?.optBoolean("suppressNotification") == true) {
+            BackgroundMonitor.markMuted(check.thread)
+        }
         if (check.turns) {
             val turns = result?.optJSONArray("data")
             if (turns == null || turns.length() == 0) {
@@ -238,8 +501,11 @@ class KeepAliveService : Service() {
     }
 
     private fun deliver(message: JSONObject): Boolean {
-        if (!BackgroundMonitor.readFrame(this, message)) return false
-        activeSocket?.let(notificationLookup::request)
+        if (!BackgroundMonitor.readProviderFrame(this, message)) {
+            if (!BackgroundMonitor.readFrame(this, message)) return false
+            activeSocket?.let(notificationLookup::request)
+        }
+        syncActiveWorkLock()
         return true
     }
 
@@ -251,6 +517,7 @@ class KeepAliveService : Service() {
     }
 
     private fun updateWatch() {
+        syncActiveWorkLock()
         if (!started) return
         val socket = activeSocket
         val previous = watched
@@ -264,32 +531,45 @@ class KeepAliveService : Service() {
             recheckScheduled = true
             handler.postDelayed(recheck, 1800)
         }
-        if (BackgroundMonitor.needsService(this)) {
-            handler.removeCallbacks(stopIdle)
-            idleScheduled = false
-        } else if (!idleScheduled) {
-            idleScheduled = true
-            handler.postDelayed(stopIdle, 2500)
+        if (!BackgroundMonitor.needsService(this)) { stopSelf(); return }
+        val body = connectionBody(synced, BackgroundMonitor.counts())
+        if (lastBody != body) {
+            try {
+                getSystemService(NotificationManager::class.java).notify(LOCAL_ID, connectionNotification(body))
+                lastBody = body
+            } catch (_: SecurityException) { stopSelf() }
         }
     }
 
-    private fun sendWatch(socket: WebSocket, resume: Boolean) {
+    private fun connectionNotification(body: String) = notification(TaskNotifications.CONNECTION_CHANNEL,
+        getString(R.string.notification_connection), body).setOngoing(true).setOnlyAlertOnce(true).build()
+
+    private fun sendWatch(socket: WebSocket, resume: Boolean): Boolean {
         val message = JSONObject().put("type", if (resume) "sync.resume" else "thread.watch")
             .put("threadId", JSONObject.NULL).put("additionalThreadIds", JSONArray(watched.toList()))
         if (resume) message.put("epoch", epoch ?: JSONObject.NULL).put("after", sequence)
-        socket.send(message.toString())
+        return socket.send(message.toString())
     }
 
-    private fun lost(unauthorized: Boolean) {
+    private fun lost(unauthorized: Boolean, immediate: Boolean = false) {
         closeSocket()
         if (!BackgroundMonitor.needsService(this)) { stopSelf(); return }
         val current = runCatching { sessions.session() }.getOrNull()
+        handler.removeCallbacks(reconnect)
         if (unauthorized && (current == null || current.cookie == serviceSession?.cookie)) {
-            BackgroundMonitor.session(this, null)
-            stopSelf()
+            if (current != null && !retriedUnauthorized) {
+                retriedUnauthorized = true
+                waitingForRenewal = true
+                handler.postDelayed({
+                    waitingForRenewal = false
+                    val latest = runCatching { sessions.session() }.getOrNull()
+                    if (latest != null && latest.cookie != current.cookie) open()
+                    else stopExpiredSession()
+                }, 2_500L)
+            } else stopExpiredSession()
             return
         }
-        handler.removeCallbacks(reconnect)
+        if (immediate) { failures = 0; open(); return }
         if (network != null) {
             val delay = if (unauthorized) 0 else (2000L shl failures).coerceAtMost(30_000L)
             failures = (failures + 1).coerceAtMost(4)
@@ -297,11 +577,22 @@ class KeepAliveService : Service() {
         }
     }
 
+    private fun stopExpiredSession() {
+        BackgroundMonitor.session(this, null)
+        stopSelf()
+    }
+
     private fun closeSocket() {
+        cancelDeadlines()
+        opened = false
+        try {
+            reconcileExecutor.execute { client.connectionPool.evictAll() }
+        } catch (_: RejectedExecutionException) { /* Service has closed. */ }
+        synced = false
+        finishProbe()
         notificationLookup.clear()
         activeSocket?.cancel()
         activeSocket = null
-        synced = false
         approvalSnapshot = null
         statusChecks.clear()
         BackgroundMonitor.connection(false)
@@ -330,15 +621,35 @@ class KeepAliveService : Service() {
             .setContentTitle(title).setContentText(body).setVisibility(Notification.VISIBILITY_PRIVATE)
     }
 
-    override fun onTimeout(startId: Int, fgsType: Int) { stopSelf() }
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        recordDrop("fgs_timeout")
+        stopSelf()
+    }
 
     override fun onDestroy() {
+        if (receiverRegistered) {
+            alarmManager.cancel(heartbeatIntent)
+            unregisterReceiver(screenOn)
+            receiverRegistered = false
+        }
+        wifi?.let { if (it.isHeld) it.release() }
+        wifi = null
         if (started) connectivity.unregisterNetworkCallback(networkChanges)
         started = false
+        syncActiveWorkLock()
         BackgroundMonitor.unlisten(workChanged)
-        handler.removeCallbacksAndMessages(null)
+        cancelDeadlines()
+        finishProbe()
+        synchronized(eventLocks) {
+            handler.removeCallbacksAndMessages(null)
+            eventLocks.forEach { it.release() }
+            eventLocks.clear()
+        }
         activeSocket?.cancel()
         activeSocket = null
+        reconcileExecutor.shutdownNow()
+        socketClient.dispatcher.cancelAll()
+        socketClient.connectionPool.evictAll()
         client.dispatcher.cancelAll()
         client.connectionPool.evictAll()
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -347,6 +658,8 @@ class KeepAliveService : Service() {
     }
 
     companion object {
+        @Volatile private var lastDropHeader: String? = null
+        private const val ACTION_HEARTBEAT = "local.deskduo.app.ACTION_HEARTBEAT"
         private const val LOCAL_ID = 415
     }
 }

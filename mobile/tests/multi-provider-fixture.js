@@ -200,6 +200,10 @@
       throw { code: 'GATEWAY_UNSUPPORTED', message: '旧网关暂无此接口', data: { httpStatus: 404, definite: true } };
     }
     if (method === 'getAntigravityStatus') return { provider: 'antigravity', status: 'ready',
+      ...(canCreate && !controlEnabled ? { models: [
+        { id: 'claude-sonnet-5-5-medium', label: 'Claude Sonnet 5.5 (Medium)' },
+        { id: 'claude-sonnet-5-5-low', label: 'Claude Sonnet 5.5 (Low)' },
+      ] } : {}),
       capabilities: { list: true, history: true, send: true, steer: true, stop: false,
         ...(global || parity ? { nativeSend: true } : {}),
         ...(parity ? { queue: true, stopNext: true, setModel: false, approve: false } : {}),

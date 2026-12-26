@@ -2,6 +2,27 @@ export interface ReleaseNote { version: string; changes: string[] }
 
 // Public release metadata only; never include host paths or conversation data.
 export const releaseNotes: ReleaseNote[] = [
+  { version: '0.3.3-deskduo.7', changes: [
+    '手机语音输入支持电脑本地识别、去语气词和个人风格改写，发送前可对比编辑。',
+    '管理器无变更。'
+  ] },
+  { version: '0.3.3-deskduo.6', changes: [
+    '手机端可跟踪电脑发起的 Claude 会话，在运行结束时接收提醒。Claude 和 ChatGPT 可在短暂连接异常时保留会话列表。',
+    '四种智能体的输入框支持选择指令和技能，Codex 可直接提交上下文压缩。',
+    '管理器无变更。'
+  ] },
+  { version: '0.3.3-deskduo.5', changes: [
+    '手机端可接收 Antigravity 审批提醒，查看浏览器和子代理的待处理请求，并直接处理支持的一次性授权。',
+    '管理器无变更。'
+  ] },
+  { version: '0.3.3-deskduo.4', changes: [
+    '支持手机端在任务运行时保存草稿，并通过加密连接上传已移除照片元数据的图片。',
+    '管理器无变更。'
+  ] },
+  { version: '0.3.3-deskduo.3', changes: [
+    '支持电脑端 HTTPS 中继和 WSL Claude Code 直连，修复桌面桥接超时与工具历史过大导致的回复丢失。',
+    '管理器无变更。'
+  ] },
   { version: '0.3.2', changes: [
     '新会话默认跟随 Codex Desktop 当前项目生效的模型和思考强度，并按工作目录显示实际模型与档位；未手动选择时不再提交模型或推理覆盖值，避免反复选中模型目录中的 Codex Auto Review。',
     '新会话可明确选择“跟随桌面”；临时出现在一条新会话中的选择不会写入下一条会话。重新打开已有聊天时继续使用该聊天自己的模型和思考强度。',

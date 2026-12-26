@@ -1,4 +1,4 @@
-import { discardDraftImages, forgetDraftImages, maxImages, type DraftImage } from './codex-images';
+import { discardDraftImages, forgetDraftImages, imageLimit, maxImages, type DraftImage } from './codex-images';
 import { conversationKey, type ProviderId } from './conversation-ref';
 import { readingPositions } from './reading-positions';
 
@@ -35,7 +35,7 @@ function valid(value: unknown, now: number): value is SavedDraft {
   if (!value || typeof value !== 'object') return false;
   const draft = value as Partial<SavedDraft>;
   return typeof draft.origin === 'string' && !!draft.origin && draft.origin.length <= 1024
-    && (draft.provider === undefined || draft.provider === 'codex' || draft.provider === 'antigravity')
+    && (draft.provider === undefined || draft.provider === 'codex' || draft.provider === 'antigravity' || draft.provider === 'claude' || draft.provider === 'chatgpt')
     && typeof draft.threadId === 'string' && /^[A-Za-z0-9_-]{1,180}$/.test(draft.threadId)
     && typeof draft.text === 'string' && draft.text.length <= maxText
     && (draft.images === undefined || Array.isArray(draft.images) && draft.images.length <= maxImages
@@ -118,6 +118,15 @@ export function createCodexDrafts(storage?: DraftStorage, now = Date.now) {
         }
         if (next !== old) entry.listeners.forEach(listener => listener());
       };
+      // Delayed receipts may arrive after the next draft has been started.
+      const confirmImages = (ids?: string[]) => {
+        const current = get();
+        if (!Array.isArray(ids) || !current.images) return;
+        const removed = current.images.filter(image => ids.includes(image.id));
+        if (!removed.length) return;
+        update({ ...current, images: current.images.filter(image => !ids.includes(image.id)) });
+        void discardDraftImages(removed, { gateway: host, provider, conversationId: threadId }).catch(() => {});
+      };
       return {
         get,
         subscribe(listener: () => void) {
@@ -128,18 +137,13 @@ export function createCodexDrafts(storage?: DraftStorage, now = Date.now) {
         addImages(images: DraftImage[]) {
           const current = get();
           const combined = [...(current.images ?? []), ...images];
-          if (live.get(key) !== entry || current.working || current.uncertain || combined.length > maxImages) return false;
+          if (live.get(key) !== entry || current.working || current.uncertain || combined.length > imageLimit(provider)) return false;
           update({ ...current, images: combined });
           return true;
         },
+        confirmImages,
         removeImage(id: string) {
-          const current = get();
-          if (current.working || current.uncertain || !current.images) return;
-          const removed = current.images.filter(item => item.id === id);
-          if (removed.length) {
-            update({ ...current, images: current.images.filter(item => item.id !== id) });
-            void discardDraftImages(removed, { gateway: host, provider, conversationId: threadId }).catch(() => {});
-          }
+          if (!get().working && !get().uncertain) confirmImages([id]);
         },
         acknowledge() { if (get().uncertain) update({ ...get(), uncertain: false }); },
         begin(text?: string) {

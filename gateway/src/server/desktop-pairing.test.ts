@@ -11,6 +11,7 @@ import { WebSocket, WebSocketServer } from 'ws';
 
 import { apiBoundary } from './api-boundary.js';
 import { SessionConnections } from './session-connections.js';
+import type { PhoneEntry } from './tailnet-listener.js';
 
 let server: Server;
 let webSockets: WebSocketServer;
@@ -18,6 +19,7 @@ let connections: SessionConnections;
 let url: string;
 let adminCookie: string;
 let qrText: string;
+let relayEntry: PhoneEntry | undefined;
 let clock = Date.now();
 let dataDir: string;
 let auth: typeof import('./auth.js');
@@ -54,7 +56,7 @@ beforeAll(async () => {
   vi.resetModules();
   auth = await import('./auth.js');
   const { desktopPairing } = await import('./desktop-pairing.js');
-  await auth.setPassword('synthetic manager password');
+  await auth.setPassword(randomBytes(32).toString('hex'));
   adminCookie = auth.sessionCookie(auth.issueSession('Windows Chrome/126'), false).split(';')[0]!;
   const generate = QRCode.toDataURL.bind(QRCode);
   vi.spyOn(QRCode, 'toDataURL').mockImplementation((text: string, options?: object) => {
@@ -62,6 +64,7 @@ beforeAll(async () => {
     return generate(text, options);
   });
   const app = express();
+  app.set('trust proxy', ['loopback']);
   app.use(express.json());
   app.use('/api', apiBoundary((req, res, next) => {
     if (auth.readSessionCookie(req.headers.cookie)) next(); else res.sendStatus(401);
@@ -69,7 +72,7 @@ beforeAll(async () => {
   connections = new SessionConnections();
   app.use(desktopPairing({
     now: () => clock, codexStatus: () => 'ready',
-    entry: () => ({ ready: true, urls: ['http://device.example.ts.net:4546', 'http://100.64.0.1:4546'], label: 'private fixture' }),
+    entry: () => relayEntry ?? { ready: true, urls: ['http://device.example.ts.net:4546', 'http://100.64.0.1:4546'], label: 'private fixture' },
     ownsPhoneSocket: req => req.get('x-fixture-phone-entry') === 'yes',
     recheck: () => connections.recheck(),
   }));
@@ -91,7 +94,7 @@ beforeAll(async () => {
   url = 'http://127.0.0.1:' + address.port;
 });
 
-beforeEach(() => { clock = Date.now(); });
+beforeEach(() => { clock = Date.now(); relayEntry = undefined; });
 afterAll(async () => {
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
@@ -102,6 +105,25 @@ afterAll(async () => {
 });
 
 describe('AgentRelay pairing', () => {
+  it('pins the relay in the QR and allows secure app sessions but not forwarded administration', async () => {
+    const urls = ['https://192.0.2.1:18443'];
+    const pin = 'ab'.repeat(32);
+    relayEntry = { ready: true, urls, label: 'relay', certSha256: pin };
+    const response = await post('/deskduo/offer', {}, { cookie: adminCookie, ...origin() });
+    expect(response.status).toBe(200);
+    const payload = JSON.parse(qrText);
+    expect(payload).toMatchObject({ v: 1, urls, pin });
+    const forwarded = { 'x-forwarded-proto': 'https', 'x-forwarded-for': '192.0.2.2' };
+    expect((await fetch(url + '/deskduo', { headers: { ...forwarded, cookie: adminCookie } })).status).toBe(403);
+    const paired = await post('/api/app/pair', { code: payload.code }, { ...forwarded, 'x-deskduo-install': installId() });
+    expect(paired.status).toBe(200);
+    expect(paired.headers.get('set-cookie')).toContain('; Secure');
+    const renewed = await post('/api/app/renew', {}, { ...forwarded, cookie: cookie(paired) });
+    expect(renewed.status).toBe(200);
+    expect(renewed.headers.get('set-cookie')).toContain('; Secure');
+    expect(auth.readSessionCookie(cookie(renewed))).not.toBeNull();
+  });
+
   it('requires a local authenticated operator and rejects forwarded manager calls', async () => {
     const page = await fetch(url + '/deskduo');
     expect(page.status).toBe(200);
@@ -197,4 +219,12 @@ describe('AgentRelay pairing', () => {
     expect(response.headers.get('set-cookie')).not.toContain('; Secure');
     expect(auth.readSessionCookie(cookie(response))).not.toBeNull();
   });
+});
+
+it('never treats a marked frpc loopback socket as local', async () => {
+  const { localSetupRequest, relaySockets } = await import('./request-security.js');
+  const req = { socket: { remoteAddress: '127.0.0.1' }, get: () => undefined } as unknown as express.Request;
+  expect(localSetupRequest(req)).toBe(true);
+  relaySockets.add(req.socket);
+  expect(localSetupRequest(req)).toBe(false);
 });

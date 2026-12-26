@@ -104,7 +104,7 @@ export function CodexHistory({ thread, connected, channel, writable, origin }: {
           <button className="danger" type="button" disabled={!connected || !loaded || working || uncertain}
             onClick={() => void history.stop()}>停止</button>
         </> : <button className="control" disabled={!connected || !loaded || working || uncertain || !draft.trim()} type="submit">发送</button>}
-        {uncertain && <button className="control" type="button" onClick={history.acknowledgeDraft}>已核对原对话</button>}
+        {uncertain && <button className="control" type="button" onClick={() => history.acknowledgeDraft(false)}>已核对原对话</button>}
       </div>
       {actionError && <p className="notice" role="status">{actionError}</p>}
     </form>}

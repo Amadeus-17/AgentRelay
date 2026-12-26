@@ -19,6 +19,7 @@ internal data class GatewaySession(
     val issuedAt: Long,
     val fallbackIp: String? = null,
     val useFallback: Boolean = false,
+    val certSha256: String? = null,
 )
 
 internal class SecureTokenStore(context: Context) {
@@ -39,6 +40,7 @@ internal class SecureTokenStore(context: Context) {
         return GatewaySession(
             json.getString("name"), json.getString("origin"), json.getString("cookie"), json.getLong("issuedAt"),
             json.optString("fallbackIp").takeIf { it.isNotEmpty() }, json.optBoolean("useFallback"),
+            json.optString("certSha256").takeIf { it.isNotEmpty() },
         )
     }
 
@@ -50,6 +52,7 @@ internal class SecureTokenStore(context: Context) {
             .put("issuedAt", session.issuedAt)
             .put("fallbackIp", session.fallbackIp)
             .put("useFallback", session.useFallback)
+            .put("certSha256", session.certSha256)
             .toString())
     }
 

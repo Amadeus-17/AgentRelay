@@ -1,3 +1,4 @@
+import { CodexMute } from './collab-mute.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Router, type ErrorRequestHandler } from 'express';
@@ -79,6 +80,7 @@ function subscriptionValue(value: unknown): PushSubscription | null {
 }
 
 export class PushNotifications {
+  readonly mute = new CodexMute();
   private readonly file: string;
   private readonly state: PushState;
   private readonly subscriptions: Map<string, PushSubscription>;
@@ -174,6 +176,7 @@ export class PushNotifications {
   }
 
   private async conversationTitle(threadId: string, params: Record<string, unknown>): Promise<string> {
+    if (this.mute.check({ ...params, threadId })) return '';
     const fromEvent = threadTitle(params.thread) ?? firstText(params.threadName, params.name);
     if (fromEvent) return truncateReply(fromEvent);
     if (this.readThread) {
@@ -183,6 +186,7 @@ export class PushNotifications {
           Promise.resolve().then(() => this.readThread!(threadId)),
           new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 1500); })
         ]);
+        if (this.mute.check({ threadId, thread: recordValue(result)?.thread })) return '';
         const fromNative = threadTitle(recordValue(result)?.thread);
         if (fromNative) return truncateReply(fromNative);
       } catch { /* Title metadata must not prevent status delivery. */ }
@@ -204,6 +208,7 @@ export class PushNotifications {
       const heartbeat = response ? parseHeartbeatResponse(response) : null;
       if (heartbeat?.decision === 'DONT_NOTIFY') return;
       const title = await this.conversationTitle(threadId, params);
+      if (!title) return;
       const reply = response ? truncateReply(heartbeat ? heartbeat.message || heartbeat.visibleText : response) : null;
       await this.notify({
         title, body: reply ? `${status}：${reply}` : status, tag: `codex-turn-${threadId}`,
@@ -218,9 +223,13 @@ export class PushNotifications {
     if (!this.subscriptions.size || !this.watchedThreads.has(threadId)) return;
     const questions = method === 'item/tool/requestUserInput' && Array.isArray(params.questions)
       ? params.questions.map(value => firstText(recordValue(value)?.question)).filter(Boolean).join('；') : null;
+    const message = method === 'mcpServer/elicitation/request' && firstText(params.message);
+    const title = await this.conversationTitle(threadId, params);
+    if (!title) return;
     await this.notify({
-      title: await this.conversationTitle(threadId, params),
-      body: method === 'item/tool/requestUserInput' ? `需要你回答${questions ? `：${truncateReply(questions)}` : ''}` : '任务需要你的确认',
+      title,
+      body: method === 'item/tool/requestUserInput' ? `需要你回答${questions ? `：${truncateReply(questions)}` : ''}`
+        : message ? `需要你确认：${truncateReply(message)}` : '任务需要你的确认',
       tag: `${method === 'item/tool/requestUserInput' ? 'codex-question' : 'codex-approval'}-${threadId}`, url: `/?thread=${encodeURIComponent(threadId)}`, threadId
     });
   }
@@ -241,8 +250,10 @@ export class PushNotifications {
     });
     if (!titles.length) return;
     console.debug('[async-questions] notification requested', { count: titles.length });
+    const title = await this.conversationTitle(threadId, params);
+    if (!title) return;
     await this.notify({
-      title: await this.conversationTitle(threadId, params), body: `需要你回答：${truncateReply(titles.join('；'))}`,
+      title, body: `需要你回答：${truncateReply(titles.join('；'))}`,
       tag: `codex-question-${threadId}`, url: `/?thread=${encodeURIComponent(threadId)}`, threadId
     });
   }

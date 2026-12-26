@@ -1,9 +1,9 @@
 import { execFile } from 'node:child_process';
-import { realpath, stat } from 'node:fs/promises';
+import { lstat, readdir, realpath, stat } from 'node:fs/promises';
 import { isIP } from 'node:net';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { record, utc, type ProviderConfig } from './state.js';
+import { readLocal, record, utc, type ProviderConfig } from './state.js';
 
 export interface AntigravityQuota {
   observedAt: string;
@@ -149,6 +149,74 @@ async function officialUsage(executable: string): Promise<unknown> {
   return JSON.parse(stdout);
 }
 
+type Bars = AntigravityQuota['bars'];
+
+function addWindow(bars: Bars, label: string, minutes: 300 | 10080, fraction: unknown, reset: number, now: number) {
+  if (typeof fraction !== 'number' || !(fraction >= 0 && fraction <= 1) || !Number.isFinite(reset) ||
+      minutes === 300 && reset <= now || bars.some(b => b.label === label && b.minutes === minutes)) return;
+  bars.push({ label, minutes, usedPercent: Math.round((1 - fraction) * 10000) / 100, resetsAt: Math.floor(reset / 1000) });
+}
+
+function sampleBars(input: unknown, now: number): Bars {
+  const root = record(input);
+  const collection = root.samples ?? root.windows ?? root.series ?? input;
+  const entries = Array.isArray(collection) ? collection : Object.values(record(collection));
+  const samples = entries.flatMap(entry => {
+    const { id, lastAt, checkpoints, resetTimeMs } = record(entry);
+    const match = typeof id === 'string' && /^(.+?)[:|/_-]+(gemini|3p)-(5h|weekly)(?:[:|/_-].*)?$/.exec(id);
+    const time = typeof lastAt === 'number' ? lastAt : Date.parse(String(lastAt));
+    if (!match || !Number.isFinite(time) || !Array.isArray(checkpoints)) return [];
+    return [{ account: match[1], time, label: match[2] === 'gemini' ? 'Gemini' : 'Claude / GPT',
+      minutes: windowMinutes.get(match[3]!)!, fraction: record(checkpoints.at(-1)).fraction, reset: Number(resetTimeMs) }];
+  }).sort((a, b) => b.time - a.time);
+  const bars: Bars = [];
+  const seen = new Set<string>();
+  for (const sample of samples) {
+    const key = sample.label + sample.minutes;
+    if (sample.account !== samples[0]?.account || seen.has(key)) continue;
+    seen.add(key);
+    addWindow(bars, sample.label, sample.minutes, sample.fraction, sample.reset, now);
+  }
+  return bars;
+}
+
+async function latestModels(directory: string) {
+  if (!(await lstat(directory)).isDirectory()) return [];
+  const files = [];
+  for (const entry of await readdir(directory, { withFileTypes: true })) {
+    if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+    const file = path.join(directory, entry.name);
+    const info = await lstat(file).catch(() => null);
+    if (info?.isFile() && info.size <= 512 * 1024) files.push({ file, time: info.mtimeMs });
+  }
+  for (const { file } of files.sort((a, b) => b.time - a.time)) {
+    try {
+      const { models } = record(JSON.parse(await readLocal(file, directory, 512 * 1024))?.result);
+      if (Array.isArray(models) && models.length) return models;
+    } catch { /* A receipt may be rotating. */ }
+  }
+  return [];
+}
+
+export async function readLocalQuota(profile: string | undefined, directory: string, now: number): Promise<AntigravityQuota | null> {
+  let bars: Bars = [];
+  if (profile && path.isAbsolute(profile)) {
+    const file = path.join(profile, '.gemini', 'antigravity', 'plugin_data', 'agy-powertools', 'quota-samples.json');
+    try {
+      bars = sampleBars(JSON.parse(await readLocal(file, profile, 8 << 20)), now);
+    } catch { /* Optional plugin. */ }
+  }
+  if (bars.filter(b => b.minutes === 300).length < 2) {
+    for (const model of await latestModels(path.join(directory, 'receipts')).catch(() => [])) {
+      const { id, quota } = record(model);
+      if (typeof id !== 'string' || !/^(gemini|claude)-/.test(id)) continue;
+      const { remainingFraction, resetTime } = record(quota);
+      addWindow(bars, id.startsWith('gemini-') ? 'Gemini' : 'Claude / GPT', 300, remainingFraction, Date.parse(String(resetTime)), now);
+    }
+  }
+  return bars.length ? { observedAt: new Date(now).toISOString(), bars } : null;
+}
+
 export function createAntigravityQuotaReader({ clock = Date.now, run = officialUsage,
   env = process.env, platform = process.platform }: {
     clock?: () => number;
@@ -166,7 +234,8 @@ export function createAntigravityQuotaReader({ clock = Date.now, run = officialU
     if (cache?.scope === scope && cache.until > clock()) return cache.value;
     if (pending?.scope === scope) return pending.result;
     const result = Promise.resolve().then(() => run(executable))
-      .then(value => readQuotaSnapshot(value, clock())).catch(() => null);
+      .then(value => readQuotaSnapshot(value, clock())).catch(() => null)
+      .then(value => value ?? readLocalQuota(env.USERPROFILE, config.directory, clock())).catch(() => null);
     pending = { scope, result };
     const value = await result;
     if (pending?.result === result) {

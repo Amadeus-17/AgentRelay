@@ -11,7 +11,7 @@ function modelName(label: string, id: string) {
 export function ModelSheet({ settings, focus, onChanged, onClose }: {
   settings: CodexModels; focus: 'model' | 'effort'; onChanged: () => void; onClose: () => void;
 }) {
-  return <ChoiceSheet title="模型与推理" onClose={onClose}>
+  return <ChoiceSheet title={settings.efforts.length >= 2 ? '模型与推理' : '选择模型'} onClose={onClose}>
     <section className="dd-model-options" aria-label="模型">
       <h3>模型</h3>
       <div className="dd-model-list">
@@ -22,24 +22,24 @@ export function ModelSheet({ settings, focus, onChanged, onClose }: {
           return <button type="button" className="dd-model-option" aria-pressed={selected}
             autoFocus={focus === 'model' && selected} key={option.value}
             onClick={() => { settings.selectModel(option.value); onChanged(); }}>
-            <span><strong>{inherited ? '跟随桌面' : modelName(option.label, option.value)}</strong>
+            <span><strong>{inherited ? option.label.split(' · ')[0] : modelName(option.label, option.value)}</strong>
               {detail && <small>{detail}</small>}</span>
             {selected && <span aria-hidden="true" className="dd-choice-tick">✓</span>}
           </button>;
         })}
       </div>
     </section>
-    <section className="dd-effort-options" aria-label="推理强度">
+    {settings.efforts.length >= 2 && <section className="dd-effort-options" aria-label="推理强度">
       <h3>推理强度</h3>
       <div className="dd-effort-segments">
         {settings.efforts.map(option => <button type="button" aria-pressed={option.value === settings.effort}
           autoFocus={focus === 'effort' && option.value === settings.effort} key={option.value}
           onClick={() => { settings.selectEffort(option.value); onChanged(); }}>
-          {option.value ? option.label : '跟随桌面'}
+          {option.value ? option.label : option.label.split(' · ')[0]}
         </button>)}
       </div>
       {settings.effortHint && <small>{settings.effortHint}</small>}
-    </section>
+    </section>}
     <footer className="dd-choice-footer"><small>下一轮生效</small><button type="button" className="dd-primary" onClick={onClose}>完成</button></footer>
   </ChoiceSheet>;
 }

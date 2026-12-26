@@ -6,6 +6,7 @@ import express from 'express';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { filePreviewRouter, readPreviewFile } from './file-preview.js';
 import { OfficePreviews, OfficePreviewError } from './office-preview.js';
+import { DocumentPageRenderer } from './document-pages.js';
 
 // Use Node's HTTP client: an OS-assigned test port can be on Fetch's blocked-port list.
 function request(url: string | URL, options: { headers?: Record<string, string> } = {}): Promise<Response> {
@@ -36,14 +37,20 @@ describe('authenticated local previews', () => {
     await fs.writeFile(path.join(directory, 'page.html'), '<!doctype html><h1>Preview</h1>', 'utf8');
     await fs.writeFile(path.join(directory, 'large.txt'), 'x'.repeat(1024 * 1024 + 10), 'utf8');
     await fs.writeFile(path.join(directory, 'document.docx'), Buffer.from([80, 75, 0, 3]));
+    const office = new OfficePreviews(async source => {
+      if (source.endsWith('encrypted.docx')) throw new OfficePreviewError('Synthetic encrypted file', 422);
+      if (source.endsWith('unavailable.xlsx')) throw new OfficePreviewError('转换器不可用。', 503);
+      return Buffer.from('%PDF-synthetic');
+    });
+    const pages = new DocumentPageRenderer(office, async (_, page) => ({
+      pageCount: 2, data: Buffer.from(page === 1 ? 'RIFF....WEBP' : '\x89PNG', 'latin1')
+    }));
     const app = express();
     app.use('/api/file-preview', filePreviewRouter((req, res, next) => {
       if (req.get('cookie') !== 'preview=test') { res.sendStatus(401); return; }
       next();
-    }, new OfficePreviews(async source => {
-      if (source.endsWith('encrypted.docx')) throw new OfficePreviewError('Synthetic encrypted file', 422);
-      return Buffer.from('%PDF-synthetic');
-    })));
+    }, office, undefined, pages));
+    await fs.writeFile(path.join(directory, 'unavailable.xlsx'), 'fixture');
     await fs.writeFile(path.join(directory, 'encrypted.docx'), 'encrypted fixture');
     server = app.listen(0, '127.0.0.1');
     await new Promise<void>(resolve => server.once('listening', resolve));
@@ -86,6 +93,36 @@ describe('authenticated local previews', () => {
     const error = await request(origin + encrypted.previewUrl, { headers: { cookie: 'preview=test' } });
     expect(error.status).toBe(422);
     expect(await error.json()).toEqual({ error: 'Synthetic encrypted file' });
+  });
+  it('authenticates both page routes and returns private, typed page images', async () => {
+    const file = path.join(directory, 'document.docx');
+    const url = (route: string) => `${origin}/api/file-preview/${route}?path=${encodeURIComponent(file)}`;
+    const options = { headers: { cookie: 'preview=test' } };
+    expect((await request(url('pages'))).status).toBe(401);
+    expect((await request(url('page') + '&page=1')).status).toBe(401);
+    expect(await (await request(url('pages'), options)).json()).toEqual({
+      path: await fs.realpath(file), name: 'document.docx', kind: 'office', pageCount: 2, revision: expect.any(String)
+    });
+    for (const [page, mime] of [[1, 'image/webp'], [2, 'image/png']]) {
+      const response = await request(url('page') + '&page=' + page, options);
+      expect(response.status).toBe(200);
+      expect(response.headers.get('content-type')).toBe(mime);
+      expect(response.headers.get('cache-control')).toBe('no-store');
+      expect(response.headers.get('x-content-type-options')).toBe('nosniff');
+    }
+    for (const page of ['', '0', '-1', '1.5', '3', '501', '1&page=2']) {
+      expect((await request(url('page') + '&page=' + page, options)).status).toBe(400);
+    }
+  });
+  it('reports page preview failures as JSON without exposing filesystem errors', async () => {
+    for (const [file, status] of [['relative.pdf', 400], [path.join(directory, 'report.md'), 400],
+      [path.join(directory, 'absent.pdf'), 404], [path.join(directory, 'encrypted.docx'), 422],
+      [path.join(directory, 'unavailable.xlsx'), 503]] as const) {
+      const response = await request(`${origin}/api/file-preview/pages?path=${encodeURIComponent(file)}`,
+        { headers: { cookie: 'preview=test' } });
+      expect(response.status).toBe(status);
+      expect(await response.json()).toEqual({ error: expect.any(String) });
+    }
   });
   it('requires authentication for metadata and raw content', async () => {
     const result = await readPreviewFile(path.join(directory, 'page.html'));

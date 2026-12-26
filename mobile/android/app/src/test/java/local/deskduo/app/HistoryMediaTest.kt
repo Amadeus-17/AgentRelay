@@ -53,6 +53,38 @@ class HistoryMediaTest {
         assertThrows(HistoryMediaFailure::class.java) { request.document(JSONObject(data.toString()).put("truncated", "false")) }
     }
 
+    @Test fun pageRequestsValidatePathsRangesAndReturnedMetadata() {
+        for (ext in listOf("pptx", "docx", "xlsx", "PDF", "rtf", "odt", "ods", "odp", "doc", "ppt", "xls")) {
+            val path = "E:/样本/report.$ext"
+            val info = HistoryMediaRequest(session.origin, path, HistoryMedia.DOCUMENT_PAGES)
+            assertEquals("/api/file-preview/pages", info.request(session).url.encodedPath)
+            val payload = JSONObject().put("path", path.replace('/', '\\')).put("name", "report.$ext")
+                .put("revision", "r1").put("pageCount", 500)
+            assertEquals(HistoryDocumentPages("report.$ext", 500, "r1"), info.documentPages(payload))
+            for ((key, value) in listOf("name" to "wrong", "path" to "E:/report.$ext", "revision" to "",
+                "pageCount" to 0, "pageCount" to 501, "pageCount" to 1.5, "pageCount" to "1")) {
+                assertThrows(HistoryMediaFailure::class.java) {
+                    info.documentPages(JSONObject(payload.toString()).put(key, value))
+                }
+            }
+            val page = HistoryMediaRequest(session.origin, path, HistoryMedia.DOCUMENT_PAGE, 500, 1800).request(session)
+            assertEquals("/api/file-preview/page", page.url.encodedPath)
+            assertEquals("500", page.url.queryParameter("page"))
+            assertEquals("1800", page.url.queryParameter("width"))
+            assertEquals("image/webp,image/png", page.header("Accept"))
+        }
+        for ((page, width) in listOf(null to null, 0 to null, 501 to null, 1 to 479, 2 to 1801)) {
+            assertThrows(HistoryMediaFailure::class.java) {
+                HistoryMediaRequest(session.origin, "E:/a.pdf", HistoryMedia.DOCUMENT_PAGE, page, width)
+            }
+        }
+        for (path in listOf("a.pdf", "E:/../a.pdf", "E:/a.exe", "https://example.org/a.pdf", "E:/a.txt:b.doc")) {
+            assertThrows(HistoryMediaFailure::class.java) {
+                HistoryMediaRequest(session.origin, path, HistoryMedia.DOCUMENT_PAGE, 1)
+            }
+        }
+    }
+
     @Test fun acceptsRasterTypesAndCapsDimensionsBeforeDecoding() {
         assertEquals("image/png", historyImageMime("Image/PNG ; encoding=binary"))
         assertEquals("image/bmp", historyImageMime("image/x-ms-bmp"))

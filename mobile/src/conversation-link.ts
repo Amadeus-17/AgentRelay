@@ -18,16 +18,17 @@ export function parseConversationLink(value: string): ConversationDestination | 
   try {
     const url = new URL(value);
     if (url.protocol !== 'agentrelay:' || url.host !== 'conversation' || url.username || url.password || url.hash) return;
-    const match = /^\/(codex|antigravity)\/([A-Za-z\d_-]{1,180})$/.exec(url.pathname);
+    const match = /^\/(codex|antigravity|chatgpt|claude)\/([A-Za-z\d_-]{1,180})$/.exec(url.pathname);
     if (!match) return;
     const provider = match[1] as ProviderId;
     const id = match[2];
-    if (provider === 'antigravity' && !uuid.test(id)) return;
+    if (provider === 'chatgpt' && id.length > 128) return;
+    if ((provider === 'antigravity' || provider === 'claude') && !uuid.test(id)) return;
     const gateways = url.searchParams.getAll('gateway');
     if (gateways.length > 1 || [...url.searchParams.keys()].some(key => key !== 'gateway')) return;
     const origin = gateways.length ? gatewayOrigin(gateways[0]) : undefined;
     if (gateways.length && !origin) return;
-    return { provider, conversationId: provider === 'antigravity' ? id.toLowerCase() : id, gatewayOrigin: origin };
+    return { provider, conversationId: provider === 'antigravity' || provider === 'claude' ? id.toLowerCase() : id, gatewayOrigin: origin };
   } catch { return; }
 }
 

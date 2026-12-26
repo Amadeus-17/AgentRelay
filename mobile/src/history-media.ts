@@ -6,18 +6,55 @@ export type HistoryImageSource = { url: string } | { path: string };
 const inlineImage = /^data:image\/(?:png|jpe?g|webp|gif|bmp|avif);base64,/i;
 const imageFile = /\.(?:png|jpe?g|webp|gif|bmp|avif)$/i;
 const textFile = /\.(?:md|markdown|txt|csv|tsv|json|log)$/i;
+const pagedDocumentFile = /\.(?:pdf|ppt|pptx|doc|docx|xls|xlsx|odt|ods|odp|rtf)$/i;
 const isDrivePath = (value: string) => /^[A-Za-z]:\/[^\x00-\x1f:]+$/.test(value);
 
 export function isInlineHistoryImage(value: string): boolean {
   return inlineImage.test(value);
 }
 
-export function historyFile(href: string, cwd = ''): { path: string; type: 'image' | 'text' } | undefined {
+// One viewer and one revision. A tap can reuse a pending next-page prefetch.
+export function documentPageLoader(read: (page: number) => Promise<{ url: string }>) {
+  const cache = new Map<number, string>();
+  const pending = new Map<number, Promise<string>>();
+  function load(page: number): Promise<string> {
+    const cached = cache.get(page);
+    if (cached) {
+      cache.delete(page);
+      cache.set(page, cached);
+      return Promise.resolve(cached);
+    }
+    const existing = pending.get(page);
+    if (existing) return existing;
+    const request = read(page).then(({ url }) => {
+      if (!isInlineHistoryImage(url)) throw Error('文档页面图像无效。');
+      if (pending.get(page) === request) {
+        cache.set(page, url);
+        if (cache.size > 16) cache.delete(cache.keys().next().value!);
+      }
+      return url;
+    }).finally(() => {
+      if (pending.get(page) === request) pending.delete(page);
+    });
+    pending.set(page, request);
+    return request;
+  }
+  return { load, clear() { cache.clear(); pending.clear(); } };
+}
+
+export function historyFile(href: string, cwd = ''): { path: string; type: 'image' | 'text' | 'pages' } | undefined {
   if (href.length > 4096 || /^\/\//.test(href)) return;
   const target = previewTarget(href, cwd);
   if (target?.kind !== 'file' || !isDrivePath(target.path)) return;
   if (imageFile.test(target.path)) return { path: target.path, type: 'image' };
   if (textFile.test(target.path)) return { path: target.path, type: 'text' };
+  if (pagedDocumentFile.test(target.path) && target.path.length <= 4096 &&
+      !/[<>"|?*\x7f]|[. ]\/|\/\//.test(target.path) && !/^[\\/]{2}/.test(href)) {
+    try {
+      if (/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(decodeURIComponent(href))) return;
+    } catch { return; }
+    return { path: target.path, type: 'pages' };
+  }
 }
 
 export function desktopHistoryImage(path: string): HistoryImageSource | undefined {

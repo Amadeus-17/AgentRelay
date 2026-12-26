@@ -1,9 +1,62 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildInteractionReply, collectPendingInteractions } from './native-interactions.mjs';
+import { buildInteractionReply, collectPendingInteractions, collectWaitingApprovals } from './native-interactions.mjs';
 
 const trajectoryId = '11111111-2222-3333-4444-555555555555';
 const waiting = 'CORTEX_STEP_STATUS_WAITING';
+
+test('reports browser and unrecognized waiting steps as bounded desktop-only hints', () => {
+  const download = 'Allow download from http://127.0.0.1:48498?';
+  const browser = { status: waiting, type: 'BROWSER_ACTION', metadata: { executionId: 'run1', createdAt: 'now' },
+    requestedInteraction: { browserAction: { actionDescription: ' \nAllow\0download from http://127.0.0.1:48498?\u202e ' } } };
+  const steps = [
+    { status: 9, requestedInteraction: { mcp: { private: 'hidden' } } },
+    { status: waiting, requestedInteraction: { permission: { message: 'Alternate permission' } } },
+    { status: 9, type: 'CORTEX_STEP_TYPE_OPEN_BROWSER_URL', openBrowserUrl: { url: 'https://example.test' } },
+    { status: 9, requestedInteraction: { confirmBrowserSetup: { title: 'x'.repeat(200) } } },
+    { status: waiting, type: 'CORTEX_STEP_TYPE_INVOKE_SUBAGENT', requestedInteraction: {} },
+    { ...browser, status: 'CORTEX_STEP_STATUS_RUNNING' }, browser,
+  ];
+  assert.deepEqual(collectPendingInteractions(steps, trajectoryId), []);
+  const found = collectWaitingApprovals(steps, trajectoryId, 30);
+  assert.deepEqual(found.map(item => item.summary), [download, 'x'.repeat(160), 'https://example.test', 'Alternate permission', 'mcp']);
+  assert.equal(found[0].interactionType, 'browserAction');
+  for (const item of found) {
+    assert.match(item.id, /^[a-f0-9]{64}$/);
+    assert.equal(item.kind, 'desktop_approval');
+    assert.equal(buildInteractionReply(item, { allow: true }), undefined);
+    assert.equal(buildInteractionReply(item, { allow: false }), undefined);
+  }
+  assert.equal(found[0].id, collectWaitingApprovals([browser], trajectoryId, 36)[0].id);
+  assert.notEqual(found[0].id, collectWaitingApprovals([browser], trajectoryId, 37)[0].id);
+  assert.notEqual(found[0].id, collectWaitingApprovals([browser], 'other', 36)[0].id);
+  assert.deepEqual(collectWaitingApprovals([browser], 'invalid/trajectory'), []);
+  assert.equal(collectWaitingApprovals(Array(40).fill(browser), trajectoryId).length, 32);
+});
+
+test('reuses actionable IDs without extending reply privileges to display hints', () => {
+  const steps = [permission([1]), command('Write-Output test'), question(),
+    { status: waiting, requestedInteraction: { filePermission: { absolutePathUri: 'file:///C:/test' } } }];
+  const entries = collectPendingInteractions(steps, trajectoryId, 15);
+  const hints = collectWaitingApprovals(steps, trajectoryId, 15);
+  assert.deepEqual(hints.map(({ id, kind }) => [id, kind]), entries.map(({ id, kind }) => [id, kind]));
+  assert.deepEqual(hints.map(item => item.summary), ['file:///C:/test', 'Choose a single option', 'Write-Output test', 'Read the local file']);
+  for (const item of hints) assert.equal(buildInteractionReply(item, { allow: true }), undefined);
+});
+
+test('a description or approval type can signal a prompt without a reply schema, but a timer cannot', () => {
+  const steps = [
+    { status: waiting, type: 'CORTEX_STEP_TYPE_TIMER', title: 'Waiting for a timer' },
+    { status: waiting, type: 'CORTEX_STEP_TYPE_INVOKE_SUBAGENT', childCascadeId: trajectoryId },
+    { status: 9, type: 'CORTEX_STEP_TYPE_PERMISSION', permission: { resource: { target: 'example.test' } } },
+    { status: 9, message: 'Allow download from example.test?' },
+    { status: 9, requestedInteraction: { futureApproval: { title: 'x'.repeat(159) + '📌' } } },
+  ];
+  assert.deepEqual(collectPendingInteractions(steps, trajectoryId), []);
+  const hints = collectWaitingApprovals(steps, trajectoryId);
+  assert.deepEqual(hints.map(item => item.summary), ['x'.repeat(159), 'Allow download from example.test?', 'example.test']);
+  assert.ok(hints.every(item => item.kind === 'desktop_approval'));
+});
 
 const permission = (approvalScopeFilter) => ({
   status: waiting,

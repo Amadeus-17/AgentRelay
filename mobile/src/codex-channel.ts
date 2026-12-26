@@ -7,7 +7,7 @@ import { projectThreads } from './codex-threads';
 
 type Reply = Extract<ServerMessage, { type: 'rpc.result' | 'rpc.error' }>;
 export class ChatActionError extends Error {
-  constructor(message: string, readonly uncertain = false) { super(message); }
+  constructor(message: string, readonly uncertain = false, readonly code?: number) { super(message); }
 }
 
 const uncertainResult = '操作结果未确认。已保留草稿，请先核对原会话再手动处理。';
@@ -20,14 +20,14 @@ export function useCodexChannel(online: boolean, selectedId: string | null, orig
   onlineRef.current = online;
 
   const channel = useMemo(() => {
-    const events = { codex: new Set<(message: ServerMessage) => void>(), antigravity: new Set<(message: ServerMessage) => void>() };
+    const events = { chatgpt: new Set<(message: ServerMessage) => void>(), claude: new Set<(message: ServerMessage) => void>(), codex: new Set<(message: ServerMessage) => void>(), antigravity: new Set<(message: ServerMessage) => void>() };
     const pending = new Map<string, { finish: (reply: Reply | ChatActionError) => void; write: boolean }>();
     const approvals = new Map<string, (error?: ChatActionError) => void>();
     const sync = new CodexSync();
 
     async function send(message: ClientMessage): Promise<void> {
       if (!onlineRef.current) throw new ChatActionError('网关连接中断，本次操作没有发出。');
-      await gateway.sendChatFrame({ frame: JSON.stringify(message) }).catch((failure: { message?: string }) => {
+      await gateway.sendChatFrame({ gateway: origin, frame: JSON.stringify(message) }).catch((failure: { message?: string }) => {
         throw new ChatActionError(failure?.message || '网关连接不可用，本次操作没有发出。');
       });
     }
@@ -54,7 +54,7 @@ export function useCodexChannel(online: boolean, selectedId: string | null, orig
         const watchNext = sync.received(message);
         const providerFrame = message as ServerMessage & { provider?: unknown };
         const provider = providerFrame.provider ?? 'codex';
-        if (provider === 'codex' || provider === 'antigravity') {
+        if (provider === 'codex' || provider === 'antigravity' || provider === 'claude' || provider === 'chatgpt') {
           for (const listener of events[provider]) listener(message);
         }
         if (watchNext) watchSelected();
@@ -83,7 +83,7 @@ export function useCodexChannel(online: boolean, selectedId: string | null, orig
             if (reply instanceof ChatActionError) reject(reply);
             else if (reply.type === 'rpc.error') {
               const detail = reply.error.message || '桌面端拒绝了这次操作。';
-              reject(new ChatActionError(detail, write && /未确认|可能已|timeout|timed out|disconnected|socket/i.test(detail)));
+              reject(new ChatActionError(detail, write && /未确认|可能已|timeout|timed out|disconnected|socket/i.test(detail), reply.error.code));
             }
             else resolve(reply.result as T);
           };

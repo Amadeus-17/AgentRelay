@@ -1,4 +1,5 @@
 import { approvalDecisions, commandApprovalOptions, permissionApprovalResponse, type PermissionDecision } from '../../gateway/src/client/approval';
+import { elicitationResponse, readElicitation, type Elicitation, type ElicitationDecision, type ElicitationValues } from '../../gateway/src/client/mcp-elicitation';
 import type { ServerRequest } from '../../gateway/src/client/types';
 import type { ServerMessage } from '../../gateway/src/shared/protocol';
 import { record } from './codex-timeline';
@@ -8,11 +9,13 @@ const methods = {
   'item/fileChange/requestApproval': 'files',
   'item/permissions/requestApproval': 'permissions',
   'item/tool/requestUserInput': 'question',
+  'mcpServer/elicitation/request': 'elicitation',
 } as const;
 
 type RequestId = ServerRequest['requestId'];
 type ApprovalOption = ReturnType<typeof commandApprovalOptions>[number];
 export type CodexRequestResponse = { kind: 'approval'; decision: ApprovalOption['decision'] }
+  | { kind: 'elicitation'; decision: ElicitationDecision; values?: ElicitationValues }
   | { kind: 'answers'; answers: Record<string, string> };
 
 interface CodexQuestion {
@@ -33,6 +36,7 @@ interface RequestCardBase {
 
 export type CodexRequestCard = RequestCardBase & (
   { kind: 'question'; questions: CodexQuestion[] }
+  | ({ kind: 'elicitation' } & Elicitation)
   | { kind: 'command' | 'files' | 'permissions'; options: ApprovalOption[] }
 );
 
@@ -42,11 +46,16 @@ const approvalLabels: Record<PermissionDecision, string> = {
 const requestTitles = { command: '允许运行命令？', files: '允许修改文件？', permissions: '允许额外权限？', question: 'Codex 需要你的选择' };
 
 export type CodexServerRequest = ServerRequest & { method: keyof typeof methods };
-const approvedMethods = (method: string): method is keyof typeof methods => Object.hasOwn(methods, method);
 
 export function requestCard(request: CodexServerRequest, uncertain: boolean): CodexRequestCard {
   const { requestId, params } = request;
   const kind = methods[request.method];
+  if (kind === 'elicitation') {
+    const card = readElicitation(params);
+    const title = card.server === 'cua_repl' || /browser/i.test(card.message) ? '浏览器权限审批'
+      : card.server ? 'MCP 审批 · ' + card.server : '需要你的批准';
+    return { ...card, kind, requestId, uncertain, title, detail: [card.message, ...card.urls].join('\n') };
+  }
   const reason = typeof params.reason === 'string' ? params.reason : undefined;
   const base = { requestId, title: requestTitles[kind], uncertain };
   if (kind === 'question') {
@@ -84,7 +93,12 @@ export function responseFor(request: CodexServerRequest, response: CodexRequestR
     })) throw new Error('请回答请求中的每个问题。');
     return { answers: Object.fromEntries(card.questions.map(({ id }) => [id, { answers: [response.answers[id]] }])) };
   }
-  if (card.kind !== 'question' && response.kind === 'approval') {
+  if (card.kind === 'elicitation' && response.kind !== 'answers' && typeof response.decision === 'string') {
+    const result = elicitationResponse(card, response.decision, response.kind === 'elicitation' ? response.values : undefined);
+    if (!result) throw new Error('请核对表单内容和请求提供的审批选项。');
+    return result;
+  }
+  if (card.kind !== 'question' && card.kind !== 'elicitation' && response.kind === 'approval') {
     const option = card.options.find(option => JSON.stringify(option.decision) === JSON.stringify(response.decision));
     if (!option) throw new Error('这项请求未提供所选的审批选项。');
     if (card.kind === 'permissions' && typeof option.decision === 'string') {
@@ -97,6 +111,37 @@ export function responseFor(request: CodexServerRequest, response: CodexRequestR
 
 // Request IDs can be emitted as a number or string by different native notifications.
 const keyOf = (id: RequestId) => String(id);
+
+function isRequest(value: unknown): value is CodexServerRequest & { params: { threadId: string } } {
+  const request = record(value);
+  const thread = record(request?.params)?.threadId;
+  return typeof thread === 'string' && !!thread && typeof request?.method === 'string' && Object.hasOwn(methods, request.method)
+    && (typeof request.requestId === 'string' || typeof request.requestId === 'number');
+}
+
+function resolvedKey(frame: ServerMessage) {
+  const id = frame.type === 'server.request.resolved' ? frame.requestId
+    : frame.type === 'event' && frame.method === 'serverRequest/resolved' ? record(frame.params)?.requestId : undefined;
+  if (typeof id === 'string' || typeof id === 'number') return keyOf(id);
+}
+
+/** The directory needs pending IDs across threads, never the form contents. */
+export function updateRequestThreads(pending: Map<string, string>, frame: ServerMessage): boolean {
+  if (frame.type === 'server.request.snapshot' && Array.isArray(frame.requests)) {
+    pending.clear();
+    for (const request of frame.requests) {
+      if (isRequest(request)) pending.set(keyOf(request.requestId), request.params.threadId);
+    }
+  } else if (frame.type === 'server.request' && isRequest(frame)) {
+    pending.set(keyOf(frame.requestId), frame.params.threadId);
+  } else if (frame.type === 'bridge.status' && frame.status !== 'ready') {
+    pending.clear();
+  } else {
+    const key = resolvedKey(frame);
+    return key !== undefined && pending.delete(key);
+  }
+  return true;
+}
 
 export class CodexRequests {
   private pending = new Map<string, CodexServerRequest>();
@@ -117,12 +162,8 @@ export class CodexRequests {
   markUncertain(id: RequestId) { if (this.pending.has(keyOf(id))) this.uncertain.add(keyOf(id)); }
 
   private read(value: unknown): CodexServerRequest | undefined {
-    const request = record(value);
-    const params = record(request?.params);
-    const requestId = request?.requestId;
-    const method = request?.method;
-    if (params?.threadId !== this.threadId || (typeof requestId !== 'string' && typeof requestId !== 'number')
-      || typeof method !== 'string' || !approvedMethods(method) || this.resolved.has(keyOf(requestId))) return;
+    if (!isRequest(value) || value.params.threadId !== this.threadId || this.resolved.has(keyOf(value.requestId))) return;
+    const { requestId, method, params } = value;
     return { requestId, method, params };
   }
 
@@ -148,10 +189,8 @@ export class CodexRequests {
       this.pending.set(keyOf(request.requestId), request);
       return true;
     }
-    const id = frame.type === 'server.request.resolved' ? frame.requestId
-      : frame.type === 'event' && frame.method === 'serverRequest/resolved' ? record(frame.params)?.requestId : undefined;
-    if (typeof id !== 'string' && typeof id !== 'number') return false;
-    const key = keyOf(id);
+    const key = resolvedKey(frame);
+    if (key === undefined) return false;
     this.resolved.add(key);
     this.uncertain.delete(key);
     return this.pending.delete(key);

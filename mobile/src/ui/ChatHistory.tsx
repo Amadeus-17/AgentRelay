@@ -3,11 +3,11 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { MarkdownText, type MarkdownLink } from '../../../gateway/src/client/components/MarkdownText';
 import { activityGroupSummary, liveReplyUpdates, historyRows, replyPreview, typedReplyLength, typingInterval, type HistoryRow, type LiveReply } from './chat-history';
 import { stamp } from './format';
-import { thinkingGroupLabel } from './chat-history';
+import { moveAnchor, nearHistoryStart, prependPosition, thinkingGroupLabel } from './chat-history';
 import { questionIntro } from '../codex-async-questions';
 import { conversationKey, type ConversationRef } from '../conversation-ref';
 import { markdownHistoryImage } from '../history-media';
-import { readingPositions, type ReadingPosition } from '../reading-positions';
+import type { ReadingPosition } from '../reading-positions';
 import { AgentGlyph, BrainIcon, ChevronDown, ChevronRight, FileIcon, SparkIcon, TerminalIcon } from './icons';
 import type { AgentId, ChatActions, ChatMessageModel } from './types';
 import { HistoryFileLink, HistoryImage } from './HistoryImage';
@@ -96,11 +96,11 @@ const Prose = memo(function Prose({ message, revealed, origin, cwd }: {
 });
 
 function estimate(row: HistoryRow | undefined): number {
-  if (row?.kind !== 'message') return row?.kind === 'older' ? 50 : 38;
+  if (row?.kind !== 'message') return row?.kind === 'older' ? 44 : 38;
   if (row.message.kind === 'system') return 28;
   if (row.message.kind === 'activity' || row.message.kind === 'thinking') return 38;
   const lines = Math.max(row.message.text.split('\n').length, Math.ceil(row.message.text.length / 48));
-  return 28 + lines * 23;
+  return 28 + lines * 26;
 }
 
 function ActivityGroup({ items, expanded, onToggle }: { items: ChatMessageModel[]; expanded: boolean; onToggle: () => void }) {
@@ -200,18 +200,7 @@ function ChatHistoryPanel({ conversationRef, cwd, messages, agent, agentName, ha
   const following = useRef(true);
   const initialPositioned = useRef(false);
   const lastOffset = useRef(0);
-  const [scope] = useState(conversationRef);
-  const [savedPosition] = useState(() => scope && readingPositions.get(scope));
-  const restore = useRef({ pages: 0, lastPage: '' });
   const interacted = useRef(false);
-  const pendingPosition = useRef<ReadingPosition | null | undefined>(undefined);
-  const saveTimer = useRef<number | undefined>(undefined);
-  const savePosition = useCallback(() => {
-    if (scope && pendingPosition.current !== undefined) {
-      readingPositions.set(scope, pendingPosition.current);
-      pendingPosition.current = undefined;
-    }
-  }, [scope]);
   const reveal = useReplyTyping(messages, ready);
   const [opened, setOpened] = useState(new Set<string>());
   const [openedGroups, setOpenedGroups] = useState(new Set<string>());
@@ -221,6 +210,10 @@ function ChatHistoryPanel({ conversationRef, cwd, messages, agent, agentName, ha
   const previousThinkingGroups = useRef(new Map<string, string>());
   const rows = useMemo(() => historyRows(messages, hasOlder, openedGroups, previousGroups.current,
     previousThinkingGroups.current), [messages, hasOlder, openedGroups]);
+  const previousRows = useRef(rows);
+  type VisibleAnchor = ReadingPosition & { viewportTop?: number };
+  const visibleAnchor = useRef<VisibleAnchor | undefined>(undefined);
+  const prependAnchor = useRef<(VisibleAnchor & { until: number }) | undefined>(undefined);
   const getScrollElement = useCallback(() => scroller.current, []);
   const getItemKey = useCallback((index: number) => rows[index].key, [rows]);
   const estimateSize = useCallback((index: number) => estimate(rows[index]), [rows]);
@@ -234,8 +227,14 @@ function ChatHistoryPanel({ conversationRef, cwd, messages, agent, agentName, ha
   const writeOffset = useCallback<ScrollOptions['scrollToFn']>((offset, options, instance) => {
     const pane = instance.scrollElement;
     if (!pane) return;
+    if (options.adjustments) {
+      if (prependAnchor.current) moveAnchor(prependAnchor.current, pane.scrollTop - lastOffset.current);
+      pane.scrollTop += options.adjustments;
+      observedTop.current = lastOffset.current = pane.scrollTop;
+      return;
+    }
     const previous = observedTop.current;
-    // Row measurement and scroll-to-end reconciliation can run before a native
+    // Scroll-to-end reconciliation can run before a native
     // scroll event. Yield to that new position instead of applying an old correction.
     if (previous !== null && Math.abs(pane.scrollTop - Math.min(previous, pane.scrollHeight - pane.clientHeight)) > 1) return;
     elementScroll(offset, options, instance);
@@ -257,6 +256,68 @@ function ChatHistoryPanel({ conversationRef, cwd, messages, agent, agentName, ha
     useFlushSync: false,
   });
 
+  // This version exposes the measurement policy on the instance.
+  virtual.shouldAdjustScrollPositionOnItemSizeChange = (item, _delta, instance) =>
+    item.start < (instance.scrollOffset ?? 0) && !following.current;
+
+  const rowTop = (el: HTMLDivElement, key: string) => {
+    const row = el.querySelector<HTMLElement>('[data-row-key="' + CSS.escape(key) + '"]');
+    if (row) return row.getBoundingClientRect().top - el.getBoundingClientRect().top;
+  };
+
+  const captureAnchor = (offset: number) => {
+    const item = virtual.getVirtualItems().find(item => item.end > offset &&
+      ['message', 'activities', 'thinkingGroup'].includes(rows[item.index]?.kind));
+    if (!item) return;
+    const rowKey = rows[item.index].key;
+    const anchor: VisibleAnchor = { rowKey, inset: offset - item.start };
+    const top = scroller.current && rowTop(scroller.current, rowKey);
+    if (top != null) anchor.viewportTop = top;
+    visibleAnchor.current = anchor;
+  };
+
+  useLayoutEffect(() => {
+    const before = previousRows.current;
+    previousRows.current = rows;
+    const el = scroller.current;
+    if (!el || !initialPositioned.current || following.current) {
+      prependAnchor.current = undefined;
+      return;
+    }
+    const position = prependPosition(before, rows, visibleAnchor.current);
+    if (position) prependAnchor.current = { ...position, until: performance.now() + 600 };
+    const anchor = prependAnchor.current;
+    if (!anchor) return;
+    const index = rows.findIndex(row => row.key === anchor.rowKey);
+    let frame = 0;
+    const stabilize = (initial = false) => {
+      if (prependAnchor.current !== anchor) return;
+      if (index < 0 || following.current || performance.now() >= anchor.until) {
+        prependAnchor.current = undefined;
+        captureAnchor(el.scrollTop);
+        return;
+      }
+      if (!initial) moveAnchor(anchor, el.scrollTop - lastOffset.current);
+      const top = rowTop(el, anchor.rowKey);
+      if (top !== undefined && anchor.viewportTop !== undefined) {
+        const drift = top - anchor.viewportTop;
+        if (Math.abs(drift) >= 0.5) el.scrollTop += drift;
+      } else {
+        const target = virtual.getOffsetForIndex(index, 'start');
+        if (target) {
+          const nextTop = Math.max(0, target[0] + anchor.inset);
+          observedTop.current = lastOffset.current = nextTop;
+          virtual.scrollToOffset(nextTop);
+          el.scrollTop = nextTop;
+        }
+      }
+      observedTop.current = lastOffset.current = el.scrollTop;
+      frame = requestAnimationFrame(() => stabilize());
+    };
+    stabilize(!!position);
+    return () => cancelAnimationFrame(frame);
+  }, [rows, virtual]);
+
   useLayoutEffect(() => {
     const groups = new Map<string, string>();
     const thinkingGroups = new Map<string, string>();
@@ -275,62 +336,49 @@ function ChatHistoryPanel({ conversationRef, cwd, messages, agent, agentName, ha
     previousThinkingGroups.current = thinkingGroups;
   }, [rows]);
 
+  const lastKey = messages.at(-1)?.key;
   useLayoutEffect(() => {
-    if (!messages.length || initialPositioned.current || !ready) return;
-    if (savedPosition) {
-      const exact = rows.findIndex(row => row.key === savedPosition.rowKey);
-      const index = exact >= 0 ? exact : rows.findIndex(row =>
-        (row.kind === 'activities' || row.kind === 'thinkingGroup')
-        && row.items.some(item => ('message:' + item.key) === savedPosition.rowKey));
-      if (index >= 0) {
-        const target = virtual.getOffsetForIndex(index, 'start');
-        if (!target) return;
-        initialPositioned.current = true;
-        following.current = false;
-        virtual.scrollToOffset(target[0] + (exact >= 0 ? savedPosition.inset : 0));
-        return;
-      }
-      if (hasOlder && restore.current.pages < 6) {
-        if (loadingOlder) return;
-        const head = messages[0].key;
-        if (restore.current.lastPage !== head) {
-          restore.current.lastPage = head;
-          restore.current.pages++;
-          loadOlder();
-          return;
-        }
-      }
-    }
-    initialPositioned.current = true;
+    if (!lastKey?.startsWith('optimistic:')) return;
+    following.current = initialPositioned.current = true;
     virtual.scrollToEnd();
-  }, [hasOlder, loadOlder, loadingOlder, messages, ready, rows, savedPosition, virtual]);
+  }, [lastKey, virtual]);
 
-  useEffect(() => {
-    window.addEventListener('pagehide', savePosition);
-    document.addEventListener('visibilitychange', savePosition);
-    return () => {
-      window.removeEventListener('pagehide', savePosition);
-      document.removeEventListener('visibilitychange', savePosition);
-      window.clearTimeout(saveTimer.current);
-      savePosition();
-    };
-  }, [savePosition]);
+  const pinToEnd = useCallback((el: HTMLDivElement) => {
+    following.current = true;
+    virtual.scrollToEnd();
+    el.scrollTop = el.scrollHeight;
+    observedTop.current = lastOffset.current = el.scrollTop;
+  }, [virtual]);
 
+  const totalSize = virtual.getTotalSize();
+  useLayoutEffect(() => {
+    const el = scroller.current;
+    if (!el || !messages.length || !ready) return;
+    initialPositioned.current = true;
+    if (!interacted.current) pinToEnd(el);
+  }, [messages.length, ready, rows, totalSize, pinToEnd]);
+
+  const hasRows = rows.length > 0;
   useLayoutEffect(() => {
     const root = scroller.current;
     if (!root || typeof ResizeObserver !== 'function') return;
     let previousHeight = root.clientHeight;
     const observer = new ResizeObserver(() => {
       const height = root.clientHeight;
-      if (height === previousHeight) return;
-      // scrollTop can already reflect a jump before the browser dispatches its scroll event.
-      const wasAtEnd = root.scrollHeight - previousHeight - root.scrollTop <= 1;
+      const oldHeight = previousHeight;
       previousHeight = height;
-      if (initialPositioned.current && following.current && wasAtEnd) virtual.scrollToEnd();
+      if (!initialPositioned.current) return;
+      if (!interacted.current) {
+        pinToEnd(root);
+      } else if (height !== oldHeight && following.current && root.scrollHeight - oldHeight - root.scrollTop <= 2) {
+        virtual.scrollToEnd();
+      }
     });
     observer.observe(root);
+    // Direct DOM updates can resize the list without a React render.
+    if (hasRows && root.firstElementChild) observer.observe(root.firstElementChild);
     return () => observer.disconnect();
-  }, [virtual]);
+  }, [hasRows, pinToEnd, virtual]);
 
   const requestDetails = useCallback((key: string) => {
     if (!loadDetails || pending.current.has(key)) return;
@@ -361,32 +409,32 @@ function ChatHistoryPanel({ conversationRef, cwd, messages, agent, agentName, ha
 
   const userReading = () => {
     interacted.current = true;
-    if (savedPosition && !initialPositioned.current) initialPositioned.current = true;
   };
   return <div className="dd-chat-scroll" ref={scroller}
-    onWheel={userReading} onPointerDown={userReading} onKeyDown={userReading} onScroll={event => {
+    onTouchStart={userReading} onWheel={userReading} onPointerDown={userReading} onKeyDown={userReading} onScroll={event => {
     const el = event.currentTarget;
     const offset = Math.max(0, el.scrollTop);
-    following.current = el.scrollHeight - el.clientHeight - offset <= 1;
-    if (offset < 60 && offset < lastOffset.current && hasOlder && !loadingOlder) loadOlder();
-    lastOffset.current = offset;
-    if (!scope || !interacted.current) return;
-    if (following.current) pendingPosition.current = null;
-    else {
-      const anchor = virtual.getVirtualItems().find(item => item.end > offset &&
-        ['message', 'activities', 'thinkingGroup'].includes(rows[item.index]?.kind));
-      if (!anchor) return;
-      pendingPosition.current = { rowKey: rows[anchor.index].key, inset: offset - anchor.start };
+    if (!interacted.current) {
+      following.current = true;
+      lastOffset.current = offset;
+      return;
     }
-    window.clearTimeout(saveTimer.current);
-    saveTimer.current = window.setTimeout(savePosition, 120);
+    following.current = el.scrollHeight - el.clientHeight - offset <= 2;
+    if (prependAnchor.current) moveAnchor(prependAnchor.current, offset - lastOffset.current);
+    else captureAnchor(offset);
+    if (initialPositioned.current && !following.current && !prependAnchor.current && hasOlder && !loadingOlder &&
+      offset <= lastOffset.current && nearHistoryStart(offset, el.clientHeight)) loadOlder();
+    lastOffset.current = offset;
   }}>
     {!!rows.length && <div className="dd-history-list" ref={virtual.containerRef}>
       {virtual.getVirtualItems().map(item => {
         const row = rows[item.index];
-        return <div className="dd-history-row" key={row.key} data-index={item.index} ref={virtual.measureElement}>
+        return <div className="dd-history-row" key={row.key} data-row-key={row.key} data-index={item.index} ref={virtual.measureElement}>
           {row.kind === 'older' ? <div className="dd-older">
-            <button type="button" disabled={loadingOlder} onClick={loadOlder}>{loadingOlder ? '正在加载…' : '加载更早的消息'}</button>
+            <button type="button" disabled={loadingOlder} onClick={() => {
+              if (scroller.current) captureAnchor(scroller.current.scrollTop);
+              loadOlder();
+            }}>{loadingOlder ? '正在加载…' : '加载更早的消息'}</button>
           </div> : row.kind === 'stamp' ? <div className="dd-sep">{stamp(row.at)}</div>
             : row.kind === 'author' ? <div className="dd-msg-who">
               <span className="dd-agent-logo"><AgentGlyph agent={agent} size={14} /></span>{agentName.toUpperCase()}

@@ -8,7 +8,7 @@ internal const val MAX_IMAGE_FRAME = 1020 * 1024
 // The parsed object is only used for validation. The caller sends the original frame.
 internal fun isBoundedImageMessage(frame: JSONObject): Boolean {
     if (frame.optString("type") != "rpc" ||
-        frame.optString("method") !in setOf("turn/start", "turn/steer", "thread/queue/add")) return false
+        frame.optString("method") !in setOf("turn/start", "turn/steer", "thread/queue/add", "thread/queue/update")) return false
     val input = frame.optJSONObject("params")?.optJSONArray("input") ?: return false
     if (input.length() !in 1..21) return false
     var images = 0

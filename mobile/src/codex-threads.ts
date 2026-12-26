@@ -1,5 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { isTaskThread } from '../../gateway/src/shared/thread-source';
+import type { ServerMessage } from '../../gateway/src/shared/protocol';
+import { updateRequestThreads } from './codex-requests';
+import { record } from './codex-timeline';
 import { gateway } from './gateway';
 
 export interface CodexThread {
@@ -32,18 +35,23 @@ function sortedRows(rows: Iterable<CodexThread>): CodexThread[] {
   return [...rows].sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
+function compactThreadTitle(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const text = raw.replace(/\s+/g, ' ').trim();
+  return text.length <= 120 ? text : text.slice(0, 120).trimEnd() + '…';
+}
+
 export function projectThreads(input: unknown): CodexThread[] {
   if (!Array.isArray(input)) throw new Error('电脑返回的对话列表格式无法识别。');
   return input.flatMap(value => {
     if (!value || typeof value.id !== 'string' || !value.id || !isTaskThread(value)) return [];
-    const label = [value.name, value.preview].find(text => typeof text === 'string' && text.trim());
     const cwd = typeof value.cwd === 'string' ? value.cwd.trim() : '';
     const nativeProject = typeof value.projectName === 'string' ? value.projectName.trim() : '';
     const directoryName = cwd.replace(/[\\/]+$/, '').split(/[\\/]+/).pop();
     const projectName = nativeProject || (directoryName === '.' || directoryName === '..' ? '' : directoryName);
     return [{
       id: value.id,
-      name: label?.trim() || '未命名对话',
+      name: compactThreadTitle(value.name) || compactThreadTitle(value.preview) || '未命名对话',
       ...(cwd ? { cwd } : {}),
       ...(projectName ? { projectName } : {}),
       updatedAt: Number.isFinite(value.updatedAt) ? value.updatedAt : 0,
@@ -55,8 +63,10 @@ export function projectThreads(input: unknown): CodexThread[] {
 export function useCodexThreads(connected: boolean, origin?: string) {
   const [rows, setRows] = useState<CodexThread[]>([]);
   const [questionCounts, setQuestionCounts] = useState<Record<string, number>>();
-  const displayRows = useMemo(() => rows.map(row => !row.awaitingInput && (questionCounts?.[row.id] ?? 0) > 0
-    ? { ...row, awaitingInput: true } : row), [rows, questionCounts]);
+  const [approvalThreads, setApprovalThreads] = useState(() => new Set<string>());
+  const displayRows = useMemo(() => rows.map(row => !row.awaitingInput
+    && (approvalThreads.has(row.id) || (questionCounts?.[row.id] ?? 0) > 0)
+    ? { ...row, awaitingInput: true } : row), [rows, questionCounts, approvalThreads]);
   const [next, setNext] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [loaded, setLoaded] = useState(false);
@@ -140,6 +150,7 @@ export function useCodexThreads(connected: boolean, origin?: string) {
   }, [connected, origin]);
 
   useEffect(() => {
+    setApprovalThreads(new Set());
     if (!connected) {
       setLoading(false);
       setQuestionCounts(undefined);
@@ -149,20 +160,26 @@ export function useCodexThreads(connected: boolean, origin?: string) {
     let wakeup: number | undefined;
     const refreshSoon = () => {
       window.clearTimeout(wakeup);
-      wakeup = window.setTimeout(() => { if (observing) void fetchThreads(false, true); }, 250);
+      wakeup = window.setTimeout(() => { if (observing) void fetchThreads(false, true); }, 100);
     };
+    const pendingRequests = new Map<string, string>();
     const listener = gateway.addListener('chatFrame', ({ frame }) => {
       if (!observing) return;
-      let event: { type?: string; method?: string; params?: Record<string, unknown>; counts?: Record<string, unknown> };
+      let event: ServerMessage & { provider?: string };
       try { event = JSON.parse(frame); } catch { return; }
-      if ((event as { provider?: string } | null)?.provider && (event as { provider?: string }).provider !== 'codex') return;
-      if (event?.type === 'questions.snapshot' && event.counts && typeof event.counts === 'object') {
+      if (!event || (event.provider && event.provider !== 'codex')) return;
+      if (updateRequestThreads(pendingRequests, event)) {
+        setApprovalThreads(new Set(pendingRequests.values()));
+        return;
+      }
+      if (event.type === 'questions.snapshot' && event.counts && typeof event.counts === 'object') {
         setQuestionCounts(Object.fromEntries(Object.entries(event.counts).filter((entry): entry is [string, number] =>
           Number.isSafeInteger(entry[1]) && Number(entry[1]) > 0)));
         return;
       }
-      if (event?.type !== 'event' || !event.params) return;
-      const params = event.params;
+      if (event.type !== 'event') return;
+      const params = record(event.params);
+      if (!params) return;
       if (event.method === 'thread/started') {
         const [row] = projectThreads([params.thread]);
         if (row) {
@@ -182,10 +199,10 @@ export function useCodexThreads(connected: boolean, origin?: string) {
       }
       if (event.method === 'thread/unarchived') { refreshSoon(); return; }
       if (event.method === 'thread/name/updated') {
-        const name = params.threadName ?? params.name;
+        const name = compactThreadTitle(params.threadName ?? params.name);
         const row = pending.current && listChanges.current.has(id)
           ? listChanges.current.get(id) : knownRows.current.find(row => row.id === id);
-        if (row && typeof name === 'string' && name.trim()) {
+        if (row && name) {
           if (pending.current) listChanges.current.set(id, { ...row, name });
           setRows(previous => previous.map(item => item.id === id ? { ...item, name } : item));
         } else refreshSoon();
@@ -220,7 +237,7 @@ export function useCodexThreads(connected: boolean, origin?: string) {
     void fetchThreads();
     const timer = window.setInterval(() => {
       if (!document.hidden) void fetchThreads(false, true);
-    }, 10000);
+    }, 4000);
     const onVisibility = () => { if (!document.hidden) void fetchThreads(false, true); };
     document.addEventListener('visibilitychange', onVisibility);
     return () => {

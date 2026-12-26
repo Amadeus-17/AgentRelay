@@ -14,6 +14,55 @@ function request(mode, fields) {
   return { mode, opId, revision: opId, conversationId, text: '', ...fields };
 }
 
+test('shows only direct active child waits and never routes replies across trajectories', async () => {
+  const child = randomUUID(), childTrajectory = randomUUID(), unavailable = randomUUID();
+  const main = { status: 9, requestedInteraction: { runCommand: {} }, runCommand: { commandLine: 'echo main' } };
+  const steps = [
+    { status: 2, childCascadeId: randomUUID() }, // third child, outside the budget
+    { status: 2, cascadeId: unavailable },
+    { status: 'CORTEX_STEP_STATUS_RUNNING', invokeSubagent: { children: [{ subagentConversationId: child }] } },
+    { status: 9, nestedCascadeId: child.toUpperCase(), conversationId, childConversationId: 'bad-id' },
+    ...[3, 6, 7, 'CORTEX_STEP_STATUS_DONE', 'CORTEX_STEP_STATUS_ERROR', 'CORTEX_STEP_STATUS_CANCELED']
+      .map(status => ({ status, childCascadeId: randomUUID() })),
+    main,
+  ];
+  const download = 'Allow download from http://127.0.0.1:48498?';
+  const childSteps = [...Array(38).fill({}), main,
+    { status: 9, childCascadeId: randomUUID(), requestedInteraction: { browserAction: { message: download, private: 'hidden' } } }];
+  const probes = [], writes = [];
+  const host = createDesktopControls({ env, async fetch(url, init) {
+    const body = JSON.parse(init.body);
+    if (url.endsWith('GetConversation')) return Response.json({ id: conversationId, state: { runState: 'RUN_STATE_RUNNING' } });
+    if (body.cascadeId !== conversationId) probes.push(body);
+    if (url.endsWith('GetCascadeTrajectory')) {
+      if (body.cascadeId === unavailable) throw Error('offline');
+      if (body.cascadeId === child) return Response.json({ numTotalSteps: 96, trajectory: { cascadeId: child, trajectoryId: childTrajectory } });
+      return Response.json({ numTotalSteps: steps.length, trajectory: { cascadeId: conversationId, trajectoryId, steps } });
+    }
+    if (url.endsWith('GetCascadeTrajectorySteps')) return Response.json({ steps: body.cascadeId === child ? childSteps : steps });
+    writes.push(body);
+    return Response.json({});
+  } });
+  const result = (await host.handle(request('native_pending'), permit)).result;
+  assert.deepEqual(probes, [{ cascadeId: child, disableRehydration: true }, { cascadeId: unavailable, disableRehydration: true },
+    { cascadeId: child, stepOffset: 56 }]);
+  const [parent, browser, command] = result.waitingApprovals;
+  assert.deepEqual(result.interactions, [{ id: parent.id, kind: 'run_command', commandLine: 'echo main' }]);
+  assert.deepEqual(result.waitingApprovals, [
+    { id: parent.id, kind: 'run_command', summary: 'echo main' },
+    { id: browser.id, kind: 'desktop_approval', summary: download, fromSubagent: true },
+    { id: command.id, kind: 'run_command', summary: 'echo main', fromSubagent: true },
+  ]);
+  assert.notEqual(command.id, parent.id);
+  const respond = item => host.handle(request('native_interact', { interactionId: item.id, decision: { allow: true } }), permit);
+  for (const item of [command, browser]) assert.equal((await respond(item)).status, 'state_changed');
+  assert.deepEqual(writes, []);
+  assert.equal((await respond(parent)).status, 'accepted');
+  assert.deepEqual(writes, [{ cascadeId: conversationId, interaction: { trajectoryId, stepIndex: steps.length - 1,
+    runCommand: { confirm: true, submittedCommandLine: 'echo main' } } }]);
+  assert.equal(probes.length, 3);
+});
+
 test('requires the same verified active execution before issuing a scoped native cancellation', async () => {
   let currentExecution = executionId;
   let target = conversationId;
@@ -132,4 +181,131 @@ test('uses the paged native tail, or a verified current start boundary when its 
   start = { id: randomUUID(), at: startedAt };
   assert.equal((await dispatch(await read())).status, 'accepted');
   assert.equal(cancels, 1);
+});
+
+test('13 MiB trajectories retain native pending state and visible idle dispatch', async () => {
+  const payload = 'x'.repeat(13 * 1024 * 1024);
+  const writes = [];
+  const host = createDesktopControls({ env, async fetch(url, init) {
+    if (url.endsWith('GetConversation')) return Response.json({ id: conversationId,
+      state: { runState: 'RUN_STATE_IDLE', updateTime: '2026-12-02T15:00:00Z' } });
+    if (url.endsWith('GetCascadeTrajectory')) return Response.json({ numTotalSteps: 1,
+      trajectory: { cascadeId: conversationId, trajectoryId, steps: [{ output: payload }],
+        executorMetadatas: [{ cascadeConfig: { plannerConfig: { modelName: 'test' } } }] } });
+    if (url.endsWith('GetCascadeTrajectorySteps')) return Response.json({ steps: [{}] });
+    writes.push(url.split('/').at(-1));
+    return Response.json({});
+  } });
+  const pending = await host.handle(request('native_pending'), permit);
+  assert.equal(pending.status, 'applied');
+  assert.match(pending.result.stateToken, /^[a-f0-9]{64}$/);
+  assert.equal(pending.result.currentModelId, 'test');
+  assert.equal((await host.sendIdleMessage(request('idle', { text: 'hello' }), permit)).status, 'accepted');
+  assert.deepEqual(writes, ['SendUserCascadeMessage']);
+});
+
+test('idle dispatch preserves the host model and drops approval overrides', async () => {
+  let runState = 'RUN_STATE_IDLE', executorMetadatas = [];
+  const host = createDesktopControls({ env, async fetch(url, init) {
+    if (url.endsWith('GetConversation')) return Response.json({ id: conversationId, state: { runState } });
+    if (url.endsWith('GetCascadeTrajectory')) return Response.json({ trajectory: { cascadeId: conversationId, trajectoryId, executorMetadatas } });
+    assert.ok(url.endsWith('SendUserCascadeMessage'));
+    assert.deepEqual(JSON.parse(init.body).cascadeConfig.plannerConfig, { modelName: 'test' });
+    return Response.json({});
+  } });
+  const send = () => host.sendIdleMessage(request('idle', { text: 'hello' }), permit);
+  assert.deepEqual(await send(), { fallback: true });
+  executorMetadatas = [{ cascadeConfig: { plannerConfig: { modelName: 'test', toolConfig: { permissionConfig: {} } } } }];
+  assert.equal((await send()).status, 'accepted');
+  runState = 'RUN_STATE_RUNNING';
+  assert.equal((await send()).status, 'state_changed');
+});
+
+test('native_model_send avoids fetching trajectory twice and checks conversation freshness', async () => {
+  let trajectoryCalls = 0;
+  let updateTime = '2026-12-02T15:00:00Z';
+  const writes = [];
+  const host = createDesktopControls({ env, async fetch(url, init) {
+    const method = url.split('/').at(-1);
+    if (method === 'GetConversation') return Response.json({ id: conversationId, state: { runState: 'RUN_STATE_IDLE', updateTime } });
+    if (method === 'GetAvailableModels') return Response.json({ response: {
+      models: { 'gemini-4-neon-xhigh': { displayName: 'Gemini Neon (XHigh)', model: 'MODEL_NEON_XHIGH', recommended: true, maxTokens: 1000000 } },
+    } });
+    if (method === 'GetCascadeTrajectory') {
+      trajectoryCalls++;
+      return Response.json({ numTotalSteps: 1, trajectory: { cascadeId: conversationId, trajectoryId,
+        steps: [{}], executorMetadatas: [{ cascadeConfig: { plannerConfig: { modelName: 'gemini-4-neon-high' } } }] } });
+    }
+    if (method === 'GetCascadeTrajectorySteps') return Response.json({ steps: [{}] });
+    if (method === 'SendUserCascadeMessage') { writes.push(JSON.parse(init.body)); return Response.json({}); }
+    assert.fail('Unexpected RPC: ' + method);
+  } });
+  const pending = await host.handle(request('native_pending'), permit);
+  assert.equal(pending.status, 'applied');
+  trajectoryCalls = 0;
+  const sent = await host.handle(request('native_model_send', {
+    model: 'gemini-4-neon-xhigh', text: '切换 effort 发送', stateToken: pending.result.stateToken,
+  }), permit);
+  assert.equal(sent.status, 'accepted');
+  assert.equal(trajectoryCalls, 1);
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].cascadeConfig.plannerConfig.modelName, 'gemini-4-neon-xhigh');
+});
+
+test('side conversations (GetConversation 404) use GetCascadeTrajectory status for pending, model send, and cancel', async () => {
+  const writes = [];
+  const sideUpdatedAt = '2026-12-26T03:25:54.096Z';
+  let cascadeStatus = 'CASCADE_RUN_STATUS_IDLE';
+  let sideExecId = 'exec-side-1';
+  const host = createDesktopControls({ env, fetch: async (url, init) => {
+    const method = url.split('/').pop();
+    if (method === 'GetConversation') return new Response('{}', { status: 404 });
+    if (method === 'GetAvailableModels') return Response.json({ response: {
+      models: { 'gemini-4-neon-high': { displayName: 'Gemini Neon (High)', model: 'MODEL_NEON_HIGH', recommended: true, maxTokens: 1000000 } },
+    } });
+    if (method === 'GetCascadeTrajectory') {
+      return Response.json({
+        status: cascadeStatus,
+        numTotalSteps: 2,
+        trajectory: {
+          cascadeId: conversationId,
+          trajectoryId,
+          trajectoryType: 'CORTEX_TRAJECTORY_TYPE_SIDE_QUESTION',
+          steps: [
+            {},
+            { type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE', status: 'CORTEX_STEP_STATUS_DONE', metadata: { completedAt: sideUpdatedAt, createdAt: sideUpdatedAt, executionId: sideExecId } },
+          ],
+          executorMetadatas: [{ cascadeConfig: { plannerConfig: { modelName: 'gemini-4-neon-high' } } }],
+        },
+      });
+    }
+    if (method === 'GetCascadeTrajectorySteps') return Response.json({ steps: [{}, {}] });
+    if (method === 'SendUserCascadeMessage' || method === 'CancelCascadeInvocation') {
+      writes.push({ method, body: JSON.parse(init.body) });
+      return Response.json({});
+    }
+    assert.fail('Unexpected RPC: ' + method);
+  } });
+
+  const idlePending = await host.handle(request('native_pending'), permit);
+  assert.equal(idlePending.status, 'applied');
+  assert.equal(idlePending.result.runState, 'idle');
+  assert.ok(idlePending.result.stateToken);
+
+  const sent = await host.handle(request('native_model_send', {
+    model: 'gemini-4-neon-high', text: '侧边对话直接发送', stateToken: idlePending.result.stateToken,
+  }), permit);
+  assert.equal(sent.status, 'accepted');
+  assert.equal(writes[0].method, 'SendUserCascadeMessage');
+
+  cascadeStatus = 'CASCADE_RUN_STATUS_RUNNING';
+  const runningPending = await host.handle(request('native_pending'), permit);
+  assert.equal(runningPending.status, 'applied');
+  assert.equal(runningPending.result.runState, 'running');
+  assert.ok(runningPending.result.stateToken);
+  assert.equal(runningPending.result.executionId, sideExecId);
+
+  const cancelled = await host.handle(request('native_cancel', { stateToken: runningPending.result.stateToken }), permit);
+  assert.equal(cancelled.status, 'accepted');
+  assert.equal(writes[1].method, 'CancelCascadeInvocation');
 });

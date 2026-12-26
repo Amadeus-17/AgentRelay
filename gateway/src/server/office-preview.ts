@@ -9,7 +9,7 @@ import { pathToFileURL } from 'node:url';
 export const officeExtensions = new Set([
   '.doc', '.docx', '.odt', '.rtf', '.xls', '.xlsx', '.ods', '.ppt', '.pptx', '.odp'
 ]);
-const MAX_BYTES = 32 * 1024 * 1024;
+export const MAX_BYTES = 32 * 1024 * 1024;
 const TIMEOUT = 45_000;
 
 export class OfficePreviewError extends Error {
@@ -18,7 +18,7 @@ export class OfficePreviewError extends Error {
 
 const TEMP_PREFIX = 'codex-remote-preview-';
 const STALE_AFTER_MS = 24 * 60 * 60 * 1000;
-const childEnvironment = /^(?:PATH|HOME|USERPROFILE|APPDATA|LOCALAPPDATA|TEMP|TMP|TMPDIR|SYSTEMROOT|WINDIR|LANG|LC_.*|FONTCONFIG_.*|LIBREOFFICE_PATH|PROGRAMFILES|PROGRAMFILES\(X86\)|PROGRAMW6432)$/i;
+const childEnvironment = /^(?:PATH|HOME|USERPROFILE|APPDATA|LOCALAPPDATA|TEMP|TMP|TMPDIR|SYSTEMROOT|WINDIR|LANG|LC_.*|FONTCONFIG_.*|LIBREOFFICE_PATH|(?:COMMON)?PROGRAMFILES(?:\(X86\))?|PROGRAMW6432|SYSTEMDRIVE|COMSPEC|PATHEXT)$/i;
 
 export function officeProcessEnvironment(source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   return Object.fromEntries(Object.entries(source).filter(([key]) => childEnvironment.test(key)));
@@ -86,7 +86,7 @@ export function runOffice(binary: string, args: string[], environment: NodeJS.Pr
       timedOut = true;
       if (!child.pid) return;
       if (process.platform === 'win32') {
-        // Target only our fresh-profile launcher and its descendants.
+        // Target only our launcher and its descendants.
         termination = new Promise<void>(done => {
           execFile(path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe'),
             ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true }, () => { child.kill(); done(); });
@@ -97,17 +97,91 @@ export function runOffice(binary: string, args: string[], environment: NodeJS.Pr
     }, timeout);
     child.once('error', () => {
       clearTimeout(timer);
-      reject(new OfficePreviewError('主机 LibreOffice 无法启动，请检查安装或 LIBREOFFICE_PATH，或下载原文件。', 503));
+      reject(new OfficePreviewError(binary === 'powershell.exe' ? '电脑无法启动 PowerShell，请检查 Office 预览环境。'
+        : '主机 LibreOffice 无法启动，请检查安装或 LIBREOFFICE_PATH，或下载原文件。', 503));
     });
     child.once('close', code => {
       clearTimeout(timer);
       void termination.then(() => {
         if (timedOut) reject(new OfficePreviewError('文档预览超时，请下载原文件或稍后重试。'));
+        else if (binary === 'powershell.exe' && code === 3) reject(new OfficePreviewError('无法启动 Microsoft Office，请检查电脑上的安装。', 503));
+        else if (binary === 'powershell.exe' && code !== 0) reject(new OfficePreviewError('Microsoft Office 无法转换此文档，请确认文件未损坏、未加密。'));
         else if (code !== 0) reject(new OfficePreviewError('无法渲染此文档，请确认文件未损坏、未加密，且主机 LibreOffice 可用。'));
         else resolve();
       });
     });
   });
+}
+
+const windowsApplications = [
+  { name: 'Word', exe: 'WINWORD.EXE', extensions: ['.doc', '.docx', '.rtf'], open: `
+    $app.Visible = $false
+    $app.DisplayAlerts = 0
+    $doc = $app.Documents.Open($in, $false, $true, $false)
+    $doc.ExportAsFixedFormat($out, 17)`, close: '$doc.Close($false)' },
+  { name: 'PowerPoint', exe: 'POWERPNT.EXE', extensions: ['.ppt', '.pptx'], open: `
+    try { $app.DisplayAlerts = 1 } catch {}
+    $doc = $app.Presentations.Open($in, -1, -1, 0)
+    $doc.SaveAs($out, 32)`, close: '$doc.Close()' },
+  { name: 'Excel', exe: 'EXCEL.EXE', extensions: ['.xls', '.xlsx'], open: `
+    $app.Visible = $false
+    $app.DisplayAlerts = $false
+    $doc = $app.Workbooks.Open($in, 0, $true)
+    foreach ($ws in $doc.Worksheets) {
+      try {
+        $ws.PageSetup.Zoom = $false
+        $ws.PageSetup.FitToPagesWide = 1
+        $ws.PageSetup.FitToPagesTall = $false
+      } catch {}
+    }
+    $doc.ExportAsFixedFormat(0, $out)`, close: '$doc.Close($false)' }
+];
+
+async function hasWindowsOffice(extension: string): Promise<boolean> {
+  if (process.platform !== 'win32') return false;
+  const app = windowsApplications.find(item => item.extensions.includes(extension));
+  if (!app) return false;
+  for (const root of new Set([process.env.ProgramFiles, process.env.ProgramW6432, process.env['ProgramFiles(x86)']])) {
+    if (!root) continue;
+    for (const subdir of ['root/Office16', 'Office16']) {
+      if ((await fs.stat(path.join(root, 'Microsoft Office', subdir, app.exe)).catch(() => null))?.isFile()) return true;
+    }
+  }
+  return new Promise(resolve => {
+    execFile('reg.exe', ['query', `HKCR\\${app.name}.Application\\CLSID`, '/ve'],
+      { windowsHide: true, timeout: 3000 }, error => resolve(!error));
+  });
+}
+
+async function convertWithWindowsOffice(input: string, output: string, extension: string, environment: NodeJS.ProcessEnv) {
+  const app = windowsApplications.find(item => item.extensions.includes(extension))!;
+  // PowerPoint can reuse the interactive instance. Never quit a user's session.
+  const script = `
+$ErrorActionPreference = 'Stop'
+$in = $env:AGENTRELAY_OFFICE_IN
+$out = $env:AGENTRELAY_OFFICE_OUT
+$app = $doc = $null
+$shared = $false
+try {
+  try { $app = New-Object -ComObject ${app.name}.Application } catch { exit 3 }
+  if ('${app.name}' -eq 'PowerPoint') {
+    $shared = $app.Visible -eq -1 -or $app.Presentations.Count -gt 0
+    $security = $app.AutomationSecurity
+    $alerts = $app.DisplayAlerts
+  }
+  $app.AutomationSecurity = 3
+  ${app.open}
+} finally {
+  try { if ($null -ne $doc) { ${app.close} } }
+  finally {
+    if ($shared) {
+      $app.AutomationSecurity = $security
+      $app.DisplayAlerts = $alerts
+    } elseif ($null -ne $app) { $app.Quit() }
+  }
+}`;
+  await runOffice('powershell.exe', ['-STA', '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', script],
+    { ...environment, AGENTRELAY_OFFICE_IN: input, AGENTRELAY_OFFICE_OUT: output });
 }
 
 export async function convert(source: string, extension: string): Promise<Buffer> {
@@ -123,24 +197,28 @@ export async function convert(source: string, extension: string): Promise<Buffer
     } finally { await file.close(); }
   }
   const binary = await findOfficeBinary();
-  if (!binary) throw new OfficePreviewError(
+  if (!binary && !await hasWindowsOffice(extension)) throw new OfficePreviewError(
     '主机尚未安装 LibreOffice，无法预览此文档。请在主机安装后重试，或下载原文件。', 503);
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'codex-remote-preview-'));
   try {
     await fs.chmod(directory, 0o700);
-    const user = path.join(directory, 'profile', 'user');
-    await fs.mkdir(user, { recursive: true });
-    await fs.writeFile(path.join(user, 'registrymodifications.xcu'), profile, { mode: 0o600 });
     const input = path.join(directory, `document${extension}`);
+    const output = path.join(directory, 'document.pdf');
     await fs.copyFile(source, input);
     if ((await fs.stat(input)).size > MAX_BYTES) throw new OfficePreviewError('文档超过 32 MiB，请下载原文件。', 413);
     const environment = officeProcessEnvironment();
-    await runOffice(binary, [
+    if (binary) {
+      const user = path.join(directory, 'profile', 'user');
+      await fs.mkdir(user, { recursive: true });
+      await fs.writeFile(path.join(user, 'registrymodifications.xcu'), profile, { mode: 0o600 });
+      await runOffice(binary, [
         `-env:UserInstallation=${pathToFileURL(path.join(directory, 'profile')).href}`,
         '--headless', '--nologo', '--nodefault', '--nofirststartwizard', '--norestore',
         '--convert-to', 'pdf', '--outdir', directory, input
       ], environment);
-    const output = path.join(directory, 'document.pdf');
+    } else {
+      await convertWithWindowsOffice(input, output, extension, environment);
+    }
     const info = await fs.stat(output).catch(() => null);
     if (!info?.isFile() || info.size > MAX_BYTES) throw new OfficePreviewError(
       '无法生成文档预览，文件可能已加密、损坏或预览过大。请下载原文件。');

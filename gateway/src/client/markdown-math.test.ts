@@ -33,6 +33,15 @@ describe('conversation math', () => {
     }
   });
 
+  it('keeps the complete aligned environment when display fences touch the equation', () => {
+    const value = '\\begin{aligned}\na &= b\n\\end{aligned}';
+    expect(normalizeMathDelimiters(`\\[${value}\\]`)).toBe(`$$\n${value}\n$$`);
+    for (const source of [`\\[${value}\\]`, `$$${value}$$`]) {
+      expect(render(source)).toBe(`<pre><code class="language-math math-display">${value.replace('&', '&amp;')}</code></pre>`);
+    }
+    expect(mathHtml(value, true)).toContain('katex-display');
+  });
+
   it('preserves code, code fences, HTML, links, images and escaped delimiters', () => {
     const source = 'Literal `\\(x\\)` and ' + String.raw`[\(x\)](https://example.com/\(path\)).
 
@@ -98,6 +107,9 @@ c &= d
     expect(html).toContain('<math');
     expect(html).toContain('encoding="application/x-tex"');
     expect(html).toContain('frac');
+    const labelled = mathHtml(String.raw`\begin{equation}\label{eq:1} y = x \end{equation}`, true);
+    expect(labelled).toContain('katex-display');
+    expect(labelled).not.toContain('eq:1');
     expect(mathHtml(String.raw`\unknowncommand{x}`, false)).toBeNull();
     expect(mathHtml('x'.repeat(20_001), false)).toBeNull();
   });

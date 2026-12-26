@@ -1,3 +1,5 @@
+import type { AgentCommand } from '../../../gateway/src/shared/agent-command';
+export type { AgentCommand } from '../../../gateway/src/shared/agent-command';
 import type { useCodexModels } from '../codex-models';
 import type { useBackgroundNotifications } from '../background-notifications';
 import type { ServerRequest } from '../../../gateway/src/client/types';
@@ -11,6 +13,7 @@ import type { HistoryImageSource } from '../history-media';
 // adapters (see ./adapters.ts) translate the data hooks into them.
 
 export type AgentId = ProviderId;
+export type AgentCreationActions = Record<AgentId, (() => void) | undefined>;
 
 export type LinkPhase = 'restoring' | 'unpaired' | 'connecting' | 'connected' | 'offline';
 /** What the status pills show: drops are held back briefly so short reconnects never flash "已断开". */
@@ -49,6 +52,9 @@ export interface AgentCardModel {
 export type ThreadState = 'running' | 'idle' | 'waiting' | 'error' | 'unknown';
 
 export interface ThreadSummaryModel {
+  sideCount?: number;
+  sideParent?: { id: string; title: string };
+  sideConversations?: import('../gateway').AntigravitySideConversation[];
   cwd?: string;
   ref: ConversationRef;
   id: string;
@@ -100,17 +106,26 @@ export interface ChatCapabilities {
 
 export interface QueuedMessageModel {
   id: string;
-  status: 'submitting' | 'queued' | 'accepted' | 'unknown';
+  status: 'submitting' | 'queued' | 'dispatching' | 'accepted' | 'failed' | 'unknown';
+  error?: string;
   text?: string;
 }
 
 export interface ChatModel {
+  commands?: AgentCommand[];
+  sidePane?: {
+    isSide: boolean;
+    parentId?: string;
+    parentTitle?: string;
+    items: import('../gateway').AntigravitySideConversation[];
+  };
   showUsage?: boolean;
   accountQuota?: AntigravityAccountQuota;
   steerLabel?: string;
   stopLabel?: string;
   stopBlocked?: boolean;
   stopHint?: string;
+  waitingDetail?: string;
   lastInvocation?: {
     model: string | null;
     observedAt?: string | null;
@@ -119,6 +134,8 @@ export interface ChatModel {
     outputTokens?: number | null;
   };
   asyncQuestions?: MobileQuestionGroup[];
+  tokensPerSecond?: number;
+  usageModel?: string;
   contextUsage?: import('../../../gateway/src/shared/context-usage').ContextWindowUsage;
   thread: ThreadSummaryModel;
   messages: ChatMessageModel[];
@@ -126,16 +143,17 @@ export interface ChatModel {
   /** Milliseconds since epoch when the current run started. */
   runningSince?: number;
   runningStep?: { label: string; detail?: string };
+  queuedMessages?: QueuedMessageModel[];
   pendingQueue?: QueuedMessageModel;
   hasOlder: boolean;
   loadingOlder: boolean;
   loading: boolean;
   requests: PendingRequestModel[];
   modelSettings?: ReturnType<typeof useCodexModels>;
-  nextModel?: { label: string; selected?: string; options: Array<{ id: string; label: string }> };
   nativeRequests?: ServerRequest[];
   uncertain?: boolean;
   working?: boolean;
+  sendFailed?: boolean;
   ready?: boolean;
   model?: string;
   effort?: string;
@@ -151,18 +169,21 @@ export interface ChatModel {
 }
 
 export interface ChatActions {
+  firstSendFeedback?(confirm?: () => void): void;
+  editQueuedMessage?(id: string, text: string): Promise<void>;
+  deleteQueuedMessage?(id: string): Promise<void>;
+  reorderQueuedMessages?(ids: string[]): Promise<void>;
   refresh?(): void;
-  openInitialModel?(): void;
-  selectNextModel?(id: string): void | Promise<void>;
   answerAsyncQuestion?(group: MobileQuestionGroup, text: string): Promise<void>;
   loadOlder(): void;
-  send(text: string, mode: SendMode): Promise<boolean> | boolean;
+  send(text: string, mode: SendMode, queueImageIds?: string[]): Promise<boolean> | boolean;
+  interruptAndSend?: (text: string) => Promise<void>;
   stop(): void;
   answer(id: string | number, allow: boolean): void;
   draftChanged?(text: string): void;
   addImages?(files: File[]): Promise<void>;
   removeImage?(id: string): void;
-  acknowledgeDraft?(): void;
+  acknowledgeDraft?(clearDraft?: boolean): void;
   respond?(id: string | number, result: unknown): Promise<void>;
   reportError?(error: unknown): void;
   loadDetails?(key: string): Promise<void> | void;
@@ -177,6 +198,7 @@ export interface PairingActions {
 
 export interface SettingsActions {
   antigravityStatus?: string;
+  gatewayOrigin?: string;
   busy: boolean;
   reconnect(): void;
   forget(): void;

@@ -11,6 +11,7 @@ import { createConversationService, validCreateModel } from './conversation-serv
 import { createDesktopControls, isDesktopControlMode, validDesktopControlRequest } from './desktop-controls.mjs';
 
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const uuidExtract = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
 const eventNames = ['PreInvocation', 'PreToolUse', 'Stop'];
 const isoNow = () => new Date().toISOString();
 const qaModels = new Set(['claude-sonnet-5-5-low', 'claude-sonnet-5-5-medium', 'gemini-4-hydrogen-low']);
@@ -122,6 +123,14 @@ async function locked(state, action, name = '.bridge-lock') {
     try { await mkdir(lock); break; }
     catch (error) {
       if (error.code !== 'EEXIST' || Date.now() >= deadline) throw error;
+      const info = await lstat(lock).catch(err => {
+        if (err.code !== 'ENOENT') throw err;
+      });
+      if (!info) continue;
+      if (info.isDirectory() && Date.now() - info.mtimeMs > 15_000) {
+        await rmdir(lock).catch(() => {});
+        continue;
+      }
       await sleep(12);
     }
   }
@@ -228,10 +237,16 @@ function lastBoundary(events, conversationId) {
 }
 
 function matchesRequest(events, request, latest) {
-  if (latest?.id === request.revision) return true;
-  if (request.mode !== 'queue' || latest?.kind !== 'stopped') return false;
-  const start = events.findLast(event => event.conversationId === request.conversationId && event.kind === 'started');
-  return start?.id === request.revision;
+  if (request.mode !== 'queue') return latest?.id === request.revision;
+  const startIdx = events.findIndex(event => event.conversationId === request.conversationId &&
+    event.kind === 'started' && event.id === request.revision);
+  if (startIdx < 0 || !latest) return false;
+  for (let i = startIdx + 1; i < events.length; i++) {
+    const event = events[i];
+    if (event === latest) break;
+    if (event.conversationId === request.conversationId && event.kind === 'stopped' && event.fullyIdle === true) return false;
+  }
+  return true;
 }
 
 function expired(request) {
@@ -344,6 +359,38 @@ function neutralHookReply(eventName) {
     : eventName === 'PreToolUse' ? { decision: 'allow' } : {};
 }
 
+function dispatchedConversationTargets(toolCall, selfId) {
+  const name = typeof toolCall?.name === 'string' ? toolCall.name : '';
+  const args = toolCall?.args && typeof toolCall.args === 'object' ? toolCall.args : undefined;
+  if (!name || !args) return [];
+  const found = new Set();
+  const add = value => {
+    if (typeof value !== 'string') return;
+    const normalized = value.trim().toLowerCase();
+    if (uuid.test(normalized) && normalized !== selfId) found.add(normalized);
+  };
+  if (name === 'send_message') {
+    add(args.Recipient);
+  } else if (name === 'run_command' && typeof args.CommandLine === 'string') {
+    const cmd = args.CommandLine;
+    // Detect cross-conversation dispatches like `agentapi send-message <uuid> ...` or ConversationService SendMessage.
+    for (const match of cmd.matchAll(/(?:agentapi(?:\.(?:exe|bat|cmd))?|language_server(?:\.exe)?)\b[^\r\n]*?\bsend-message\b[^\r\n]*?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/gi)) {
+      add(match[1]);
+    }
+    for (const match of cmd.matchAll(/ConversationService\/SendMessage\b[^\r\n]*?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/gi)) {
+      add(match[1]);
+    }
+    if (/ConversationService\/SendMessage\b/i.test(cmd)) {
+      for (const match of cmd.matchAll(/["']?(?:cascadeId|conversationId)["']?\s*[:=]\s*["']?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/gi)) {
+        add(match[1]);
+      }
+    }
+  } else {
+    add(args.recipientId);
+  }
+  return [...found];
+}
+
 export async function handleHook(cfg, eventName, payload, sendReply, diagnostic, desktopMatches) {
   const neutral = async decision => {
     await sendReply(neutralHookReply(eventName));
@@ -387,6 +434,23 @@ export async function handleHook(cfg, eventName, payload, sendReply, diagnostic,
     }
     const info = { id: randomUUID(), conversationId, at: isoNow(), kind };
     if (eventName === 'PreInvocation') info.invocation = invocation;
+    if (kind === 'tool' && payload.toolCall?.name === 'schedule' && payload.toolCall.args?.IsDaemon !== true) {
+      info.tool = 'schedule';
+      const args = payload.toolCall.args;
+      const sec = Number(args?.DurationSeconds);
+      if (Number.isFinite(sec) && sec > 0) {
+        info.waitSeconds = Math.min(Math.max(Math.round(sec), 1), 7 * 24 * 3600);
+      } else if (typeof args?.CronExpression === 'string' && args.CronExpression.trim()) {
+        info.waitCron = true;
+      }
+    }
+    if (kind === 'tool') {
+      const targets = dispatchedConversationTargets(payload.toolCall, conversationId);
+      if (targets.length) {
+        info.dispatchedTo = targets[0];
+        if (targets.length > 1) info.dispatchedTargets = targets;
+      }
+    }
     if (kind === 'stopped') {
       if (typeof payload.fullyIdle === 'boolean') info.fullyIdle = payload.fullyIdle;
       const reason = payload.terminationReason;
@@ -550,18 +614,18 @@ export async function idleTick(cfg, cli, send = launch, readMetadata = readNativ
           await rejectRequest(state, item, 'execution_changed');
         } else if (await claim(state, item.opId)) {
           const command = buildAgentapiCommand(cli, item);
-          if (command) return { request: item, command };
+          if (command || controls?.sendIdleMessage) return { request: item, command };
           await receipt(state, item, 'failed', cli.idleTransport === 'native' ? 'text_exceeds_native_limit' : 'native_sender_unavailable');
         }
         continue;
       }
       if (expired(item) || !matchesRequest(events, item, boundary) ||
-          boundary?.kind === 'stopped' && latest?.id !== boundary.id) {
+          boundary?.kind === 'stopped' && (item.mode !== 'queue' || boundary.fullyIdle) && latest?.id !== boundary.id) {
         await rejectRequest(state, item, 'execution_changed');
       } else if ((item.mode === 'idle' || item.mode === 'queue') && boundary?.kind === 'stopped' && boundary.fullyIdle &&
           await claim(state, item.opId)) {
         const command = buildAgentapiCommand(cli, item);
-        if (!command) {
+        if (!command && !controls?.sendIdleMessage) {
           await receipt(state, item, 'failed', cli.idleTransport === 'native' ? 'text_exceeds_native_limit' : 'native_sender_unavailable');
         } else if (await claim(state, 'idle-' + item.conversationId + '-' + boundary.id)) {
           // A successful submit may precede the next PreInvocation. A second
@@ -582,9 +646,22 @@ export async function idleTick(cfg, cli, send = launch, readMetadata = readNativ
     return result.createdConversationId;
   }
   if (isDesktopControlMode(request.mode)) {
+    if (request.mode === 'native_model_send' &&
+        !await claim(state, 'native-idle-' + request.conversationId + '-' + request.stateToken)) {
+      await receipt(state, request, 'state_changed', 'execution_changed');
+      return;
+    }
     const result = await controls.handle(request, async () => !expired(request) && await enabled(cfg) &&
       (await globalIds(cfg)).has(request.conversationId));
     await receipt(state, request, result.status, result.code, result.dispatchedAt, undefined, result.result);
+    // The health check can time out and remove its request before the RPC returns.
+    if (request.mode === 'native_pending' && request.healthProbe === true) {
+      const file = request.opId + '.json';
+      if (!await stat(path.join(state, 'requests', file)).catch(() => undefined)) {
+        await unlink(path.join(state, 'claims', request.opId)).catch(() => {});
+        await unlink(path.join(state, 'receipts', file)).catch(() => {});
+      }
+    }
     return;
   }
   // The official send call has no compare-and-set guard, so check the observed
@@ -592,11 +669,22 @@ export async function idleTick(cfg, cli, send = launch, readMetadata = readNativ
   const latest = lastExecutionEvent(await readEvents(state), request.conversationId);
   const stateOkay = request.mode === 'native'
     ? nativeStateUnobserved(cfg, latest) && (await globalIds(cfg)).has(request.conversationId) : latest?.id === idleRevision;
-  if (!command || !await enabled(cfg) || expired(request) || !stateOkay) {
+  if (!await enabled(cfg) || expired(request) || !stateOkay) {
     await receipt(state, request, 'state_changed', 'execution_changed');
     return;
   }
   const dispatchedAt = isoNow();
+  if (controls?.sendIdleMessage && ['idle', 'native', 'queue'].includes(request.mode)) {
+    const allowed = async () => !expired(request) && await enabled(cfg);
+    const result = await controls.sendIdleMessage(request, allowed);
+    if (result.fallback !== true) {
+      await receipt(state, request, result.status, result.code, result.dispatchedAt);
+      return;
+    }
+    if (!await allowed()) return receipt(state, request, 'state_changed', 'execution_changed');
+  }
+  if (!command) return receipt(state, request, 'failed',
+    cli.idleTransport === 'native' ? 'text_exceeds_native_limit' : 'native_sender_unavailable');
   const status = await send(command);
   await receipt(state, request, status, status === 'unknown' ? 'agentapi_no_confirmation' : undefined, dispatchedAt);
 }
@@ -647,7 +735,7 @@ async function sidecar(cfg) {
       const created = await idleTick(cfg, cli, undefined, undefined, createProjects.length ? creation : undefined, controls);
       if (created) catalogue?.requestScan();
       if (catalogue) void catalogue.tick().catch(() => {});
-      await sleep(180);
+      await sleep(40);
     }
   } finally {
     clearInterval(timer);

@@ -51,7 +51,7 @@ export function useMediaDialog(onClose: () => void) {
   return dialog;
 }
 
-function useImageGestures(onClose: () => void) {
+function useImageGestures(onClose: () => void, src: string | undefined, fitWidth: boolean) {
   const stage = useRef<HTMLDivElement>(null);
   const [natural, setNatural] = useState<{ width: number; height: number }>();
   const [layout, setLayout] = useState<Layout>();
@@ -61,7 +61,17 @@ function useImageGestures(onClose: () => void) {
   const points = useRef(new Map<number, Point>());
   const gesture = useRef<Gesture | undefined>(undefined);
   const lastTap = useRef<{ at: Point; time: number } | undefined>(undefined);
-  const long = natural && natural.height > natural.width * 2;
+  const long = fitWidth || (natural && natural.height > natural.width * 2);
+
+  useLayoutEffect(() => {
+    points.current.clear();
+    gesture.current = lastTap.current = undefined;
+    liveView.current = initialView;
+    setNatural(undefined);
+    setLayout(undefined);
+    setView(initialView);
+    setPull(0);
+  }, [src]);
 
   function move(next: View, bounds: Layout) {
     liveView.current = constrain(next, bounds);
@@ -161,13 +171,14 @@ function useImageGestures(onClose: () => void) {
     scrollBy(dy: number) { if (layout) move({ ...liveView.current, y: liveView.current.y + dy }, layout); } };
 }
 
-export function ImageViewer({ src, title, onClose, fallback }: {
-  src?: string; title: string; onClose: () => void; fallback?: ReactNode;
+export function ImageViewer({ src, title, onClose, fallback, footer }: {
+  src?: string; title: string; onClose: () => void; fallback?: ReactNode; footer?: ReactNode;
 }) {
   const dialog = useMediaDialog(onClose);
-  const g = useImageGestures(onClose);
+  const g = useImageGestures(onClose, src, !!footer);
   const [failed, setFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
+  useLayoutEffect(() => { setFailed(false); }, [src]);
   const zoom = Math.round(g.view.scale * 100);
   const center = { x: (g.layout?.width ?? 0) / 2, y: (g.layout?.height ?? 0) / 2 };
   useLayoutEffect(() => {
@@ -182,7 +193,7 @@ export function ImageViewer({ src, title, onClose, fallback }: {
     area.addEventListener('resize', size);
     return () => area.removeEventListener('resize', size);
   }, [dialog]);
-  return createPortal(<dialog ref={dialog} className="dd-image-viewer" aria-label="图片预览"
+  return createPortal(<dialog ref={dialog} className="dd-image-viewer" data-footer={!!footer || undefined} aria-label="图片预览"
     onCancel={event => { event.preventDefault(); onClose(); }}>
     <header>
       <strong>{title || '图片'}</strong>
@@ -204,6 +215,7 @@ export function ImageViewer({ src, title, onClose, fallback }: {
           setFailed(false); setAttempt(value => value + 1);
         }}>图片暂不可用，重试</button> : fallback}</div>}
     </div>
+    {footer}
   </dialog>, document.body);
 }
 

@@ -1,8 +1,9 @@
+import { providerImages } from '../provider-images';
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
-import { antigravityCreateModelId, antigravityDefaultModel, antigravityModelLabel, readHistoricalAntigravityModels } from '../antigravity-models';
+import { antigravityCreateModelId, antigravityDefaultModel, antigravityModelLabel, useAntigravityModelSettings } from '../antigravity-models';
 import type { CodexChannel } from '../codex-channel';
 import { openCodexDraft } from '../codex-drafts';
-import { antigravityNewChatKey, gateway, type AntigravityConversation, type AntigravityCreateOperation, type AntigravityGatewayError, type AntigravityProject } from '../gateway';
+import { antigravityNewChatKey, gateway, type AgentModel, type AntigravityCreateOperation, type AntigravityGatewayError, type AntigravityProject } from '../gateway';
 import { ChoiceSheet } from './ChoiceSheet';
 import { ChevronDown, FolderIcon } from './icons';
 import type { ChatActions, ChatModel } from './types';
@@ -11,29 +12,75 @@ export const antigravityNewChatId = 'antigravity-unsent-chat';
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const maxPrompt = 4000;
 const operationTimeout = 60_000;
-const uncertainNotice = '创建结果还没确认。草稿已保留，请核对创建结果或在电脑上查看。';
+const uncertainNotice = '上次创建结果尚未确认。可核对结果或另开新对话，原消息不会自动重发。';
 const rejectedBeforeCreation = new Set([
   'INVALID_REQUEST', 'SESSION_EXPIRED', 'GATEWAY_CHANGED', 'OFFLINE',
   'forbidden', 'project_not_verified', 'invalid_text', 'RATE_LIMIT', 'unsupported', 'unconfigured', 'create_unavailable',
 ]);
 type Pending = {
-  opId: string; projectId: string; text: string; model: string; startedAt: number;
+  opId: string; projectId: string; text: string; imageIds?: string[]; model: string; startedAt: number;
   phase: 'submitting' | 'submitted' | 'unknown';
 };
-type Selection = { projectId?: string; pending?: Pending };
+type Slot = { projectId?: string; pending?: Pending; draftId?: string };
+type Selection = Slot & { previous?: Slot };
 
-function readSelection(origin: string): Selection {
+function readSlot(value?: Slot): Slot {
+  const draftId = typeof value?.draftId === 'string' && uuid.test(value.draftId) ? value.draftId : undefined;
+  if (typeof value?.projectId !== 'string' || !uuid.test(value.projectId)) return {};
+  const pending = value.pending;
+  if (pending && typeof pending.opId === 'string' && uuid.test(pending.opId) && pending.projectId === value.projectId
+    && typeof pending.text === 'string' && pending.text.length <= maxPrompt && Number.isFinite(pending.startedAt)
+    && Date.now() - pending.startedAt <= 10 * 60_000
+    && ['submitting', 'submitted', 'unknown'].includes(pending.phase)) {
+    const model = typeof pending.model === 'string' && antigravityCreateModelId.test(pending.model) ? pending.model : antigravityDefaultModel;
+    return { draftId, projectId: value.projectId, pending: { ...pending, model } };
+  }
+  return { draftId, projectId: value.projectId };
+}
+
+// Keep the unconfirmed request and its attachments in their original draft.
+// A deterministic ID also recovers edits if the page closes before the next save.
+function freshSelection({ projectId, pending, draftId, previous }: Selection): Selection {
+  if (!pending) return { projectId, draftId, previous };
+  const next = previous && !previous.pending ? previous : { projectId, draftId: pending.opId };
+  return { ...next, previous: { projectId, pending, draftId } };
+}
+
+function clearDraft(origin: string, slot: Slot) {
+  const draft = openCodexDraft(origin, draftThread(slot), 'antigravity');
+  draft.confirmImages(draft.get().images?.map(image => image.id));
+  draft.edit('');
+  draft.acknowledge();
+}
+
+export function resetCreation(origin: string, selection: Selection): Selection {
+  clearDraft(origin, selection);
+  if (selection.previous) clearDraft(origin, selection.previous);
+  return { projectId: selection.projectId, draftId: crypto.randomUUID(), pending: undefined, previous: undefined };
+}
+
+function draftThread(slot: Slot) {
+  return slot.draftId ? antigravityNewChatId + '-' + slot.draftId : antigravityNewChatId;
+}
+
+export function readSelection(origin: string): Selection {
   try {
     const value: Selection | null = JSON.parse(localStorage.getItem(antigravityNewChatKey(origin)) ?? 'null');
-    if (typeof value?.projectId !== 'string' || !uuid.test(value.projectId)) return {};
-    const pending = value.pending;
-    if (pending && typeof pending.opId === 'string' && uuid.test(pending.opId) && pending.projectId === value.projectId
-      && typeof pending.text === 'string' && pending.text.length <= maxPrompt && Number.isFinite(pending.startedAt)
-      && ['submitting', 'submitted', 'unknown'].includes(pending.phase)) {
-      const model = typeof pending.model === 'string' && antigravityCreateModelId.test(pending.model) ? pending.model : antigravityDefaultModel;
-      return { projectId: value.projectId, pending: { ...pending, model } };
+    const previous = readSlot(value?.previous);
+    const slot = readSlot(value ?? undefined);
+    const expired = value?.pending && !slot.pending;
+    const previousExpired = value?.previous?.pending && !previous.pending;
+    if (expired) {
+      clearDraft(origin, value);
+      slot.draftId = crypto.randomUUID();
     }
-    return { projectId: value.projectId };
+    if (previousExpired) clearDraft(origin, value.previous!);
+    const selection = freshSelection({ ...slot, previous: previous.projectId && !previousExpired ? previous : undefined });
+    if (expired || previousExpired) {
+      try { localStorage.setItem(antigravityNewChatKey(origin), JSON.stringify(selection)); }
+      catch { /* Keep the clean selection in memory when storage is unavailable. */ }
+    }
+    return selection;
   } catch { return {}; }
 }
 
@@ -50,11 +97,12 @@ function matchesReceipt(value: unknown, pending: Pending): value is AntigravityC
     && ['pending', 'accepted', 'unknown', 'failed', 'state_changed'].includes(operation.status ?? '');
 }
 
-export function NewAntigravityConversation({ origin, connected, canCreate = true, conversations, channel, onSent, children }: {
+export function NewAntigravityConversation({ origin, connected, canCreate = true, models = [], commands, channel, onSent, children }: {
   origin: string;
   connected: boolean;
   canCreate?: boolean;
-  conversations: AntigravityConversation[];
+  models?: AgentModel[];
+  commands?: ChatModel['commands'];
   channel: CodexChannel;
   onSent: (conversationId: string) => void;
   children: (chat: ChatModel, actions: ChatActions, intro: ReactNode) => ReactNode;
@@ -65,17 +113,22 @@ export function NewAntigravityConversation({ origin, connected, canCreate = true
   const [projectError, setProjectError] = useState('');
   const [projectCheck, setProjectCheck] = useState(0);
   const [showProjects, setShowProjects] = useState(false);
-  const [showModels, setShowModels] = useState(false);
-  const [historicalModels, setHistoricalModels] = useState<string[]>();
-  const [modelId, setModelId] = useState(selection.pending?.model ?? antigravityDefaultModel);
+  const [chosen, setModelId] = useState('');
+  const available = models.length ? models : [{ id: antigravityDefaultModel, label: antigravityModelLabel(antigravityDefaultModel) }];
+  const modelId = selection.pending?.model ?? available.find(m => m.id === chosen)?.id
+    ?? available.find(m => m.id === antigravityDefaultModel)?.id ?? available[0].id;
+  const modelSettings = useAntigravityModelSettings(available, modelId, setModelId);
+
   const [error, setError] = useState('');
   const [checking, setChecking] = useState(false);
   const query = useRef<string | undefined>(undefined);
   const mounted = useRef(false);
   const onConfirmed = useRef(onSent);
   onConfirmed.current = onSent;
-  const draft = useMemo(() => openCodexDraft(origin, antigravityNewChatId, 'antigravity'), [origin]);
+  const threadId = draftThread(selection);
+  const draft = useMemo(() => openCodexDraft(origin, threadId, 'antigravity'), [origin, threadId]);
   const current = useSyncExternalStore(draft.subscribe, draft.get);
+  const photos = providerImages(draft, origin, threadId, 'antigravity');
   const project = projectList?.find(item => item.id === selection.projectId);
 
   useEffect(() => {
@@ -99,6 +152,8 @@ export function NewAntigravityConversation({ origin, connected, canCreate = true
           items.set(id, { id, name: item.name });
         }
       }
+      const first = items.keys().next().value;
+      if (first && !receipt.current.pending && !items.has(receipt.current.projectId ?? '')) save({ projectId: first });
       setProjectList([...items.values()]);
     }).catch(failure => {
       if (active) setProjectError(failure?.message || '暂时无法读取 Antigravity 项目。');
@@ -106,17 +161,9 @@ export function NewAntigravityConversation({ origin, connected, canCreate = true
     return () => { active = false; };
   }, [canCreate, connected, origin, projectCheck]);
 
-  useEffect(() => {
-    if (!connected || !canCreate || !showModels) return;
-    let active = true;
-    setHistoricalModels(undefined);
-    void readHistoricalAntigravityModels(origin, conversations, () => active).then(models => {
-      if (active) setHistoricalModels(models);
-    });
-    return () => { active = false; };
-  }, [canCreate, connected, conversations, origin, showModels]);
-
-  const save = useCallback((next: Selection, requirePersistence = false) => {
+  const save = useCallback((slot: Selection, requirePersistence = false) => {
+    const { draftId, previous } = receipt.current;
+    const next = { draftId, previous, ...slot };
     try { localStorage.setItem(antigravityNewChatKey(origin), JSON.stringify(next)); }
     catch { if (requirePersistence) return false; }
     receipt.current = next;
@@ -125,13 +172,15 @@ export function NewAntigravityConversation({ origin, connected, canCreate = true
   }, [origin]);
 
   const receive = useCallback((value: unknown) => {
-    if (!mounted.current) return false;
     const pending = receipt.current.pending;
     if (!pending || !matchesReceipt(value, pending)) return false;
     const { projectId } = pending;
+    if (value.status === 'applied' || value.status === 'accepted') draft.confirmImages(pending.imageIds);
+    if (!mounted.current) return false;
     if (value.status === 'applied') {
       if (draft.get().text.trim() === pending.text) draft.edit('');
-      save({ projectId });
+      const previous = receipt.current.previous;
+      save(previous && !previous.pending ? { ...previous, previous: undefined } : { projectId });
       onConfirmed.current(value.conversationId);
     } else if (value.status === 'state_changed' || value.status === 'failed') {
       save({ projectId });
@@ -183,22 +232,34 @@ export function NewAntigravityConversation({ origin, connected, canCreate = true
     return () => clearInterval(timer);
   }, [check, connected, pendingId, selection.pending?.phase]);
 
+  const acknowledgeDraft = () => {
+    query.current = undefined;
+    save(resetCreation(origin, receipt.current));
+    setChecking(false);
+    setError('');
+  };
   const actions: ChatActions = {
+    acknowledgeDraft,
     loadOlder() {}, stop() {}, answer() {},
-    openInitialModel: connected && canCreate ? () => {
-      if (!receipt.current.pending) setShowModels(true);
-    } : undefined,
-    draftChanged: draft.edit,
+    draftChanged: draft.edit, ...photos.actions,
     refresh() { setProjectCheck(value => value + 1); void check(); },
     async send(text, mode) {
       const value = text.trim();
       const { projectId, pending: previous } = receipt.current;
-      if (!connected || !canCreate || mode !== 'idle' || previous || !value || !projectId || project?.id !== projectId) return false;
+      if (!connected || !canCreate || mode !== 'idle' || previous || (!value && !current.images?.length) || !projectId || project?.id !== projectId) return false;
       if (value.length > maxPrompt || value.includes('\0')) {
         setError('首条消息最多 4,000 字，且不能包含空字符。');
         return false;
       }
+      const action = draft.begin();
+      if (!action) return false;
+      let prompt: string;
+      try { prompt = await photos.prompt(value); }
+      finally { action.finish(); }
+      if (!mounted.current) return false;
+      if (prompt.length > maxPrompt) throw Error('首条消息含图片路径最多 4,000 字，草稿已保留。');
       const pending: Pending = { opId: crypto.randomUUID(), projectId, text: value, model: modelId,
+        imageIds: current.images?.map(image => image.id),
         phase: 'submitting', startedAt: Date.now() };
       if (!save({ projectId, pending }, true)) {
         setError('手机无法保存这次操作的记录，请稍后重试。草稿已保留。');
@@ -207,7 +268,7 @@ export function NewAntigravityConversation({ origin, connected, canCreate = true
       setError('');
       try {
         const result = await gateway.createAntigravityConversation({
-          gateway: origin, opId: pending.opId, projectId, text: value, model: pending.model,
+          gateway: origin, opId: pending.opId, projectId, text: prompt, model: pending.model,
         });
         if (!receive(result)) markUnknown(pending.opId);
       } catch (error) {
@@ -225,30 +286,52 @@ export function NewAntigravityConversation({ origin, connected, canCreate = true
     },
   };
 
-  const pending = selection.pending;
+  const { pending, previous } = selection;
+  const switchDraft = () => {
+    const { projectId, draftId } = selection;
+    const next = pending ? freshSelection(selection)
+      : previous && { ...previous, previous: { projectId, draftId } };
+    if (!next || receipt.current !== selection) return;
+    if (!save(next, true)) {
+      setError('无法保存当前草稿，请稍后重试。');
+      return;
+    }
+    query.current = undefined;
+    setChecking(false);
+    setError('');
+    setProjectCheck(value => value + 1);
+  };
   const chat: ChatModel = {
-    thread: { id: antigravityNewChatId, agent: 'antigravity',
-      ref: { gateway: origin, provider: 'antigravity', conversationId: antigravityNewChatId },
+    commands,
+    thread: { id: threadId, agent: 'antigravity',
+      ref: { gateway: origin, provider: 'antigravity', conversationId: threadId },
       title: '新对话', project: project?.name, updatedAt: 0, state: 'idle' },
     messages: [], running: false, hasOlder: false, loadingOlder: false, loading: false, requests: [],
-    model: antigravityModelLabel(pending?.model ?? modelId), showUsage: false, ready: connected && canCreate && Boolean(project),
-    working: Boolean(pending && pending.phase !== 'unknown'), uncertain: pending?.phase === 'unknown',
+    modelSettings, showUsage: false, ready: connected && canCreate && Boolean(project),
+    working: current.working || Boolean(pending && pending.phase !== 'unknown'), uncertain: pending?.phase === 'unknown',
     notice: pending?.phase === 'unknown' ? uncertainNotice : pending?.phase === 'submitted' ? '已提交，正在等待原对话创建。'
       : pending ? '正在提交首条消息…' : undefined,
-    error: error || projectError, draft: current.text,
+    error: error || projectError, draft: current.text, draftImages: current.images, imageOrigin: origin,
     capabilities: { send: true, queue: false, steer: false, stop: false, approve: false },
   };
   const intro = <main className="dd-new-chat">
     <section>
       <p className="dd-new-label">项目</p>
       <button type="button" className="dd-model-option" aria-label="选择项目" aria-haspopup="dialog"
-        disabled={!connected || !canCreate || Boolean(pending) || !projectList?.length} onClick={() => setShowProjects(true)}>
+        disabled={!connected || !canCreate || current.working || Boolean(pending) || !projectList?.length} onClick={() => setShowProjects(true)}>
         <FolderIcon size={18} /><span>{project?.name ?? (!connected || !canCreate || projectList ? '选择项目' : '正在读取项目…')}</span><ChevronDown size={14} />
       </button>
       {connected && !canCreate && !pending && <p className="dd-notice" role="status">电脑暂时无法新建 Antigravity 对话。</p>}
       {projectList?.length === 0 && <p className="dd-notice" role="status">电脑当前没有可选的 Antigravity 项目。</p>}
+      {!pending && Boolean(current.text.trim() || current.images?.length) && <button type="button" className="dd-chip"
+        disabled={current.working} onClick={() => clearDraft(origin, selection)}>清空草稿</button>}
       {pending && <button type="button" className="dd-chip" onClick={() => void check()}
         disabled={checking || !connected}>核对创建结果</button>}
+      {(pending?.phase === 'unknown' || previous) && <button type="button" className="dd-chip"
+        disabled={current.working} onClick={acknowledgeDraft}>清除重开</button>}
+      {(pending || previous) && <button type="button" className="dd-chip" disabled={current.working} onClick={switchDraft}>
+        {pending ? '另开新对话' : previous?.pending ? '查看上次创建' : '切换草稿'}
+      </button>}
     </section>
     {showProjects && <ChoiceSheet title="选择项目" onClose={() => setShowProjects(false)}>
       <div className="dd-model-list">
@@ -258,18 +341,6 @@ export function NewAntigravityConversation({ origin, connected, canCreate = true
           <strong>{item.name}</strong>{item.id === project?.id && <span className="dd-choice-tick" aria-hidden="true">✓</span>}
         </button>)}
       </div>
-    </ChoiceSheet>}
-    {showModels && <ChoiceSheet title="选择初始模型" onClose={() => setShowModels(false)}>
-      <div className="dd-model-list">
-        {[antigravityDefaultModel, ...(historicalModels ?? [])].map(id => <button type="button" className="dd-model-option"
-          key={id} aria-pressed={id === modelId} disabled={!connected || !canCreate || Boolean(pending)}
-          onClick={() => { setModelId(id); setError(''); setShowModels(false); }}>
-          <div><strong>{antigravityModelLabel(id)}</strong><small>{id === antigravityDefaultModel ? '默认' : '电脑端近期用过'}</small></div>
-          {id === modelId && <span className="dd-choice-tick" aria-hidden="true">✓</span>}
-        </button>)}
-      </div>
-      <p className="dd-desktop-action" role="status">{historicalModels === undefined && connected
-        ? '正在读取桌面使用记录…' : '所选模型在这次新建时生效。'}</p>
     </ChoiceSheet>}
   </main>;
   return children(chat, actions, intro);

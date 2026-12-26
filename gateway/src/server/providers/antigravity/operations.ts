@@ -44,14 +44,15 @@ export interface Operation {
   dispatchedAt?: string;
 }
 
-export async function readRequest(directory: string, opId: string): Promise<HostRequest | undefined> {
+export async function readRequest(directory: string, opId: string, onModels?: (createdAt: string) => void): Promise<HostRequest | undefined> {
   try {
     const contents = await readLocal(path.join(directory, 'requests', opId + '.json'), directory, 256 * 1024);
     const value = record(JSON.parse(contents));
     const { conversationId, mode, revision, text, model } = value;
     // Native reads are internal, and their receipts can carry host state tokens.
-    if (typeof mode === 'string' && mode.startsWith('native_')) return;
     const createdAt = utc(value.createdAt);
+    if (mode === 'native_models' && createdAt && value.opId === opId) onModels?.(createdAt);
+    if (typeof mode === 'string' && mode.startsWith('native_')) return;
     const expiresAt = utc(value.expiresAt);
     if (value.opId !== opId || typeof conversationId !== 'string' || !uuid.test(conversationId)
       || !modes.has(mode) || typeof revision !== 'string' || !uuid.test(revision) || typeof text !== 'string'

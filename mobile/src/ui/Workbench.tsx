@@ -1,4 +1,4 @@
-import { AgentGlyph, ChevronRight, PlusIcon, RefreshIcon, SettingsIcon, SidebarIcon } from './icons';
+import { AgentGlyph, ChevronRight, RefreshIcon, SettingsIcon, SidebarIcon } from './icons';
 import { relativeTime } from './format';
 import type { AgentCardModel, LinkDisplay, LinkInfo, QuotaBar, ThreadSummaryModel } from './types';
 import { conversationKey } from '../conversation-ref';
@@ -21,15 +21,27 @@ export function ThreadRow({ row, current, onOpen }: {
   row: ThreadSummaryModel; current?: boolean; onOpen: (row: ThreadSummaryModel) => void;
 }) {
   const state = stateText(row);
+  const project = row.project || (!state && (row.agent === 'codex' ? 'Codex' : row.agent === 'chatgpt' ? 'ChatGPT'
+    : row.agent === 'claude' ? 'Claude' : 'Antigravity'));
+  const hasSides = (row.sideCount ?? 0) > 0;
+  const sideRunning = row.sideConversations?.filter(item => item.status === 'running').length ?? 0;
+  const sideWaiting = row.sideConversations?.some(item => item.status === 'waiting') ?? false;
   return <button type="button" className="dd-thread" data-current={current ? 'true' : undefined} onClick={() => onOpen(row)}>
     <span className="dd-thread-icon"><AgentGlyph agent={row.agent} size={18} /></span>
     <span className="dd-thread-main">
       <span className="dd-thread-title">{row.title}</span>
       <span className="dd-thread-sub">
         {state && <><span className="dd-dot" data-state={row.state} />{state}</>}
-        {state && row.project && <span>·</span>}
-        {row.project && <span>{row.project}</span>}
-        {!state && !row.project && <span>{row.agent === 'codex' ? 'Codex' : 'Antigravity'}</span>}
+        {state && hasSides && <span>·</span>}
+        {hasSides && <span className="dd-side-count" data-running={sideRunning > 0 ? 'true' : undefined}
+          data-waiting={!sideRunning && sideWaiting ? 'true' : undefined}>
+          侧边 {row.sideCount}
+          {sideRunning > 0 ? <><span className="dd-dot" data-state="running" />
+            <span>运行中{sideRunning > 1 ? ` ${sideRunning}` : ''}</span></>
+            : sideWaiting && <><span className="dd-dot" data-state="waiting" /><span>等你处理</span></>}
+        </span>}
+        {(state || hasSides) && project && <span>·</span>}
+        {project && <span>{project}</span>}
       </span>
     </span>
     <span className="dd-thread-side">{relativeTime(row.updatedAt)}</span>
@@ -84,7 +96,7 @@ function AgentCard({ agent, usage, onOpen }: { agent: AgentCardModel; usage?: Us
   </button>;
 }
 
-export function Workbench({ link, agents, threads, loading, error, usage, onOpenUsage, onOpenThread, onOpenDrawer, onOpenSettings, onRefresh, onOpenAgent, onNewThread }: {
+export function Workbench({ link, agents, threads, loading, error, usage, onOpenUsage, onOpenButler, onOpenThread, onOpenDrawer, onOpenSettings, onRefresh, onOpenAgent, onNewThread }: {
   link: LinkInfo;
   agents: AgentCardModel[];
   threads: ThreadSummaryModel[];
@@ -92,6 +104,7 @@ export function Workbench({ link, agents, threads, loading, error, usage, onOpen
   error?: string;
   usage?: LocalUsageView;
   onOpenUsage: () => void;
+  onOpenButler?: () => void;
   onOpenThread: (row: ThreadSummaryModel) => void;
   onOpenDrawer: () => void;
   onOpenSettings: () => void;
@@ -100,14 +113,16 @@ export function Workbench({ link, agents, threads, loading, error, usage, onOpen
   onNewThread?: () => void;
 }) {
   const runningAgents = agents.filter(agent => agent.available && agent.running > 0).length;
+  const waitingThreads = threads.filter(t => t.state === 'waiting').length;
+  const runningThreads = threads.filter(t => t.state === 'running').length;
   const shown = link.display ?? link.phase;
   const recent = threads.slice(0, 6);
   return <div className="dd-page">
     <header className="dd-wb-head">
+      <button type="button" className="dd-icon-btn" aria-label="全部对话" onClick={onOpenDrawer}><SidebarIcon /></button>
       <div className="dd-workbench-brand"><span aria-hidden="true">AgentRelay</span><h1 aria-label="AgentRelay 工作台">工作台</h1></div>
       <div className="dd-actions">
-        {onNewThread && <button type="button" className="dd-icon-btn" aria-label="新对话" onClick={onNewThread}><PlusIcon /></button>}
-        <button type="button" className="dd-icon-btn" aria-label="全部对话" onClick={onOpenDrawer}><SidebarIcon /></button>
+        {onNewThread && <button type="button" className="dd-chip dd-create" onClick={onNewThread}>＋ 新对话</button>}
         <button type="button" className="dd-icon-btn" aria-label="设置" onClick={onOpenSettings}><SettingsIcon /></button>
       </div>
     </header>
@@ -117,6 +132,16 @@ export function Workbench({ link, agents, threads, loading, error, usage, onOpen
     </div>
 
     <GatewayRestartBanner phase={link.restarting} />
+    {onOpenButler && <button type="button" className="dd-butler-entry" onClick={onOpenButler}>
+      <span className="dd-butler-entry-badge" aria-hidden="true">A</span>
+      <span className="dd-butler-entry-main">
+        <strong>Amadeus 管家</strong>
+        <small>汇总四端对话 · 查实验原文 · 跨端开新/续聊（Claude / AG 双脑）</small>
+      </span>
+      {waitingThreads > 0 ? <span className="dd-butler-entry-pill">待处理 {waitingThreads}</span>
+        : runningThreads > 0 ? <span className="dd-butler-entry-pill" style={{ background: 'rgba(56,189,248,0.18)', color: '#7dd3fc', borderColor: 'rgba(56,189,248,0.4)' }}>运行 {runningThreads}</span>
+        : <ChevronRight size={16} />}
+    </button>}
     <UsageHeatCard usage={usage} onOpen={onOpenUsage} />
 
     <div className="dd-section-head">
@@ -124,7 +149,7 @@ export function Workbench({ link, agents, threads, loading, error, usage, onOpen
       <small>运行中 {runningAgents}/{agents.filter(agent => agent.available).length}</small>
     </div>
     <div className="dd-agents">
-      {agents.map(agent => <AgentCard key={agent.id} agent={agent} usage={usage?.summary?.tools[agent.id]}
+      {agents.map(agent => <AgentCard key={agent.id} agent={agent} usage={agent.id === 'claude' || agent.id === 'chatgpt' ? undefined : usage?.summary?.tools[agent.id]}
         onOpen={agent.available && onOpenAgent ? () => onOpenAgent(agent.id) : undefined} />)}
     </div>
 

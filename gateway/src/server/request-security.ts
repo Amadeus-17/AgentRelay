@@ -1,4 +1,21 @@
 import type { Request } from 'express';
+import { isIP, type Socket } from 'node:net';
+
+export const relaySockets = new WeakSet<Socket>();
+
+export function relayDenial(url = '/', upgrade = false, method = 'GET') {
+  const path = url.split('?')[0]!;
+  if (/^\/(?:deskduo(?:\/|$)|ws\/terminal|api\/(?:auth\/(?:setup|login)|remote-update|backend-update|automations))/i.test(path)) return 403;
+  if (upgrade) return path === '/ws' ? 0 : 404;
+  if (method === 'GET' && path === '/api/voice/status') return 0;
+  if (method === 'POST' && (path === '/api/voice/transcribe' || path === '/api/voice/feedback')) return 0;
+  if (method === 'GET' && path === '/api/notifications/recent') return 0;
+  if (method === 'POST' && path === '/api/notifications/read') return 0;
+  if ((method === 'GET' || method === 'POST') && /^\/api\/butler(?:\/(?:state|refresh|ask|confirm|cancel|config|clear))?$/.test(path)) return 0;
+  if (method === 'GET' && /^\/api\/app\/update\/(?:latest|apk)$/.test(path)) return 0;
+  if (/^\/api\/(?:auth\/(?:status|logout)|bootstrap|app\/(?:pair|renew)|health|permissions)$/.test(path)) return 0;
+  return /^\/api\/(?:connections?|providers\/(?:antigravity|claude|chatgpt)|threads|thread\/(?:history|item|dock|open|around|outline|summary|timings)|metadata|history-item|file-preview|document-attachments|attachments|local-images?|local-usage|push|thread-dock)(?:\/|$)/.test(path) ? 0 : 404;
+}
 
 export function proxyTrust(value = process.env.TRUST_PROXY): false | string[] {
   if (value === '0') return false;
@@ -8,6 +25,7 @@ export function proxyTrust(value = process.env.TRUST_PROXY): false | string[] {
 }
 
 export function localSetupRequest(req: Request): boolean {
+  if (relaySockets.has(req.socket)) return false;
   const address = req.socket.remoteAddress?.replace(/^::ffff:/, '');
   return (address === '127.0.0.1' || address === '::1') &&
     !['forwarded', 'x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto', 'cf-connecting-ip']
@@ -54,4 +72,10 @@ export class LoginBudget {
       this.attempts.set(key, entry);
     } };
   }
+}
+
+export function validLastDrop(value: unknown): value is string {
+  if (typeof value !== 'string' || !/^(?:fg|bg);[A-Za-z0-9_:-]{1,40};\d{1,7}s$/.test(value)) return false;
+  // IPv6 literals can fit entirely inside the allowed reason alphabet.
+  return !isIP(value.split(';')[1]!);
 }

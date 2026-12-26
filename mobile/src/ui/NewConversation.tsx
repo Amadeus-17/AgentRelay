@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactN
 import { ChatActionError, createCodexThread, type CodexChannel } from '../codex-channel';
 import { openCodexDraft } from '../codex-drafts';
 import { discardDraftImages, imageTurnInput, importDraftImages, maxImages } from '../codex-images';
+import { isCompactCommand, useCodexCommands } from '../codex-commands';
 import { useCodexModels } from '../codex-models';
 import type { CodexThread } from '../codex-threads';
 import { isTaskThread } from '../../../gateway/src/shared/thread-source';
@@ -51,6 +52,7 @@ export function NewConversation({ origin, rows, connected, channel, onSent, chil
   const receipt = useRef(created);
   const cwd = created ? created.cwd : project ?? projectList[0]?.path;
   const projectName = projectList.find(item => item.path === cwd)?.name || created?.projectName || cwd || '电脑默认目录';
+  const commands = useCodexCommands(channel, connected, cwd || undefined);
   const settings = useCodexModels(channel, newChatId, connected, { origin, cwd: cwd || undefined, draft: true });
   const draft = useMemo(() => openCodexDraft(origin, newChatId), [origin]);
   const current = useSyncExternalStore(draft.subscribe, draft.get);
@@ -72,7 +74,13 @@ export function NewConversation({ origin, rows, connected, channel, onSent, chil
     loadOlder() {}, stop() {}, answer() {},
     draftChanged: draft.edit,
     removeImage: draft.removeImage,
-    acknowledgeDraft() { draft.acknowledge(); setError(''); },
+    acknowledgeDraft() {
+      draft.acknowledge();
+      receipt.current = undefined;
+      saveThread(origin);
+      setCreated(undefined);
+      setError('');
+    },
     async addImages(files) {
       const images = await importDraftImages(origin, newChatId, files, maxImages - (draft.get().images?.length ?? 0));
       if (!mounted.current || !draft.addImages(images)) {
@@ -82,6 +90,10 @@ export function NewConversation({ origin, rows, connected, channel, onSent, chil
     },
     async send(text, mode) {
       if (!connected || mode !== 'idle' || draft.get().uncertain || (!text.trim() && !draft.get().images?.length)) return false;
+      if (isCompactCommand(text, mode, draft.get().images?.length ?? 0)) {
+        setError('新对话暂无可压缩的上下文，请先打开已有对话。');
+        return false;
+      }
       const operation = draft.begin(text);
       if (!operation) return false;
       setError('');
@@ -121,6 +133,7 @@ export function NewConversation({ origin, rows, connected, channel, onSent, chil
     },
   };
   const chat: ChatModel = {
+    commands,
     thread: { id: newChatId, agent: 'codex', ref: { gateway: origin, provider: 'codex', conversationId: newChatId },
       title: '新对话', updatedAt: 0, state: 'idle' },
     messages: [], running: false, hasOlder: false, loadingOlder: false, loading: false, requests: [],

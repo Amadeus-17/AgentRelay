@@ -3,7 +3,21 @@ package local.deskduo.app
 import org.json.JSONArray
 import org.json.JSONObject
 
+private val collabTitle = Regex(
+    """^Swarm\s+|^\[(?:Claude|Antigravity|Codex)\b|^\[来自\s*(?:Claude|Antigravity|Codex)|\(Verifier\s+|（(?:Carbon核验|Neon|Claude审计|6 Pro终检)）""",
+    RegexOption.IGNORE_CASE,
+)
+
+internal fun mutedNotification(p: JSONObject) = p.optBoolean("suppressNotification", false) ||
+    collabTitle.containsMatchIn(p.optString("title").trim())
+
 internal data class BackgroundEvent(val kind: String, val identity: String, val threadId: String)
+
+internal fun notificationKey(provider: String, conversationId: String, revision: String) =
+    "$provider:$conversationId:$revision"
+
+internal fun BackgroundEvent.notificationKey() =
+    notificationKey(if (kind == "approval") "approval" else "codex", threadId, identity)
 
 internal class CodexWork(private val now: () -> Long = { System.nanoTime() / 1_000_000 }) {
     private class ThreadState {
@@ -35,9 +49,23 @@ internal class CodexWork(private val now: () -> Long = { System.nanoTime() / 1_0
         t.main == null && (t.busy || t.deferredCompletion != null || id in approvals.values)
     }.keys.takeLastSet(100)
 
+    private val mutedThreads = linkedSetOf<String>()
+
+    private fun rememberMuted(id: String) {
+        if (!id.matches(threadIdPattern)) return
+        mutedThreads.remove(id)
+        mutedThreads.add(id)
+        if (mutedThreads.size > 512) mutedThreads.remove(mutedThreads.first())
+    }
+
+    fun markMuted(id: String) = rememberMuted(id)
+
+    fun muted(id: String) = threads[id]?.main == false || id in mutedThreads || collabTitle.containsMatchIn(title(id))
+
     fun title(id: String): String = threads[id]?.name.orEmpty()
 
     fun clear() {
+        mutedThreads.clear()
         threads.clear(); approvals.clear(); terminalTurns.clear(); resolvedApprovals.clear()
         frameNumbers.clear(); oldEpochs.clear(); epoch = null
     }
@@ -52,6 +80,8 @@ internal class CodexWork(private val now: () -> Long = { System.nanoTime() / 1_0
         val id = thread.optString("id")
         if (!id.matches(threadIdPattern)) return emptyList()
         val t = threads.getOrPut(id) { ThreadState() }
+        if (mutedNotification(thread) || thread.optString("source") == "exec" ||
+            collabTitle.containsMatchIn(thread.optString("name").ifBlank { thread.optString("preview") }.trim())) rememberMuted(id)
         val wasUnknown = t.main == null
         if (!isMainThread(thread)) {
             t.main = false
@@ -167,7 +197,13 @@ internal class CodexWork(private val now: () -> Long = { System.nanoTime() / 1_0
     }
 
     private fun approval(message: JSONObject): Pair<String, String>? {
-        if (!message.optString("method").endsWith("/requestApproval")) return null
+        observeMute(message)
+        val method = message.optString("method")
+        if (!method.endsWith("/requestApproval") &&
+            method != "item/tool/requestUserInput" &&
+            method != "mcpServer/elicitation/request" &&
+            method != "execCommandApproval" &&
+            method != "applyPatchApproval") return null
         val key = message.optString("requestId").takeIf { it.isNotBlank() && it.length <= 512 } ?: return null
         val id = message.optJSONObject("params")?.optString("threadId") ?: return null
         state(id) ?: return null
@@ -185,6 +221,13 @@ internal class CodexWork(private val now: () -> Long = { System.nanoTime() / 1_0
         }
         approvals.clear(); approvals.putAll(next)
         return events
+    }
+
+    private fun observeMute(message: JSONObject) {
+        val p = message.optJSONObject("params") ?: return
+        if (message.optBoolean("suppressNotification") || mutedNotification(p)) {
+            rememberMuted(p.optString("threadId").ifBlank { p.optJSONObject("thread")?.optString("id").orEmpty() })
+        }
     }
 
     fun applyFrame(message: JSONObject): List<BackgroundEvent> {
@@ -210,6 +253,7 @@ internal class CodexWork(private val now: () -> Long = { System.nanoTime() / 1_0
                 if (resolvedApprovals.size > 1024) resolvedApprovals.remove(resolvedApprovals.first())
             }
             "event" -> {
+                observeMute(message)
                 val params = message.optJSONObject("params") ?: return emptyList()
                 val id = params.optString("threadId")
                 val turn = params.optJSONObject("turn")
@@ -258,8 +302,11 @@ internal class CodexWork(private val now: () -> Long = { System.nanoTime() / 1_0
         val terminal = setOf("completed", "failed", "interrupted")
         const val SETTLE_MS = 25_000L
         fun isMainThread(thread: JSONObject): Boolean {
-            if (thread.optBoolean("ephemeral") || thread.optString("threadSource").equals("subagent", ignoreCase = true)) return false
+            if (thread.optBoolean("ephemeral") || thread.optBoolean("isSide")) return false
             val source = thread.opt("source")
+            if (listOfNotNull(thread.optString("threadSource"), source as? String).any {
+                it.startsWith("subagent", ignoreCase = true) || it.startsWith("guardian", ignoreCase = true)
+            }) return false
             val sides = setOf("side_chat", "queued_side_chat")
             if (thread.optString("threadSource") in sides || source in sides) return false
             if (source is JSONObject) {

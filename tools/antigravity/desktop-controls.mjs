@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
-import { collectPendingInteractions, buildInteractionReply } from './native-interactions.mjs';
-import { projectNativeModels, buildNativeModelSend, configuredNativeModel } from './native-models.mjs';
+import { collectPendingInteractions, collectWaitingApprovals, buildInteractionReply } from './native-interactions.mjs';
+import { projectNativeModels, buildNativeIdleSend, buildNativeModelSend, configuredNativeModel } from './native-models.mjs';
 
 const uuid = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
 const executionKey = /^[a-z0-9][a-z0-9_.:-]{0,127}$/i;
@@ -17,7 +17,29 @@ const methods = Object.freeze({
 const modes = new Set(['native_models', 'native_pending', 'native_model_send', 'native_interact', 'native_cancel']);
 const definitiveErrors = new Set([400, 401, 403, 404, 405, 409, 422, 501]);
 const resolvedStepStatuses = new Set(['CORTEX_STEP_STATUS_DONE', 'CORTEX_STEP_STATUS_RUNNING']);
-const maxBody = 12 * 1024 * 1024;
+const finishedSteps = new Set([3, 6, 7, 'CORTEX_STEP_STATUS_DONE', 'CORTEX_STEP_STATUS_CANCELED', 'CORTEX_STEP_STATUS_ERROR']);
+const childKey = /^(?:subagent|child|nested)?(?:conversation|cascade)Id$/i;
+const maxBody = 256 * 1024 * 1024;
+
+function activeChildren(steps, parentId) {
+  const ids = new Set();
+  let remaining;
+  function inspect(value, depth) {
+    if (!value || typeof value !== 'object' || depth > 4) return;
+    for (const key in value) {
+      if (ids.size >= 2 || --remaining < 0) break;
+      const child = value[key];
+      if (typeof child === 'string' && childKey.test(key) && uuid.test(child) && child.toLowerCase() !== parentId) {
+        ids.add(child.toLowerCase());
+      } else if (typeof child === 'object') inspect(child, depth + 1);
+    }
+  }
+  for (let i = steps.length - 1; i >= 0 && ids.size < 2; i--) {
+    remaining = 512; // Avoid walking unbounded tool payloads even at shallow depth.
+    if (!finishedSteps.has(steps[i]?.status)) inspect(steps[i], 0);
+  }
+  return [...ids];
+}
 
 export const isDesktopControlMode = mode => modes.has(mode);
 
@@ -82,24 +104,27 @@ export function createDesktopControls({ env = process.env, fetch = globalThis.fe
 
   async function getState(id) {
     const [identity, current] = await Promise.all([
-      call('conversation', { conversationId: id }), call('trajectory', { cascadeId: id, disableRehydration: true }),
+      call('conversation', { conversationId: id }), call('trajectory', { cascadeId: id, disableRehydration: true }, 15_000),
     ]);
     const conversation = identity.value?.conversation ?? identity.value;
     const root = current.value?.trajectory;
     const count = current.value?.numTotalSteps ?? 0;
-    if (conversation?.id?.toLowerCase() !== id || root?.cascadeId?.toLowerCase() !== id ||
+    const isSideFallback = identity.http === 404 && root?.trajectoryType === 'CORTEX_TRAJECTORY_TYPE_SIDE_QUESTION';
+    if ((!isSideFallback && conversation?.id?.toLowerCase() !== id) || root?.cascadeId?.toLowerCase() !== id ||
         !uuid.test(root?.trajectoryId ?? '') || !Number.isSafeInteger(count) || count < 0 || count > 1_000_000) return;
     const statuses = { RUN_STATE_IDLE: 'idle', RUN_STATE_RUNNING: 'running', RUN_STATE_CANCELLING: 'cancelling' };
-    const nativeState = conversation.state?.runState;
-    const runState = statuses[nativeState] ?? 'unknown';
+    const cascadeStatuses = { CASCADE_RUN_STATUS_IDLE: 'idle', CASCADE_RUN_STATUS_RUNNING: 'running', CASCADE_RUN_STATUS_CANCELLING: 'cancelling' };
+    const runState = isSideFallback ? (cascadeStatuses[current.value?.status] ?? 'unknown') : (statuses[conversation.state?.runState] ?? 'unknown');
     let tail = Array.isArray(root.steps) && (count === 0 || root.steps.length === count) ? root.steps.at(-1) : undefined;
-    if (!tail && count && (runState === 'running' || runState === 'cancelling')) {
+    if (!tail && count && (isSideFallback || runState === 'running' || runState === 'cancelling')) {
       const page = await call('steps', { cascadeId: id, stepOffset: count - 1 });
       if (page.value?.steps?.length === 1) [tail] = page.value.steps;
     }
     const rawExecutionId = tail?.metadata?.executionId;
     const executionId = typeof rawExecutionId === 'string' && executionKey.test(rawExecutionId) ? rawExecutionId : undefined;
-    const updatedAt = conversation.state?.updateTime;
+    const updatedAt = isSideFallback
+      ? (tail?.metadata?.completedAt ?? tail?.metadata?.createdAt ?? root?.metadata?.createdAt)
+      : conversation.state?.updateTime;
     const timed = typeof updatedAt === 'string' && Number.isFinite(Date.parse(updatedAt));
     const active = runState === 'running' ? await readActiveRun(id) : undefined;
     const stepAt = Date.parse(tail?.metadata?.createdAt);
@@ -115,21 +140,46 @@ export function createDesktopControls({ env = process.env, fetch = globalThis.fe
           executionId ?? [updatedAt, count, tail.type, tail.metadata.createdAt]]) : null;
     const executor = Array.isArray(root.executorMetadatas) ? root.executorMetadatas.findLast(row => row?.cascadeConfig) : undefined;
     const config = executor?.cascadeConfig;
-    return { id, runState, stateToken, root, count, config, executionId };
+    return { id, runState, stateToken, root, count, config, executionId, updatedAt, sideConversation: isSideFallback };
   }
 
-  async function stepsFrom(state, offset) {
-    const { value } = await call('steps', { cascadeId: state.id, stepOffset: offset });
+  async function stepsFrom(state, offset, timeout) {
+    const { value } = await call('steps', { cascadeId: state.id, stepOffset: offset }, timeout);
     if (!Array.isArray(value?.steps) || value.steps.length < state.count - offset) return;
     return value.steps;
   }
 
-  async function pending(state) {
-    if (!state.count) return { entries: [] };
+  async function childApprovals(id) {
+    const { value } = await call('trajectory', { cascadeId: id, disableRehydration: true }, 3000);
+    const root = value?.trajectory;
+    const count = value?.numTotalSteps;
+    if (root?.cascadeId?.toLowerCase() !== id || !uuid.test(root?.trajectoryId ?? '') ||
+        !Number.isSafeInteger(count) || count < 1 || count > 1_000_000) return [];
+    const offset = Math.max(0, count - 40);
+    const steps = await stepsFrom({ id, count }, offset, 3000);
+    if (!steps) return [];
+    return collectWaitingApprovals(steps.slice(-40), root.trajectoryId, offset + Math.max(0, steps.length - 40));
+  }
+
+  async function pending(state, includeWaiting = false) {
+    if (!state.count) return { entries: [], waitingApprovals: [] };
     const offset = Math.max(0, state.count - 80);
-    const steps = await stepsFrom(state, offset);
+    const steps = await stepsFrom(state, offset, 10_000);
     if (!steps) return;
-    return { entries: collectPendingInteractions(steps, state.root.trajectoryId, offset), steps, offset };
+    const entries = collectPendingInteractions(steps, state.root.trajectoryId, offset);
+    if (!includeWaiting) return { entries, steps, offset };
+    // Never pass a child's request, step coordinates or reply capabilities to the parent.
+    const waitingApprovals = collectWaitingApprovals(steps, state.root.trajectoryId, offset, entries);
+    const seen = new Set(waitingApprovals.map(item => item.id));
+    const children = await Promise.all(activeChildren(steps, state.id).map(id => childApprovals(id).catch(() => [])));
+    for (const child of children) {
+      for (const item of child) {
+        if (seen.has(item.id)) continue;
+        seen.add(item.id);
+        waitingApprovals.push({ ...item, fromSubagent: true });
+      }
+    }
+    return { entries, steps, offset, waitingApprovals };
   }
 
   async function confirmInteraction(state, entry, before) {
@@ -152,6 +202,15 @@ export function createDesktopControls({ env = process.env, fetch = globalThis.fe
   }
 
   return {
+    async sendIdleMessage(request, isAllowed) {
+      const changed = () => fail('native_state_changed', 'state_changed');
+      if (!uuid.test(request.conversationId) || !await isAllowed()) return changed();
+      const state = await getState(request.conversationId.toLowerCase());
+      if (!state?.config) return { fallback: true };
+      if (state.runState !== 'idle' || (await pending(state))?.entries.length !== 0) return changed();
+      const body = buildNativeIdleSend(request, state.config);
+      return body ? write('send', body, isAllowed) : fail('native_rejected');
+    },
     async handle(request, isAllowed) {
       if (!validDesktopControlRequest(request) || !await isAllowed() || !uuid.test(request.conversationId)) {
         return fail('native_state_changed', 'state_changed');
@@ -169,7 +228,7 @@ export function createDesktopControls({ env = process.env, fetch = globalThis.fe
       const state = await getState(id);
       if (!state) return fail('native_state_unavailable');
       if (request.mode === 'native_pending' || request.mode === 'native_interact') {
-        const snapshot = await pending(state);
+        const snapshot = await pending(state, request.mode === 'native_pending');
         if (!snapshot) return fail('native_state_changed', 'state_changed');
         const { entries, steps, offset } = snapshot;
         const { executionId } = state;
@@ -177,6 +236,9 @@ export function createDesktopControls({ env = process.env, fetch = globalThis.fe
           const currentModelId = configuredNativeModel(state.config, Date.now() - catalogueAt < 120_000 ? catalogue?.nativeById : undefined);
           return { status: 'applied', result: { runState: state.runState, stateToken: state.stateToken,
             interactions: entries.map(entry => entry.public),
+            waitingApprovals: snapshot.waitingApprovals.map(({ id, kind, summary, fromSubagent }) => ({
+              id, kind, ...(summary ? { summary } : {}), ...(fromSubagent ? { fromSubagent: true } : {}),
+            })),
             ...(currentModelId ? { currentModelId } : {}),
             ...(executionId && ['running', 'cancelling'].includes(state.runState) ? { executionId } : {}) } };
         }
@@ -210,14 +272,29 @@ export function createDesktopControls({ env = process.env, fetch = globalThis.fe
 
       const outstanding = state.runState === 'idle' ? await pending(state) : undefined;
       if (!outstanding || outstanding.entries.length) return fail('native_state_changed', 'state_changed');
-      const modelReply = await call('models', {});
-      const { nativeById } = projectNativeModels(modelReply.value);
+      let nativeById = Date.now() - catalogueAt < 120_000 && catalogue?.nativeById?.has(request.model)
+        ? catalogue.nativeById : undefined;
+      if (!nativeById) {
+        const modelReply = await call('models', {});
+        catalogue = projectNativeModels(modelReply.value);
+        catalogueAt = Date.now();
+        nativeById = catalogue.nativeById;
+      }
       const body = buildNativeModelSend(request, nativeById, state.config);
       if (!body) return fail('native_model_or_config_unavailable');
-      // Recheck again after reading the account's model catalogue.
-      const latest = await getState(id);
-      if (latest?.stateToken !== state.stateToken || (await pending(latest))?.entries.length !== 0) {
-        return fail('native_state_changed', 'state_changed');
+      if (state.sideConversation) {
+        const latest = await getState(id);
+        if (latest?.runState !== 'idle' || latest.stateToken !== request.stateToken) {
+          return fail('native_state_changed', 'state_changed');
+        }
+      } else {
+        // Fast metadata recheck avoids downloading a multi-thousand-step trajectory a second time.
+        const identity = await call('conversation', { conversationId: id });
+        const latestConv = identity.value?.conversation ?? identity.value;
+        if (latestConv?.id?.toLowerCase() !== id || latestConv?.state?.runState !== 'RUN_STATE_IDLE' ||
+            latestConv?.state?.updateTime !== state.updatedAt) {
+          return fail('native_state_changed', 'state_changed');
+        }
       }
       return write('send', body, isAllowed);
     },

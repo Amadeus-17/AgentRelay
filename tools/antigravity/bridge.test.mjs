@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, mkdtemp, readFile, readdir, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -53,7 +53,7 @@ const makeFixture = async (t) => {
   const queue = async (mode, revision, text = '请改成回复橙子。', extra) => {
     const opId = randomUUID();
     await writeFile(below('requests', opId + '.json'), JSON.stringify({
-      opId, conversationId, mode, revision, text, createdAt: new Date().toISOString(),
+      opId, conversationId, mode, revision: revision ?? opId, text, createdAt: new Date().toISOString(),
       expiresAt: new Date(Date.now() + 30000).toISOString(), ...extra,
     }));
     return opId;
@@ -61,6 +61,17 @@ const makeFixture = async (t) => {
   const receipt = async (opId) => JSON.parse(await readFile(below('receipts', opId + '.json'), 'utf8'));
   return { config, cfg, rows, root, hook, queue, receipt, project, conversationId, below };
 };
+
+test('a hook recovers an abandoned bridge lock', async t => {
+  const f = await makeFixture(t);
+  const lock = f.below('.bridge-lock');
+  await mkdir(lock);
+  const past = new Date(Date.now() - 30_000);
+  await utimes(lock, past, past);
+  await f.hook('PreInvocation', { invocationNum: 0 });
+  assert.equal(existsSync(lock), false);
+  assert.equal((await f.rows())[0].kind, 'started');
+});
 
 test('the opt-in live test guard rejects other models before invocation and permits only the QA README', async t => {
   const f = await makeFixture(t);
@@ -75,6 +86,41 @@ test('the opt-in live test guard rejects other models before invocation and perm
   const extra = { invocationNum: 2, modelName: 'claude-sonnet-5-5-low' };
   assert.equal((await f.hook('PreInvocation', extra)).terminationBehavior, 'terminate');
   assert.deepEqual((await f.rows()).map(row => row.kind), ['started', 'tool']);
+});
+
+test('PreToolUse records only non-daemon schedule waits', async t => {
+  const f = await makeFixture(t);
+  for (const args of [{ DurationSeconds: '600.6' }, { CronExpression: '0 * * * *' }, { DurationSeconds: 30, IsDaemon: true }]) {
+    await f.hook('PreToolUse', { toolCall: { name: 'schedule', args } });
+  }
+  const [timer, cron, daemon] = await f.rows();
+  assert.equal(timer.kind, 'tool');
+  assert.equal(timer.tool, 'schedule');
+  assert.equal(timer.waitSeconds, 601);
+  assert.equal(cron.tool, 'schedule');
+  assert.equal(cron.waitCron, true);
+  assert.equal(daemon.tool, undefined);
+  assert.equal(daemon.waitSeconds, undefined);
+});
+
+test('PreToolUse records cross-conversation dispatch targets without storing message content', async t => {
+  const f = await makeFixture(t);
+  const peerA = randomUUID();
+  const peerB = randomUUID();
+  const peerC = randomUUID();
+  await f.hook('PreToolUse', { toolCall: { name: 'run_command', args: { CommandLine: `C:\\Users\\example\\.gemini\\antigravity\\bin\\agentapi.bat send-message ${peerA} "secret prompt body"` } } });
+  await f.hook('PreToolUse', { toolCall: { name: 'send_message', args: { Recipient: peerB, Message: 'another secret' } } });
+  await f.hook('PreToolUse', { toolCall: { name: 'run_command', args: { CommandLine: `agentapi send-message ${peerA} "first"; agentapi send-message ${peerC} "second"` } } });
+  await f.hook('PreToolUse', { toolCall: { name: 'send_message', args: { Recipient: f.conversationId, Message: 'self ignored' } } });
+  const rows = await f.rows();
+  assert.equal(rows[0].dispatchedTo, peerA.toLowerCase());
+  assert.equal(rows[1].dispatchedTo, peerB.toLowerCase());
+  assert.equal(rows[2].dispatchedTo, peerA.toLowerCase());
+  assert.deepEqual(rows[2].dispatchedTargets, [peerA.toLowerCase(), peerC.toLowerCase()]);
+  assert.equal(rows[3].dispatchedTo, undefined);
+  const raw = await readFile(f.below('events.jsonl'), 'utf8');
+  assert.equal(raw.includes('secret prompt body'), false);
+  assert.equal(raw.includes('another secret'), false);
 });
 
 test('Hooks do not record foreign workspaces and only steer once per matching invocation', async (t) => {
@@ -143,6 +189,8 @@ test('queue waits for full idle of its own execution and cannot cross a new exec
   await tick();
   await f.hook('Stop', { fullyIdle: false });
   await tick();
+  await f.hook('PreInvocation', { invocationNum: 0 });
+  await tick();
   assert.equal(seen.length, 0);
   await f.hook('Stop', { fullyIdle: true });
   await tick();
@@ -193,6 +241,35 @@ test('read-only attachment registers only host-verified conversations and starts
   await idleTick(f.cfg, cli, send, () => ({ wasVerified: false }));
   assert.equal((await f.receipt(unverified)).status, 'failed');
   assert.equal((await f.rows()).length, 1);
+});
+
+test('native model sends consume each idle state token once across operation IDs', async t => {
+  const f = await makeFixture(t);
+  f.cfg.scope = 'global';
+  f.cfg.installationId = randomUUID();
+  f.cfg.enabledAt = new Date().toISOString();
+  await writeFile(f.below('permit.json'), JSON.stringify({
+    scope: 'global', installationId: f.cfg.installationId, enabledAt: f.cfg.enabledAt,
+  }));
+  await writeFile(f.below('catalog.json'), JSON.stringify({
+    installationId: f.cfg.installationId, items: [{ id: f.conversationId }],
+  }));
+  const controls = { handle: async request => {
+    seen.push(request.opId);
+    return { status: 'accepted', dispatchedAt: new Date().toISOString() };
+  } };
+  const seen = [];
+  const send = async () => {
+    const op = await f.queue('native_model_send', undefined, '继续', { stateToken: 'a'.repeat(64), model: 'gemini-test' });
+    await idleTick(f.cfg, {}, undefined, undefined, undefined, controls);
+    return op;
+  };
+  const first = await send();
+  const second = await send();
+  assert.deepEqual(seen, [first]);
+  assert.equal((await f.receipt(first)).status, 'accepted');
+  assert.equal((await f.receipt(second)).status, 'state_changed');
+  assert.equal((await f.receipt(second)).code, 'execution_changed');
 });
 
 test('the global sender dispatches a catalogued old conversation once and refuses unverified targets', async t => {
@@ -427,3 +504,109 @@ test('counts the Windows command-line length including quoting, path and termina
   assert.equal(fitsWindowsArgv(executable, ['\\"'.repeat(16_000)]), false);
 });
 
+
+for (const status of ['accepted', 'failed', 'unknown', 'state_changed', 'fallback']) {
+  test('idle native result ' + status + ' controls CLI fallback', async t => {
+    const f = await makeFixture(t);
+    await f.hook('Stop', { fullyIdle: true });
+    const op = await f.queue('idle', (await f.rows())[0].id);
+    let calls = 0;
+    await idleTick(f.cfg, { executable: 'unused.exe', idleTransport: 'native' }, () => {
+      calls++; return 'accepted';
+    }, undefined, undefined, { async sendIdleMessage(req, allowed) {
+      assert.ok(await allowed());
+      return status === 'fallback' ? { fallback: true } : { status };
+    } });
+    assert.equal(calls, Number(status === 'fallback'));
+    assert.equal((await f.receipt(op)).status, status === 'fallback' ? 'accepted' : status);
+  });
+}
+
+test('release stages every bridge module into a fresh runtime', { skip: process.platform !== 'win32' }, async t => {
+  const work = fileURLToPath(new URL('../../', import.meta.url));
+  const release = await readFile(path.join(work, 'deploy/cloud-frp/windows/publish-release.ps1'), 'utf8');
+  const stage = /^function Sync-AntigravityRuntime \{[\s\S]*?^\}/m.exec(release)?.[0];
+  assert.ok(stage);
+  assert.doesNotMatch(stage, /Start-Process/i);
+  const root = await mkdtemp(path.join(tmpdir(), 'relay-stage-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+    "$ErrorActionPreference='Stop'; $env:PSModulePath=$PSHOME+'\\Modules'; Import-Module Microsoft.PowerShell.Utility; $WorkDir=$env:TEST_WORK; " + stage + `
+    function Get-CimInstance($class, $Filter) {
+      if ($Filter -eq 'ProcessId = 1') { return @{ Name = 'language_server.exe' } }
+      if ($Filter -eq 'ProcessId = 2') { return @{ Name = 'powershell.exe' } }
+      foreach ($n in 1,2) {
+        @{ CommandLine = 'node "' + $bridge + '" sidecar config.json'; ParentProcessId = $n; ProcessId = $n }
+      }
+    }
+    function Get-Process($Id) {
+      $p = [pscustomobject]@{ Id = $Id }
+      Add-Member -InputObject $p -MemberType ScriptMethod -Name WaitForExit -Value { $true }
+      return $p
+    }
+    function Stop-Process($InputObject, [switch]$Force) { $script:stops += $InputObject.Id }
+    $script:stops = @()
+    $fixture = Join-Path $env:LOCALAPPDATA 'DeskDuo/AntigravityBridge'
+    [void][IO.Directory]::CreateDirectory("$fixture/.bridge-lock")
+    foreach ($name in 'permit.json','config.json') { [IO.File]::WriteAllText("$fixture/$name", '{}') }
+    function Start-Sleep($Milliseconds) {
+      [Threading.Thread]::Sleep(20)
+      $script:beats++
+      if ($script:beats -gt 4) { throw 'Heartbeat ignored' }
+      $data = @{ at = [DateTime]::UtcNow.ToString('o'); nativeControls = [int]($script:beats -gt 1) }
+      [IO.File]::WriteAllText($heartbeat, ($data | ConvertTo-Json))
+    }
+    Sync-AntigravityRuntime
+    if ($script:beats -ne 2 -or [IO.Directory]::Exists("$fixture/.bridge-lock")) { throw 'Reload failed' }
+    Sync-AntigravityRuntime
+    if (($script:stops -join ',') -ne '1,2,2') { throw 'Incorrect sidecar stops' }
+    `],
+    { windowsHide: true, env: { ...process.env, LOCALAPPDATA: root, TEST_WORK: work } });
+  assert.equal(result.status, 0, result.stderr?.toString());
+  const source = path.join(work, 'tools/antigravity');
+  const dest = path.join(root, 'DeskDuo/AntigravityBridge/runtime');
+  const modules = (await readdir(source)).filter(name => name.endsWith('.mjs') && !name.endsWith('.test.mjs'));
+  assert.deepEqual((await readdir(dest)).sort(), modules.sort());
+  for (const file of modules) {
+    assert.ok((await readFile(path.join(source, file))).equals(await readFile(path.join(dest, file))), file);
+  }
+});
+
+test('health probes the largest active transcript and reports native failures without leaving files',
+  { skip: process.platform !== 'win32' }, async t => {
+    const f = await makeFixture(t);
+    const health = await readFile(new URL('../../deploy/cloud-frp/windows/check-agents-health.ps1', import.meta.url), 'utf8');
+    const ids = [randomUUID(), randomUUID(), randomUUID()];
+    for (const [i, id] of ids.entries()) {
+      const logs = path.join(f.root, '.gemini/antigravity/brain', id, '.system_generated/logs');
+      await mkdir(logs, { recursive: true });
+      await writeFile(path.join(logs, i ? 'transcript_full.jsonl' : 'transcript.jsonl'), 'x'.repeat(i + 1));
+    }
+    const code = health.slice(health.indexOf('$ErrorActionPreference'), health.indexOf('function Read-Loopback')) +
+      health.slice(health.indexOf('function Test-ManagedSidecars'), health.indexOf("Test-HealthItem 'antigravity.version'"));
+    const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `
+      $env:PSModulePath = "$PSHOME/Modules"
+      $bridge = Join-Path $env:USERPROFILE 'state'
+      $beat = @{ nativeControls = 1 }
+      $catalog = @{ items = @(@{id='${ids[0]}'}, @{id='${ids[1]}'}, @{id='${ids[2]}'; archived=$true}) }
+      function Get-CimInstance {}
+      function Start-Sleep($Milliseconds) {
+        $item = Get-ChildItem "$bridge/requests" -File | Select-Object -First 1
+        $req = Read-LocalJson $item.FullName
+        if ($req.mode -ne 'native_pending' -or $req.revision -ne $req.opId -or $req.text -ne '') { throw 'Invalid request' }
+        [IO.File]::WriteAllText("$bridge/claims/$($req.opId)", '')
+        [IO.File]::WriteAllText("$bridge/receipts/$($item.Name)", (@{ status = $status } | ConvertTo-Json))
+      }
+      foreach ($status in 'applied','failed') {
+        ${code}
+        if ($antigravity.nativeStateProbeConversation -ne '${ids[1]}' -or $antigravity.nativeStateProbeTranscriptBytes -ne 2 -or
+            $antigravity.nativeStateProbeOk -ne ($status -eq 'applied') -or
+            ($failures -contains 'antigravity_native_state_probe') -ne ($status -eq 'failed')) { throw 'Bad probe result' }
+        foreach ($dir in 'requests','claims','receipts') {
+          if (Get-ChildItem "$bridge/$dir" -File) { throw 'Probe files remain' }
+        }
+      }
+    `],
+    { windowsHide: true, env: { ...process.env, USERPROFILE: f.root } });
+    assert.equal(result.status, 0, result.stderr?.toString());
+  });

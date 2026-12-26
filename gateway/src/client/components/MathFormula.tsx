@@ -5,7 +5,7 @@ import 'katex/dist/katex.min.css';
 export function mathHtml(expression: string, display: boolean): string | null {
   if (expression.length > 20_000) return null;
   try {
-    return katex.renderToString(expression, {
+    return katex.renderToString(expression.replace(/\\label\{[^{}]*\}/g, ''), {
       displayMode: display, output: 'htmlAndMathml', trust: false,
       throwOnError: true, strict: 'ignore', maxSize: 20, maxExpand: 1000
     });

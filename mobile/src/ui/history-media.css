@@ -1,5 +1,6 @@
 .dd-app .dd-history-file-link {
   display: inline;
+  font: inherit;
   padding: 0;
   border: 0;
   border-radius: 0;
@@ -18,7 +19,7 @@
   background: #1b1c22;
   color: #c5c5cf;
   font: inherit;
-  font-size: 13px;
+  font-size: 14.5px;
 }
 
 .dd-app .image-thumbnail {
@@ -100,3 +101,31 @@
 .dd-image-viewer-stage { position: relative; min-height: 0; overflow: hidden; touch-action: none; overscroll-behavior: contain; user-select: none; }
 .dd-image-viewer-stage > img { position: absolute; inset: 0 auto auto 0; display: block; max-width: none; transform-origin: 0 0; pointer-events: none; }
 .dd-image-viewer-fallback { display: grid; height: 100%; place-items: center; }
+.dd-image-viewer[open][data-footer] { grid-template-rows: auto minmax(0, 1fr) auto; }
+.dd-doc-pager {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: clamp(6px, 3vw, 16px);
+  padding: 6px 8px;
+  background: #141519;
+  border-top: 1px solid #ffffff18;
+  font-size: 14px;
+}
+.dd-doc-pager :is(button, select), .dd-doc-error button {
+  min-height: 44px;
+  padding: 0 10px;
+  border: 1px solid #3a3b43;
+  border-radius: 10px;
+  background: #202128;
+  color: inherit;
+  font: inherit;
+  white-space: nowrap;
+}
+.dd-doc-pager button:disabled { opacity: .4; }
+.dd-doc-pager select { min-width: 0; color-scheme: dark; }
+.dd-doc-error { display: grid; justify-items: center; gap: 14px; padding: 20px; text-align: center; overflow-wrap: anywhere; }
+
+.dd-file-info { padding: 8px 16px 18px; }
+.dd-file-info code { display: block; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
+.dd-file-info button { padding: 8px 14px; border-radius: 8px; background: #2563eb; color: white; border: 0; }

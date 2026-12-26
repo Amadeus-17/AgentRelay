@@ -6,6 +6,9 @@ export interface TurnTiming {
   startedAt: number | null;
   completedAt: number | null;
   durationMs: number | null;
+  startedAtMs?: number;
+  completedAtMs?: number;
+  outputTokens?: number;
   error?: NativeTurnError | null;
   errorWillRetry?: boolean;
 }
@@ -13,6 +16,9 @@ export interface TurnTiming {
 export function projectTurnTiming(turn: TurnTiming): TurnTiming {
   const { id, status, startedAt, completedAt, durationMs } = turn;
   return { id, status, startedAt, completedAt, durationMs,
+    ...(Number.isSafeInteger(turn.startedAtMs) ? { startedAtMs: turn.startedAtMs! } : {}),
+    ...(Number.isSafeInteger(turn.completedAtMs) ? { completedAtMs: turn.completedAtMs! } : {}),
+    ...(Number.isSafeInteger(turn.outputTokens) ? { outputTokens: turn.outputTokens! } : {}),
     ...(turn.error ? { error: nativeTurnError(turn.error) } : {}) };
 }
 

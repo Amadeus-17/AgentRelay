@@ -8,7 +8,7 @@ import org.json.JSONObject
 
 internal enum class AntigravityAction {
     STATUS, PROJECTS, CREATE, LIST, HISTORY, USAGE, QUOTA, SEND, STOP_NEXT, OPERATION, CONTROL, CONTROL_SUBMIT,
-    CONTROL_OPERATION,
+    CONTROL_OPERATION, QUEUE_ADD, QUEUE_UPDATE, QUEUE_DELETE, QUEUE_REORDER,
 }
 
 internal class AntigravityFailure(
@@ -24,7 +24,7 @@ internal class AntigravityRequest(
     val action: AntigravityAction,
     options: JSONObject,
 ) {
-    val writes = action in setOf(
+    val writes = action in queueActions || action in setOf(
         AntigravityAction.SEND, AntigravityAction.STOP_NEXT, AntigravityAction.CREATE, AntigravityAction.CONTROL_SUBMIT,
     )
     val gateway = string(options, "gateway", 1024)
@@ -35,7 +35,7 @@ internal class AntigravityRequest(
     private val projectId = if (action == AntigravityAction.CREATE || action == AntigravityAction.OPERATION && options.has("projectId")) {
         id(options, "projectId")
     } else null
-    private val opId = if (action == AntigravityAction.OPERATION || action == AntigravityAction.CONTROL_OPERATION || writes) {
+    private val opId = if (action == AntigravityAction.OPERATION || action == AntigravityAction.CONTROL_OPERATION || writes && action !in queueActions) {
         id(options, "opId")
     } else null
     private val controlAction = if (action == AntigravityAction.CONTROL_SUBMIT || action == AntigravityAction.CONTROL_OPERATION) {
@@ -47,7 +47,15 @@ internal class AntigravityRequest(
         AntigravityAction.CREATE -> "create"
         else -> null
     }
+    private val itemId = if (action == AntigravityAction.QUEUE_UPDATE || action == AntigravityAction.QUEUE_DELETE)
+        id(options, "itemId") else null
     private val body = when (action) {
+        AntigravityAction.QUEUE_ADD, AntigravityAction.QUEUE_UPDATE -> JSONObject().put("text", string(options, "text", 32767))
+        AntigravityAction.QUEUE_REORDER -> {
+            val ids = options.optJSONArray("ids") ?: invalid()
+            for (i in 0 until ids.length()) if ((ids.opt(i) as? String)?.matches(antigravityId) != true) invalid()
+            JSONObject().put("ids", ids)
+        }
         AntigravityAction.SEND -> {
             val revision = string(options, "revision", 128)
             // The global catalogue binds a native send to the verified conversation ID.
@@ -95,6 +103,11 @@ internal class AntigravityRequest(
     fun request(session: GatewaySession): Request {
         val url = session.origin.toHttpUrl().newBuilder().addPathSegments("api/providers/antigravity")
         when (action) {
+            AntigravityAction.QUEUE_ADD, AntigravityAction.QUEUE_UPDATE, AntigravityAction.QUEUE_DELETE, AntigravityAction.QUEUE_REORDER -> {
+                url.addPathSegment("conversations").addPathSegment(conversationId!!).addPathSegment("queue")
+                if (itemId != null) url.addPathSegment(itemId)
+                if (action == AntigravityAction.QUEUE_REORDER) url.addPathSegment("reorder")
+            }
             AntigravityAction.STATUS -> url.addPathSegment("status")
             AntigravityAction.PROJECTS -> url.addPathSegment("projects")
             AntigravityAction.CREATE -> url.addPathSegment("projects").addPathSegment(projectId!!).addPathSegment("conversations")
@@ -114,7 +127,9 @@ internal class AntigravityRequest(
         if (cursorValue != null) url.addQueryParameter(cursor, cursorValue)
         val request = Request.Builder().url(url.build()).header("Cookie", session.cookie)
             .header("Accept", "application/json")
-        if (body != null) request.post(body.toString().toRequestBody(json))
+        if (action == AntigravityAction.QUEUE_DELETE) request.delete()
+        else if (action == AntigravityAction.QUEUE_UPDATE) request.patch(body!!.toString().toRequestBody(json))
+        else if (body != null) request.post(body.toString().toRequestBody(json))
         return request.build()
     }
 
@@ -138,7 +153,7 @@ internal class AntigravityRequest(
             AntigravityAction.PROJECTS -> payload.optJSONArray("data") != null
             AntigravityAction.CREATE -> false
             AntigravityAction.LIST -> payload.optJSONArray("data") != null
-            AntigravityAction.HISTORY -> payload.optJSONArray("items") != null
+            AntigravityAction.QUEUE_ADD, AntigravityAction.QUEUE_UPDATE, AntigravityAction.QUEUE_DELETE, AntigravityAction.QUEUE_REORDER, AntigravityAction.HISTORY -> payload.optJSONArray("items") != null
             AntigravityAction.USAGE -> validUsage(payload)
             AntigravityAction.QUOTA -> validQuota(payload)
             AntigravityAction.CONTROL -> (payload.opt("revision") as? String)?.let { it.isNotBlank() && it.length <= 128 } == true &&
@@ -200,7 +215,8 @@ internal class AntigravityRequest(
 
     private companion object {
         val json = "application/json".toMediaType()
-        val conversationActions = setOf(AntigravityAction.HISTORY, AntigravityAction.USAGE, AntigravityAction.SEND,
+        val queueActions = setOf(AntigravityAction.QUEUE_ADD, AntigravityAction.QUEUE_UPDATE, AntigravityAction.QUEUE_DELETE, AntigravityAction.QUEUE_REORDER)
+        val conversationActions = queueActions + setOf(AntigravityAction.HISTORY, AntigravityAction.USAGE, AntigravityAction.SEND,
             AntigravityAction.STOP_NEXT, AntigravityAction.CONTROL, AntigravityAction.CONTROL_SUBMIT, AntigravityAction.CONTROL_OPERATION)
         val controlActions = setOf("send_model", "respond", "stop")
         val sendModes = setOf("idle", "steer", "native", "queue")
@@ -248,6 +264,6 @@ internal class AntigravityRequest(
             (options.opt(key) as? String)?.takeIf { it.isNotBlank() && it.length <= maximum } ?: invalid()
         fun id(options: JSONObject, key: String): String =
             string(options, key, 36).takeIf(antigravityId::matches)?.lowercase() ?: invalid()
-        fun prompt(options: JSONObject): String = string(options, "text", 4000).takeUnless { '\u0000' in it } ?: invalid()
+        fun prompt(options: JSONObject): String = string(options, "text", 32767).takeUnless { '\u0000' in it } ?: invalid()
     }
 }

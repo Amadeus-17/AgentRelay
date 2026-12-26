@@ -114,7 +114,8 @@ def test_image_attachments(page):
         raw = base64.b64decode(inputs[-1]['url'].split(',', 1)[1], validate=True)
         assert 0 < len(raw) <= 600 * 1024
         if data:
-            assert raw == data
+            assert raw != data and b'synthetic-camera-private' not in raw
+            assert not Image.open(BytesIO(raw)).getexif()
         else:
             assert raw.startswith(b'RIFF') and raw[8:12] == b'WEBP'
         expect(page.get_by_role('img', name=name)).to_have_count(0)
@@ -122,7 +123,17 @@ def test_image_attachments(page):
 
     enter()
     page.locator('.dd-composer textarea').fill('')
-    photo = sample_png(235)
+    # Include a real EXIF camera tag on a small input that used to pass through.
+    from io import BytesIO
+    from PIL import Image
+    source = Image.open(BytesIO(sample_png(235)))
+    metadata = Image.Exif()
+    metadata[272] = 'synthetic-camera-private'
+    metadata[306] = '2025:01:02 03:04:05'
+    tagged = BytesIO()
+    source.save(tagged, format='PNG', exif=metadata)
+    photo = tagged.getvalue()
+    assert b'synthetic-camera-private' in photo
     assert 65_536 < len(photo) < 600 * 1024
     send = page.get_by_role('button', name='发送', exact=True)
     pick('已选截图.png', photo)
@@ -142,7 +153,7 @@ def test_image_attachments(page):
         });
       } finally { db.close(); }
     }""", '已选截图.png')
-    assert saved == ['image/png', len(photo), False], saved
+    assert saved[0] == 'image/webp' and 0 < saved[1] <= 600 * 1024 and not saved[2], saved
     tiny = sample_png(8)
     page.locator('input[type=file]').set_input_files([
         {'name': f'too-many-{i}.png', 'mimeType': 'image/png', 'buffer': tiny} for i in range(20)
@@ -192,7 +203,12 @@ def test_image_attachments(page):
     page.wait_for_function("fixture.calls.some(r=>r.method==='turn/start')")
     page.reload()
     enter()
-    expect(page.get_by_role('button', name='我已在电脑上核对')).to_be_visible()
+    clear = page.get_by_role('button', name='电脑已显示，清空草稿')
+    expect(clear).to_be_visible()
     expect(page.get_by_role('img', name='待核对图.png')).to_be_visible()
     expect(page.locator('.dd-composer textarea')).to_have_value('核对这张图')
+    clear.click()
+    expect(page.locator('.dd-composer textarea')).to_have_value('')
+    expect(page.locator('.dd-draft-image')).to_have_count(0)
+    expect(page.locator('.dd-draft-confirm')).to_have_count(0)
     assert not page.evaluate("fixture.calls.some(r=>r.method==='turn/start')")

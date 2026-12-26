@@ -7,7 +7,7 @@ import { readAntigravityUsage } from './usage.js';
 const conversationId = '20000000-0000-4000-8000-000000000001';
 const otherId = '20000000-0000-4000-8000-000000000002';
 const timestamp = '2026-12-02T07:15:00.000Z';
-const noSample = { model: null, observedAt: null, lastInvocation: null, contextUsage: null, quota: null };
+const noSample = { model: null, observedAt: null, lastInvocation: null, tokensPerSecond: null, contextUsage: null, quota: null };
 
 function native(step_index: number, fields: Record<string, unknown> = {}) {
   return JSON.stringify({ step_index, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE',
@@ -36,7 +36,7 @@ it('projects only the latest completed native model invocation and its raw token
   expect(usage).toEqual({
     model: 'claude-sonnet-5-5-low', observedAt: timestamp,
     lastInvocation: { inputTokens: 39, cacheReadTokens: 11, outputTokens: 4 },
-    contextUsage: null, quota: null,
+    tokensPerSecond: null, contextUsage: { usedTokens: 54, windowTokens: 1_000_000 }, quota: null,
   });
   expect(JSON.stringify(usage)).not.toMatch(/PRIVATE|content|context_window_tokens|remaining_quota/);
 });
@@ -49,7 +49,7 @@ it('keeps unknown counters null, preserves zero, and does not fill from an older
   expect(await readAntigravityUsage(root, conversationId)).toEqual({
     model: null, observedAt: timestamp,
     lastInvocation: { inputTokens: null, cacheReadTokens: 0, outputTokens: null },
-    contextUsage: null, quota: null,
+    tokensPerSecond: null, contextUsage: { usedTokens: 0, windowTokens: 1_000_000 }, quota: null,
   });
   await appendFile(transcript, native(3, {
     model: 'gemini-vendor/model-1.0', input_tokens: null, cache_read_tokens: '15', output_tokens: 2 ** 55,
@@ -89,4 +89,34 @@ it('refuses hard-linked transcripts before exposing metrics', async t => {
   await expect(readAntigravityUsage(root, conversationId)).rejects.toMatchObject({
     code: 'history_unavailable',
   });
+});
+
+it('measures 04238210 from the bridge step to stop, never from the preceding step', async t => {
+  const { root, transcript } = await fixture(t);
+  await writeFile(transcript, native(258, { type: 'GENERIC', created_at: '2026-12-02T03:43:22Z' }) +
+    native(259, { output_tokens: 2315, created_at: '2026-12-02T03:43:23Z' }));
+  expect((await readAntigravityUsage(root, conversationId)).tokensPerSecond).toBeNull();
+  await writeFile(path.join(root, 'events.jsonl'), [
+    { conversationId, kind: 'started', at: '2026-12-02T03:43:21Z' },
+    { conversationId, kind: 'step', at: '2026-12-02T03:43:23.510Z' },
+    { conversationId: otherId, kind: 'tool', at: '2026-12-02T03:43:24Z' },
+    { conversationId, kind: 'stopped', at: '2026-12-02T03:44:01.636Z' },
+  ].map(row => JSON.stringify(row)).join('\n'));
+  expect((await readAntigravityUsage(root, conversationId, { bridgeDir: root })).tokensPerSecond).toBe(60.7);
+});
+
+it('prefers paired telemetry over the next step and then completion time', async t => {
+  const { root, transcript } = await fixture(t);
+  const start = Date.parse(timestamp);
+  const options = { completionEndedAt: new Date(start + 20000).toISOString() };
+  const rate = async () => (await readAntigravityUsage(root, conversationId, options)).tokensPerSecond;
+  await writeFile(transcript, native(1, { output_tokens: 500 }));
+  expect(await rate()).toBe(25);
+  await appendFile(transcript, native(2, { type: 'TOOL', created_at: new Date(start + 10000) }));
+  expect(await rate()).toBe(50);
+  await writeFile(path.join(path.dirname(transcript), 'powertools-telemetry.jsonl'), [
+    { event: 'PreInvocation', ts: start - 1500 }, { event: 'PreInvocation', ts: start + 200 },
+    { event: 'PreToolUse', ts: start + 5200 }, { event: 'Stop', ts: start + 6200 },
+  ].map(row => JSON.stringify(row)).join('\n'));
+  expect(await rate()).toBe(100);
 });

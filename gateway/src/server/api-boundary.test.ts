@@ -20,6 +20,7 @@ it('protects newly assembled private routes by default and keeps public exceptio
   });
   try {
     for (const route of ['/api/thread/open', '/api/local-image', '/api/attachments',
+      '/api/voice/status', '/api/voice/transcribe', '/api/voice/feedback',
       '/api/future-sensitive-route', '/api/auth/status/extra', '/api/file-preview/render']) {
       expect(await request(route)).toBe(401);
       expect(await request(route, 'synthetic=valid')).toBe(200);

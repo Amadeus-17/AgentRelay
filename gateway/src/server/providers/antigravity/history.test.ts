@@ -33,6 +33,55 @@ afterEach(async () => {
   await Promise.all(fixtures.splice(0).map(root => rm(root, { recursive: true, force: true })));
 });
 
+test('prefers full user input, thinking and assistant content over truncated fields', async () => {
+  const root = await fixture();
+  const truncated = 'start<truncated 5629 bytes>end';
+  await transcript(root, chat,
+    { ...user(0, truncated), truncated_fields: ['content'] },
+    { ...assistant(1, truncated), thinking: truncated, truncated_fields: ['content', 'thinking'] });
+  const question = '问题'.repeat(3000);
+  const thinking = '思考'.repeat(3000);
+  const answer = '回答'.repeat(3000);
+  const rows = [user(0, question), { ...assistant(1, answer), thinking }];
+  await writeFile(path.join(logs(root, chat), 'transcript_full.jsonl'), rows.map(row => JSON.stringify(row)).join('\n'));
+  const page = await readAntigravityHistory(root, chat);
+  expect(page.items.map(item => [item.kind, item.text])).toEqual([
+    ['user', question], ['thinking', thinking], ['assistant', answer],
+  ]);
+});
+
+test('keeps a compact transcript cursor on its original file when full history appears', async () => {
+  const root = await fixture();
+  await transcript(root, chat, user(0, 'compact'), assistant(1, 'latest'));
+  const page = await readAntigravityHistory(root, chat, { limit: 1 });
+  expect(page.items.map(item => item.text)).toEqual(['latest']);
+  expect(JSON.parse(Buffer.from(page.nextCursor!.slice(4), 'base64url').toString())).not.toHaveProperty('full');
+  await writeFile(path.join(logs(root, chat), 'transcript_full.jsonl'), JSON.stringify(user(0, 'full')));
+  const older = await readAntigravityHistory(root, chat, { before: page.nextCursor! });
+  expect(older.items.map(item => item.text)).toEqual(['compact']);
+});
+
+test('pages through full records across chunks without gaps or duplicates', async () => {
+  const root = await fixture();
+  await transcript(root, chat, user(0, 'compact'));
+  const rows = Array.from({ length: 10 }, (_, i) => assistant(i, i + '界'.repeat(100000)));
+  const full = path.join(logs(root, chat), 'transcript_full.jsonl');
+  await writeFile(full, rows.map(row => JSON.stringify(row)).join('\r\n') + '\r\n');
+  const seen: string[] = [];
+  let before: string | null = null;
+  do {
+    const page = await readAntigravityHistory(root, chat, before ? { before } : {});
+    expect(page.items).toHaveLength(Math.min(3, rows.length - seen.length));
+    seen.unshift(...page.items.map(item => item.text));
+    before = page.nextCursor;
+    if (before) {
+      expect(JSON.parse(Buffer.from(before.slice(4), 'base64url').toString()).full).toBe(true);
+      expect(seen.length).toBeLessThan(rows.length);
+    }
+  } while (before);
+  expect(seen).toEqual(rows.map(row => row.content));
+});
+
 test('projects finished visible messages and only includes the latest copy of an index', async () => {
   const root = await fixture();
   await transcript(root, chat,
@@ -188,7 +237,7 @@ test('continues across live append and rejects a cursor from another or rewritte
 test('bounds the amount of transcript read while continuing past an oversized native line', async () => {
   const root = await fixture();
   await transcript(root, chat, user(0, 'old'),
-    record(1, 'GENERIC', 'MODEL', 'X'.repeat(3 * 1024 * 1024)),
+    record(1, 'GENERIC', 'MODEL', 'X'.repeat(17 * 1024 * 1024)),
     assistant(2, 'recent'));
   const seen: string[] = [];
   const cursors = new Set<string>();
@@ -225,4 +274,54 @@ test('rejects redirected directories and a hard-linked transcript without reveal
   await mkdir(logs(root, other), { recursive: true });
   await link(source, path.join(logs(root, other), 'transcript.jsonl'));
   await expect(readAntigravityHistory(root, other)).rejects.toMatchObject({ code: 'history_unavailable' });
+});
+
+test('projects thinking and tool_calls alongside assistant content from planner responses', async () => {
+  const root = await fixture();
+  await transcript(root, chat,
+    user(0, 'check status'),
+    {
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      source: 'MODEL',
+      status: 'DONE',
+      created_at: '2026-12-22T12:00:00.000Z',
+      thinking: 'Inspecting logs before replying.',
+      tool_calls: [{ name: 'run_command', args: { toolSummary: 'Check server status', CommandLine: 'uptime' } }],
+      content: 'Server is healthy.',
+    },
+  );
+  const page = await readAntigravityHistory(root, chat);
+  expect(page.items).toEqual([
+    { id: 'step:0', kind: 'user', text: 'check status', createdAt },
+    { id: 'step:1:thinking', kind: 'thinking', text: 'Inspecting logs before replying.', createdAt: '2026-12-22T12:00:00.000Z' },
+    {
+      id: 'step:1:tool:0',
+      kind: 'activity',
+      label: 'run_command',
+      text: 'Check server status',
+      detailText: JSON.stringify({ toolSummary: 'Check server status', CommandLine: 'uptime' }, null, 2),
+      createdAt: '2026-12-22T12:00:00.000Z',
+    },
+    { id: 'step:1', kind: 'assistant', text: 'Server is healthy.', createdAt: '2026-12-22T12:00:00.000Z' },
+  ]);
+});
+
+test('keeps the final planner answer when tool details exceed a page', async () => {
+  const root = await fixture();
+  await transcript(root, chat, { ...assistant(1, '最终答复'), thinking: '思考',
+    tool_calls: Array.from({ length: 80 }, () => ({ name: 'tool', args: { input: 'x'.repeat(20000) } })) });
+  const page = await readAntigravityHistory(root, chat);
+  expect(page.items.at(-1)?.text).toBe('最终答复');
+  expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThan(1024 * 1024);
+});
+
+test.each(['USER_EXPLICIT', 'SYSTEM_SDK'])('native idle user request matches the receipt once for %s', async source => {
+  const root = await fixture();
+  await transcript(root, chat, record(1, 'USER_INPUT', source, '<USER_REQUEST>\nhello\n</USER_REQUEST>'));
+  const page = await readAntigravityHistory(root, chat, { sent: [
+    { mode: 'idle', opId: other, text: 'hello', createdAt, expiresAt: createdAt },
+  ] });
+  expect(page.matchedOpIds).toEqual([other]);
+  expect(page.items).toMatchObject([{ kind: 'user', text: 'hello' }]);
 });

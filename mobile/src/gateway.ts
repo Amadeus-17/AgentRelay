@@ -1,10 +1,12 @@
+import { lockScreenPolicy } from './lock-screen';
+import { backgroundNotifications } from './background-notifications';
 import { App } from '@capacitor/app';
 import { Network } from '@capacitor/network';
 import { Capacitor, registerPlugin, type PluginListenerHandle } from '@capacitor/core';
-import { BarcodeFormat, BarcodeScanner } from '@capacitor-mlkit/barcode-scanning';
 import { useEffect, useRef, useState } from 'react';
 import { clearCodexDrafts } from './codex-drafts';
 import type { ConversationRef } from './conversation-ref';
+import type { AgentCommand } from '../../gateway/src/shared/agent-command';
 import type { UsageDetail, UsageSummary } from '../../gateway/src/shared/local-usage';
 
 export interface AntigravityCapabilities {
@@ -22,7 +24,20 @@ export interface AntigravityCapabilities {
   conversationControl?: boolean;
 }
 
+export interface AntigravityQueuedItem {
+  id: string;
+  text: string;
+  createdAt: string;
+  status: 'queued' | 'dispatching' | 'failed';
+  error?: string;
+  opId?: string;
+}
+interface QueueResult { provider: 'antigravity'; conversationId: string; items: AntigravityQueuedItem[] }
+
 export interface AntigravityStatus {
+  commands?: AgentCommand[];
+  runningCount?: number;
+  models?: AgentModel[];
   provider: 'antigravity';
   status: 'ready' | 'offline' | 'unconfigured';
   capabilities: AntigravityCapabilities;
@@ -32,6 +47,7 @@ export interface AntigravityStatus {
 
 export interface AntigravityConversationState {
   status: 'idle' | 'running' | 'waiting' | 'unknown';
+  pendingApprovals?: Array<{ id: string; summary?: string }>;
   revision: string | null;
   canSteer: boolean;
   canQueue?: boolean;
@@ -40,12 +56,30 @@ export interface AntigravityConversationState {
   hasHistory?: boolean;
   runtime?: {
     startedAt: string | null;
+    waitingKind?: 'timer' | 'background';
     lastEvent: { kind: 'started' | 'step' | 'tool' | 'stopped'; at: string; stepIndex?: number };
   } | null;
+  queuedMessages?: AntigravityQueuedItem[];
   queuedOperation?: { opId: string; revision: string; createdAt: string; expiresAt: string; status: 'pending' } | null;
 }
 
+export interface AntigravitySideConversation {
+  id: string;
+  title: string;
+  updatedAt: string;
+  status: 'idle' | 'running' | 'waiting';
+  hasHistory: boolean;
+}
+
+export interface AntigravitySideContext {
+  isSide: boolean;
+  parentId?: string;
+  parentTitle?: string;
+  sideConversations: AntigravitySideConversation[];
+}
+
 export interface AntigravityConversation extends AntigravityConversationState {
+  sideConversations?: AntigravitySideConversation[];
   id: string;
   title: string;
   project: { id: string; name: string; workspace?: string; workspaces?: string[] };
@@ -60,9 +94,10 @@ export interface AntigravityPage {
 }
 
 export interface AntigravityHistory extends AntigravityConversationState {
+  sideContext?: AntigravitySideContext;
   provider: 'antigravity';
   conversationId: string;
-  items: Array<{ id: string; kind: 'user' | 'assistant' | 'systemNote'; text: string; createdAt: string | null }>;
+  items: Array<{ id: string; kind: 'user' | 'assistant' | 'thinking' | 'activity' | 'systemNote'; text: string; createdAt: string | null; label?: string; detailText?: string }>;
   nextCursor: string | null;
 }
 
@@ -90,6 +125,7 @@ export interface AntigravityControlSnapshot {
   canStop: boolean;
   stopUnavailable?: 'native_turn_unconfirmed' | 'test_scope_only' | 'cancelling';
   runState?: AntigravityConversationState['status'];
+  waitingSummary?: string;
   stateVersion?: string;
 }
 
@@ -120,7 +156,11 @@ export type AntigravityCreateOperation = {
 } & ({ status: 'applied'; conversationId: string } |
   { status: Exclude<AntigravityOperation['status'], 'applied'>; conversationId: null });
 
-export interface AntigravityUsage {
+interface UsageMetrics {
+  contextUsage?: { usedTokens: number; windowTokens: number } | null;
+  tokensPerSecond?: number | null;
+}
+export interface AntigravityUsage extends UsageMetrics {
   provider: 'antigravity';
   conversationId: string;
   model: string | null;
@@ -149,7 +189,77 @@ export interface GatewayState {
   origin?: string;
 }
 
+export interface ClaudeProject { id: string; name: string; path: string; wslPath: string }
+export type AgentModel = { id: string; label: string };
+export interface ChatGptStatus {
+  commands?: AgentCommand[];
+  provider: 'chatgpt'; status: 'ready' | 'unavailable'; currentModel: string | null; models: AgentModel[];
+  capabilities: ClaudeStatus['capabilities'] & { createConversation: boolean; modelSwitch: boolean };
+}
+export interface ChatGptConversation extends ClaudeState {
+  id: string; title: string; active: boolean; updatedAt: string;
+}
+export interface ChatGptHistory extends ClaudeState {
+  provider: 'chatgpt'; conversationId: string; model: string; items: ClaudeHistory['items'];
+}
+type Target = { gateway: string; conversationId: string };
+type Prompt = { text: string; model?: string };
+export interface ClaudeStatus {
+  commands?: AgentCommand[];
+  quota?: AntigravityAccountQuota | null;
+  models: AgentModel[]; efforts: string[];
+  provider: 'claude'; projects: ClaudeProject[];
+  capabilities: { list: boolean; history: boolean; send: boolean; interrupt?: boolean };
+}
+export interface ClaudeState {
+  external?: boolean;
+  runId?: string;
+  status: 'running' | 'idle';
+  startedAt?: string;
+  completion?: { revision: string; status: 'completed' | 'failed' | 'stopped'; completedAt: string };
+}
+export interface ClaudeConversation extends ClaudeState {
+  id: string; project: ClaudeProject; title: string; updatedAt: string;
+}
+export interface ClaudePage {
+  provider: 'claude'; data: ClaudeConversation[]; nextCursor: string | null;
+}
+export interface ClaudeHistory extends Partial<ClaudeState>, UsageMetrics {
+  provider: 'claude'; conversationId: string; nextCursor: string | null; model: string | null; usage: unknown;
+  items: Array<{ id: string; kind: 'user' | 'assistant' | 'activity' | 'thinking' | 'systemNote';
+    text: string; createdAt: string | null; label?: string; detailText?: string }>;
+}
+export type AppVersion = { versionCode: number; versionName: string };
+export type UpdateInfo = { available: false } | (AppVersion & {
+  available: true; sha256: string; size: number; notes: string; publishedAt: string; downloadPath: string;
+});
+
+type ChatGptPrompt = Prompt & { imagePaths?: string[] };
 interface GatewayClientPlugin {
+  voiceRequest(options: { gateway: string; action: 'status' | 'transcribe' | 'feedback'; requestId?: string; body?: object }): Promise<unknown>;
+  cancelVoiceRequest(options: { requestId: string }): Promise<void>;
+  addListener(event: 'voiceAsr', handler: (event: import('./voice').AsrStage & { requestId: string }) => void): Promise<PluginListenerHandle>;
+  uploadAttachmentImage(input: { gateway: string; mime: string; data: string }): Promise<{ path: string; wslPath: string }>;
+  getAppVersion(): Promise<AppVersion>;
+  checkAppUpdate(): Promise<UpdateInfo & { currentVersionCode: number; currentVersionName: string }>;
+  installAppUpdate(options: { sha256: string; versionCode: number }): Promise<
+    { status: 'installing' } | { status: 'permission_required'; message: string }>;
+  addListener(event: 'appUpdateProgress', handler: (event: {
+    received: number; total: number; percent: number;
+  }) => void): Promise<PluginListenerHandle>;
+  getChatGptStatus(input: { gateway: string }): Promise<ChatGptStatus>;
+  listChatGptConversations(input: { gateway: string }): Promise<{ provider: 'chatgpt'; data: ChatGptConversation[] }>;
+  readChatGptMessages(input: Target & { passive?: boolean }): Promise<ChatGptHistory>;
+  sendChatGptMessage(input: Target & ChatGptPrompt): Promise<ClaudeState>;
+  stopChatGpt(input: Target): Promise<void>;
+  createChatGptConversation(input: { gateway: string } & ChatGptPrompt): Promise<ClaudeState & { conversationId: string }>;
+  getClaudeStatus(input: { gateway: string }): Promise<ClaudeStatus>;
+  listClaudeConversations(input: { gateway: string; cursor?: string; limit?: number }): Promise<ClaudePage>;
+  readClaudeMessages(input: { gateway: string; conversationId: string; before?: string; limit?: number }): Promise<ClaudeHistory>;
+  sendClaudeMessage(input: Target & Prompt & { expectedRunId?: string; opId?: string; effort?: string }): Promise<ClaudeState>;
+  stopClaude(input: { expectedRunId?: string; gateway: string; conversationId: string }): Promise<void>;
+  createClaudeConversation(input: { gateway: string; requestId: string; projectId: string; wslPath: string; text: string; model?: string; effort?: string }):
+    Promise<{ conversationId: string; result: string; is_error: boolean }>;
   readLocalUsage(input: { gateway: string; refresh?: boolean }): Promise<UsageSummary>;
   readLocalUsage(input: { gateway: string; from: string; hours: number }): Promise<UsageDetail>;
   setVisibleThread(options: { threadId: string | null; provider?: ConversationRef['provider']; gateway?: string }): Promise<void>;
@@ -169,6 +279,10 @@ interface GatewayClientPlugin {
   getAntigravityControlOperation(input: {
     gateway: string; conversationId: string; opId: string; action: AntigravityControlAction['action'];
   }): Promise<AntigravityControlReceipt>;
+  enqueueAntigravityMessage(input: { gateway: string; conversationId: string; text: string }): Promise<QueueResult & { item: AntigravityQueuedItem }>;
+  updateAntigravityQueueItem(input: { gateway: string; conversationId: string; itemId: string; text: string }): Promise<QueueResult & { item: AntigravityQueuedItem }>;
+  deleteAntigravityQueueItem(input: { gateway: string; conversationId: string; itemId: string }): Promise<QueueResult>;
+  reorderAntigravityQueue(input: { gateway: string; conversationId: string; ids: string[] }): Promise<QueueResult>;
   sendAntigravityMessage(input: {
     gateway: string; conversationId: string; opId: string; mode: AntigravitySendMode; revision: string; text: string;
   }): Promise<AntigravityOperation>;
@@ -179,6 +293,7 @@ interface GatewayClientPlugin {
   restorePairing(): Promise<GatewayState>;
   disconnect(): Promise<GatewayState>;
   forget(): Promise<GatewayState>;
+  scanQr(): Promise<{ rawValue?: string; cancelled?: boolean }>;
   pair(input: { qr: string }): Promise<GatewayState>;
   listThreads(input: { cursor?: string }): Promise<{ data: unknown[]; nextCursor: string | null }>;
   readHistory(input: { threadId: string; before?: string; limit?: number }): Promise<{
@@ -188,31 +303,129 @@ interface GatewayClientPlugin {
   readHistoryItem(input: { threadId: string; turnId: string; itemId: string }): Promise<{ data: unknown[] }>;
   readHistoryImage(input: { gateway: string; path: string }): Promise<{ url: string }>;
   readHistoryDocument(input: { gateway: string; path: string }): Promise<{ name: string; text: string; truncated: boolean }>;
+  readHistoryDocumentPages(input: { gateway: string; path: string }): Promise<{ name: string; pageCount: number; revision: string }>;
+  readHistoryDocumentPage(input: { gateway: string; path: string; page: number; width?: number; revision?: string }): Promise<{ url: string }>;
   listCodexModels(input: { fresh?: boolean }): Promise<unknown>;
   readCodexModelDefaults(input: { cwd?: string }): Promise<unknown>;
-  sendChatFrame(input: { frame: string }): Promise<void>;
+  sendChatFrame(input: { frame: string; gateway?: string }): Promise<void>;
   addListener(event: 'connection', handler: (state: GatewayState) => void): Promise<PluginListenerHandle>;
   addListener(event: 'chatFrame', handler: (event: { frame: string }) => void): Promise<PluginListenerHandle>;
 }
 
-export const gateway = registerPlugin<GatewayClientPlugin>('GatewayClient');
+const nativeGateway = registerPlugin<GatewayClientPlugin>('GatewayClient');
+async function webRequest<T>(origin: string, route: string, body?: object): Promise<T> {
+  if (new URL(origin).origin !== location.origin) throw Error('请从配对网关打开页面。');
+  const result = await fetch('/api/providers/' + route, body ? {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  } : {});
+  const data = await result.json();
+  if (!result.ok) throw Error(data.error?.message || '请求失败');
+  return data;
+}
+async function webPreview(origin: string, route: 'pages' | 'page', params: Record<string, string>) {
+  if (new URL(origin).origin !== location.origin) throw Error('请从配对网关打开页面。');
+  const response = await fetch(`/api/file-preview/${route}?${new URLSearchParams(params)}`, {
+    cache: 'no-store', redirect: 'error',
+  });
+  if (!response.ok) {
+    const data = await response.json().catch(() => null);
+    throw Error(typeof data?.error === 'string' ? data.error : '文档预览失败，请重试。');
+  }
+  return response;
+}
+
+const chatPath = (id: string) => 'chatgpt/conversations/' + encodeURIComponent(id);
+const web: Pick<GatewayClientPlugin, 'uploadAttachmentImage' | 'getChatGptStatus' | 'listChatGptConversations' | 'readChatGptMessages' |
+  'sendChatGptMessage' | 'stopChatGpt' | 'createChatGptConversation' | 'sendClaudeMessage' | 'createClaudeConversation' |
+  'getClaudeStatus' | 'listClaudeConversations' | 'readClaudeMessages' | 'stopClaude' |
+  'readHistoryDocumentPages' | 'readHistoryDocumentPage'> = {
+  async uploadAttachmentImage({ gateway, mime, data }) {
+    if (location.protocol !== 'https:' || new URL(gateway).origin !== location.origin) throw Error('请从配对的 HTTPS 网关上传。');
+    const response = await fetch('/api/attachments/upload', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ mime, data }),
+      credentials: 'same-origin', redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(30000),
+    });
+    if (response.status === 401) clearCodexDrafts(gateway);
+    if (!response.ok) throw Error('图片上传失败，请检查连接。');
+    const { path, wslPath } = await response.json();
+    if (typeof path !== 'string' || !path || typeof wslPath !== 'string' || !wslPath) throw Error('图片路径无效。');
+    return { path, wslPath };
+  },
+  async readHistoryDocumentPages({ gateway, path }) {
+    const { path: returned, name, pageCount, revision } = await (await webPreview(gateway, 'pages', { path })).json();
+    if (typeof returned !== 'string' || returned.replace(/\\/g, '/').toLowerCase() !== path.toLowerCase() ||
+        typeof name !== 'string' || name.toLowerCase() !== path.split('/').at(-1)?.toLowerCase() ||
+        !Number.isInteger(pageCount) || pageCount < 1 || pageCount > 500 || typeof revision !== 'string' || !revision.trim()) {
+      throw Error('电脑返回的文档预览信息无效。');
+    }
+    return { name, pageCount, revision };
+  },
+  async readHistoryDocumentPage({ gateway, path, page, width, revision }) {
+    const response = await webPreview(gateway, 'page', { path, page: String(page),
+      ...(width === undefined ? {} : { width: String(width) }), ...(revision ? { revision } : {}) });
+    const image = await response.blob();
+    if (!['image/webp', 'image/png'].includes(image.type) || image.size > 6 * 1024 * 1024) {
+      throw Error('电脑返回的文档页面图像无效。');
+    }
+    return new Promise<{ url: string }>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve({ url: String(reader.result) });
+      reader.onerror = () => reject(Error('文档页面读取失败。'));
+      reader.readAsDataURL(image);
+    });
+  },
+  getChatGptStatus: p => webRequest(p.gateway, 'chatgpt/status'),
+  listChatGptConversations: p => webRequest(p.gateway, 'chatgpt/conversations'),
+  readChatGptMessages: p => webRequest(p.gateway, chatPath(p.conversationId) + '/messages' + (p.passive ? '?passive=1' : '')),
+  sendChatGptMessage: p => webRequest(p.gateway, chatPath(p.conversationId) + '/send', { text: p.text, model: p.model, imagePaths: p.imagePaths }),
+  stopChatGpt: p => webRequest(p.gateway, chatPath(p.conversationId) + '/stop', {}),
+  createChatGptConversation: ({ gateway, ...body }) => webRequest(gateway, 'chatgpt/conversations', body),
+  getClaudeStatus: p => webRequest(p.gateway, 'claude/status'),
+  listClaudeConversations: p => webRequest(p.gateway, 'claude/conversations' + (p.cursor ? '?cursor=' + encodeURIComponent(p.cursor) : '')),
+  readClaudeMessages: p => webRequest(p.gateway, 'claude/conversations/' + encodeURIComponent(p.conversationId) + '/messages' +
+    (p.before ? '?before=' + encodeURIComponent(p.before) : '')),
+  stopClaude: p => webRequest(p.gateway, 'claude/conversations/' + encodeURIComponent(p.conversationId) + '/stop', { expectedRunId: p.expectedRunId }),
+  sendClaudeMessage: ({ gateway, conversationId, ...body }) => webRequest(gateway, 'claude/conversations/' + encodeURIComponent(conversationId) + '/send', body),
+  createClaudeConversation: ({ gateway, ...body }) => webRequest(gateway, 'claude/conversations', body),
+};
+export const gateway = Capacitor.isNativePlatform() ? nativeGateway : new Proxy(nativeGateway, {
+  get: (target, key) => Reflect.get(Object.hasOwn(web, key) ? web : target, key),
+});
 const native = Capacitor.getPlatform() === 'android';
 export const antigravityNewChatKey = (origin: string) => 'deskduo:antigravity-new-chat:' + origin;
+
+let visibleTargetSeq = 0;
 
 /** A selected thread behind the drawer or a backgrounded WebView is not being read. */
 function useVisibleNotificationTarget(target: { threadId: string | null; provider?: ConversationRef['provider']; gateway?: string }) {
   const { threadId, provider, gateway: origin } = target;
   useEffect(() => {
     if (!native) return;
-    const report = () => {
-      void gateway.setVisibleThread({ threadId: document.hidden ? null : threadId, provider, gateway: origin }).catch(() => {});
+    const seq = ++visibleTargetSeq;
+    let activeApp = !document.hidden;
+    const report = (active = activeApp) => {
+      activeApp = active;
+      if (seq !== visibleTargetSeq) return;
+      const visible = active && !document.hidden;
+      void gateway.setVisibleThread({ threadId: visible ? threadId : null, provider, gateway: origin }).catch(() => {});
     };
-    report();
-    document.addEventListener('visibilitychange', report);
-    return () => document.removeEventListener('visibilitychange', report);
+    const onVisibility = () => report(!document.hidden);
+    report(!document.hidden);
+    document.addEventListener('visibilitychange', onVisibility);
+    const appHandle = App.addListener('appStateChange', ({ isActive }) => report(isActive));
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      void appHandle.then(handle => handle.remove()).catch(() => {});
+    };
   }, [threadId, provider, origin]);
   useEffect(() => () => {
-    if (native) void gateway.setVisibleThread({ threadId: null }).catch(() => {});
+    if (!native) return;
+    const seq = visibleTargetSeq;
+    queueMicrotask(() => {
+      if (seq === visibleTargetSeq) {
+        void gateway.setVisibleThread({ threadId: null }).catch(() => {});
+      }
+    });
   }, []);
 }
 
@@ -229,6 +442,13 @@ export function useGateway() {
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
   const pending = useRef(false);
+  const currentPhase = useRef<GatewayState['phase']>(state.phase);
+
+  const lastOrigin = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (state.phase === 'unpaired' && lastOrigin.current) clearCodexDrafts(lastOrigin.current);
+    lastOrigin.current = state.origin;
+  }, [state.origin, state.phase]);
 
   function report(error: unknown) {
     const detail = error instanceof Error ? error.message : (error as { message?: string })?.message;
@@ -239,6 +459,32 @@ export function useGateway() {
     if (!native) return;
     let open = true, foreground = true, refreshing = false, restored = false;
     const handles: Promise<PluginListenerHandle>[] = [];
+    let retryDelay = 1000;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    const lockScreen = lockScreenPolicy(async () => (await backgroundNotifications.getState()).enabled,
+      () => {
+        void gateway.disconnect().then(update).catch(() => {});
+      });
+    const resetRetry = () => {
+      clearTimeout(retry);
+      retry = undefined;
+      retryDelay = 1000;
+    };
+    const scheduleRetry = () => {
+      if (!open || !foreground || retry !== undefined) return;
+      retry = setTimeout(() => {
+        retry = undefined;
+        void refresh();
+      }, retryDelay);
+      retryDelay = Math.min(8000, retryDelay * 2);
+    };
+    const update = (next: GatewayState) => {
+      if (!open) return;
+      currentPhase.current = next.phase;
+      setState(next);
+      if (next.phase === 'offline') scheduleRetry();
+      if (next.phase === 'connected' || next.phase === 'unpaired') resetRetry();
+    };
     const refresh = async () => {
       if (!open || !foreground || refreshing || pending.current) return;
       refreshing = true;
@@ -249,13 +495,14 @@ export function useGateway() {
           if (!open || !foreground || pending.current) return;
           restored = true;
           setMessage('');
-          setState(saved.origin ? { ...saved, phase: 'connecting' } : saved);
+          update(saved.origin ? { ...saved, phase: 'connecting' } : saved);
           if (saved.phase === 'unpaired') return;
         }
         const gatewayState = await gateway.connect();
-        if (open && foreground) setState(gatewayState);
+        update(gatewayState);
       } catch {
-        if (open && foreground) {
+        if (open && foreground && currentPhase.current !== 'connected') {
+          if (restored) scheduleRetry();
           if (!restored) setMessage('暂时无法读取本机配对。');
           setState(current => current.name ? { ...current, phase: 'offline' } : current);
         }
@@ -263,18 +510,26 @@ export function useGateway() {
         refreshing = false;
       }
     };
-    handles.push(gateway.addListener('connection', next => { if (open && foreground) setState(next); }));
-    handles.push(App.addListener('appStateChange', ({ isActive }) => {
-      foreground = isActive;
-      if (isActive) void refresh();
-      else void gateway.disconnect().catch(() => {});
-    }));
+    handles.push(gateway.addListener('connection', update));
+    const visibility = (active: boolean) => {
+      if (!open) return;
+      foreground = active;
+      lockScreen(active);
+      resetRetry();
+      if (active && currentPhase.current !== 'connected') void refresh();
+    };
+    const onVisibility = () => visibility(document.visibilityState === 'visible');
+    document.addEventListener('visibilitychange', onVisibility);
+    handles.push(App.addListener('appStateChange', ({ isActive }) => visibility(isActive)));
     handles.push(Network.addListener('networkStatusChange', ({ connected }) => { if (connected) void refresh(); }));
-    const timer = setInterval(refresh, 8000);
+    const timer = setInterval(() => { if (currentPhase.current !== 'connected' && retry === undefined) void refresh(); }, 8000);
     void refresh();
     return () => {
       open = false;
       clearInterval(timer);
+      resetRetry();
+      lockScreen(true);
+      document.removeEventListener('visibilitychange', onVisibility);
       for (const handle of handles) void handle.then(listener => listener.remove()).catch(() => {});
       void gateway.disconnect().catch(() => {});
     };
@@ -288,7 +543,7 @@ export function useGateway() {
     setMessage('');
     try {
       const next = await action();
-      if (next) setState(next);
+      if (next) { currentPhase.current = next.phase; setState(next); }
     } catch (error) { report(error); }
     finally { pending.current = false; setBusy(false); }
   }
@@ -307,15 +562,8 @@ export function useGateway() {
     }),
     pair: (qr: string) => perform(() => gateway.pair({ qr })),
     scan: () => perform(async () => {
-      const available = await BarcodeScanner.isGoogleBarcodeScannerModuleAvailable();
-      if (!available.available) {
-        await BarcodeScanner.installGoogleBarcodeScannerModule();
-        setMessage('扫码组件正在下载。稍后可重试，也可以粘贴配对信息。');
-        return;
-      }
-      const result = await BarcodeScanner.scan({ formats: [BarcodeFormat.QrCode] });
-      const qr = result.barcodes[0]?.rawValue;
-      return qr ? gateway.pair({ qr }) : undefined;
+      const { rawValue, cancelled } = await gateway.scanQr();
+      if (!cancelled && rawValue) return gateway.pair({ qr: rawValue });
     }),
   };
 }

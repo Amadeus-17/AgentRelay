@@ -3,6 +3,7 @@ import { useRef, useState, type ReactNode } from 'react';
 import { copyText } from '../clipboard';
 
 import { approvalDecisions, commandApprovalOptions, permissionApprovalResponse, type PermissionDecision } from '../approval';
+import { elicitationResponse, readElicitation, type ElicitationValues } from '../mcp-elicitation';
 import type { ServerRequest } from '../types';
 
 interface ApprovalDockProps {
@@ -120,6 +121,10 @@ function ApprovalCard({
     return <UserInputApproval agentName={agentName} request={request} working={working} onRespond={respond} />;
   }
 
+  if (request.method === 'mcpServer/elicitation/request') {
+    return <ElicitationApproval request={request} working={working} onRespond={respond} />;
+  }
+
   return (
     <div className="approval-card">
       <ApprovalHeading
@@ -136,6 +141,60 @@ function ApprovalCard({
       <button type="button" className="secondary-button" onClick={() => {
         void copyText(JSON.stringify({ method: request.method, params: request.params }, null, 2)).catch(onError);
       }}><Copy size={14} />复制请求</button>
+    </div>
+  );
+}
+
+function ElicitationApproval({ request, working, onRespond }: {
+  request: ServerRequest;
+  working: boolean;
+  onRespond: (result: unknown) => Promise<void>;
+}) {
+  const card = readElicitation(request.params);
+  const [values, setValues] = useState<ElicitationValues>({});
+  const title = card.server === 'cua_repl' ? 'Browser use 权限审批' : card.server ? `允许 ${card.server} 操作？` : '允许 MCP 请求？';
+  return (
+    <div className="approval-card elicitation-card">
+      <ApprovalHeading icon={<ShieldCheck size={17} />} title={title} description={card.message} />
+      {card.context && <pre className="approval-command">{card.context}</pre>}
+      {card.fields === null && <p role="status">此表单包含复杂字段，请在电脑上的 Codex Desktop 中填写。</p>}
+      {card.fields?.map(field => {
+        const { name, type, required } = field;
+        const value = Object.hasOwn(values, name) ? values[name] : field.initial;
+        const change = (next: ElicitationValues[string]) => setValues(previous => ({ ...previous, [name]: next }));
+        const choices = field.choices ?? (type === 'boolean' ? [true, false] : undefined);
+        const selected = choices?.findIndex(choice => choice === value) ?? -1;
+        return (
+          <label key={name} className="question-block">
+            <strong>{field.label}{required && ' *'}</strong>
+            {field.description && <small>{field.description}</small>}
+            {choices ? (
+              <select className="question-input" required={required} disabled={working} value={selected < 0 ? '' : selected}
+                onChange={event => change(event.currentTarget.value === '' ? undefined : choices[Number(event.currentTarget.value)])}>
+                <option value="">请选择</option>
+                {choices.map((choice, index) => <option key={index} value={index}>
+                  {typeof choice === 'boolean' ? (choice ? '是' : '否') : String(choice)}
+                </option>)}
+              </select>
+            ) : type === 'string' ? (
+              <input className="question-input" type="text" required={required} disabled={working} autoComplete="off"
+                minLength={field.min} maxLength={field.max} value={String(value ?? '')}
+                onChange={event => change(event.currentTarget.value || undefined)} />
+            ) : (
+              <input className="question-input" type="number" step={type === 'integer' ? 1 : 'any'}
+                required={required} disabled={working} min={field.min} max={field.max} value={String(value ?? '')}
+                onChange={event => change(event.currentTarget.value ? event.currentTarget.valueAsNumber : undefined)} />
+            )}
+          </label>
+        );
+      })}
+      <div className="approval-actions">
+        {card.options.map(({ decision, label }) => {
+          const response = elicitationResponse(card, decision, values);
+          return <button key={decision} type="button" className={decision === 'accept' ? 'primary-button' : 'secondary-button'}
+            disabled={working || !response} onClick={() => { if (response) void onRespond(response); }}>{label}</button>;
+        })}
+      </div>
     </div>
   );
 }

@@ -5,7 +5,8 @@ import { ThreadRow } from './Workbench';
 import type { ThreadSummaryModel, AgentId } from './types';
 import { conversationKey, sameConversation, type ConversationRef } from '../conversation-ref';
 
-export function Drawer({ open, threads, current, filter, setFilter, loading, indexing, hasMore, onClose, onOpenThread, onLoadMore, onRefresh }: {
+export function Drawer({ onNew, open, threads, current, filter, setFilter, loading, indexing, hasMore, onClose, onOpenThread, onLoadMore, onRefresh }: {
+  onNew(): void;
   open: boolean;
   threads: ThreadSummaryModel[];
   current: ConversationRef | null;
@@ -33,13 +34,14 @@ export function Drawer({ open, threads, current, filter, setFilter, loading, ind
     <aside className="dd-drawer" data-open={open} aria-hidden={!open} aria-label="全部对话">
       <div className="dd-drawer-head">
         <h2>全部对话</h2>
+        <button type="button" className="dd-icon-btn" aria-label="新对话" onClick={onNew}>＋</button>
         <button type="button" className="dd-icon-btn" aria-label="刷新" disabled={loading} onClick={onRefresh}><RefreshIcon size={18} /></button>
         <button type="button" className="dd-icon-btn" aria-label="关闭" onClick={onClose}><CloseIcon size={18} /></button>
       </div>
       <div className="dd-provider-filters" aria-label="应用筛选">
-        {(['all', 'codex', 'antigravity'] as const).map((id, index) =>
+        {(['all', 'codex', 'antigravity', 'claude', 'chatgpt'] as const).map((id, index) =>
           <button key={id} type="button" className="dd-chip" aria-pressed={filter === id} onClick={() => setFilter(id)}>
-            {['全部', 'Codex', 'Antigravity'][index]}
+            {['全部', 'Codex', 'Antigravity', 'Claude', 'ChatGPT'][index]}
           </button>)}
       </div>
       <label className="dd-search">
@@ -49,7 +51,8 @@ export function Drawer({ open, threads, current, filter, setFilter, loading, ind
       <div className="dd-drawer-body">
         {groups.map(group => <section key={group.label}>
           <div className="dd-group-label">{group.label}</div>
-          {group.rows.map(row => <ThreadRow key={conversationKey(row.ref)} row={row} current={sameConversation(row.ref, current)} onOpen={next => { onClose(); onOpenThread(next); }} />)}
+          {group.rows.map(row => <ThreadRow key={conversationKey(row.ref)} row={row} current={sameConversation(row.ref, current)
+            || row.sideConversations?.some(side => sameConversation({ ...row.ref, conversationId: side.id }, current))} onOpen={next => { onClose(); onOpenThread(next); }} />)}
         </section>)}
         {indexing && <p className="dd-empty" role="status">正在发现 Antigravity 对话…</p>}
         {!indexing && !groups.length && <div className="dd-empty">{loading ? '正在读取…' : query ? '没有匹配的对话' : '还没有对话'}</div>}

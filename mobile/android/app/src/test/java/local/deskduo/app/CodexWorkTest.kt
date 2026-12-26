@@ -6,6 +6,23 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CodexWorkTest {
+    @Test fun independentSocketTimeouts() {
+        val ws = newGatewayWebSocketClient()
+        assertEquals(0, ws.readTimeoutMillis)
+        assertEquals(25000, ws.pingIntervalMillis)
+        val http = newGatewayHttpClient()
+        assertEquals(30000, http.readTimeoutMillis)
+        assertEquals(0, http.pingIntervalMillis)
+    }
+
+    @Test fun sharedCompletionIdentity() {
+        val recent = notificationKey("codex", "thread", "turn")
+        assertEquals("codex:thread:turn", recent)
+        assertEquals(recent, BackgroundEvent("completed", "turn", "thread").notificationKey())
+        assertNotEquals(recent, BackgroundEvent("approval", "turn", "thread").notificationKey())
+        assertNotEquals(recent, notificationKey("claude", "thread", "turn"))
+    }
+
     private fun row(id: String, status: String = "active") = JSONObject()
         .put("id", id).put("status", JSONObject().put("type", status))
     private fun frame(id: String, method: String, params: JSONObject) = JSONObject()
@@ -20,16 +37,63 @@ class CodexWorkTest {
         .put("method", "item/commandExecution/requestApproval").put("requestId", request)
         .put("params", JSONObject().put("threadId", id))
 
+    @Test fun browserElicitationsAlertOnceAcrossLiveSnapshotAndCatchupWithoutAnActiveTurn() {
+        val request = approval("main", "desktop:7").put("method", "mcpServer/elicitation/request")
+        request.getJSONObject("params").put("turnId", JSONObject.NULL).put("serverName", "cua_repl")
+            .put("mode", "form").put("message", "Allow download from http://127.0.0.1:37337?")
+        val snapshot = JSONObject().put("type", "server.request.snapshot").put("requests", JSONArray().put(request))
+        val recent = JSONObject("""{"provider":"codex","conversationId":"main","revision":"desktop:7","title":"Task","kind":"approval","at":123}""")
+        for ((first, duplicate) in listOf(request to snapshot, snapshot to request)) {
+            val work = CodexWork()
+            work.applyThread(row("main", "idle"))
+            val expected = BackgroundEvent("approval", "desktop:7", "main")
+            assertEquals(listOf(expected), work.applyFrame(first))
+            assertTrue(work.applyFrame(duplicate).isEmpty())
+            val keys = JSONArray().put(expected.notificationKey())
+            assertEquals(123L, deliverSingle("https://desktop", recent, work::muted, { claimNotification(keys, it) },
+                { _, _ -> false }) { _, _, _ -> fail("Duplicate browser approval") })
+            work.applyFrame(JSONObject().put("type", "server.request.resolved").put("requestId", "desktop:7"))
+            assertTrue(work.applyFrame(first).isEmpty())
+            assertEquals(0, work.approvalCount)
+        }
+    }
+
+    @Test fun allApprovalAndInputMethodsUseTheSameLiveAndSnapshotIdentity() {
+        val methods = listOf("item/commandExecution/requestApproval", "item/permissions/requestApproval",
+            "item/tool/requestUserInput", "execCommandApproval", "applyPatchApproval")
+        for (method in methods) {
+            val work = CodexWork()
+            work.applyThread(row("main", "idle"))
+            val request = approval("main", "7").put("method", method).put("requestId", 7)
+            val expected = BackgroundEvent("approval", "7", "main")
+            assertEquals(listOf(expected), work.applyFrame(request))
+            assertEquals("approval:main:7", expected.notificationKey())
+            assertTrue(work.applyApprovalSnapshot(JSONArray().put(request)).isEmpty())
+            assertEquals(1, work.approvalCount)
+            work.applyFrame(JSONObject().put("type", "server.request.resolved").put("requestId", "7"))
+            assertEquals(0, work.approvalCount)
+            assertTrue(work.applyFrame(request).isEmpty())
+            work.clear()
+            work.applyThread(row("main", "idle"))
+            assertEquals(listOf(expected), work.applyApprovalSnapshot(JSONArray().put(request)))
+            assertTrue(work.applyFrame(request).isEmpty())
+            assertTrue(work.applyFrame(approval("main", "other").put("method", "item/tool/call")).isEmpty())
+        }
+    }
+
     @Test fun onlyNativeTopLevelTaskProducesAlerts() {
         val w = CodexWork()
         val rows = JSONArray().put(row("root").put("source", "vscode").put("threadSource", "user"))
             .put(row("child").put("source", JSONObject().put("subAgent", JSONObject())))
             .put(row("subagent").put("threadSource", "subagent"))
+            .put(row("guardian").put("source", JSONObject().put("subAgent", "guardian")))
+            .put(row("review").put("threadSource", "guardian"))
             .put(row("side").put("threadSource", "side_chat"))
             .put(row("queued").put("source", JSONObject().put("native", "queued_side_chat")))
             .put(row("ephemeral").put("ephemeral", true))
         w.applyList(rows)
-        for (id in listOf("child", "subagent", "side", "queued", "ephemeral")) {
+        for (id in listOf("child", "subagent", "guardian", "review", "side", "queued", "ephemeral")) {
+            assertTrue(w.muted(id))
             w.applyFrame(status(id, "active"))
             w.applyFrame(turn(id, "child-run", "inProgress"))
             assertTrue(w.applyFrame(approval(id, id)).isEmpty())
@@ -158,5 +222,45 @@ class CodexWorkTest {
         assertTrue(w.applyFrame(req).isEmpty())
         assertTrue(w.applyApprovalSnapshot(JSONArray().put(req)).isEmpty())
         assertEquals(0,w.approvalCount)
+    }
+    @Test fun mutedThreadsStayTrackedWithoutApprovalOrCompletionAlerts() {
+        val work = CodexWork()
+        work.applyThread(row("main").put("name", "Swarm task"))
+        work.applyThread(row("user").put("name", "普通会话"))
+        assertTrue("main" in work.activeThreads)
+        assertTrue(work.muted("main"))
+        assertFalse(work.muted("user"))
+        val request = approval("user", "req")
+        request.getJSONObject("params").put("suppressNotification", true)
+        work.applyFrame(JSONObject().put("type", "server.request.snapshot").put("requests", JSONArray().put(request)))
+        assertTrue(work.muted("user"))
+        work.clear()
+        assertFalse(work.muted("user"))
+        for (i in 0..512) work.applyFrame(frame("t$i", "thread/status/changed",
+            JSONObject().put("suppressNotification", true)))
+        assertFalse(work.muted("t0"))
+        assertTrue(work.muted("t512"))
+    }
+
+    @Test fun mutedTurnReadSettlesWorkWithoutAnAlert() {
+        val work = CodexWork()
+        work.applyThread(row("chat"))
+        work.observeActiveTurn("chat", "a")
+        val observed = work.revision
+        work.markMuted("chat")
+        val rows = JSONArray().put(JSONObject().put("id", "a").put("status", "completed"))
+        val event = requireNotNull(work.applyTurns("chat", rows, observed))
+        assertEquals(BackgroundEvent("completed", "a", "chat"), event)
+        assertTrue(work.muted(event.threadId))
+        assertFalse("chat" in work.activeThreads)
+    }
+
+    @Test fun providerFallbackAndConnectionSummary() {
+        assertFalse(mutedNotification(JSONObject().put("title", "[↳ promoted]")))
+        assertTrue(mutedNotification(JSONObject().put("title", "[来自 Claude]")))
+        assertTrue(mutedNotification(JSONObject().put("suppressNotification", true)))
+        assertTrue(connectionBody(false, 0 to 0).contains("重新连接"))
+        assertTrue(connectionBody(true, 0 to 0).contains("保活"))
+        assertTrue(connectionBody(true, 3 to 1).contains("3 个任务"))
     }
 }

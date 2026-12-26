@@ -1,4 +1,7 @@
-import { useState } from 'react';
+import type { AppUpdate } from '../app-update';
+import { AppUpdateBanner } from './AppUpdateBanner';
+import { useEffect, useState } from 'react';
+import { fetchVoiceStatus, getVoiceArchiveEnabled, getVoiceStyleEnabled, setVoiceArchiveEnabled, setVoiceStyleEnabled, type VoiceStatus } from '../voice';
 import { DuoMark, ScanIcon } from './icons';
 import { PageBar } from './PageBar';
 import type { LinkDisplay, LinkInfo, PairingActions, SettingsActions } from './types';
@@ -42,11 +45,21 @@ const phaseText: Record<LinkDisplay, string> = {
   reconnecting: '重新连接中',
 };
 
-export function Settings({ link, actions, onBack }: { link: LinkInfo; actions: SettingsActions; onBack: () => void }) {
+export function Settings({ link, actions, onBack, update }: { update?: AppUpdate; link: LinkInfo; actions: SettingsActions; onBack: () => void }) {
   const [confirm, setConfirm] = useState(false);
+  const [voiceStatus, setVoiceStatus] = useState<VoiceStatus>();
+  const [archiveAudio, setArchiveAudio] = useState(() => getVoiceArchiveEnabled());
+  const [styleRewrite, setStyleRewrite] = useState(() => getVoiceStyleEnabled());
   const background = actions.background;
+  useEffect(() => {
+    if (!actions.gatewayOrigin || link.phase !== 'connected') return;
+    let live = true;
+    void fetchVoiceStatus(actions.gatewayOrigin).then(data => { if (live) setVoiceStatus(data); }).catch(() => {});
+    return () => { live = false; };
+  }, [actions.gatewayOrigin, link.phase]);
   return <div className="dd-page dd-settings">
     <PageBar title="设置" onBack={onBack} />
+    {update && <AppUpdateBanner update={update} settings />}
     <section className="dd-card dd-set-card">
       <div className="dd-set-row">
         <div><div style={{ fontWeight: 700 }}>{link.computer ?? '电脑'}</div><small>已配对的电脑</small></div>
@@ -66,14 +79,19 @@ export function Settings({ link, actions, onBack }: { link: LinkInfo; actions: S
     </section>
     {background?.supported && <section className="dd-card dd-set-card">
       <div className="dd-set-row">
-        <div><b>后台任务通知</b><br /><small>任务完成或需要审批时提醒我</small></div>
-        <button type="button" role="switch" aria-label="后台任务通知" aria-checked={background.state.enabled}
+        <div><b>后台通知与锁屏保活</b><br /><small>保持后台连接，任务完成或需要审批时提醒我</small></div>
+        <button type="button" role="switch" aria-label="后台通知与锁屏保活" aria-checked={background.state.enabled}
           className="dd-secondary" disabled={background.busy}
           onClick={() => void background.setEnabled(!background.state.enabled)}>{background.state.enabled ? '已开启' : '已关闭'}</button>
       </div>
       {background.state.enabled && <>
         <div className="dd-set-row"><small>后台连接</small><span>{background.state.running
-          ? background.state.connected ? '已连接' : '正在连接' : '等待任务'}</span></div>
+          ? background.state.connected ? '已连接' : '正在连接' : '未连接'}</span></div>
+        <div className="dd-set-row"><small>电池优化</small>
+          {background.state.batteryOptimizationIgnored ? <span>已豁免</span> :
+            <button type="button" className="dd-secondary" disabled={background.busy}
+              onClick={() => void background.requestBatteryExemption()}>去设置防锁屏断网</button>}
+        </div>
         {background.state.permission !== 'granted' && <div className="dd-set-actions">
           <button type="button" className="dd-secondary" disabled={background.busy}
             onClick={() => void background.requestPermission()}>允许系统通知</button>
@@ -82,6 +100,29 @@ export function Settings({ link, actions, onBack }: { link: LinkInfo; actions: S
       </>}
       {background.error && <p role="status" className="dd-notice">{background.error}</p>}
     </section>}
+    <section className="dd-card dd-set-card">
+      <div className="dd-set-row">
+        <div><b>语音识别与微调留档</b><br /><small>确认发送的语音将安全留档在电脑本地，攒够后可微调识别模型</small></div>
+      </div>
+      {voiceStatus && <>
+        <div className="dd-set-row"><small>识别引擎</small><span>{voiceStatus.asrEngine === 'whisper' ? 'Whisper（英文增强）' : 'SenseVoice-Small'}</span></div>
+        <div className="dd-set-row"><small>已留档语音样本</small><span>{voiceStatus.recordedClipsCount ?? 0} / {voiceStatus.recommendedTrainThreshold ?? 100} 条{(voiceStatus.recordedClipsCount ?? 0) >= (voiceStatus.recommendedTrainThreshold ?? 100) ? '（可微调）' : ''}</span></div>
+      </>}
+      <div className="dd-set-row">
+        <div><small>本地语音安全留档</small></div>
+        <button type="button" role="switch" aria-label="本地语音安全留档" aria-checked={archiveAudio}
+          className="dd-secondary" onClick={() => { const next = !archiveAudio; setArchiveAudio(next); setVoiceArchiveEnabled(next); }}>
+          {archiveAudio ? '已开启' : '已关闭'}
+        </button>
+      </div>
+      <div className="dd-set-row">
+        <div><small>风格改写小模型（关闭可 0.5 秒极速出字）</small></div>
+        <button type="button" role="switch" aria-label="启用风格改写小模型" aria-checked={styleRewrite}
+          className="dd-secondary" onClick={() => { const next = !styleRewrite; setStyleRewrite(next); setVoiceStyleEnabled(next); }}>
+          {styleRewrite ? '已开启' : '已关闭'}
+        </button>
+      </div>
+    </section>
     <section className="dd-card dd-set-card">
       <div className="dd-set-row"><strong>AgentRelay · 接力</strong></div>
       <div className="dd-set-row"><small>Antigravity</small><span style={{ color: 'var(--dim)' }}>{actions.antigravityStatus ?? '暂未接入'}</span></div>

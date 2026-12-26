@@ -104,13 +104,14 @@ def test_existing_chat(page):
     assert len(calls('turn/steer')) == 1
     draft.fill('')
     page.get_by_role('button', name='停止', exact=True).first.click()
+    page.get_by_role('button', name='确认停止', exact=True).click()
     await_call('turn/interrupt', 1)
     assert calls('turn/interrupt')[0]['params'] == {'threadId':'existing-project','turnId':'turn-b'}
 
     page.evaluate('fixture.loseOnSend = true')
     draft.fill('掉线时保留')
     send.click()
-    acknowledge = page.get_by_role('button', name='我已在电脑上核对')
+    acknowledge = page.get_by_role('button', name='电脑未显示，保留草稿')
     expect(acknowledge).to_be_visible()
     page.evaluate("fixture.connect('connected')")
     expect(send).to_be_disabled()
@@ -118,6 +119,7 @@ def test_existing_chat(page):
     assert len(calls('turn/start')) == 2
     assert (calls('turn/start')[1]['params']['model'], calls('turn/start')[1]['params']['effort']) == ('large', 'high')
     acknowledge.click()
+    expect(draft).to_have_value('掉线时保留')
     expect(send).to_be_enabled()
     assert len(calls('turn/start')) == 2
     page_writes = calls('turn/start') + calls('turn/steer') + calls('thread/queue/add') + calls('turn/interrupt')
@@ -170,6 +172,7 @@ def test_instant_jump_to_older_history(page):
         document.removeEventListener('scroll', jump, true);
         requestAnimationFrame(() => {
           fixture.jumpedFrom = pane.scrollTop;
+          pane.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -50000 }));
           pane.scrollTop = 0;
         });
       }
@@ -197,10 +200,10 @@ def test_context_meter(page):
     expect(meter).to_have_attribute('aria-label', '上下文占用未知，查看上下文与额度')
     page.evaluate("fixture.context('another-thread', 72, 100)")
     expect(meter).to_have_attribute('aria-label', '上下文占用未知，查看上下文与额度')
-    for percent, color in [(69, '#8B80D6'), (70, '#FBBF24'), (90, '#FBBF24'), (91, '#F87171')]:
+    for percent, level in [(75, None), (76, 'warning'), (90, 'warning'), (91, 'critical')]:
         page.evaluate('v => fixture.context(fixture.id, v * 1000, 100000)', percent)
         expect(meter).to_have_attribute('aria-label', f'上下文已用 {percent}%，查看上下文与额度')
-        assert meter.locator('.dd-usage-ring').evaluate("e => e.style.getPropertyValue('--dd-usage-color')") == color
+        assert meter.locator('span').first.get_attribute('data-level') == level
     meter.click()
     sheet = page.get_by_role('dialog', name='上下文与额度')
     expect(sheet).to_contain_text('91,000')

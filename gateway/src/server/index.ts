@@ -1,3 +1,5 @@
+import { appUpdateRouter } from './app-update-router.js';
+import { createRelayTlsServer } from './relay-tls.js';
 import { createPeerHub } from './peer-hub.js';
 import { threadRouter } from './thread-router.js';
 import { asyncRoute } from './http-route.js';
@@ -10,7 +12,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import express, { type NextFunction, type Request, type Response } from 'express';
 import compression from 'compression';
-import { WebSocketServer } from 'ws';
+import { WebSocketServer, type WebSocket as WsSocket } from 'ws';
 import {
   authFilePath,
   clearSessionCookie,
@@ -25,7 +27,9 @@ import {
 import { codexBridge } from './codex-bridge.js';
 import { config } from './config.js';
 import { desktopBridge } from './desktop-bridge.js';
-import { MetadataReader, readWorkspaceBootstrap } from './bootstrap.js';
+import { RecentNotifications } from './recent-notifications.js';
+import { createPcReadWatcher } from './pc-read-watcher.js';
+import { withReadDeadline, MetadataReader, readWorkspaceBootstrap } from './bootstrap.js';
 import { WorkspaceSnapshots } from './workspace-snapshots.js';
 import { ThreadHistoryCache } from './thread-history-cache.js';
 import { readContextWindow, type ContextWindowUsage } from '../shared/context-usage.js';
@@ -48,8 +52,11 @@ import { SessionConnections } from './session-connections.js';
 import { backendUpdateRouter } from './backend-update-router.js';
 import { updateClientRouter } from './update-client-router.js';
 import { publicClientRouter } from './public-client-router.js';
-import { localSetupRequest, LoginBudget } from './request-security.js';
+import { localSetupRequest, LoginBudget, validLastDrop } from './request-security.js';
 import { apiBoundary } from './api-boundary.js';
+import { VoiceService, voiceRouter } from './voice-service.js';
+import { InvalidImage, saveMobileUpload } from './mobile-uploads.js';
+import { TLSSocket } from 'node:tls';
 import { assertTrustedOrigin, UntrustedOriginError } from './origin-policy.js';
 import { ActionLedger } from './action-ledger.js';
 import { installRotatingConsole } from './logging.js';
@@ -113,8 +120,19 @@ const automations = new Automations(
 const terminalWss = new WebSocketServer({ noServer: true, maxPayload: 128 * 1024 });
 const terminals = new TerminalManager(config.codexWorkdir);
 const sessionConnections = new SessionConnections();
+const recentNotifications = new RecentNotifications(undefined, undefined,
+  item => broadcast({ type: 'notification.event', item }),
+  entry => broadcast({ type: 'notification.dismiss', ...entry }));
+const pcReadWatcher = process.platform === 'win32'
+  ? createPcReadWatcher({
+      getUnread: () => recentNotifications.unreadItems(),
+      dismiss: (provider, conversationId) => { recentNotifications.dismiss(provider, conversationId); },
+      getCodexActive: () => desktopBridge.getActiveDesktopConversation(),
+    })
+  : undefined;
+server.once('close', () => pcReadWatcher?.close());
 const { clients, connectClient, disconnectClient, handleClientMessage, broadcast } = createPeerHub({
-  codexBridge, eventJournal, questionTracker, metadataReader, workspaceSnapshots, historyCache,
+  codexBridge, eventJournal, recentNotifications, questionTracker, metadataReader, workspaceSnapshots, historyCache,
   ephemeralChats, pushNotifications, queueDispatcher, sessionConnections,
   actionLedger: new ActionLedger(path.join(config.dataDir, 'action-ledger'))
 });
@@ -131,6 +149,10 @@ app.set('trust proxy', config.trustProxy);
 app.disable('x-powered-by');
 app.use(compression());
 app.use('/api', apiBoundary(requireAuth));
+const voice = new VoiceService();
+app.use('/api/voice', voiceRouter(voice, origin => assertTrustedOrigin(origin, allowedOrigins())));
+process.once('exit', () => voice.close());
+app.use('/api/app/update', requireAuth, appUpdateRouter(config));
 app.use('/api/connection', requireAuth, (req, _res, next) => {
   assertTrustedOrigin(req.get('origin'), allowedOrigins());
   next();
@@ -140,13 +162,79 @@ app.use('/api/connection', requireAuth, (req, _res, next) => {
   disconnect: disconnectClient,
   message: handleClientMessage
 }));
+app.post('/api/attachments/upload', requireAuth, (req: Request, res: Response, next: NextFunction) => {
+  res.set('Cache-Control', 'no-store');
+  assertTrustedOrigin(req.get('origin'), allowedOrigins());
+  if (!(req.socket instanceof TLSSocket)) { res.status(403).json({ error: 'HTTPS required.' }); return; }
+  next();
+}, express.json({ limit: '8mb' }), async (req: Request, res: Response) => {
+  res.json(await saveMobileUpload(config.dataDir, req.body?.mime, req.body?.data));
+}, (error: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  // JSON parser errors may contain excerpts of the image. Keep them out of the global logger.
+  const status = error instanceof UntrustedOriginError ? 403 : error instanceof InvalidImage ? 400
+    : (error as { status?: number }).status === 413 ? 413 : error instanceof SyntaxError ? 400 : 500;
+  res.status(status).json({ error: 'Image upload failed.' });
+});
 app.use(express.json({ limit: '1mb' }));
 app.use('/api/local-usage', (await import('./local-usage.js')).localUsageRouter(config.dataDir, config.codexHome));
-app.use('/api/providers/antigravity', (await import('./providers/antigravity/index.js')).antigravityRouter({ publish: broadcast, checkWriteOrigin: origin => assertTrustedOrigin(origin, allowedOrigins()) }));
+function publish(message: Parameters<typeof broadcast>[0]) {
+  recentNotifications.observeBroadcast(message);
+  broadcast(message);
+}
+
+app.get('/api/notifications/recent', requireAuth, (req, res) => {
+  const raw = req.query.since;
+  const since = typeof raw === 'string' && /^\d+$/.test(raw) ? Number(raw) : NaN;
+  res.set('Cache-Control', 'no-store').json(recentNotifications.list(Number.isSafeInteger(since) ? since : undefined));
+});
+
+app.post('/api/notifications/read', requireAuth, (req, res) => {
+  assertTrustedOrigin(req.get('origin'), allowedOrigins());
+  const provider = req.body?.provider;
+  const conversationId = typeof req.body?.conversationId === 'string' ? req.body.conversationId.trim() : '';
+  if (!['codex', 'antigravity', 'claude', 'chatgpt'].includes(provider) || !conversationId || conversationId.length > 200) {
+    res.status(400).json({ error: 'Invalid notification target.' });
+    return;
+  }
+  recentNotifications.dismiss(provider, conversationId);
+  res.set('Cache-Control', 'no-store').json({ ok: true });
+});
+
+let butlerService: import('./butler/router.js').ButlerService | undefined;
+let claudeButlerHook: import('./butler/indexer.js').ClaudeButlerHook | undefined;
+let chatGptButlerHook: import('./butler/indexer.js').ChatGptButlerHook | undefined;
+app.use('/api/providers/antigravity', (await import('./providers/antigravity/index.js')).antigravityRouter({
+  publish, checkWriteOrigin: origin => assertTrustedOrigin(origin, allowedOrigins()),
+  onHidden: id => recentNotifications.forgetAntigravityConversation(id),
+  isHidden: id => butlerService?.isHidden('antigravity', id) ?? false,
+}));
+app.use('/api/providers/claude', (await import('./providers/claude/index.js')).claudeRouter({
+  publish, checkWriteOrigin: origin => assertTrustedOrigin(origin, allowedOrigins()),
+  isHidden: id => butlerService?.isHidden('claude', id) ?? false,
+  onButlerHook: hook => { claudeButlerHook = hook; },
+}));
+app.use('/api/providers/chatgpt', (await import('./providers/chatgpt/index.js')).chatgptRouter({
+  dataDir: config.dataDir, publish, checkWriteOrigin: origin => assertTrustedOrigin(origin, allowedOrigins()),
+  onButlerHook: hook => { chatGptButlerHook = hook; },
+}));
+const { ButlerService } = await import('./butler/router.js');
+butlerService = new ButlerService({
+  dataDir: config.dataDir,
+  codexBridge,
+  recentNotifications,
+  ...(claudeButlerHook ? { claudeHook: claudeButlerHook } : {}),
+  ...(chatGptButlerHook ? { chatGptHook: chatGptButlerHook } : {}),
+  checkWriteOrigin: origin => assertTrustedOrigin(origin, allowedOrigins()),
+});
+process.once('exit', () => butlerService?.close());
+app.use('/api/butler', requireAuth, butlerService.router());
 app.use(desktopPairing({
   codexStatus: () => codexBridge.getStatus(),
   recheck: () => sessionConnections.recheck(),
-  entry: () => phoneEntry?.status() ?? { ready: false, urls: [], label: 'Tailscale 手机入口未启用' },
+  entry: () => config.relayOrigin ? {
+    ready: true, urls: [config.relayOrigin], label: '云服务器中继入口已启用',
+    ...(config.relayCertSha256 ? { certSha256: config.relayCertSha256 } : {})
+  } : phoneEntry?.status() ?? { ready: false, urls: [], label: 'Tailscale 手机入口未启用' },
   ownsPhoneSocket: req => phoneEntry?.owns(req.socket) === true,
 }));
 
@@ -189,7 +277,7 @@ function clientAddress(req: Request): string {
 const loginBudget = new LoginBudget();
 let settingUp = false;
 
-app.get('/health', (_req, res) => {
+app.get(['/health', '/api/health'], (_req, res) => {
   res.json({
     ok: true,
     codex: codexBridge.getStatus(),
@@ -299,7 +387,8 @@ app.get(
 app.get('/api/threads', requireAuth, asyncRoute(async (req, res) => {
   const cursor = typeof req.query.cursor === 'string' ? req.query.cursor : null;
   res.setHeader('Cache-Control', 'no-store');
-  res.json(await workspaceSnapshots.list(cursor, req.query.archived === 'true', req.query.fresh === '1'));
+  const list = await workspaceSnapshots.list(cursor, req.query.archived === 'true', req.query.fresh === '1');
+  res.json(pushNotifications.mute.markRpcResult('thread/list', {}, list));
 }));
 
 app.use('/api/metadata', metadataRouter(requireAuth, metadataReader.read, metadataReader.clear));
@@ -419,22 +508,70 @@ const handleUpgrade = (req: http.IncomingMessage, socket: Duplex, head: Buffer) 
     socket.destroy();
   }
 };
+const relayTlsServer = config.relayTlsPort && config.relayTlsCertFile && config.relayTlsKeyFile
+  ? createRelayTlsServer(fs.readFileSync(config.relayTlsCertFile), fs.readFileSync(config.relayTlsKeyFile), app, handleUpgrade)
+  : null;
 server.on('upgrade', handleUpgrade);
 lanServer?.on('upgrade', handleUpgrade);
 
+const missedPongs = new WeakMap<WsSocket, number>();
+const pingTimer = setInterval(() => {
+  for (const socket of wss.clients) {
+    if (socket.readyState !== socket.OPEN) continue;
+    const missed = missedPongs.get(socket) ?? 0;
+    if (missed >= 8) {
+      console.info('[ws] terminate', { reason: 'ping_timeout', missed });
+      socket.terminate();
+      continue;
+    }
+    missedPongs.set(socket, missed + 1);
+    socket.ping();
+  }
+}, 25_000);
+pingTimer.unref();
+server.once('close', () => clearInterval(pingTimer));
+
 wss.on('connection', (socket, req) => {
+  const connectedAt = Date.now();
+  const prev = req.headers['x-deskduo-last-drop'];
+  if (validLastDrop(prev)) console.info('[ws] reconnect', { prev });
+  socket.on('pong', () => missedPongs.set(socket, 0));
   connectClient(socket, () => Boolean(readSessionCookie(req.headers.cookie, req.headers['user-agent'])));
   socket.on('message', (data) => {
+    missedPongs.set(socket, 0);
     void handleClientMessage(socket, data.toString()).catch(() => socket.close(1011, 'Message handling failed'));
   });
   socket.on('error', () => disconnectClient(socket));
-  socket.on('close', () => disconnectClient(socket));
+  socket.on('close', (code) => {
+    console.info('[ws] closed', { code, durationSec: Math.max(0, Math.round((Date.now() - connectedAt) / 1000)) });
+    disconnectClient(socket);
+  });
 });
 
+async function resolveCodexMeta(threadId: string) {
+  try {
+    const result = await withReadDeadline(metadataReader.read('thread/read', { threadId, includeTurns: false }));
+    const thread = (result as { thread?: unknown })?.thread;
+    if (!pushNotifications.mute.check({ threadId, thread })) return thread;
+  } catch (error) {
+    // A different event may have classified this thread during the read.
+    if (!pushNotifications.mute.check({ threadId })) throw error;
+  }
+}
+
+function reconcileQuestions(threadId: string, previous: Set<string>) {
+  const pending = questionTracker.pendingIds(threadId);
+  for (const id of previous) if (!pending.has(id)) recentNotifications.resolveCodexQuestion(threadId, id);
+  return pending;
+}
+
 function recordQuestions(threadId: string, items: unknown[]): void {
+  const previous = questionTracker.pendingIds(threadId);
   if (questionTracker.ingest(threadId, items)) {
     broadcast({ type: 'questions.snapshot', counts: questionTracker.snapshot() });
   }
+  // A history read can confirm an answer, but must never announce old questions.
+  if (previous.size) reconcileQuestions(threadId, previous);
 }
 
 codexBridge.on('event', ({ method, params }) => {
@@ -448,15 +585,24 @@ codexBridge.on('event', ({ method, params }) => {
   }
   if (method === 'thread/deleted' && typeof params?.threadId === 'string') latestContextUsage.delete(params.threadId);
   if (method === 'account/updated') latestContextUsage.clear();
-  const questionEvent = /^(item|turn)\/(started|completed)$/.test(method);
+  if (['turn/started', 'thread/status/changed', 'thread/archived', 'thread/deleted'].includes(method)) {
+    recentNotifications.observeCodexActivity(method, params, pushNotifications.mute.check(params));
+  }
+  const questionEvent = /^(item|turn)\/(started|completed)$/.test(method) ||
+    ['thread/archived', 'thread/deleted', 'thread/reverted'].includes(method);
   const questionThreadId = typeof params?.threadId === 'string' ? params.threadId : '';
   const previousQuestions = questionEvent ? questionTracker.pendingIds(questionThreadId) : new Set<string>();
   if (questionTracker.event(method, params ?? {})) {
     broadcast({ type: 'questions.snapshot', counts: questionTracker.snapshot() });
   }
   if (questionEvent) {
-    const added = [...questionTracker.pendingIds(questionThreadId)].filter(id => !previousQuestions.has(id));
-    if (added.length) void pushNotifications.notifyQuestions(params ?? {}, added);
+    const added = [...reconcileQuestions(questionThreadId, previousQuestions)].filter(id => !previousQuestions.has(id));
+    if (added.length) {
+      void pushNotifications.notifyQuestions(params ?? {}, added);
+      if (!pushNotifications.mute.check(params)) {
+        void recentNotifications.observeCodexQuestions(params, added, resolveCodexMeta);
+      }
+    }
   }
   workspaceSnapshots.event(method, params ?? {});
   historyCache.event(method, params ?? {});
@@ -465,6 +611,11 @@ codexBridge.on('event', ({ method, params }) => {
   }
   if (method === 'turn/completed') {
     for (const item of params?.turn?.items ?? []) void localImages.remember(item).catch(reportImageFailure);
+    if (pushNotifications.mute.check(params)) {
+      recentNotifications.observeCodexActivity(method, params, true);
+    } else {
+      void recentNotifications.observeCodexTurnCompleted(params, resolveCodexMeta);
+    }
     void pushNotifications.notifyTurn(params ?? {});
   }
   ephemeralChats.record(method, params ?? {});
@@ -478,12 +629,16 @@ function reportImageFailure(): void {
 codexBridge.on('server-request', ({ requestId, method, params }) => {
   broadcast({ type: 'server.request', requestId, method, params });
   void pushNotifications.notifyApproval(params ?? {}, method);
+  if (!pushNotifications.mute.check(params)) {
+    void recentNotifications.observeCodexApproval(requestId, method, params, resolveCodexMeta);
+  }
 });
 let bridgeWasReady = codexBridge.getStatus() === 'ready';
 codexBridge.on('status', (status) => {
   if (status === 'ready') void queueDispatcher.recover();
   if (status !== 'ready' && bridgeWasReady) {
     eventJournal.reset();
+    recentNotifications.resetCodexActivity();
     latestContextUsage.clear();
     metadataReader.clear();
     workspaceSnapshots.clear();
@@ -492,7 +647,10 @@ codexBridge.on('status', (status) => {
   bridgeWasReady = status === 'ready';
   broadcast({ type: 'bridge.status', status });
 });
-codexBridge.on('resolved', (requestId) => broadcast({ type: 'server.request.resolved', requestId }));
+codexBridge.on('resolved', (requestId) => {
+  recentNotifications.resolveCodexApproval(requestId);
+  broadcast({ type: 'server.request.resolved', requestId });
+});
 codexBridge.on('stderr', (message: string) => {
   console.warn('[codex app-server]', message);
 });
@@ -514,6 +672,7 @@ if (lanWarning) console.error('[LAN]', lanWarning);
 if (lanServer && !phoneEntry) lanServer.listen(config.lanPort, '0.0.0.0', () => {
   console.log(`Codex Remote LAN: ${config.lanOrigins.join(', ')}`);
 });
+relayTlsServer?.listen(config.relayTlsPort, config.relayTlsHost);
 server.listen(config.port, config.host, () => {
   console.log(`Codex Remote listening on http://${config.host}:${config.port}`);
   console.log(`Codex binary: ${codexBridge.getBinary()}`);
@@ -527,6 +686,8 @@ process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);
 
 function shutdown(): void {
+  voice.close();
+  clearInterval(pingTimer);
   restartNotices?.close();
   sessionConnections.dispose();
   for (const client of terminalWss.clients) client.close();
@@ -535,6 +696,7 @@ function shutdown(): void {
   codexBridge.shutdown();
   if (phoneEntry) void phoneEntry.close();
   else lanServer?.close();
+  relayTlsServer?.close();
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 3000).unref();
 }

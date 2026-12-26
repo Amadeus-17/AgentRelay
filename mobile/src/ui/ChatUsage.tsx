@@ -1,4 +1,4 @@
-import { useEffect, useRef, type CSSProperties } from 'react';
+import { useEffect, useRef } from 'react';
 import type { ContextWindowUsage } from '../../../gateway/src/shared/context-usage';
 import { antigravityModelLabel } from '../antigravity-models';
 import { stamp } from './format';
@@ -30,8 +30,10 @@ function AntigravityInvocation({ invocation }: { invocation?: ChatModel['lastInv
   </>;
 }
 
-export function ChatUsage({ usage, account, provider = 'codex', invocation, accountQuota }: {
+export function ChatUsage({ usage, account, provider = 'codex', invocation, accountQuota, model, tokensPerSecond }: {
   usage?: ContextWindowUsage;
+  model?: string;
+  tokensPerSecond?: number;
   account?: AgentCardModel;
   provider?: AgentId;
   invocation?: ChatModel['lastInvocation'];
@@ -43,7 +45,16 @@ export function ChatUsage({ usage, account, provider = 'codex', invocation, acco
   const openLabel = antigravity ? '查看 Antigravity 用量' : '查看上下文与额度';
   const percent = usage?.windowTokens ? Math.min(100, usage.usedTokens * 100 / usage.windowTokens) : undefined;
   const label = percent === undefined ? '上下文占用未知' : '上下文已用 ' + Math.round(percent) + '%';
-  const quota = (antigravity ? accountQuota?.bars : account?.quota) ?? [];
+  const quota = accountQuota?.bars ?? account?.quota ?? [];
+  const pool = /gemini/i.test(model ?? invocation?.model ?? '') ? 'gemini'
+    : /claude|gpt/i.test(model ?? invocation?.model ?? '') ? 'claude' : undefined;
+  const windows = [300, 10080].flatMap(minutes => {
+    const bar = quota.find(b => b.minutes === minutes && Number.isFinite(b.usedPercent) &&
+      (!antigravity || pool && b.label.toLowerCase().includes(pool)));
+    return bar ? [Math.round(100 - bar.usedPercent) + '%'] : [];
+  });
+  const speed = typeof tokensPerSecond === 'number' && Number.isFinite(tokensPerSecond) && tokensPerSecond > 0
+    ? tokensPerSecond.toFixed(1) + ' tok/s' : '';
   const quotaObservedAt = Date.parse(accountQuota?.observedAt ?? '');
   useEffect(() => {
     const back = (event: Event) => {
@@ -56,12 +67,21 @@ export function ChatUsage({ usage, account, provider = 'codex', invocation, acco
     return () => window.removeEventListener('dd-back', back, true);
   }, []);
   return <>
-    <button type="button" className="dd-usage-button" aria-label={label + '，' + openLabel}
-      title={label} aria-haspopup="dialog" onClick={() => sheet.current?.showModal()}>
-      <span className="dd-usage-ring" aria-hidden="true" style={{
-        '--dd-usage-pct': (percent ?? 0) + '%',
-        '--dd-usage-color': percent === undefined || percent < 70 ? '#8B80D6' : percent <= 90 ? '#FBBF24' : '#F87171',
-      } as CSSProperties}><span>{percent === undefined ? '—' : Math.round(percent)}</span></span>
+    <button type="button" className="dd-telemetry-bar"
+      aria-label={[label, speed, windows.length && '剩余额度 ' + windows.join(' / '), openLabel].filter(Boolean).join('，')}
+      aria-haspopup="dialog" onClick={() => sheet.current?.showModal()}>
+      <span data-level={percent != null && percent > 90 ? 'critical' : percent != null && percent > 75 ? 'warning' : undefined}>
+        <svg viewBox="0 0 16 16" aria-hidden="true">
+          <circle cx="8" cy="8" r="6" opacity=".32" />
+          <circle cx="8" cy="8" r="6" pathLength="100" strokeDasharray={String(percent ?? 0) + ' 100'} transform="rotate(-90 8 8)" />
+        </svg>{percent === undefined ? '—' : percent.toFixed(1) + '%'}
+      </span>
+      {speed && <span><svg viewBox="0 0 16 16" aria-hidden="true">
+        <path d="M2 12a6.5 6.5 0 1 1 12 0M8 10l3-4M4 9h1M8 4v1M11 9h1" />
+      </svg>{speed}</span>}
+      {windows.length > 0 && <span><svg viewBox="0 0 16 16" aria-hidden="true">
+        <circle cx="8" cy="8" r="6.5" /><path d="M8 4.5A3.5 3.5 0 1 0 11.5 8" />
+      </svg>{windows.join(' / ')}</span>}
     </button>
     <dialog ref={sheet} className="dd-card dd-usage-sheet" aria-label={title}
       onClick={event => {
@@ -74,10 +94,10 @@ export function ChatUsage({ usage, account, provider = 'codex', invocation, acco
       <h3>本对话上下文</h3>
       {usage ? <p>已用 <b>{tokens.format(usage.usedTokens)}</b> / {usage.windowTokens ? tokens.format(usage.windowTokens) : '上限未知'} tokens
         {percent !== undefined && <span> · {Math.round(percent)}%</span>}</p>
-        : <p>{antigravity ? '上下文占用暂不可用' : '等待 Codex 上报此对话的用量'}</p>}
+        : <p>{antigravity ? '上下文占用暂不可用' : '等待上报此对话的用量'}</p>}
       <h3>{antigravity ? '本机 Antigravity 账号额度' : '账号额度'}</h3>
       {quota.length ? <div className="dd-quota">
-        {antigravity && Number.isFinite(quotaObservedAt) &&
+        {Number.isFinite(quotaObservedAt) &&
           <small>读取时间 <time dateTime={accountQuota?.observedAt}>{stamp(quotaObservedAt)}</time></small>}
         {quota.map(bar => {
           const remaining = Math.round(100 - bar.usedPercent);

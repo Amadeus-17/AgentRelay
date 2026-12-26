@@ -5,8 +5,8 @@ import { nativeConversationTitle, readDesktopSummaryTitle } from './native-metad
 
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const localDatabase = new RegExp('^(' + uuid.source.slice(1, -1) + ')\\.db$', 'i');
-const rescanMs = 60_000;
-const refreshMetadataMs = 5 * rescanMs;
+const rescanMs = 10_000;
+const refreshMetadataMs = 300_000;
 const journalSnapshotMaxBytes = 32 * 1024 * 1024;
 const gone = error => ['ENOENT', 'ENOTDIR', 'ELOOP'].includes(error?.code);
 const samePath = (given, resolved) => path.relative(given, resolved) === '';

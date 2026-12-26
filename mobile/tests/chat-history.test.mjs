@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { thinkingGroupLabel } from '../src/ui/chat-history.ts';
+import { moveAnchor, nearHistoryStart, prependPosition, thinkingGroupLabel } from '../src/ui/chat-history.ts';
 import { activityGroupSummary, liveReplyUpdates, historyRows, replyPreview, typedReplyLength } from '../src/ui/chat-history.ts';
 
 const message = (key, kind, text, extra) => ({ key, kind, text, ...extra });
@@ -14,6 +14,22 @@ test('prepending history keeps stable message keys when header rows move', () =>
   assert.deepEqual(initial.filter(row => row.kind === 'message').map(row => row.key), ['message:user', 'message:reply']);
   assert.deepEqual(expanded.filter(row => row.kind === 'message').map(row => row.key), ['message:earlier', 'message:user', 'message:reply']);
   assert.equal(initial[0].kind, 'older');
+});
+
+test('prepend retains the visible row and signed inset across measurement and missing headers', () => {
+  const before = historyRows([user, reply], true);
+  const after = historyRows([earlier, user, reply], false);
+  const anchor = { rowKey: 'message:reply', inset: 37 };
+  const position = prependPosition(before, after, anchor);
+  assert.deepEqual(position, anchor);
+  for (const measuredStart of [530, 674]) {
+    assert.equal(measuredStart + position.inset, measuredStart + 37);
+  }
+  assert.deepEqual(prependPosition(before, after, { rowKey: 'missing', inset: 37 }),
+    { rowKey: 'message:user', inset: 0 });
+  assert.equal(prependPosition(before, historyRows([user, reply, earlier], true), anchor), undefined);
+  const above = { rowKey: 'message:user', inset: -22 };
+  assert.deepEqual(prependPosition(before, after, above), above);
 });
 
 test('seven thinking rows and three commands reduce to one row within a turn', () => {
@@ -84,10 +100,24 @@ test('completing a streamed message reveals only the not-yet-shown suffix', () =
   assert.deepEqual(liveReplyUpdates([user], [user, { ...live, streaming: true }]), [{key:'reply', from:0, length:reply.text.length}]);
 });
 
-test('typing advances by eighty characters every fifty milliseconds until the end', () => {
+test('typing advances by 180 characters every 180 milliseconds until the end', () => {
   const newReply = { key: 'reply', from: 0, length: 900 };
-  assert.deepEqual([0, 49, 50, 99, 100, 550, 1000].map(time => typedReplyLength(newReply, time)), [80, 80, 160, 160, 240, 900, 900]);
-  assert.equal(typedReplyLength({ ...newReply, length: 45_000 }, 1_100), 1840);
+  assert.deepEqual([0, 179, 180, 359, 360, 720, 1000].map(time => typedReplyLength(newReply, time)), [180, 180, 360, 360, 540, 900, 900]);
+  assert.equal(typedReplyLength({ ...newReply, length: 45_000 }, 1_100), 1260);
   assert.equal(replyPreview('甲😀乙', 2), '甲');
   assert.equal(replyPreview('甲😀乙', 3), '甲😀');
+});
+
+test('prefetch starts inside 1.4 viewports with an 800px minimum', () => {
+  assert.equal(nearHistoryStart(799, 400), true);
+  assert.equal(nearHistoryStart(800, 400), false);
+  assert.equal(nearHistoryStart(1399, 1000), true);
+  assert.equal(nearHistoryStart(1400, 1000), false);
+});
+
+test('gesture moves the DOM and estimated anchors in opposite directions', () => {
+  const anchor = { rowKey: 'a', inset: 35, viewportTop: -35.25 };
+  moveAnchor(anchor, -60);
+  moveAnchor(anchor, 10);
+  assert.deepEqual(anchor, { rowKey: 'a', inset: -15, viewportTop: 14.75 });
 });

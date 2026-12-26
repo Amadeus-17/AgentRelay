@@ -5,6 +5,7 @@ import { Router, type Request, type RequestHandler, type Response } from 'expres
 import type { PreviewFile } from '../shared/file-preview.js';
 import { normalizePreviewPath, previewContentUrl } from '../shared/file-preview.js';
 import { OfficePreviews, OfficePreviewError, officeExtensions } from './office-preview.js';
+import { DocumentPageRenderer } from './document-pages.js';
 import { previewRevision, previewWatchRouter } from './preview-watch.js';
 import { safePreviewResource, previewPolicy } from '../shared/preview-security.js';
 
@@ -37,7 +38,7 @@ export async function readPreviewFile(requestedPath: string): Promise<PreviewFil
 }
 
 export function filePreviewRouter(authenticate: RequestHandler, office = new OfficePreviews(),
-  authorized: (req: Request) => boolean = () => true): Router {
+  authorized: (req: Request) => boolean = () => true, pages = new DocumentPageRenderer(office)): Router {
   const router = Router();
   const grants = new Map<string, { directory: string; document: string; expires: number }>();
   const sendContent = (res: Response, filePath: string, resourceUrl?: string) => {
@@ -72,6 +73,27 @@ export function filePreviewRouter(authenticate: RequestHandler, office = new Off
   });
   router.use(authenticate);
   router.use(previewWatchRouter(authorized));
+  router.get(['/pages', '/page'], async (req, res) => {
+    const requested = normalizePreviewPath(typeof req.query.path === 'string' ? req.query.path : '');
+    try {
+      if (/^\/pages\/?$/i.test(req.path)) {
+        const info = await pages.info(requested);
+        if (!res.destroyed) res.json(info);
+        return;
+      }
+      const { page, width, revision } = req.query;
+      const number = typeof page === 'string' && /^\d+$/.test(page) ? Number(page) : NaN;
+      const image = await pages.renderPage(requested, number, typeof width === 'string' ? Number(width) : undefined,
+        typeof revision === 'string' ? revision : undefined);
+      if (!res.destroyed) res.set('X-Content-Type-Options', 'nosniff').type(image.mime).send(image.data);
+    } catch (error) {
+      if (res.destroyed) return;
+      if (error instanceof OfficePreviewError) res.status(error.status).json({ error: error.message });
+      else if (['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '')) {
+        res.status(404).json({ error: '电脑上找不到此文档。' });
+      } else res.status(422).json({ error: '电脑无法读取此文档，请检查文件或权限。' });
+    }
+  });
   router.get('/document', async (req, res) => {
     try {
       const pdf = await office.read(normalizePreviewPath(typeof req.query.path === 'string' ? req.query.path : ''));

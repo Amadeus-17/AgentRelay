@@ -17,7 +17,9 @@ internal class NotificationThreadLookup {
     fun receive(context: Context, message: JSONObject): Boolean {
         if (message.optString("type") !in setOf("rpc.result", "rpc.error")) return false
         val (threadId, _, revision) = pending.remove(message.optString("id")) ?: return false
-        val row = message.optJSONObject("result")?.optJSONObject("thread")
+        val result = message.optJSONObject("result")
+        if (result?.optBoolean("suppressNotification") == true) BackgroundMonitor.markMuted(threadId)
+        val row = result?.optJSONObject("thread")
         if (row != null && row.optString("id") == threadId) BackgroundMonitor.identify(context, row, revision)
         return true
     }
@@ -40,4 +42,3 @@ internal class NotificationThreadLookup {
         }
     }
 }
-

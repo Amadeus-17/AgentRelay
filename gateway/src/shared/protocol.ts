@@ -8,7 +8,27 @@ export type ClientMessage =
   | { type: 'sync.resume'; epoch: string | null; after: number; threadId: string | null; additionalThreadIds?: string[] }
   | { type: 'ping' };
 
+export interface RecentNotification {
+  id: string;
+  provider: 'codex' | 'antigravity' | 'claude' | 'chatgpt';
+  conversationId: string;
+  title: string;
+  kind: 'completed' | 'failed' | 'stopped' | 'approval';
+  revision: string;
+  at: number;
+  parentId?: string;
+  parentTitle?: string;
+}
+
+export interface DismissedNotification {
+  provider: RecentNotification['provider'];
+  conversationId: string;
+  at: number;
+}
+
 export type ServerMessage = (
+  | { type: 'notification.event'; item: RecentNotification }
+  | { type: 'notification.dismiss'; provider: RecentNotification['provider']; conversationId: string; at: number }
   | { type: 'hello'; connectedAt: string; codexAvailable: boolean; binary: string }
   | { type: 'rpc.result'; id: string; result: unknown }
   | { type: 'rpc.error'; id: string; error: { code?: number; message: string; data?: unknown } }

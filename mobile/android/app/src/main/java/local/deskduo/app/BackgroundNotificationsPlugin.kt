@@ -1,6 +1,10 @@
 package local.deskduo.app
 
 import android.Manifest
+import android.content.Intent
+import android.net.Uri
+import android.os.PowerManager
+import android.provider.Settings
 import android.os.Build
 import com.getcapacitor.JSObject
 import com.getcapacitor.PermissionState
@@ -71,6 +75,21 @@ class BackgroundNotificationsPlugin : Plugin() {
         call.resolve(state())
     }
 
+    @PluginMethod
+    fun requestIgnoreBatteryOptimization(call: PluginCall) {
+        val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+            Uri.parse("package:" + context.packageName))
+        activity.runOnUiThread {
+            if (!ignoresOptimization() && runCatching { activity.startActivity(intent) }.isFailure &&
+                runCatching { activity.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }.isFailure) {
+                call.reject("请在系统设置中允许后台运行。")
+            } else call.resolve(state())
+        }
+    }
+
+    private fun ignoresOptimization() = context.getSystemService(PowerManager::class.java)
+        .isIgnoringBatteryOptimizations(context.packageName)
+
     private fun state(): JSObject {
         val (active, approvals) = BackgroundMonitor.counts()
         val permission = if (BackgroundMonitor.hasPermission(context)) "granted"
@@ -80,6 +99,7 @@ class BackgroundNotificationsPlugin : Plugin() {
                 else -> "denied"
             }
         return JSObject().apply {
+            put("batteryOptimizationIgnored", ignoresOptimization())
             put("enabled", BackgroundMonitor.enabled(context))
             put("permission", permission)
             put("running", BackgroundMonitor.running)

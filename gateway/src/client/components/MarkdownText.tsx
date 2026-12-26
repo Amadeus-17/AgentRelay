@@ -5,11 +5,12 @@ import remarkMath from 'remark-math';
 import { localImageSource } from '../markdown-media';
 import { createMarkdownBlocksCache, markdownBlocks, remarkAssistantSources, type MarkdownBlocksCache } from '../markdown-blocks';
 import { normalizeMathDelimiters, remarkMathText } from '../markdown-math';
+import { remarkCjkStrong } from '../markdown-cjk';
 import { PreviewImage, PreviewLink } from './PreviewLinks';
 
 const MathFormula = lazy(() => import('./MathFormula'));
-const regularPlugins = [remarkGfm, remarkMath, remarkMathText];
-const assistantPlugins = [remarkGfm, remarkMath, remarkAssistantSources, remarkMathText];
+const regularPlugins = [remarkGfm, remarkMath, remarkMathText, remarkCjkStrong];
+const assistantPlugins = [remarkGfm, remarkMath, remarkAssistantSources, remarkMathText, remarkCjkStrong];
 
 export interface MarkdownLink { href?: string | undefined; title?: string | undefined; children?: ReactNode }
 

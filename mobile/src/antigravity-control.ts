@@ -15,6 +15,7 @@ type PendingControl = {
   opId: string;
   action: AntigravityControlAction['action'];
   text?: string;
+  imageIds?: string[];
   since: number;
   status: 'pending' | 'accepted' | 'unknown';
 };
@@ -43,7 +44,8 @@ function recordOperation(key: string, operation: PendingControl | null) {
 }
 
 export function useAntigravityControl(origin: string, conversationId: string, revision: string | null,
-  enabled: boolean, watch: boolean, onResult: (operation: PendingControl, receipt: AntigravityControlReceipt) => void) {
+  enabled: boolean, watch: boolean, confirmImages: (ids?: string[]) => void,
+  onResult: (operation: PendingControl, receipt: AntigravityControlReceipt) => void) {
   const scope = enabled && revision ? JSON.stringify([origin, conversationId, revision]) : null;
   const operationKey = 'deskduo-antigravity-control:' + JSON.stringify([origin, conversationId]);
   const [sample, setSample] = useState<{ scope: string; value: AntigravityControlSnapshot }>();
@@ -114,9 +116,17 @@ export function useAntigravityControl(origin: string, conversationId: string, re
     recordOperation(operationKey, operation);
   }, [operationKey]);
 
+  const confirm = useCallback((operation: PendingControl, receipt: AntigravityControlReceipt) => {
+    if (receipt.provider !== 'antigravity' || receipt.conversationId !== conversationId ||
+        receipt.opId !== operation.opId || receipt.action !== operation.action) return false;
+    if (operation.action === 'send_model' && receipt.status === 'applied') {
+      confirmImages(operation.imageIds);
+    }
+    return true;
+  }, [conversationId, confirmImages]);
+
   const reconcile = useCallback((operation: PendingControl, receipt: AntigravityControlReceipt) => {
-    if (pendingRef.current?.opId !== operation.opId || receipt.provider !== 'antigravity' ||
-        receipt.conversationId !== conversationId || receipt.opId !== operation.opId || receipt.action !== operation.action) return false;
+    if (pendingRef.current?.opId !== operation.opId || !confirm(operation, receipt)) return false;
     if (receipt.status === 'pending' || receipt.status === 'accepted' || receipt.status === 'unknown') {
       const previous = pendingRef.current.status;
       const status = previous === 'unknown' || previous === 'accepted' && receipt.status === 'pending' ? previous : receipt.status;
@@ -128,7 +138,7 @@ export function useAntigravityControl(origin: string, conversationId: string, re
     onResultRef.current(operation, receipt);
     reread();
     return true;
-  }, [conversationId, remember, reread]);
+  }, [confirm, remember, reread]);
 
   const pendingId = pending?.opId;
   useEffect(() => {
@@ -155,32 +165,72 @@ export function useAntigravityControl(origin: string, conversationId: string, re
         reading = false;
       }
     };
-    void poll();
-    const timer = window.setInterval(() => { if (!document.hidden) void poll(); }, pending?.status === 'unknown' ? 12000 : 1500);
-    return () => { active = false; window.clearInterval(timer); };
+    let timer: number;
+    const tick = async () => {
+      if (!document.hidden) await poll();
+      const op = pendingRef.current;
+      if (!active || op?.opId !== pendingId) return;
+      timer = window.setTimeout(tick, op.status === 'unknown' ? 12_000 : Date.now() - op.since < 5000 ? 450 : 1500);
+    };
+    void tick();
+    return () => { active = false; window.clearTimeout(timer); };
   }, [enabled, origin, conversationId, pendingId, pending?.since, pending?.status, reconcile, remember]);
 
-  const submit = async (action: AntigravityControlAction) => {
+  const submit = async (action: AntigravityControlAction, draft?: Pick<PendingControl, 'text' | 'imageIds'>) => {
     if (!scope || !revision || !snapshot || submitting.current || pendingRef.current || restoreOperation(operationKey)) {
       throw new Error('原对话状态尚未确认，请重新读取后再操作。');
     }
     submitting.current = true;
-    const operation: PendingControl = { opId: crypto.randomUUID(), action: action.action, since: Date.now(), status: 'pending',
-      ...(action.action === 'send_model' ? { text: action.text } : {}) };
-    remember(operation);
     const stillHere = () => mounted.current && currentOperationKey.current === operationKey;
+    let activeRevision = revision;
+    let activeStateVersion = snapshot.stateVersion;
+    const refreshIdleState = async (): Promise<boolean> => {
+      if (action.action !== 'send_model') return false;
+      const fresh = await gateway.getAntigravityControl({ gateway: origin, conversationId }).catch(() => undefined);
+      if (!fresh || fresh.provider !== 'antigravity' || fresh.conversationId !== conversationId ||
+          fresh.runState !== 'idle' || !fresh.stateVersion ||
+          !fresh.models?.some(item => item.id === action.model)) return false;
+      activeRevision = fresh.revision;
+      activeStateVersion = fresh.stateVersion;
+      return true;
+    };
+    let operation: PendingControl | undefined;
     try {
-      const receipt = await gateway.submitAntigravityControl({
-        ...action, gateway: origin, conversationId, revision, opId: operation.opId,
-        ...(snapshot.stateVersion ? { stateVersion: snapshot.stateVersion } : {}),
-      });
-      if (stillHere() && !reconcile(operation, receipt)) remember({ ...operation, status: 'unknown' });
-    } catch (error) {
-      const failure = error as (AntigravityGatewayError & { definite?: boolean }) | null;
-      if (failure?.definite || failure?.data?.definite) {
-        if (stillHere()) remember(null);
-        else if (restoreOperation(operationKey)?.opId === operation.opId) recordOperation(operationKey, null);
-        throw error;
+      if (action.action === 'send_model' && !activeStateVersion && snapshot.runState !== 'idle') {
+        const refreshed = await refreshIdleState();
+        if (!refreshed) throw new Error('原对话状态尚未就绪，草稿已保留，请稍后重试。');
+      }
+      for (let attempt = 0; attempt < 2; attempt++) {
+        operation = { opId: crypto.randomUUID(), action: action.action, since: Date.now(), status: 'pending',
+          ...(action.action === 'send_model' ? draft ?? { text: action.text } : {}) };
+        remember(operation);
+        const stillPending = () => pendingRef.current?.opId === operation?.opId;
+        try {
+          const receipt = await gateway.submitAntigravityControl({
+            ...action, gateway: origin, conversationId, revision: activeRevision, opId: operation.opId,
+            ...(activeStateVersion ? { stateVersion: activeStateVersion } : {}),
+          });
+          if (!stillHere()) confirm(operation, receipt);
+          else if (stillPending() && !reconcile(operation, receipt)) remember({ ...operation, status: 'unknown' });
+          return;
+        } catch (error) {
+          // History can confirm a send before its HTTP response arrives.
+          if (stillHere() && !stillPending()) return;
+          const failure = error as (AntigravityGatewayError & { definite?: boolean }) | null;
+          const staleState = action.action === 'send_model' && attempt === 0 &&
+            (failure?.data?.httpStatus === 409 || failure?.code === 'state_changed');
+          if (staleState) {
+            if (stillHere()) remember(null);
+            else if (restoreOperation(operationKey)?.opId === operation.opId) recordOperation(operationKey, null);
+            if (stillHere() && await refreshIdleState()) continue;
+          }
+          if (failure?.definite || failure?.data?.definite) {
+            if (stillHere()) remember(null);
+            else if (restoreOperation(operationKey)?.opId === operation.opId) recordOperation(operationKey, null);
+            throw error;
+          }
+          return;
+        }
       }
     } finally {
       if (stillHere()) reread();
@@ -188,11 +238,14 @@ export function useAntigravityControl(origin: string, conversationId: string, re
     }
   };
 
-  const checkingPrevious = pending?.status === 'unknown' && enabled && checkedOp !== pending.opId;
-  return { snapshot, submit, working: Boolean(pending && (pending.status !== 'unknown' || checkingPrevious)),
-    checkingPrevious, uncertain: pending?.status === 'unknown' && !checkingPrevious, accepted: pending?.status === 'accepted', reread, acknowledge: () => {
-    if (submitting.current) return;
+  const acknowledge = useCallback(() => {
+    if (submitting.current && pendingRef.current?.action !== 'send_model') return;
     remember(null);
     reread();
-  } };
+  }, [remember, reread]);
+
+  const checkingPrevious = pending?.status === 'unknown' && enabled && checkedOp !== pending.opId;
+  return { snapshot, submit, pending, working: Boolean(pending && (pending.status !== 'unknown' || checkingPrevious)),
+    checkingPrevious, uncertain: pending?.status === 'unknown' && !checkingPrevious, accepted: pending?.status === 'accepted',
+    reread, acknowledge };
 }

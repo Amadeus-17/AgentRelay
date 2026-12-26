@@ -35,7 +35,7 @@ li{display:flex;align-items:center;justify-content:space-between;gap:1rem;paddin
 img{display:block;width:15rem;height:15rem;margin:1rem auto}output{display:block;margin:.6rem 0}ul{padding:0}
 </style></head><body><main><h1>AgentRelay</h1>
 <p id="login" hidden>登录后回到本页管理设备。<a href="/">打开登录页</a></p>
-<section><h2>Tailscale 手机入口</h2><p id="entry">正在读取状态</p>
+<section><h2>手机入口（云服务器中继 / Tailscale）</h2><p id="entry">正在读取状态</p>
 <p id="codex"></p><p>Antigravity · 暂未接入</p><button id="pair" type="button" disabled>显示配对码</button>
 <img id="qr" alt="用 AgentRelay 安卓 App 扫描此配对二维码" hidden>
 <button id="copy" type="button" hidden>复制配对信息</button><output id="expires"></output></section>
@@ -146,7 +146,8 @@ export function desktopPairing({ codexStatus, recheck, entry, ownsPhoneSocket, n
     if (!mapping.ready || !mapping.urls.length) { res.status(409).json({ error: mapping.label }); return; }
     const code = randomBytes(24).toString('base64url');
     const expiresAt = now() + pairLifetime;
-    const pairingText = JSON.stringify({ v: 1, name: hostname(), urls: mapping.urls, code });
+    const pairingText = JSON.stringify({ v: 1, name: hostname(), urls: mapping.urls, code,
+      ...(mapping.certSha256 ? { pin: mapping.certSha256 } : {}) });
     const image = await QRCode.toDataURL(pairingText, { width: 336, margin: 3 });
     offer = { digest: digest(code), expiresAt };
     res.json({ image, expiresAt, pairingText });

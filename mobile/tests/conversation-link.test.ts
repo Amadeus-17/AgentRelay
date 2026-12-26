@@ -22,3 +22,11 @@ test('rejects another gateway and query parameters that could imply a write', ()
     base + '/send', base + '#send', 'agentrelay://conversation/antigravity/hello', 'https://conversation/antigravity/' + id,
   ]) assert.equal(parseConversationLink(url), undefined, url);
 });
+
+test('ChatGPT notifications preserve native and generated ids', () => {
+  for (const id of ['cg-1234567812345678', 'native_A-B']) {
+    const link = parseConversationLink('agentrelay://conversation/chatgpt/' + id);
+    assert.ok(link);
+    assert.deepEqual(resolveConversationLink(link, paired), { gateway: paired, provider: 'chatgpt', conversationId: id });
+  }
+});

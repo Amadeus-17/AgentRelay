@@ -12,11 +12,12 @@ export interface AntigravityControlSnapshot {
   revision: string;
   stateVersion?: string;
   runState?: 'idle' | 'running' | 'waiting' | 'unknown';
+  waitingSummary?: string;
   models: Array<{ id: string; label: string }>;
   currentModel?: { id: string; label: string };
   requests: ControlRequest[];
   canStop: boolean;
-  stopUnavailable?: 'native_turn_unconfirmed' | 'test_scope_only' | 'cancelling';
+  stopUnavailable?: 'native_turn_unconfirmed' | 'cancelling';
 }
 
 export type Intent = { opId: string; revision: string; stateVersion?: string } & (

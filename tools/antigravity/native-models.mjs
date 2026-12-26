@@ -88,15 +88,24 @@ export function configuredNativeModel(config, nativeById) {
 
 /** currentConfig must come from the target conversation's native host metadata. */
 export function buildNativeModelSend(request, nativeById, currentConfig) {
+  return buildSend(request, nativeById, currentConfig, false);
+}
+
+export function buildNativeIdleSend(request, currentConfig) {
+  if (!['idle', 'queue', 'native'].includes(request?.mode)) return;
+  return buildSend(request, undefined, currentConfig, true);
+}
+
+function buildSend(request, nativeById, currentConfig, preserve) {
   const { conversationId, mode, model, opId, text } = record(request) ?? {};
   const planner = record(record(currentConfig)?.plannerConfig);
   if (!nextRoundModes.has(mode) || typeof conversationId !== 'string' || !uuid.test(conversationId) ||
-      typeof opId !== 'string' || !uuid.test(opId) || typeof model !== 'string' || !modelId.test(model) ||
+      typeof opId !== 'string' || !uuid.test(opId) || (!preserve && (typeof model !== 'string' || !modelId.test(model))) ||
       typeof text !== 'string' || !text.trim() || text.length > maxRequestChars || text.includes('\0') || !planner) return;
   const binding = nativeById?.get(model);
-  if (!binding) return;
+  if (!preserve && !binding) return;
 
-  const plannerConfig = { ...planner, planModel: binding.model, requestedModel: { model: binding.model }, modelName: model };
+  const plannerConfig = preserve ? { ...planner } : { ...planner, planModel: binding.model, requestedModel: { model: binding.model }, modelName: model };
   delete plannerConfig.planExecuteConfig;
   delete plannerConfig.customModelInfoOverride;
   const existingTools = record(plannerConfig.toolConfig);
@@ -120,7 +129,7 @@ export function buildNativeModelSend(request, nativeById, currentConfig) {
   }
   const cascadeConfig = { ...currentConfig, plannerConfig };
   const checkpoint = record(currentConfig.checkpointConfig);
-  const maxTokens = binding.maxTokens - binding.maxOutputTokens;
+  const maxTokens = binding ? binding.maxTokens - binding.maxOutputTokens : 0;
   // Keep host settings except a checkpoint limit the chosen model cannot fit.
   if (checkpoint && maxTokens > 0 && positiveInteger(checkpoint.maxTokenLimit) > maxTokens) {
     cascadeConfig.checkpointConfig = { ...checkpoint, maxTokenLimit: maxTokens,

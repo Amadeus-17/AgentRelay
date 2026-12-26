@@ -463,6 +463,23 @@ describe('pending question notifications', () => {
     await event('turn/completed', { turn: { items: [question] } });
     expect(send).toHaveBeenCalledOnce();
   });
+  it('previews only a bounded MCP approval message and falls back on empty prompts', async () => {
+    const send = vi.spyOn(webPush, 'sendNotification').mockResolvedValue(sent);
+    const { notifications } = create(); notifications.subscribe(subscription()); notifications.watch('main');
+    const method = 'mcpServer/elicitation/request';
+    const params = { threadId: 'main', turnId: null, thread: { name: 'Task' }, serverName: 'cua_repl',
+      _meta: { origin: 'PRIVATE' }, url: 'PRIVATE', message: 'Allow download from http://127.0.0.1:37337?' };
+    await notifications.notifyApproval(params, method);
+    await notifications.notifyApproval({ ...params, message: '🔒'.repeat(101) }, method);
+    await notifications.notifyApproval({ ...params, message: '  ' }, method);
+    await notifications.notifyApproval({ ...params, suppressNotification: true }, method);
+    const payloads = send.mock.calls.map(call => JSON.parse(call[1] as string));
+    expect(payloads).toMatchObject([
+      { title: 'Task', tag: 'codex-approval-main', body: '需要你确认：' + params.message },
+      { body: '需要你确认：' + '🔒'.repeat(100) + '…' }, { body: '任务需要你的确认' },
+    ]);
+    expect(JSON.stringify(payloads)).not.toContain('PRIVATE');
+  });
   it('supports whole-turn arrivals, exact newly pending IDs, Unicode preview limits and blocking questions', async () => {
     const send = vi.spyOn(webPush, 'sendNotification').mockResolvedValue(sent);
     const { notifications } = create(); notifications.subscribe(subscription()); notifications.watch('main');
@@ -484,4 +501,14 @@ describe('pending question notifications', () => {
     await notifications.notifyQuestions({ threadId: 'main', turn: { items: [null, {}, { ...question, questions: [{}] }] } }, ['x']);
     expect(send).not.toHaveBeenCalled();
   });
+});
+
+it('suppresses collaboration completions and approval pushes', async () => {
+  const { notifications } = create();
+  const send = vi.spyOn(webPush, 'sendNotification').mockResolvedValue(sent);
+  notifications.subscribe(subscription());
+  notifications.watch('collab');
+  await notifications.notifyTurn({ threadId: 'collab', thread: { source: 'exec' }, turn: { id: 'a', status: 'completed' } });
+  await notifications.notifyApproval({ threadId: 'collab' });
+  expect(send).not.toHaveBeenCalled();
 });

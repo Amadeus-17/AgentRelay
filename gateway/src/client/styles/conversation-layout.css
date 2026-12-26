@@ -912,6 +912,24 @@
   overflow-wrap: anywhere;
 }
 
+.elicitation-card {
+  overflow-wrap: anywhere;
+}
+
+.elicitation-card .question-block {
+  min-width: 0;
+  font-size: 0.84rem;
+}
+
+.elicitation-card .question-input {
+  width: 100%;
+  min-width: 0;
+}
+
+.elicitation-card .approval-actions {
+  margin-top: 10px;
+}
+
 .approval-policy-detail {
   max-width: 220px;
   overflow: hidden;

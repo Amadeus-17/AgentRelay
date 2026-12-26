@@ -18,6 +18,25 @@ class AntigravityGatewayTest {
         .put("conversationId", id).put("opId", op).put("mode", "steer")
         .put("revision", "opaque-reference").put("text", "只回答橙子")
 
+    @Test fun queueWritesAreScopedAndUseNoOperationId() {
+        val data = JSONObject().put("gateway", session.origin).put("conversationId", id)
+            .put("itemId", op).put("text", "下一条").put("ids", JSONArray().put(op))
+        for ((action, method, suffix) in listOf(
+            Triple(AntigravityAction.QUEUE_ADD, "POST", ""),
+            Triple(AntigravityAction.QUEUE_UPDATE, "PATCH", "/$op"),
+            Triple(AntigravityAction.QUEUE_DELETE, "DELETE", "/$op"),
+            Triple(AntigravityAction.QUEUE_REORDER, "POST", "/reorder"),
+        )) {
+            val queue = AntigravityRequest(action, data)
+            val request = queue.request(session)
+            assertTrue(queue.writes)
+            assertEquals(method, request.method)
+            assertEquals("/api/providers/antigravity/conversations/$id/queue$suffix", request.url.encodedPath)
+            assertTrue(queue.validates(JSONObject().put("provider", "antigravity").put("conversationId", id)
+                .put("items", JSONArray())))
+        }
+    }
+
     @Test fun interactiveRoutesUseOnlyThePairedConversationAndValidatedFields() {
         val read = AntigravityRequest(AntigravityAction.CONTROL, options())
         assertEquals("GET", read.request(session).method)

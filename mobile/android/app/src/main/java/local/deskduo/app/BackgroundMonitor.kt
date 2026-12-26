@@ -13,11 +13,54 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.CopyOnWriteArraySet
 
+internal fun recentNotificationSince(cursor: Long?): Long =
+    cursor?.let { (it - 5000L).coerceAtLeast(0L) } ?: 0L
+
+internal fun reconcileNotificationCursor(
+    cursor: Long?, serverNow: Long, seedOnly: Boolean, deliver: () -> Long,
+): Long = if (seedOnly) serverNow else maxOf(cursor ?: 0L, serverNow, deliver())
+
+internal fun claimNotification(keys: JSONArray, key: String): Boolean {
+    for (i in 0 until keys.length()) if (keys.optString(i) == key) return false
+    if (keys.length() >= 128) keys.remove(0)
+    keys.put(key)
+    return true
+}
+
+internal fun deliverSingle(
+    gateway: String, item: JSONObject, muted: (String) -> Boolean, claim: (String) -> Boolean,
+    watching: (String, String) -> Boolean, post: (BackgroundEvent, String, String) -> Unit,
+): Long {
+    val provider = item.opt("provider") as? String ?: return 0L
+    val id = item.opt("conversationId") as? String ?: return 0L
+    if (!NotificationConversation(gateway, provider, id).isValid()) return 0L
+    val revision = item.opt("revision") as? String ?: return 0L
+    val title = item.opt("title") as? String ?: return 0L
+    val kind = item.opt("kind") as? String ?: return 0L
+    val at = item.optLong("at", -1)
+    if (revision.isBlank() || title.isBlank() || at < 0 || kind !in setOf("completed", "failed", "stopped", "approval")) return 0L
+    val event = BackgroundEvent(kind, revision, id)
+    val key = if (provider == "codex") event.notificationKey() else notificationKey(provider, id, revision)
+    if (!mutedNotification(item) && !(provider == "codex" && muted(id)) &&
+        claim(key) && !watching(provider, id)) {
+        post(event, title, provider)
+    }
+    return at
+}
+
 internal object BackgroundMonitor {
-    private val main = Handler(Looper.getMainLooper())
+    private val main by lazy { Handler(Looper.getMainLooper()) }
+    private var serverActiveCount = 0
+
+    @Synchronized fun updateServerActiveCount(count: Int) {
+        if (count >= 0) serverActiveCount = count
+    }
+
+    @Synchronized fun hasActiveWork() = maxOf(counts().first, serverActiveCount) > 0
     private val work = CodexWork()
     private val listeners = CopyOnWriteArraySet<() -> Unit>()
-    private val postedEvents = linkedSetOf<String>()
+    private val dismissedAt = mutableMapOf<String, Long>()
+    private var visibleProvider: String? = null
     private var origin: String? = null
     private var visibleThread: String? = null
     private var startPending = false
@@ -50,7 +93,11 @@ internal object BackgroundMonitor {
     fun publish() { main.post { listeners.forEach { it() } } }
 
     fun activity(context: Context, visible: Boolean) {
-        foreground = visible
+        val toDismiss = synchronized(this) {
+            foreground = visible
+            if (visible && visibleProvider != null && visibleThread != null) visibleProvider!! to visibleThread!! else null
+        }
+        if (toDismiss != null) dismissConversation(context, toDismiss.first, toDismiss.second)
         reevaluate(context)
     }
 
@@ -72,10 +119,21 @@ internal object BackgroundMonitor {
         val changed = synchronized(this) {
             if (origin == newOrigin) false
             else {
+                val switchingGateway = origin != null && origin != newOrigin
                 origin = newOrigin
-                visibleThread = null
+                if (switchingGateway || newOrigin == null) {
+                    visibleProvider = null
+                    visibleThread = null
+                }
+                providerRuns.clear()
+                dismissedAt.clear()
+                serverActiveCount = 0
                 work.clear()
-                postedEvents.clear()
+                val prefs = preferences(context)
+                if (newOrigin == null || prefs.getString("notification_origin", newOrigin) != newOrigin) {
+                    prefs.edit().remove("posted_events").remove("last_notification_at").apply()
+                }
+                prefs.edit().putString("notification_origin", newOrigin).apply()
                 true
             }
         }
@@ -85,9 +143,47 @@ internal object BackgroundMonitor {
         }
     }
 
-    @Synchronized fun visibleThread(id: String?) { visibleThread = id }
+    // START_STICKY may recreate the process before any Activity or plugin exists.
+    @Synchronized fun restoreOrigin(saved: String?) {
+        if (origin == null && !saved.isNullOrBlank()) origin = saved
+    }
+
+    fun visibleThread(context: Context, provider: String?, id: String?, gatewayOrigin: String? = null) {
+        synchronized(this) {
+            if (origin == null && !gatewayOrigin.isNullOrBlank()) origin = gatewayOrigin
+            visibleProvider = provider
+            visibleThread = id
+        }
+        // JS only passes a non-null threadId when the conversation is actively on screen.
+        // Dismiss immediately without waiting for Activity onResume ordering on cold launch.
+        if (provider != null && id != null) {
+            dismissConversation(context, provider, id, gatewayOverride = gatewayOrigin)
+        }
+    }
+
+    @Synchronized fun dismissConversation(
+        context: Context,
+        provider: String,
+        conversationId: String,
+        at: Long = 0L,
+        gatewayOverride: String? = null,
+    ) {
+        if (!NotificationConversation("", provider, conversationId).isValid()) return
+        val gateway = origin ?: gatewayOverride ?: ""
+        val key = "$provider:$conversationId"
+        val stamp = if (at > 0L) at else System.currentTimeMillis()
+        val prev = dismissedAt[key] ?: 0L
+        if (stamp > prev) dismissedAt[key] = stamp
+        if (dismissedAt.size > 512) dismissedAt.remove(dismissedAt.keys.first())
+        TaskNotifications.dismiss(context, gateway, provider, conversationId)
+    }
+
+    private fun watching(context: Context, provider: String, id: String) =
+        foreground && visibleProvider == provider && visibleThread == id && TaskNotifications.visible(context)
 
     @Synchronized fun revision() = work.revision
+
+    @Synchronized fun markMuted(id: String) = work.markMuted(id)
 
     fun readList(context: Context, rows: JSONArray, observed: Long) {
         updateWork(context) { deliver(context, work.applyList(rows, observed)) }
@@ -114,6 +210,59 @@ internal object BackgroundMonitor {
         updateWork(context) { deliver(context, listOfNotNull(work.applyTurns(id, rows, observed))) }
     }
 
+    private val providerRuns = mutableMapOf<String, String>()
+
+    fun readProviderFrame(context: Context, frame: JSONObject): Boolean {
+        if (frame.optString("type") != "event") return false
+        val provider = when (frame.optString("method")) {
+            "provider/antigravity/conversation/changed" -> "antigravity"
+            "provider/chatgpt/conversation/changed" -> "chatgpt"
+            "provider/claude/conversation/changed" -> "claude"
+            else -> return false
+        }
+        val p = frame.optJSONObject("params") ?: return false
+        val id = p.optString("conversationId")
+        if (!id.matches(if (provider == "chatgpt") chatGptId else antigravityId)) return false
+        val key = "$provider:$id"
+        updateWork(context) {
+            val gateway = origin ?: return@updateWork
+            val status = p.optString("status")
+            if (status == "running") {
+                if (mutedNotification(p) || frame.optBoolean("suppressNotification")) {
+                    providerRuns.remove(key)
+                    return@updateWork
+                }
+                providerRuns.getOrPut(key) {
+                    p.optString("startedAt").ifBlank { p.optString("revision").ifBlank { System.nanoTime().toString() } }
+                }
+                return@updateWork
+            }
+            val completion = p.optJSONObject("completion")
+            if (provider == "antigravity" && completion == null) {
+                if (status in setOf("idle", "failed")) providerRuns.remove(key)
+                return@updateWork
+            }
+            if (status !in setOf("idle", "failed") && completion == null) return@updateWork
+            val previous = providerRuns.remove(key) ?: providerRuns.remove("$provider:" + p.optString("previousId"))
+            val revision = completion?.optString("revision")?.takeIf { it.isNotBlank() } ?: previous ?: return@updateWork
+            if (!enabled(context) || !hasPermission(context) || mutedNotification(p)) return@updateWork
+            if (!claim(context, notificationKey(provider, id, revision)) || watching(context, provider, id)) return@updateWork
+            val name = p.optString("title").ifBlank { "会话 " + id.take(8) }
+            val rawStatus = completion?.optString("status")?.takeIf { it.isNotBlank() }
+                ?: completion?.optString("outcome")?.takeIf { it.isNotBlank() }
+                ?: "completed"
+            val kind = when (rawStatus) {
+                "finished", "completed" -> "completed"
+                "cancelled", "stopped" -> "stopped"
+                "failed" -> "failed"
+                else -> "completed"
+            }
+            val parentId = p.optString("parentId").takeIf { it.isNotBlank() }
+            TaskNotifications.post(context, BackgroundEvent(kind, revision, id), name, gateway, provider, parentId)
+        }
+        return true
+    }
+
     fun readFrame(context: Context, frame: JSONObject): Boolean {
         when (frame.optString("type")) {
             "event" -> if (frame.optString("method") !in notificationMethods) return false
@@ -130,8 +279,8 @@ internal object BackgroundMonitor {
     private fun deliver(context: Context, events: List<BackgroundEvent>) {
         val gateway = origin ?: return
         for (event in events) {
-            if (!claim(event) || !enabled(context) || !hasPermission(context)) continue
-            if (foreground && visibleThread == event.threadId && TaskNotifications.visible(context)) continue
+            if (work.muted(event.threadId) || !enabled(context) || !hasPermission(context)) continue
+            if (!claim(context, event.notificationKey()) || watching(context, "codex", event.threadId)) continue
             TaskNotifications.post(context, event, work.title(event.threadId), gateway)
         }
     }
@@ -152,28 +301,81 @@ internal object BackgroundMonitor {
 
     @Synchronized fun threadIds(): Set<String> = work.targets
     @Synchronized fun activeThreads(): Set<String> = work.activeThreads
-    @Synchronized fun counts(): Pair<Int, Int> = work.activeCount to work.approvalCount
+    @Synchronized fun counts(): Pair<Int, Int> = (work.activeCount + providerRuns.size) to work.approvalCount
 
     @Synchronized fun needsService(context: Context): Boolean =
-        origin != null && (work.activeCount > 0 || work.approvalCount > 0) && enabled(context) && hasPermission(context)
+        origin != null && enabled(context) && hasPermission(context)
 
-    private fun claim(event: BackgroundEvent): Boolean {
-        val key = event.kind + ":" + event.threadId + ":" + event.identity
-        val added = postedEvents.add(key)
-        if (postedEvents.size > 256) postedEvents.remove(postedEvents.first())
-        return added
+    // All callers hold the monitor, including WebSocket and HTTP delivery.
+    private fun claim(context: Context, key: String): Boolean {
+        val prefs = preferences(context)
+        val keys = JSONArray(prefs.getString("posted_events", "[]") ?: "[]")
+        if (!claimNotification(keys, key)) return false
+        prefs.edit().putString("posted_events", keys.toString()).apply()
+        return true
+    }
+
+    @Synchronized fun notificationCursor(context: Context): Long? {
+        val prefs = preferences(context)
+        return if (prefs.contains("last_notification_at")) prefs.getLong("last_notification_at", 0L) else null
+    }
+
+    fun deliverSingle(context: Context, item: JSONObject) {
+        deliverRecent(context, JSONArray().put(item), 0L, seedOnly = false)
+    }
+
+    @Synchronized fun deliverRecent(context: Context, items: JSONArray, serverNow: Long, seedOnly: Boolean, dismissed: JSONArray? = null) {
+        val gateway = origin ?: return
+        if (dismissed != null) {
+            for (i in 0 until dismissed.length()) {
+                val entry = dismissed.optJSONObject(i) ?: continue
+                val provider = entry.optString("provider")
+                val id = entry.optString("conversationId")
+                val at = entry.optLong("at", 0L)
+                if (provider.isNotBlank() && id.isNotBlank()) dismissConversation(context, provider, id, at)
+            }
+        }
+        if (!enabled(context) || !hasPermission(context)) return
+        val cursor = notificationCursor(context)
+        if (seedOnly && cursor != null) return
+        val latest = reconcileNotificationCursor(cursor, serverNow, seedOnly) {
+            deliverItems(context, items, gateway)
+        }
+        if (latest > 0L) preferences(context).edit().putLong("last_notification_at", latest).apply()
+    }
+
+    private fun deliverItems(context: Context, items: JSONArray, gateway: String): Long {
+        var latest = 0L
+        for (i in 0 until items.length()) {
+            val item = items.optJSONObject(i) ?: continue
+            val provider = item.optString("provider")
+            val id = item.optString("conversationId")
+            val itemAt = item.optLong("at", -1L)
+            val dismissedTime = dismissedAt["$provider:$id"]
+            if (dismissedTime != null && itemAt in 0L..dismissedTime) {
+                latest = maxOf(latest, itemAt)
+                continue
+            }
+            val parentId = item.optString("parentId").takeIf { it.isNotBlank() }
+            val at = deliverSingle(gateway, item, work::muted, { claim(context, it) },
+                { p, cid -> watching(context, p, cid) }) { event, title, p ->
+                TaskNotifications.post(context, event, title, gateway, p, parentId)
+            }
+            latest = maxOf(latest, at)
+        }
+        return latest
     }
 
     fun reevaluate(context: Context) {
         val app = context.applicationContext
         publish()
         main.post {
-            if (!enabled(app) || !hasPermission(app)) {
+            if (!needsService(app)) {
                 app.stopService(Intent(app, KeepAliveService::class.java))
                 return@post
             }
             val start = synchronized(this) {
-                if (!foreground || running || startPending || !needsService(app)) false
+                if (running || startPending || !needsService(app)) false
                 else { startPending = true; true }
             }
             if (start) {

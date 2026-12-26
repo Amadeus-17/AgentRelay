@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { buildNativeModelSend, configuredNativeModel, projectNativeModels } from './native-models.mjs';
+import { buildNativeIdleSend, buildNativeModelSend, configuredNativeModel, projectNativeModels } from './native-models.mjs';
 
 const medium = 'claude-sonnet-5-5-medium';
 const flash = 'gemini-4-hydrogen-low';
@@ -102,4 +102,13 @@ test('does not send unlisted models, mid-round switches or missing native config
   assert.equal(buildNativeModelSend(request, nativeById, undefined), undefined);
   assert.deepEqual(buildNativeModelSend(request, nativeById, config).cascadeConfig.plannerConfig,
     { planModel: target, requestedModel: { model: target }, modelName: medium });
+});
+
+test('idle request keeps native binding and checkpoint unchanged', () => {
+  const plannerConfig = { modelName: medium, planModel: current, requestedModel: { model: current } };
+  const config = { plannerConfig, checkpointConfig: { maxTokenLimit: 200000 } };
+  const body = buildNativeIdleSend({ conversationId, opId, mode: 'queue', text: 'hello' },
+    { ...config, plannerConfig: { ...plannerConfig, planExecuteConfig: {}, customModelInfoOverride: {} } });
+  assert.deepEqual(body, { cascadeId: conversationId, clientMessageId: opId, items: [{ text: 'hello' }],
+    deliveryStrategy: 2, cascadeConfig: config });
 });

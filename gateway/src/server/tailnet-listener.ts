@@ -5,7 +5,7 @@ import { networkInterfaces } from 'node:os';
 import { promisify } from 'node:util';
 
 type Address = { ip: string; name?: string };
-export type PhoneEntry = { ready: boolean; urls: string[]; label: string };
+export type PhoneEntry = { ready: boolean; urls: string[]; label: string; certSha256?: string };
 const run = promisify(execFile);
 
 export function isTailnetIPv4(ip: string): boolean {

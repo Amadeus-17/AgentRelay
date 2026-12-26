@@ -5,6 +5,7 @@ const uuid = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
 const modelId = /^[a-z0-9][a-z0-9._-]{0,95}$/;
 const defaultCreateModel = 'claude-sonnet-5-5-medium';
 const rejectedCodes = new Set([400, 401, 403, 404, 405, 422, 501]);
+const UNGROUPED_PROJECT_ID = '00000000-0000-0000-0000-000000000000';
 const projectBytes = 64 * 1024;
 const responseBytes = 256 * 1024;
 
@@ -51,9 +52,10 @@ async function readProject(directory, projectId) {
 function matchingConversation(value, projectId) {
   const id = value?.id;
   const project = value?.metadata?.projectId;
-  if (typeof id === 'string' && uuid.test(id) && typeof project === 'string' && project.toLowerCase() === projectId) {
-    return id.toLowerCase();
-  }
+  const matches = projectId === UNGROUPED_PROJECT_ID
+    ? !project || project === projectId || project === 'outside-of-project'
+    : typeof project === 'string' && project.toLowerCase() === projectId;
+  if (matches && typeof id === 'string' && uuid.test(id)) return id.toLowerCase();
 }
 
 export function validCreateModel(model) {
@@ -88,34 +90,34 @@ export function createConversationService({ projectsDirectory, env = process.env
       for (const file of files) {
         if (!file.endsWith('.json')) continue;
         const project = await readProject(projectsDirectory, file.slice(0, -5).toLowerCase());
-        if (project) choices.push(project);
+        if (project && project.id !== UNGROUPED_PROJECT_ID) choices.push(project);
         if (choices.length >= 256) break;
       }
-      if (!choices.length) return [];
       choices.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
-      const projectId = choices[0].id;
-      const { value } = await call('ListConversations', { projectId, pageSize: 1 }, 2500);
+      choices.unshift({ id: UNGROUPED_PROJECT_ID, name: '默认（不归属项目）' });
+      const { value } = await call('ListConversations', { pageSize: 1 }, 2500);
       if (!value || typeof value !== 'object' || Array.isArray(value)) return [];
       const rows = value.conversations;
       return rows === undefined || Array.isArray(rows) && rows.length <= 1
-        && rows.every(row => matchingConversation(row, projectId)) ? choices : [];
+        && rows.every(row => typeof row?.id === 'string' && uuid.test(row.id)) ? choices : [];
     },
     async create(request, isAllowed) {
       const { opId, text, model = defaultCreateModel } = request;
       const projectId = request.conversationId.toLowerCase();
-      if (!await readProject(projectsDirectory, projectId)) return { status: 'failed', code: 'project_not_verified' };
+      const scope = projectId === UNGROUPED_PROJECT_ID ? {} : { projectId };
+      if (projectId !== UNGROUPED_PROJECT_ID && !await readProject(projectsDirectory, projectId)) return { status: 'failed', code: 'project_not_verified' };
       if (!validCreateModel(model)) return { status: 'failed', code: 'create_rejected' };
       if (!await isAllowed()) return { status: 'state_changed', code: 'create_unavailable' };
       const dispatchedAt = new Date().toISOString();
       const tag = 'agentrelay-' + opId;
       const { value, httpStatus } = await call('CreateConversation', {
-        projectId, model, tags: [tag], prompt: [{ text }],
+        ...scope, model, tags: [tag], prompt: [{ text }],
       }, 15_000);
       let createdConversationId = matchingConversation(value?.conversation, projectId);
       if (rejectedCodes.has(httpStatus)) return { status: 'failed', code: 'create_rejected', dispatchedAt };
       if (!createdConversationId && await isAllowed()) {
         // A timeout can follow successful creation. Read only; never submit twice.
-        const { value: listed } = await call('ListConversations', { projectId, tags: [tag], pageSize: 2 }, 2500);
+        const { value: listed } = await call('ListConversations', { ...scope, tags: [tag], pageSize: 2 }, 2500);
         const rows = listed?.conversations;
         if (Array.isArray(rows) && rows.length === 1 && !listed.nextPageToken && Array.isArray(rows[0]?.metadata?.tags)
           && rows[0].metadata.tags.includes(tag)) {

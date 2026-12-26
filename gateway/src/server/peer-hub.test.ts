@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createPeerHub } from './peer-hub.js';
 import { MetadataReader } from './bootstrap.js';
 import { EventJournal } from './event-journal.js';
+import { RecentNotifications } from './recent-notifications.js';
 import { EphemeralChats } from './ephemeral-chats.js';
 import { QuestionTracker } from './question-tracker.js';
 import { SessionConnections } from './session-connections.js';
@@ -21,14 +22,16 @@ afterEach(async () => {
 });
 function fixture(actionLedger?: ActionLedger) {
   const native = vi.fn(async (_method: string, _params: unknown): Promise<unknown> => ({}));
+  const respondToServerRequest = vi.fn();
   const sessionConnections = new SessionConnections();
   sessions.push(sessionConnections);
   const eventJournal = new EventJournal();
   const ephemeralChats = new EphemeralChats<RemotePeer>(vi.fn());
+  const recentNotifications = new RecentNotifications(undefined, undefined, item => hub.broadcast({ type: 'notification.event', item }));
   const hub = createPeerHub({
     codexBridge: { getBinary: () => 'synthetic', getStatus: () => 'ready',
-      getPendingServerRequests: () => [], respondToServerRequest: vi.fn() },
-    eventJournal, questionTracker: new QuestionTracker(), metadataReader: new MetadataReader(native),
+      getPendingServerRequests: () => [], respondToServerRequest },
+    eventJournal, recentNotifications, questionTracker: new QuestionTracker(), metadataReader: new MetadataReader(native),
     workspaceSnapshots: { action: vi.fn() }, ephemeralChats,
     pushNotifications: { watch: vi.fn() }, queueDispatcher: { track: vi.fn() }, sessionConnections,
     ...(actionLedger ? { actionLedger } : {})
@@ -40,7 +43,7 @@ function fixture(actionLedger?: ActionLedger) {
     return { socket, received };
   };
   const send = (socket: RemotePeer, message: ClientMessage) => hub.handleClientMessage(socket, JSON.stringify(message));
-  return { ...hub, native, peer, send, eventJournal, ephemeralChats };
+  return { ...hub, native, peer, send, eventJournal, recentNotifications, ephemeralChats, respondToServerRequest };
 }
 describe('shared realtime peer policy', () => {
   it('closes a targeted peer before a result can exceed the bounded buffer', async () => {
@@ -170,6 +173,32 @@ describe('shared realtime peer policy', () => {
     ]);
     expect(resumed.received.at(-1)).toMatchObject({ type: 'sync.ready', resumed: true, sequence: 3 });
     expect(hub.native).not.toHaveBeenCalled();
+  });
+  it.each([
+    { method: 'item/tool/requestUserInput', result: { answers: {} } },
+    { method: 'mcpServer/elicitation/request', result: { action: 'accept', content: {}, _meta: { persist: 'session' } } }
+  ])('alerts unwatched clients about $method and replays only unanswered prompts after reconnect', async ({ method, result }) => {
+    const hub = fixture(), live = hub.peer(), reconnect = hub.peer();
+    hub.connectClient(live.socket);
+    await hub.send(live.socket, { type: 'thread.watch', threadId: null });
+    const params = { threadId: 'task', turnId: null };
+    const meta = async (id: string) => ({ id, title: 'Main' });
+    const requestId = 'desktop:7';
+    hub.broadcast({ type: 'server.request', method, requestId, params });
+    expect(live.received).toContainEqual(expect.objectContaining({ type: 'server.request', method, requestId, params }));
+    await hub.recentNotifications.observeCodexApproval(requestId, method, params, meta);
+    await hub.recentNotifications.observeCodexQuestions(params, ['answered', 'pending'], meta);
+    expect(live.received.filter(m => m.type === 'notification.event')).toHaveLength(3);
+    await hub.send(live.socket, { type: 'server.request.respond', requestId, result });
+    expect(hub.respondToServerRequest).toHaveBeenCalledExactlyOnceWith(requestId, result, undefined);
+    hub.recentNotifications.resolveCodexQuestion('task', 'answered');
+    expect(hub.recentNotifications.list()).toMatchObject({ activeCount: 0, items: [{ revision: 'pending' }] });
+    hub.connectClient(reconnect.socket);
+    await hub.send(reconnect.socket, { type: 'sync.resume', epoch: hub.eventJournal.epoch, after: 0, threadId: null });
+    expect(reconnect.received.filter(m => m.type === 'server.request' || m.type === 'notification.event')).toMatchObject([
+      { type: 'notification.event', item: { kind: 'approval', revision: 'pending' } },
+    ]);
+    expect(reconnect.received.at(-1)).toMatchObject({ type: 'sync.ready', resumed: true, sequence: hub.eventJournal.sequence });
   });
   it('preserves native action failures without retrying or breaking the peer', async () => {
     const hub = fixture(), peer = hub.peer();

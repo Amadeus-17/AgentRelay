@@ -1,9 +1,13 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import { antigravityConversationTitle, antigravityMessageProjection, antigravitySystemNote } from './antigravity-text';
+import { providerImages } from './provider-images';
+import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { idleSendRoute } from './antigravity-send';
+import { waitForInterrupt } from './interrupt';
+import { sidePaneFor } from './antigravity-side-pane';
+import { antigravityMessageProjection, antigravitySystemNote } from './antigravity-text';
 import { reconcileAntigravityHistory } from './antigravity-history-window';
 import { parseAntigravityQuota } from './antigravity-quota';
 import { useAntigravityControl } from './antigravity-control';
-import { antigravityObservedModelLabel } from './antigravity-models';
+import { antigravityObservedModelLabel, useAntigravityModelSettings } from './antigravity-models';
 import type { CodexChannel } from './codex-channel';
 import { openCodexDraft } from './codex-drafts';
 import { conversationKey, type ConversationRef } from './conversation-ref';
@@ -11,10 +15,39 @@ import { gateway, type AntigravityConversation, type AntigravityConversationStat
   type AntigravityOperation, type AntigravityStatus } from './gateway';
 import type { ChatActions, ChatMessageModel, ChatModel, ThreadSummaryModel } from './ui/types';
 
-export function antigravityRow(row: AntigravityConversation, origin: string): ThreadSummaryModel {
-  return { id: row.id, agent: 'antigravity', ref: { gateway: origin, provider: 'antigravity', conversationId: row.id },
-    title: antigravityConversationTitle(row.title), project: row.project.name,
-    updatedAt: Date.parse(row.updatedAt) || 0, state: row.status === 'unknown' ? 'idle' : row.status };
+export { antigravityRow } from './antigravity-side-pane';
+
+export function antigravityRunState(session?: AntigravityConversationState, nativeState?: AntigravityConversationState['status']) {
+  const backgroundWaiting = session?.status === 'running' && session.runtime?.lastEvent?.kind === 'stopped';
+  const effectiveState = nativeState === 'waiting' || (session?.status === 'waiting' && nativeState !== 'idle') ? 'waiting'
+    : nativeState === 'running' ? 'running'
+    : backgroundWaiting ? 'running'
+    : nativeState && nativeState !== 'unknown' ? nativeState : session?.status;
+  const running = effectiveState === 'running';
+  const waitingKind = session?.runtime?.waitingKind;
+  const lastEvent = running ? session?.runtime?.lastEvent : undefined;
+  const stepIndex = lastEvent?.stepIndex;
+  const stepLabel = lastEvent?.kind === 'tool' ? '正在执行工具' : lastEvent?.kind === 'step' ? '正在处理任务'
+    : lastEvent?.kind === 'stopped' ? (waitingKind === 'timer' ? '定时器等待中' : '后台仍在运行') : '正在开始任务';
+  const runningStep = lastEvent ? { label: stepLabel,
+    ...(typeof stepIndex === 'number' && Number.isSafeInteger(stepIndex) && stepIndex >= 0
+      ? { detail: '步骤 ' + (stepIndex + 1) } : {}) } : undefined;
+  const passiveNotice = backgroundWaiting && waitingKind === 'timer' ? '当前对话处于定时器等待中，全部输出完成后会自动提示。'
+    : backgroundWaiting ? '当前对话仍有后台任务在运行，全部输出完成后会自动提示。'
+    : '当前任务暂时无法接收补充指令。';
+  return { effectiveState, running, waiting: effectiveState === 'waiting', backgroundWaiting, runningStep, passiveNotice };
+}
+
+export function canContinueWait(backgroundWaiting: boolean, write: boolean, waiting: boolean,
+  nativeState: string | undefined, action: string | undefined, queued: boolean) {
+  return backgroundWaiting && write && !waiting && nativeState === 'idle' && action === 'send_model' && !queued;
+}
+
+export function antigravitySendOptions(canSteer: boolean, canInterruptWait: boolean, canQueue: boolean) {
+  return {
+    steer: canSteer || canInterruptWait, queue: canQueue,
+    steerLabel: canInterruptWait && !canSteer ? '立即发送并继续' : '下一步引导',
+  };
 }
 
 type ProviderState = AntigravityStatus['status'] | 'old-gateway' | 'checking' | 'disconnected';
@@ -25,8 +58,28 @@ const statusLabels: Record<ProviderState, string> = {
 const changed = 'provider/antigravity/conversation/changed';
 const operationChanged = 'provider/antigravity/operation/changed';
 const catalogueChanged = 'provider/antigravity/catalogue/changed';
-type StateEvent = AntigravityConversationState & { provider: 'antigravity'; conversationId: string; historyChanged?: boolean };
+type StateEvent = AntigravityConversationState & {
+  provider: 'antigravity'; conversationId: string; historyChanged?: boolean; updatedAt?: string;
+  isSide?: boolean; parentId?: string;
+};
 type EventListener = Parameters<CodexChannel['subscribe']>[0];
+
+// Apply the same deltas to live rows and to snapshots that were in flight when the events arrived.
+function updateSides<T extends Pick<AntigravityConversation, 'sideConversations'>>(row: T, changes: ReadonlyMap<string, StateEvent>): T {
+  if (!row.sideConversations?.some(item => changes.has(item.id))) return row;
+  return { ...row, sideConversations: row.sideConversations.map(item => {
+    const event = changes.get(item.id);
+    if (!event) return item;
+    // Keep the list label separate from the notification's prefixed title.
+    return { ...item, status: event.status === 'unknown' ? 'idle' : event.status,
+      updatedAt: event.runtime?.lastEvent?.at ?? event.updatedAt ?? new Date().toISOString() };
+  }) };
+}
+
+function updateRow(row: AntigravityConversation, changes: ReadonlyMap<string, StateEvent>) {
+  const event = changes.get(row.id);
+  return updateSides(event ? { ...row, ...event } : row, changes);
+}
 
 function conversationEvents(channel: CodexChannel, receive: (event: StateEvent) => void,
   operations?: (op: AntigravityOperation) => void, catalogue?: (indexing?: boolean) => void) {
@@ -50,7 +103,6 @@ export function useAntigravityList(channel: CodexChannel, origin: string | undef
   const [catalogueIndexing, setCatalogueIndexing] = useState<boolean>();
   const [error, setError] = useState('');
   const current = useRef<symbol | undefined>(undefined);
-  const knownIds = useRef(new Set<string>());
   const pendingChanges = useRef(new Map<string, StateEvent>());
   const cursors = useRef(new Set<string>());
   const depth = useRef(1);
@@ -107,8 +159,7 @@ export function useAntigravityList(channel: CodexChannel, origin: string | undef
       if (lastIndexing !== undefined) setCatalogueIndexing(lastIndexing);
       setRows(old => {
         const merged = new Map((next ? old : []).map(row => [row.id, row]));
-        for (const row of incoming) merged.set(row.id, { ...row, ...deltas.get(row.id) });
-        knownIds.current = new Set(merged.keys());
+        for (const row of incoming) merged.set(row.id, updateRow(row, deltas));
         return [...merged.values()];
       });
       setError('');
@@ -129,7 +180,7 @@ export function useAntigravityList(channel: CodexChannel, origin: string | undef
     if (!connected || !origin) return;
     setPhase('checking');
     void check(() => valid);
-    const timer = window.setInterval(() => { if (!document.hidden) void check(() => valid); }, 20_000);
+    const timer = window.setInterval(() => { if (!document.hidden) void check(() => valid); }, 8_000);
     return () => { valid = false; window.clearInterval(timer); };
   }, [check, connected, origin]);
 
@@ -142,10 +193,15 @@ export function useAntigravityList(channel: CodexChannel, origin: string | undef
     setLoaded(false);
     setCatalogueIndexing(undefined);
     setRows([]);
-    knownIds.current.clear();
     setCursor(null);
     setError('');
   }, [canList, origin]);
+
+  const needsListRefresh = useEffectEvent((event: StateEvent) => {
+    if (event.isSide) return !rows.some(row => (!event.parentId || row.id === event.parentId)
+      && row.sideConversations?.some(item => item.id === event.conversationId));
+    return event.historyChanged || !rows.some(row => row.id === event.conversationId);
+  });
 
   useEffect(() => {
     if (!connected || !origin || !canList) return;
@@ -153,12 +209,13 @@ export function useAntigravityList(channel: CodexChannel, origin: string | undef
     const schedule = () => {
       // Throttle continuous discovery events rather than waiting for the entire scan to stop.
       if (debounce !== undefined) return;
-      debounce = window.setTimeout(() => { debounce = undefined; void read(); }, 320);
+      debounce = window.setTimeout(() => { debounce = undefined; void read(); }, 100);
     };
     const unsubscribe = conversationEvents(channel, event => {
       if (current.current) pendingChanges.current.set(event.conversationId, event);
-      setRows(rows => rows.map(row => row.id === event.conversationId ? { ...row, ...event } : row));
-      if (event.historyChanged || !knownIds.current.has(event.conversationId)) schedule();
+      const changes = new Map([[event.conversationId, event]]);
+      setRows(rows => rows.map(row => updateRow(row, changes)));
+      if (needsListRefresh(event)) schedule();
     }, undefined, scanning => {
       if (scanning === true) setCatalogueIndexing(true);
       schedule();
@@ -187,7 +244,7 @@ export function useAntigravityList(channel: CodexChannel, origin: string | undef
   };
 }
 
-type Pending = { id: string; text: string; mode: AntigravityOperation['mode']; status: AntigravityOperation['status']; since: number; submitted?: boolean };
+type Pending = { imageIds?: string[]; id: string; text: string; mode: AntigravityOperation['mode']; status: AntigravityOperation['status']; since: number; submitted?: boolean };
 type OperationSlot = 'message' | 'queue' | 'stop';
 const operationSlots = ['message', 'queue', 'stop'] as const;
 const operationSlot = (mode: AntigravityOperation['mode']): OperationSlot => mode === 'stop_next' ? 'stop' : mode === 'queue' ? 'queue' : 'message';
@@ -204,6 +261,10 @@ function loadPending(ref: ConversationRef, slot: OperationSlot): Pending | undef
   catch { return; }
 }
 
+function imagesAccepted(op: AntigravityOperation) {
+  return op.status === 'applied' || (op.mode === 'queue' && op.status === 'pending');
+}
+
 function pendingNotice(op: Pending): string {
   if (op.status === 'unknown') return op.mode === 'stop_next' ? '停止结果待核对。请先查看 Antigravity 原任务。'
     : '发送结果待核对，草稿已保留。请先查看 Antigravity 原对话。';
@@ -216,8 +277,7 @@ function pendingNotice(op: Pending): string {
 function resultNotice(op: AntigravityOperation): string {
   if (op.status === 'applied') {
     if (op.mode === 'stop_next') return 'Antigravity 已确认下一步停止。';
-    if (op.mode === 'steer') return '补充指令已进入原任务。';
-    return '已出现在原对话。';
+    return '';
   }
   if (op.mode === 'stop_next') return op.status === 'state_changed' ? '电脑上的任务已变化，停止未执行。'
     : '桌面未能执行下一步停止。';
@@ -229,6 +289,9 @@ export function useAntigravityConversation(ref: ConversationRef, thread: ThreadS
   const { gateway: origin, conversationId } = ref;
   const draft = useMemo(() => openCodexDraft(origin, conversationId, 'antigravity'), [origin, conversationId]);
   const current = useSyncExternalStore(draft.subscribe, draft.get);
+  const photos = providerImages(draft, origin, conversationId, 'antigravity');
+  const [sideContext, setSideContext] = useState<import('./gateway').AntigravitySideContext>();
+  const pendingSideChanges = useRef(new Map<string, StateEvent>());
   const [session, setSession] = useState<AntigravityConversationState>();
   const runningState = useRef(false);
   runningState.current = session?.status === 'running';
@@ -238,14 +301,17 @@ export function useAntigravityConversation(ref: ConversationRef, thread: ThreadS
   const [loaded, setLoaded] = useState(false);
   const [verified, setVerified] = useState(false);
   const [error, setError] = useState('');
+  const [sendFailed, setSendFailed] = useState(false);
   const [notice, setNotice] = useState<{ text: string; temporary?: boolean }>();
   const [pending, setPending] = useState(() => ({ message: loadPending(ref, 'message'), queue: loadPending(ref, 'queue'), stop: loadPending(ref, 'stop') }));
   const pendingRef = useRef(pending);
   const stateRevision = useRef(0);
+  const queueMutation = useRef(0);
   const lifetime = useRef(Symbol());
   const request = useRef<symbol | undefined>(undefined);
   const refreshAgain = useRef(false);
   const seen = useRef(new Set<string>());
+  const [metrics, setMetrics] = useState<Pick<ChatModel, 'contextUsage' | 'tokensPerSecond'>>({});
   const [lastInvocation, setLastInvocation] = useState<ChatModel['lastInvocation']>();
   const [accountQuota, setAccountQuota] = useState<ChatModel['accountQuota']>();
   const usageTrigger = useRef<{ latest: string; fetchedAt: number } | undefined>(undefined);
@@ -285,6 +351,7 @@ export function useAntigravityConversation(ref: ConversationRef, thread: ThreadS
     try {
       const result = await gateway.readAntigravityUsage({ gateway: origin, conversationId });
       if (usageRequest.current !== token || result.provider !== 'antigravity' || result.conversationId !== conversationId) return;
+      setMetrics({ contextUsage: result.contextUsage ?? undefined, tokensPerSecond: result.tokensPerSecond ?? undefined });
       setLastInvocation(result.model || result.lastInvocation ? {
         model: result.model, observedAt: result.observedAt, ...result.lastInvocation,
       } : undefined);
@@ -305,17 +372,27 @@ export function useAntigravityConversation(ref: ConversationRef, thread: ThreadS
     const token = Symbol();
     request.current = token;
     const revision = stateRevision.current;
+    pendingSideChanges.current.clear();
     setLoading(true);
     try {
       const page = await gateway.readAntigravityMessages({ gateway: origin, conversationId, before, limit: 40 });
       if (request.current !== token) return;
       if (page.conversationId !== conversationId || page.provider !== 'antigravity') throw new Error('对话已变化，请重新打开。');
+      if (!before) setSideContext(page.sideContext && updateSides(page.sideContext, pendingSideChanges.current));
       if (stateRevision.current === revision && !before) setSession(page);
       const incoming = page.items.flatMap<ChatMessageModel>(item => {
         const at = item.createdAt ? Date.parse(item.createdAt) || undefined : undefined;
         if (item.kind === 'systemNote') {
           const text = antigravitySystemNote(item.text);
           return text ? [{ key: item.id, kind: 'system', text, at }] : [];
+        }
+        if (item.kind === 'thinking') {
+          const summary = item.text.trim().split('\n', 1)[0]?.replace(/^\*\*(.*?)\*\*$/, '$1');
+          return item.text.trim() ? [{ key: item.id, kind: 'thinking', text: item.text, commandPreview: summary?.slice(0, 140), at }] : [];
+        }
+        if (item.kind === 'activity') {
+          return [{ key: item.id, kind: 'activity', label: item.label ?? '工具调用', text: item.text,
+            commandPreview: item.text.slice(0, 140), detailText: item.detailText, at }];
         }
         const { text, model } = antigravityMessageProjection(item.kind, item.text);
         // A stopped turn can leave an assistant entry with no text; showing it would leave a bare "ANTIGRAVITY" label.
@@ -345,9 +422,15 @@ export function useAntigravityConversation(ref: ConversationRef, thread: ThreadS
     }
   }, [canRead, origin, conversationId, readUsage]);
 
+  const stopResult = useRef<AntigravityOperation['status'] | undefined>(undefined);
+  const idleSend = useRef<ChatActions['send'] | undefined>(undefined);
   const control = useAntigravityControl(origin, conversationId, session?.revision ?? session?.nativeRevision ?? conversationId,
-    controlEnabled, watchControl, (operation, receipt) => {
-      if (operation.action === 'send_model') draft.acknowledge();
+    controlEnabled, watchControl, draft.confirmImages, (operation, receipt) => {
+      if (operation.action === 'stop') stopResult.current = receipt.status;
+      if (operation.action === 'send_model') {
+        setSendFailed(receipt.status !== 'applied');
+        draft.acknowledge();
+      }
       if (receipt.status !== 'applied') {
         setNotice({ text: receipt.status === 'state_changed' ? '原对话状态已变化，请核对后再操作。' : 'Antigravity 未能处理此操作。' });
       } else {
@@ -356,23 +439,54 @@ export function useAntigravityConversation(ref: ConversationRef, thread: ThreadS
           setNextModelId('');
           usageTrigger.current = undefined;
         }
-        setNotice({ text: operation.action === 'stop' ? '原任务已停止。' : operation.action === 'respond' ?
-          '原对话已处理此请求。' : '消息和所选模型已在原对话确认。', temporary: true });
+        setNotice(operation.action === 'send_model' ? undefined : { text: operation.action === 'stop' ? '原任务已停止。' : '原对话已处理此请求。', temporary: true });
       }
       void read();
     });
+
+  const previousTail = useRef<ChatMessageModel[]>([]);
+  useEffect(() => {
+    const before = previousTail.current;
+    const tail = messages.slice(-12);
+    previousTail.current = tail;
+    const modelSend = control.pending?.action === 'send_model' && control.pending.text ? control.pending : undefined;
+    const send = modelSend ?? (pending.message?.mode !== 'stop_next' ? pending.message : undefined);
+    const text = send?.text?.trim();
+    // Unchanged history rows retain their identity. A recent, identical prompt
+    // already visible before dispatch must not confirm a second send.
+    if (!send || !text || !tail.some(msg => msg.kind === 'user' && !before.includes(msg) &&
+      msg.text.trim() === text && (!msg.at || msg.at >= send.since - 10_000))) return;
+    if (modelSend) {
+      control.acknowledge();
+      setNextModelId('');
+      usageTrigger.current = undefined;
+    } else {
+      remember('message');
+    }
+    if (draft.get().text.trim() === text) draft.edit('');
+    draft.confirmImages(send.imageIds);
+    draft.acknowledge();
+    setSendFailed(false);
+    setNotice(undefined);
+  }, [messages, control.pending, control.acknowledge, pending.message, draft, remember]);
 
   const reconcile = useCallback((op: AntigravityOperation) => {
     const slot = operationSlot(op.mode);
     const current = pendingRef.current[slot];
     if (!current || current.id !== op.opId || op.provider !== 'antigravity' || op.conversationId !== conversationId || current.mode !== op.mode) return;
+    if (imagesAccepted(op)) draft.confirmImages(current.imageIds);
     if (op.status === 'applied' || op.status === 'failed' || op.status === 'state_changed') {
+      if (slot === 'message') setSendFailed(op.status !== 'applied');
       if (slot !== 'stop') {
         if (op.status === 'applied' && draft.get().text.trim() === current.text) draft.edit('');
+        if (op.mode === 'queue' && op.status !== 'applied' && current.text && !draft.get().text.trim()) {
+          draft.edit(current.text);
+        }
         draft.acknowledge();
       }
       remember(slot);
-      setNotice({ text: resultNotice(op), temporary: op.status === 'applied' });
+      const text = resultNotice(op);
+      setNotice(text ? { text, temporary: op.status === 'applied' } : undefined);
       void read();
     } else if (!((current.status === 'accepted' || current.status === 'unknown') && op.status === 'pending')
       && !(current.status === 'unknown' && op.status === 'accepted')
@@ -389,6 +503,17 @@ export function useAntigravityConversation(ref: ConversationRef, thread: ThreadS
     return () => window.clearTimeout(timeout);
   }, [notice]);
 
+  // An open chat also has a history-provided side list, including when opened directly from a notification.
+  const updateSideContext = useEffectEvent((event: StateEvent) => {
+    if (request.current) pendingSideChanges.current.set(event.conversationId, event);
+    if (sideContext?.sideConversations.some(item => item.id === event.conversationId)) {
+      const changes = new Map([[event.conversationId, event]]);
+      setSideContext(context => context && updateSides(context, changes));
+    } else if (event.isSide && event.parentId === (sideContext?.parentId ?? conversationId)) {
+      void read();
+    }
+  });
+
   useEffect(() => {
     const token = Symbol();
     lifetime.current = token;
@@ -397,6 +522,7 @@ export function useAntigravityConversation(ref: ConversationRef, thread: ThreadS
     if (canRead) void read();
     else setVerified(false);
     const unsubscribe = conversationEvents(channel, event => {
+      updateSideContext(event);
       if (event.conversationId !== conversationId) return;
       stateRevision.current++;
       setSession(event);
@@ -416,15 +542,13 @@ export function useAntigravityConversation(ref: ConversationRef, thread: ThreadS
     };
   }, [channel, connected, conversationId, read, reconcile, canRead]);
 
-  const hasPending = operationSlots.some(slot => pending[slot]);
   useEffect(() => {
-    if (!connected || !hasPending) return;
+    if (!connected) return;
     let live = true;
-    const checking = new Set<string>();
+    const timers = new Map<OperationSlot, number>();
     const check = async (slot: OperationSlot) => {
       const last = pendingRef.current[slot];
-      if (!last || checking.has(last.id)) return;
-      checking.add(last.id);
+      if (!last) return;
       // Queued messages wait for the original run (up to 30 minutes), rather than
       // timing out on the short confirmation window of an ordinary send.
       const timeout = last.mode === 'queue' ? 30 * 60_000
@@ -438,22 +562,27 @@ export function useAntigravityConversation(ref: ConversationRef, thread: ThreadS
         if (live) reconcile(op);
       } catch (failure) {
         const latest = pendingRef.current[slot];
-        if (live && latest?.id === last.id && (failure as AntigravityGatewayError).data?.httpStatus === 404) {
+        if (live && latest?.submitted && latest.id === last.id && (failure as AntigravityGatewayError).data?.httpStatus === 404) {
           remember(slot, { ...latest, status: 'unknown' });
         }
-      } finally { checking.delete(last.id); }
+      }
+      if (live) schedule(slot);
     };
-    const timer = window.setInterval(() => { for (const slot of operationSlots) void check(slot); }, 1800);
-    return () => { live = false; window.clearInterval(timer); };
-  }, [connected, origin, hasPending, read, reconcile, remember]);
+    function schedule(slot: OperationSlot) {
+      const op = pendingRef.current[slot];
+      if (!op) return;
+      const delay = op.status === 'unknown' ? 12_000 : Date.now() - op.since < 5000 ? 450 : 1800;
+      timers.set(slot, window.setTimeout(() => void check(slot), delay));
+    }
+    operationSlots.forEach(schedule);
+    return () => { live = false; timers.forEach(timer => window.clearTimeout(timer)); };
+  }, [connected, origin, pending, read, reconcile, remember]);
 
-  const nativeState = control.snapshot?.runState;
-  const effectiveState = nativeState && nativeState !== 'unknown' ? nativeState : session?.status;
-  const waiting = effectiveState === 'waiting';
-  const running = effectiveState === 'running';
+  const { effectiveState, running, waiting, backgroundWaiting, runningStep, passiveNotice } = antigravityRunState(session, control.snapshot?.runState);
   const runningRevision = running && session?.status === 'running' ? session.revision : null;
   const canSteer = Boolean(canWrite && status?.capabilities.steer && runningRevision && session?.canSteer);
-  const canQueue = Boolean(write && status?.capabilities.queue && runningRevision && session?.canQueue);
+  const confirmingSend = Boolean(pending.message || (control.working && control.pending?.action === 'send_model'));
+  const canQueue = Boolean(write && (session?.canQueue || confirmingSend));
   const canStopNext = Boolean(canWrite && status?.capabilities.stopNext && runningRevision && session?.canStopNext);
   const canStopImmediate = Boolean(status?.capabilities.stop && control.snapshot?.canStop);
   const catalogue = control.snapshot?.models ?? [];
@@ -464,22 +593,29 @@ export function useAntigravityConversation(ref: ConversationRef, thread: ThreadS
   const currentModelLabel = control.snapshot?.currentModel?.label ??
     (observedModelId ? antigravityObservedModelLabel(observedModelId, catalogue) : undefined);
   const modelLabel = nextModel?.label ?? currentModelLabel ?? '模型未知';
+  const modelSettings = useAntigravityModelSettings(controlModels, nextModelId || currentModelId || '',
+    id => setNextModelId(id === currentModelId ? '' : id), currentModelLabel);
   const nativeRequests = status?.capabilities.approve ? control.snapshot?.requests : undefined;
   const canSendIdle = write && session?.status === 'idle' && Boolean(session.revision);
   const isIdle = session?.status === 'idle' || session?.status === 'unknown';
   const canSendNative = write && status?.capabilities.nativeSend === true && isIdle &&
     session.revision === null && session.nativeRevision === conversationId;
-  const verifiedIdleModel = write && status?.capabilities.setModel && nativeState === 'idle' && !waiting &&
-    !canSendIdle && !canSendNative ? control.snapshot?.currentModel : undefined;
+  const idleRoute = idleSendRoute({
+    nextModelId, observedModelId, snapshot: control.snapshot ?? undefined,
+    setModel: status?.capabilities.setModel === true, canSendNative, canSendIdle,
+  });
+  const queued = Boolean(pending.queue || session?.queuedOperation || session?.queuedMessages?.length);
+  const canInterruptWait = canContinueWait(backgroundWaiting, Boolean(write), waiting,
+    control.snapshot?.runState, idleRoute?.action, queued);
   const queueBusy = Boolean(pending.queue && (!pending.queue.submitted || pending.queue.status === 'unknown'));
   const stopBlocked = control.working || control.uncertain || Boolean(pending.stop) ||
     !canStopImmediate && Boolean(current.working || current.uncertain || pending.message || queueBusy);
   const stopUnavailable = control.snapshot?.stopUnavailable;
-  const stopHint = (running || waiting) && status?.capabilities.stop && !canStopImmediate
+  const stopHint = (running && !canInterruptWait || waiting) && status?.capabilities.stop && !canStopImmediate
     ? stopUnavailable === 'test_scope_only' ? '此对话请在电脑上立即停止。'
       : stopUnavailable === 'cancelling' ? 'Antigravity 正在停止当前执行。'
         : '电脑尚未确认当前执行轮次，暂时无法立即停止。'
-    : canStopImmediate && stopBlocked ? '正在核对上一次控制操作。' : undefined;
+    : canStopImmediate && stopBlocked && !confirmingSend ? '正在核对上一次控制操作。' : undefined;
 
   const submit = async (mode: AntigravityOperation['mode'], revision: string, text = '') => {
     if (!connected || !verified) return;
@@ -487,17 +623,30 @@ export function useAntigravityConversation(ref: ConversationRef, thread: ThreadS
     if (!action) return;
     const life = lifetime.current;
     const slot = operationSlot(mode);
-    const op: Pending = { id: crypto.randomUUID(), text, mode, status: 'pending', since: Date.now() };
+    const imageIds = slot === 'stop' ? undefined : current.images?.map(image => image.id);
+    let prompt = text;
+    if (imageIds?.length) {
+      try {
+        prompt = await photos.prompt(text);
+        if (lifetime.current !== life) throw Error('对话已切换，草稿已保留。');
+      } catch (error) { action.finish(); throw error; }
+    }
+    const op: Pending = { id: crypto.randomUUID(), text, imageIds, mode, status: 'pending', since: Date.now() };
     remember(slot, op);
     setNotice(undefined);
     try {
       const target = { gateway: origin, conversationId, opId: op.id, revision };
       const receipt = mode === 'stop_next' ? await gateway.stopAntigravityNext(target)
-        : await gateway.sendAntigravityMessage({ ...target, mode, text });
+        : await gateway.sendAntigravityMessage({ ...target, mode, text: prompt });
       if (lifetime.current === life) reconcile(receipt);
+      else if (receipt.provider === 'antigravity' && receipt.opId === op.id && receipt.conversationId === conversationId &&
+          receipt.mode === mode && imagesAccepted(receipt)) {
+        draft.confirmImages(imageIds);
+      }
     } catch (failure) {
       const reason = failure as AntigravityGatewayError;
       if (lifetime.current === life && pendingRef.current[slot]?.id === op.id) {
+        if (slot === 'message') setSendFailed(true);
         remember(slot, reason.data?.definite ? undefined : { ...op, status: 'unknown' });
         setNotice({ text: reason.message || pendingNotice({ ...op, status: 'unknown' }) });
         void read();
@@ -506,6 +655,34 @@ export function useAntigravityConversation(ref: ConversationRef, thread: ThreadS
   };
 
   const actions: ChatActions = {
+    interruptAndSend: running && canStopImmediate && write ? async text => {
+      const clean = text.trim();
+      if (!verified || !connected || stopBlocked || current.uncertain || pendingRef.current.message || queueBusy ||
+          (!clean && !current.images?.length)) throw new Error('原对话暂时无法打断，草稿已保留。');
+      const lock = draft.begin(text);
+      if (!lock) throw new Error('请等待上次操作完成。');
+      const life = lifetime.current;
+      stopResult.current = undefined;
+      setSendFailed(false);
+      setNotice({ text: '正在停止当前任务，确认后发送…' });
+      let send: ChatActions['send'];
+      try {
+        // The existing control poller validates the operation ID. Only a confirmed cancellation
+        // and a fresh idle snapshot can supply the next revision and model for the send.
+        send = await waitForInterrupt(control.submit({ action: 'stop' }), () => {
+          if (lifetime.current !== life) throw new Error('连接或对话已切换，草稿已保留。');
+          if (!stopResult.current) return;
+          if (stopResult.current !== 'applied') throw new Error('停止未成功，新消息未发送，草稿已保留。');
+          return idleSend.current;
+        });
+      } catch (error) {
+        // A stop receipt can still be outstanding after disconnect. Reveal the unsent draft now.
+        setSendFailed(true);
+        setNotice({ text: error instanceof Error ? error.message : '停止结果未确认，草稿已保留。' });
+        return;
+      } finally { lock.finish(); }
+      if (lifetime.current === life) await send(clean, 'idle');
+    } : undefined,
     stop() {
       if (!connected || !verified || stopBlocked || pendingRef.current.stop) return;
       if (canStopImmediate) {
@@ -515,9 +692,6 @@ export function useAntigravityConversation(ref: ConversationRef, thread: ThreadS
       } else if (canStopNext && runningRevision) void submit('stop_next', runningRevision);
     },
     answer() {},
-    selectNextModel: controlModels.length ? id => {
-      if (id === '' || controlModels.some(model => model.id === id)) setNextModelId(id === currentModelId ? '' : id);
-    } : undefined,
     respond: nativeRequests?.length ? async (id, result) => {
       if (!nativeRequests.some(request => request.requestId === id)) {
         throw new Error('这条请求已变化，请重新读取。');
@@ -527,33 +701,69 @@ export function useAntigravityConversation(ref: ConversationRef, thread: ThreadS
     } : undefined,
     loadOlder() { if (cursor) void read(cursor); },
     refresh() { void read(); if (controlEnabled) control.reread(); },
-    draftChanged: draft.edit,
-    acknowledgeDraft() {
+    async editQueuedMessage(itemId, text) {
+      await changeQueue(gateway.updateAntigravityQueueItem({ gateway: origin, conversationId, itemId, text }));
+    },
+    async deleteQueuedMessage(itemId) {
+      await changeQueue(gateway.deleteAntigravityQueueItem({ gateway: origin, conversationId, itemId }));
+    },
+    async reorderQueuedMessages(ids) {
+      await changeQueue(gateway.reorderAntigravityQueue({ gateway: origin, conversationId, ids }));
+    },
+    draftChanged: draft.edit, ...photos.actions,
+    acknowledgeDraft(clearDraft) {
       for (const slot of operationSlots) if (pendingRef.current[slot]?.status === 'unknown') remember(slot);
       draft.acknowledge();
+      if (clearDraft) {
+        draft.edit('');
+        draft.confirmImages(draft.get().images?.map(image => image.id));
+      }
       if (control.uncertain) control.acknowledge();
+      setSendFailed(false);
       setNotice(undefined);
     },
-    async send(text, mode) {
+    async send(text, mode, queueImageIds) {
       const clean = text.trim();
-      if (!connected || !verified || !clean || pendingRef.current.message || pendingRef.current.stop || queueBusy ||
-          current.uncertain || control.uncertain || control.working) return false;
-      if (mode === 'queue' && (pendingRef.current.queue || session?.queuedOperation)) return false;
-      if ((nextModelId || verifiedIdleModel) && mode === 'idle') {
-        const selectedModel = nextModelId ? nextModel : verifiedIdleModel;
-        if (!selectedModel || waiting || running) {
+      const unavailable = !connected || !verified || draft.get().uncertain || control.uncertain;
+      if (mode === 'queue') {
+        const ids = queueImageIds ?? current.images?.map(image => image.id) ?? [];
+        if (unavailable || !canQueue || (!clean && !ids.length)) throw new Error('当前会话无法排队。');
+        let prompt = clean;
+        if (ids.length) {
+          const action = draft.begin();
+          if (!action) throw new Error('请等待上次操作完成。');
+          const life = lifetime.current;
+          try {
+            prompt = await photos.prompt(clean);
+            if (life !== lifetime.current) throw new Error('会话已切换。');
+          } finally { action.finish(); }
+        }
+        await changeQueue(gateway.enqueueAntigravityMessage({ gateway: origin, conversationId, text: prompt }));
+        draft.confirmImages(ids);
+        return true;
+      }
+      setSendFailed(false);
+      if (unavailable || (!clean && !current.images?.length) || pendingRef.current.message ||
+          pendingRef.current.stop || queueBusy || control.working) return false;
+      if ((mode === 'idle' || (mode === 'steer' && canInterruptWait && !canSteer)) &&
+          (nextModelId || idleRoute?.action === 'send_model')) {
+        if (idleRoute?.action !== 'send_model' || waiting || (running && !canInterruptWait)) {
           throw new Error('请在原对话空闲时重新确认下一轮模型，草稿已保留。');
         }
         const action = draft.begin();
         if (!action) return false;
         setNotice(undefined);
-        try { await control.submit({ action: 'send_model', model: selectedModel.id, text: clean }); }
+        const life = lifetime.current;
+        try {
+          const prompt = await photos.prompt(clean);
+          if (lifetime.current !== life) return false;
+          await control.submit({ ...idleRoute, text: prompt }, { text: clean, imageIds: current.images?.map(image => image.id) });
+        }
         finally { action.finish(); }
         return false;
       }
-      const sendMode = mode === 'idle' && canSendNative ? 'native'
-        : mode === 'idle' && canSendIdle ? 'idle'
-        : mode === 'steer' && canSteer ? 'steer' : mode === 'queue' && canQueue ? 'queue' : undefined;
+      const sendMode = mode === 'idle' && idleRoute?.action !== 'send_model' ? idleRoute?.action
+        : mode === 'steer' && canSteer ? 'steer' : undefined;
       const targetRevision = sendMode === 'native' ? session?.nativeRevision : session?.revision;
       if (!sendMode || !targetRevision) {
         if (mode === 'idle' && write && isIdle) {
@@ -567,7 +777,22 @@ export function useAntigravityConversation(ref: ConversationRef, thread: ThreadS
     },
   };
 
+  // Use the refreshed send handler after stop, never the running render's captured route.
+  idleSend.current = connected && verified && write && !running && !waiting && control.snapshot?.runState === 'idle'
+    && !control.pending && !pending.message && !pending.stop && !queueBusy && idleRoute ? actions.send : undefined;
+
   const unsettled = operationSlots.map(slot => pending[slot]).filter((op): op is Pending => Boolean(op));
+  async function changeQueue(request: Promise<{ items: NonNullable<AntigravityConversationState['queuedMessages']> }>) {
+    const seq = ++queueMutation.current;
+    const life = lifetime.current;
+    const { items } = await request;
+    if (seq === queueMutation.current && lifetime.current === life) {
+      stateRevision.current++;
+      setSession(previous => previous ? { ...previous, queuedMessages: items } : previous);
+    }
+  }
+
+  const { steer, queue, steerLabel } = antigravitySendOptions(canSteer, canInterruptWait, canQueue);
   const localQueue = pending.queue;
   const gatewayQueue = session?.queuedOperation;
   const queueStatus = localQueue?.status === 'unknown' ? 'unknown'
@@ -576,31 +801,39 @@ export function useAntigravityConversation(ref: ConversationRef, thread: ThreadS
   const pendingQueue: ChatModel['pendingQueue'] = localQueue
     ? { id: localQueue.id, status: queueStatus, text: localQueue.text }
     : gatewayQueue ? { id: gatewayQueue.opId, status: 'queued' } : undefined;
-  const lastEvent = running ? session?.runtime?.lastEvent : undefined;
-  const stepIndex = lastEvent?.stepIndex;
-  const stepLabel = lastEvent?.kind === 'tool' ? '正在执行工具' : lastEvent?.kind === 'step' ? '正在处理任务'
-    : lastEvent?.kind === 'stopped' ? '后台仍在运行' : '正在开始任务';
-  const runningStep = lastEvent ? { label: stepLabel,
-    ...(typeof stepIndex === 'number' && Number.isSafeInteger(stepIndex) && stepIndex >= 0
-      ? { detail: '步骤 ' + (stepIndex + 1) } : {}) } : undefined;
   const runningSince = running && session?.runtime?.startedAt ? Date.parse(session.runtime.startedAt) || undefined : undefined;
-  const activeNotices = [notice?.text, control.accepted ? '已受理，正在核对 Antigravity 原对话。'
+  const [noticeTime, setNoticeTime] = useState(Date.now);
+  const deadline = Math.min(...[...unsettled, control.pending].flatMap(op =>
+    op && op.status !== 'unknown' && op.since + 10_000 > noticeTime ? [op.since + 10_000] : []));
+  useEffect(() => {
+    if (!Number.isFinite(deadline)) return;
+    const timer = window.setTimeout(() => setNoticeTime(Date.now()), Math.max(0, deadline - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [deadline]);
+  const stalled = control.pending && noticeTime >= control.pending.since + 10_000;
+  const activeNotices = [notice?.text, stalled && control.pending?.status !== 'unknown'
+    ? control.accepted ? '已受理，正在核对 Antigravity 原对话。' : '正在提交…'
     : control.checkingPrevious ? '正在核对 Antigravity 原对话。' : undefined,
-    ...unsettled.filter(op => op.mode !== 'queue' || op.status === 'unknown').map(pendingNotice)].filter(Boolean).join(' ');
+    ...unsettled.filter(op => op.status === 'unknown' || (op.mode !== 'queue' && noticeTime >= op.since + 10_000)).map(pendingNotice)].filter(Boolean).join(' ');
+  const sidePane = sidePaneFor(thread, sideContext);
+  const sideTitle = sidePane?.isSide && sidePane.items.find(item => item.id === conversationId)?.title;
   return { actions, chat: {
-    thread: { ...thread, state: effectiveState === 'unknown' ? 'idle' : effectiveState ?? thread.state },
-    messages, running,
-    requests: [], nativeRequests, hasOlder: !!cursor, loadingOlder: loading && loaded, loading: loading && !loaded, runningSince, runningStep, pendingQueue,
-    ready: connected && verified, steerLabel: '下一步引导', stopLabel: canStopImmediate ? '立即停止' : '下一步停止',
+    sidePane, commands: status?.commands,
+    thread: { ...thread, title: sideTitle || thread.title, state: effectiveState === 'unknown' ? 'idle' : effectiveState ?? thread.state },
+    messages, sendFailed, running: running || confirmingSend,
+    waitingDetail: control.snapshot?.waitingSummary ?? session?.pendingApprovals?.find(item => item.summary)?.summary,
+    requests: [], nativeRequests, hasOlder: !!cursor, loadingOlder: loading && loaded, loading: loading && !loaded, runningSince, runningStep, pendingQueue, queuedMessages: session?.queuedMessages,
+    ready: connected && verified, steerLabel, stopLabel: canStopImmediate ? '立即停止' : '下一步停止',
     stopBlocked, stopHint, lastInvocation, accountQuota, model: modelLabel,
-    nextModel: controlModels.length ? { label: modelLabel, selected: nextModelId || currentModelId || '',
-      options: [...(controlModels.some(model => model.id === currentModelId) ? [] : [{ id: '', label: currentModelLabel ?? '会话当前模型' }]),
-        ...controlModels] } : undefined,
-    draft: current.text, working: current.working || control.working ||
+    modelSettings, usageModel: currentModelId ?? undefined, ...metrics,
+    draft: current.text, draftImages: current.images, imageOrigin: origin, working: current.working || control.working ||
       unsettled.some(op => op.status !== 'unknown' && (op.mode !== 'queue' || !op.submitted)),
     uncertain: current.uncertain || control.uncertain || unsettled.some(op => op.status === 'unknown'),
-    capabilities: { send: !waiting && Boolean(!running && (canSendIdle || canSendNative || verifiedIdleModel) || canSteer || canQueue), steer: canSteer, queue: canQueue,
+    capabilities: { send: !waiting && Boolean(!running && (canSendIdle || canSendNative || idleRoute) || canInterruptWait || canSteer || canQueue), steer, queue,
       stop: canStopImmediate || canStopNext, approve: Boolean(nativeRequests?.length) },
-    error, notice: activeNotices || (running && !canSteer && !canQueue ? '当前任务暂时无法接收补充指令。' : undefined),
+    error, notice: activeNotices || (canInterruptWait && !queued
+      ? session?.runtime?.waitingKind === 'timer' ? '当前对话处于定时器等待中，可排队或直接立即发送继续。' : '当前对话有后台任务等待中，可排队或直接立即发送继续。'
+      : backgroundWaiting && queued ? '后台任务结束后将按顺序发送。'
+      : running && !canSteer && !canQueue ? passiveNotice : undefined),
   } };
 }

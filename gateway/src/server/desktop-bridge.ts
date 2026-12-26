@@ -14,6 +14,7 @@ interface DebugTarget {
 }
 
 export interface DesktopWindowStatus {
+  appServerInjectionError?: string;
   available: boolean;
   title: string | null;
   url: string | null;
@@ -55,7 +56,7 @@ const identifier = (value: unknown): value is string | number =>
   typeof value === 'string' && value.length > 0 && value.length <= 1024 ||
   typeof value === 'number' && Number.isSafeInteger(value);
 
-function validDebugSocket(value: string, port: number): boolean {
+export function validDebugSocket(value: string, port: number): boolean {
   try {
     const url = new URL(value);
     return url.protocol === 'ws:' && url.hostname === '127.0.0.1' &&
@@ -71,7 +72,7 @@ function transportError(method: string, error: Error): Error {
   return new Error('与 Desktop 的连接中断或响应超时，操作结果无法确认。请先核对会话或原生运行记录，不要直接重复提交。', { cause: error });
 }
 const INSTALL_RELAY = `(() => {
-  if (!window.electronBridge?.sendMessageFromView) return false;
+  if (!window.__codexRemoteAppServerRequest && !window.electronBridge?.sendMessageFromView) return false;
   window.__codexRemotePendingRequests ??= new Map();
   window.__codexRemoteRelayTransfer ??= 0;
   const sendRelay = (value) => {
@@ -117,6 +118,7 @@ const INSTALL_RELAY = `(() => {
 })()`;
 
 export class DesktopBridge extends EventEmitter {
+  appServerInjectionError: string | null = null;
   private socket: WebSocket | null = null;
   private connecting: Promise<boolean> | null = null;
   private nextId = 0;
@@ -135,7 +137,7 @@ export class DesktopBridge extends EventEmitter {
   private discoveryCheckedAt = 0;
   private lastActivity = 'connect';
 
-  constructor(debugPorts: number | number[] = DEBUG_PORTS, private readonly commandTimeoutMs = 5000,
+  constructor(debugPorts: number | number[] = DEBUG_PORTS, private readonly commandTimeoutMs = 15_000,
     private readonly responseTimeoutMs = DEFAULT_RESPONSE_TIMEOUT,
     private readonly discoverDebugPorts = discoverDesktopDebugPorts) {
     super();
@@ -222,6 +224,14 @@ export class DesktopBridge extends EventEmitter {
     });
     await this.call('Runtime.enable');
     await this.call('Runtime.addBinding', { name: BINDING });
+    try {
+      const appServerScript = await readFile(new URL('../../dist/desktop-relay/app-server.js', import.meta.url), 'utf8');
+      await this.evaluate(appServerScript);
+      this.appServerInjectionError = null;
+    } catch (error) {
+      this.appServerInjectionError = String(error);
+      console.warn('[desktop-bridge] app-server injection failed', this.appServerInjectionError);
+    }
     const installed = await this.evaluate(INSTALL_RELAY);
     if (!Array.isArray(installed)) throw new Error('Codex Desktop RPC bridge is unavailable.');
     for (const request of installed) this.retainApproval(request);
@@ -255,7 +265,7 @@ export class DesktopBridge extends EventEmitter {
       this.requestMethods.set(id, method);
     });
     // Use the desktop's owning App Server for visible and background tasks alike.
-    void this.evaluate(`window.electronBridge.sendMessageFromView(${JSON.stringify({
+    void this.evaluate(`(window.__codexRemoteAppServerRequest ?? window.electronBridge.sendMessageFromView)(${JSON.stringify({
       type: 'mcp-request',
       hostId: 'local',
       request: { id, method, params },
@@ -299,7 +309,7 @@ export class DesktopBridge extends EventEmitter {
     // second viewer or by a restored pending-request snapshot.
     this.approvalClaims.add(requestId);
     try {
-      await this.evaluate(`window.electronBridge.sendMessageFromView(${JSON.stringify({
+      await this.evaluate(`(window.__codexRemoteAppServerRespond ?? window.electronBridge.sendMessageFromView)(${JSON.stringify({
         type: 'mcp-response',
         hostId: 'local',
         threadId: approval.params?.threadId,
@@ -308,6 +318,42 @@ export class DesktopBridge extends EventEmitter {
       this.approvals.delete(requestId);
     } catch (cause) {
       throw new Error('审批结果无法确认，请在 Desktop 核对处理，不要重复提交。', { cause });
+    }
+  }
+
+  async getActiveDesktopConversation(): Promise<{ title?: string; codexThreadId?: string; chatgptId?: string } | null> {
+    if (!this.isConnected()) return null;
+    try {
+      const state = await this.evaluate(`(() => {
+        const title = (document.title || '').trim();
+        const pathMatch = /\\/(?:threads|local)\\/([A-Za-z0-9_-]{4,180})/.exec(location.pathname || '');
+        const activeSel = '[aria-current="page"],[aria-current="true"],[data-app-action-sidebar-thread-selected="true"],[data-active="true"]';
+        const findAttr = (attr) => {
+          const nodes = document.querySelectorAll('[' + attr + ']');
+          for (const el of nodes) {
+            if (el.matches(activeSel) || el.querySelector(activeSel) || el.closest(activeSel)) {
+              const v = el.getAttribute(attr);
+              if (v && v.trim()) return v.trim();
+            }
+          }
+          return '';
+        };
+        const codexThreadId = pathMatch?.[1] || findAttr('data-sidebar-archive-thread-id') || findAttr('data-app-action-sidebar-thread-id');
+        const chatgptId = findAttr('data-sidebar-archive-chatgpt-id') || (/\\/c\\/([A-Za-z0-9_-]{4,128})/.exec(location.pathname || '')?.[1] || '');
+        return { title, codexThreadId, chatgptId };
+      })()`, 1200) as { title?: unknown; codexThreadId?: unknown; chatgptId?: unknown } | null;
+      if (!state || typeof state !== 'object') return null;
+      const title = typeof state.title === 'string' && state.title.trim() ? state.title.trim() : undefined;
+      const codexThreadId = typeof state.codexThreadId === 'string' && state.codexThreadId.trim() ? state.codexThreadId.trim() : undefined;
+      const chatgptId = typeof state.chatgptId === 'string' && state.chatgptId.trim() ? state.chatgptId.trim() : undefined;
+      if (!title && !codexThreadId && !chatgptId) return null;
+      return {
+        ...(title ? { title } : {}),
+        ...(codexThreadId ? { codexThreadId } : {}),
+        ...(chatgptId ? { chatgptId } : {}),
+      };
+    } catch {
+      return null;
     }
   }
 
@@ -320,13 +366,13 @@ export class DesktopBridge extends EventEmitter {
       return { title: document.title, url: location.href, composerFound: Boolean(composer),
         composerText: composer?.innerText || '' };
     })()`);
-    return { available: true, ...state };
+    return { available: true, ...state, ...(this.appServerInjectionError ? { appServerInjectionError: this.appServerInjectionError } : {}) };
   }
 
   shutdown(): void {
     this.closed = true;
     if (this.isConnected()) {
-      void this.evaluate(`window.removeEventListener('message', window.__codexRemoteRelayListener)`)
+      void this.evaluate(`window.removeEventListener('message', window.__codexRemoteRelayListener); window.__codexRemoteAppServerDispose?.();`)
         .finally(() => this.socket?.close()).catch(() => undefined);
     } else {
       this.socket?.close();
@@ -341,7 +387,7 @@ export class DesktopBridge extends EventEmitter {
     return result.result?.value;
   }
 
-  private call(method: string, params: unknown = {}, timeoutMs = 5000): Promise<any> {
+  private call(method: string, params: unknown = {}, timeoutMs = this.commandTimeoutMs): Promise<any> {
     const id = ++this.nextId;
     const socket = this.socket;
     if (!socket || socket.readyState !== WebSocket.OPEN) {

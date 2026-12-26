@@ -7,6 +7,8 @@ interface Entry {
   bytes: number;
   payload: string;
   threadId: string | null;
+  requestId?: string;
+  approvalId?: string;
 }
 
 export class EventJournal {
@@ -16,12 +18,14 @@ export class EventJournal {
   private bytes = 0;
   private discardedThrough = 0;
 
-  constructor(private readonly maxBytes = 2 * 1024 * 1024, private readonly maxAge = 90_000) {}
+  constructor(private readonly maxBytes = 4 * 1024 * 1024, private readonly maxAge = 30 * 60_000) {}
 
   append(message: ServerMessage): Entry {
     const payload = JSON.stringify({ ...message, epoch: this.epoch, sequence: ++this.sequence });
-    const entry = { sequence: this.sequence, at: Date.now(), bytes: Buffer.byteLength(payload),
+    const entry: Entry = { sequence: this.sequence, at: Date.now(), bytes: Buffer.byteLength(payload),
       payload, threadId: watchedThreadId(message) };
+    if (message.type === 'server.request') entry.requestId = String(message.requestId);
+    if (message.type === 'notification.event' && message.item.kind === 'approval') entry.approvalId = message.item.id;
     this.entries.push(entry);
     this.bytes += entry.bytes;
     this.trim();

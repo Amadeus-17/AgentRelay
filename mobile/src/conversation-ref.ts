@@ -1,4 +1,4 @@
-export type ProviderId = 'codex' | 'antigravity';
+export type ProviderId = 'codex' | 'antigravity' | 'claude' | 'chatgpt';
 
 export interface ConversationRef {
   gateway: string;

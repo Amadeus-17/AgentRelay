@@ -1,3 +1,4 @@
+import { CodexMute } from './collab-mute.js';
 import { WebSocket } from 'ws';
 import type { ClientMessage, ServerMessage } from '../shared/protocol.js';
 import { nativeRpcFailure, NativeRpcError } from '../shared/native-error.js';
@@ -6,6 +7,7 @@ import type { TurnTiming } from '../shared/turn-timing.js';
 import type { CodexBridge } from './codex-bridge.js';
 import type { RemotePeer } from './http-connections.js';
 import type { EventJournal } from './event-journal.js';
+import type { RecentNotifications } from './recent-notifications.js';
 import type { QuestionTracker } from './question-tracker.js';
 import type { MetadataReader } from './bootstrap.js';
 import type { WorkspaceSnapshots } from './workspace-snapshots.js';
@@ -45,19 +47,21 @@ function validMessage(value: unknown): value is ClientMessage {
 interface PeerServices {
   codexBridge: Pick<CodexBridge, 'getBinary' | 'getStatus' | 'getPendingServerRequests' | 'respondToServerRequest'>;
   eventJournal: EventJournal;
+  recentNotifications?: Pick<RecentNotifications, 'has' | 'resolveCodexApproval'>;
   questionTracker: QuestionTracker;
   metadataReader: MetadataReader;
   workspaceSnapshots: Pick<WorkspaceSnapshots, 'action'>;
   historyCache?: Pick<ThreadHistoryCache, 'action'>;
   ephemeralChats: EphemeralChats<RemotePeer>;
-  pushNotifications: Pick<PushNotifications, 'watch'>;
+  pushNotifications: Pick<PushNotifications, 'watch'> & { mute?: CodexMute };
   queueDispatcher: Pick<QueueDispatcher, 'track'>;
   sessionConnections: SessionConnections;
   actionLedger?: ActionLedger;
 }
 
-export function createPeerHub({ codexBridge, eventJournal, questionTracker, metadataReader,
+export function createPeerHub({ codexBridge, eventJournal, recentNotifications, questionTracker, metadataReader,
   workspaceSnapshots, historyCache, ephemeralChats, pushNotifications, queueDispatcher, sessionConnections, actionLedger }: PeerServices) {
+  const mute = pushNotifications.mute ?? new CodexMute();
   const clients = new Set<RemotePeer>();
   const synchronizedClients = new Set<RemotePeer>();
   const watchedThreads = new Map<RemotePeer, Set<string>>();
@@ -79,7 +83,7 @@ export function createPeerHub({ codexBridge, eventJournal, questionTracker, meta
     send(socket, { type: 'questions.snapshot', counts: questionTracker.snapshot() });
     send(socket, {
       type: 'server.request.snapshot',
-      requests: codexBridge.getPendingServerRequests()
+      requests: codexBridge.getPendingServerRequests().map(request => mute.mark(request))
     });
 
   }
@@ -125,12 +129,17 @@ export function createPeerHub({ codexBridge, eventJournal, questionTracker, meta
       watchedThreads.set(socket, ids);
       ephemeralChats.claim(message.additionalThreadIds ?? [], socket);
       const replay = eventJournal.resume(message.epoch, message.after, ids);
+      const requests = codexBridge.getPendingServerRequests().map(request => mute.mark(request));
+      const pendingIds = new Set(requests.map(request => String(request.requestId)));
       for (const entry of replay.entries) {
+        // Android can alert immediately on either frame, before the snapshot arrives.
+        if (entry.requestId && !pendingIds.has(entry.requestId)) continue;
+        if (entry.approvalId && recentNotifications && !recentNotifications.has(entry.approvalId)) continue;
         if (!sessionConnections.allowed(socket)) break;
         if (!safeSend(socket, entry.payload)) break;
       }
       send(socket, { type: 'questions.snapshot', counts: questionTracker.snapshot() });
-      send(socket, { type: 'server.request.snapshot', requests: codexBridge.getPendingServerRequests() });
+      send(socket, { type: 'server.request.snapshot', requests });
       send(socket, { type: 'sync.ready', epoch: replay.epoch, sequence: replay.sequence, resumed: replay.resumed });
       synchronizedClients.add(socket);
       return;
@@ -179,7 +188,8 @@ export function createPeerHub({ codexBridge, eventJournal, questionTracker, meta
         }
         if (message.method === 'thread/unsubscribe' && params?.threadId) ephemeralChats.remove(params.threadId);
         if (message.method === 'thread/queue/add' && params?.threadId) void queueDispatcher.track(params.threadId);
-        send(socket, { type: 'rpc.result', id: message.id, result });
+        const markedResult = mute.markRpcResult(message.method, message.params, result);
+        send(socket, { type: 'rpc.result', id: message.id, result: markedResult });
       } catch (error) {
         send(socket, {
           type: 'rpc.error',
@@ -193,6 +203,7 @@ export function createPeerHub({ codexBridge, eventJournal, questionTracker, meta
     if (message.type === 'server.request.respond') {
       try {
         await codexBridge.respondToServerRequest(message.requestId, message.result, message.error);
+        recentNotifications?.resolveCodexApproval(message.requestId);
         broadcast({ type: 'server.request.resolved', requestId: message.requestId });
       } catch (error) {
         send(socket, {
@@ -205,6 +216,8 @@ export function createPeerHub({ codexBridge, eventJournal, questionTracker, meta
   }
 
   function broadcast(message: ServerMessage): void {
+    if (message.type === 'server.request' || (message.type === 'event' &&
+        /^(thread|turn)\//.test(message.method))) message = mute.mark(message);
     const entry = eventJournal.append(message);
     const threadId = entry.threadId;
     const recipients = [...clients].filter((client) =>

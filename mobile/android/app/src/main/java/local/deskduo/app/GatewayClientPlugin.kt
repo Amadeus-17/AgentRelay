@@ -1,6 +1,26 @@
 package local.deskduo.app
 
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.provider.Settings
+import androidx.core.content.FileProvider
+import java.io.File
+import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicBoolean
+import android.Manifest
+import android.app.Activity
 import android.graphics.BitmapFactory
+import androidx.activity.result.ActivityResult
+import com.getcapacitor.PermissionState
+import com.getcapacitor.annotation.ActivityCallback
+import com.getcapacitor.annotation.Permission
+import com.getcapacitor.annotation.PermissionCallback
+import com.google.zxing.client.android.Intents
+import com.journeyapps.barcodescanner.ScanOptions
 import android.util.Base64
 import com.getcapacitor.JSObject
 import com.getcapacitor.Plugin
@@ -11,6 +31,7 @@ import okhttp3.Cookie
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Response
@@ -25,20 +46,65 @@ import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 
-@CapacitorPlugin(name = "GatewayClient")
+@CapacitorPlugin(
+    name = "GatewayClient",
+    permissions = [Permission(alias = "camera", strings = [Manifest.permission.CAMERA])]
+)
 class GatewayClientPlugin : Plugin() {
     private val executor = Executors.newSingleThreadExecutor()
+    private val readExecutor = Executors.newFixedThreadPool(2)
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val claudeCreation = Executors.newSingleThreadExecutor()
     private val providerExecutor = Executors.newFixedThreadPool(2)
     private val mediaExecutor = Executors.newFixedThreadPool(2)
+    private val voiceExecutor = Executors.newFixedThreadPool(2)
+    private val transcriptions = java.util.concurrent.ConcurrentHashMap<String, okhttp3.Call>()
     private val secureStore by lazy { SecureTokenStore(context.applicationContext) }
     private val json = "application/json".toMediaType()
     private val client = newGatewayHttpClient()
+    private val socketClient = newGatewayWebSocketClient()
 
     @Volatile private var socket: WebSocket? = null
-    private var connection = "offline"
+    @Volatile private var connection = "offline"
+    @Volatile private var lastFrameAt = 0L
+    @Volatile private var lastDropHeader: String? = null
+    private var openedAt: Long? = null
+    private var handshake: Runnable? = null
+    private var probe: Runnable? = null
+    @Volatile private var cancelling = false
     private val notificationLookup = NotificationThreadLookup()
 
     private class GatewayError(val kind: String, message: String) : Exception(message)
+
+    @PluginMethod
+    fun scanQr(call: PluginCall) {
+        if (getPermissionState("camera") != PermissionState.GRANTED) {
+            requestPermissionForAlias("camera", call, "cameraPermissionCallback")
+            return
+        }
+        val intent = ScanOptions()
+            .setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+            .setOrientationLocked(false)
+            .setBeepEnabled(false)
+            .setPrompt("将电脑上的 AgentRelay 配对二维码对准取景框")
+            .createScanIntent(activity)
+        startActivityForResult(call, intent, "handleScanResult")
+    }
+
+    @PermissionCallback
+    private fun cameraPermissionCallback(call: PluginCall) {
+        if (getPermissionState("camera") == PermissionState.GRANTED) scanQr(call)
+        else call.reject("请在系统设置中允许 AgentRelay 使用摄像头，或直接粘贴配对码。", "CAMERA_DENIED")
+    }
+
+    @ActivityCallback
+    private fun handleScanResult(call: PluginCall, result: ActivityResult) {
+        val contents = result.data?.getStringExtra(Intents.Scan.RESULT)
+        val response = JSObject()
+        if (result.resultCode == Activity.RESULT_OK && contents != null) response.put("rawValue", contents)
+        else response.put("cancelled", true)
+        call.resolve(response)
+    }
 
     @PluginMethod
     fun pair(call: PluginCall) = onWorker(call) {
@@ -63,9 +129,20 @@ class GatewayClientPlugin : Plugin() {
 
     private fun pairingRoute(payload: JSONObject, name: String): GatewaySession {
         val urls = payload.optJSONArray("urls") ?: throw invalidPairing()
+        val pin = payload.optString("pin").trim().lowercase().takeIf { it.isNotEmpty() }
+        if (pin != null && !isCertPin(pin)) throw invalidPairing()
         if (urls.length() !in 1..2) throw invalidPairing()
         val candidates = (0 until urls.length()).map { index ->
             val url = try { urls.getString(index).toHttpUrl() } catch (_: Exception) { throw invalidPairing() }
+            if (urls.length() == 1 && url.scheme == "https") {
+                if (!urls.getString(index).matches(Regex("https://[^/@?#\\\\\\s]+/?", RegexOption.IGNORE_CASE)) ||
+                    url.username.isNotEmpty() || url.password.isNotEmpty() || url.encodedPath != "/" ||
+                    url.query != null || url.fragment != null) throw invalidPairing()
+                if (isPublicIpv4(url.host)) {
+                    if (pin == null) throw invalidPairing()
+                } else if (!isRelayDomain(url.host)) throw invalidPairing()
+                return GatewaySession(name, url.toString(), "", 0, fallbackIp = null, useFallback = false, certSha256 = pin)
+            }
             if (url.scheme != "http" || url.username.isNotEmpty() || url.password.isNotEmpty()
                 || url.encodedPath != "/" || url.query != null || url.fragment != null
                 || (!isMagicDns(url.host) && !isTailnetIp(url.host))) throw invalidPairing()
@@ -109,7 +186,15 @@ class GatewayClientPlugin : Plugin() {
     @PluginMethod
     fun connect(call: PluginCall) = onWorker(call) {
         var session = secureStore.session() ?: return@onWorker state(null)
-        val authenticated = try { isAuthenticated(session) } catch (error: IOException) {
+        if (socket != null && connection == "connecting") return@onWorker state(session)
+        val online = socket != null && connection == "connected"
+        val due = System.currentTimeMillis() - session.issuedAt >= TimeUnit.DAYS.toMillis(1)
+        if (online && !due) {
+            probeSocket()
+            return@onWorker state(session)
+        }
+        val authenticated = online || session.origin.startsWith("https://") || try { isAuthenticated(session) } catch (error: IOException) {
+            if (session.origin.startsWith("https://")) throw error
             val hasMagicDns = !session.origin.toHttpUrl().host.endsWith(".deskduo.ts.net")
             if (session.fallbackIp == null || !isBeforeSend(error) || (session.useFallback && !hasMagicDns)) throw error
             session = session.copy(useFallback = !session.useFallback)
@@ -124,8 +209,11 @@ class GatewayClientPlugin : Plugin() {
             forgetSession()
             return@onWorker state(null)
         }
-        if (System.currentTimeMillis() - session.issuedAt >= TimeUnit.DAYS.toMillis(1)) {
-            val renewed = renew(session)
+        if (due) {
+            val renewed = try { renew(session) } catch (error: IOException) {
+                if (online) return@onWorker state(session)
+                throw error
+            }
             if (renewed == null) {
                 forgetSession()
                 return@onWorker state(null)
@@ -148,13 +236,24 @@ class GatewayClientPlugin : Plugin() {
     fun setVisibleThread(call: PluginCall) {
         val provider = call.getString("provider", "codex")
         val gateway = call.getString("gateway")
-        val session = if (gateway != null) runCatching { secureStore.session() }.getOrNull() else null
+        val session = runCatching { secureStore.session() }.getOrNull()
         if (gateway != null && (session == null || gateway != displayedGateway(session))) {
             call.resolve()
             return
         }
-        val id = call.getString("threadId")?.takeIf { provider == "codex" && it.matches(Regex("[A-Za-z0-9_-]{1,180}")) }
-        BackgroundMonitor.visibleThread(id)
+        if (session != null) BackgroundMonitor.restoreOrigin(session.origin)
+        val id = call.getString("threadId")?.takeIf { NotificationConversation("", provider.orEmpty(), it).isValid() }
+        BackgroundMonitor.visibleThread(context.applicationContext, provider, id, session?.origin)
+        if (session != null && provider != null && id != null) {
+            readExecutor.execute {
+                runCatching {
+                    val body = JSONObject().put("provider", provider).put("conversationId", id)
+                        .toString().toRequestBody(json)
+                    val req = gatewayRequest(session, "api/notifications/read").post(body).build()
+                    tailnetNetwork(client, session, session.useFallback).newCall(req).execute().close()
+                }
+            }
+        }
         call.resolve()
     }
 
@@ -187,6 +286,18 @@ class GatewayClientPlugin : Plugin() {
 
     @PluginMethod
     fun getAntigravityControlOperation(call: PluginCall) = antigravityCall(call, AntigravityAction.CONTROL_OPERATION)
+
+    @PluginMethod
+    fun enqueueAntigravityMessage(call: PluginCall) = antigravityCall(call, AntigravityAction.QUEUE_ADD)
+
+    @PluginMethod
+    fun updateAntigravityQueueItem(call: PluginCall) = antigravityCall(call, AntigravityAction.QUEUE_UPDATE)
+
+    @PluginMethod
+    fun deleteAntigravityQueueItem(call: PluginCall) = antigravityCall(call, AntigravityAction.QUEUE_DELETE)
+
+    @PluginMethod
+    fun reorderAntigravityQueue(call: PluginCall) = antigravityCall(call, AntigravityAction.QUEUE_REORDER)
 
     @PluginMethod
     fun sendAntigravityMessage(call: PluginCall) = antigravityCall(call, AntigravityAction.SEND)
@@ -263,7 +374,255 @@ class GatewayClientPlugin : Plugin() {
     }
 
     @PluginMethod
-    fun readLocalUsage(call: PluginCall) = onWorker(call) {
+    fun getClaudeStatus(call: PluginCall) = claudeCall(call, ClaudeAction.STATUS)
+
+    @PluginMethod
+    fun listClaudeConversations(call: PluginCall) = claudeCall(call, ClaudeAction.LIST)
+
+    @PluginMethod
+    fun readClaudeMessages(call: PluginCall) = claudeCall(call, ClaudeAction.HISTORY)
+
+    @PluginMethod
+    fun sendClaudeMessage(call: PluginCall) = claudeCall(call, ClaudeAction.SEND)
+
+    @PluginMethod
+    fun stopClaude(call: PluginCall) = claudeCall(call, ClaudeAction.STOP)
+
+    @PluginMethod
+    fun createClaudeConversation(call: PluginCall) = claudeCall(call, ClaudeAction.CREATE)
+
+    private fun requireImageTls(session: GatewaySession) {
+        if (!session.origin.toHttpUrl().isHttps || !isCertPin(session.certSha256)) {
+            throw GatewayError("NOT_SENT", "请通过已固定证书的 HTTPS 网关发送图片。")
+        }
+    }
+
+    @PluginMethod
+    fun cancelVoiceRequest(call: PluginCall) {
+        transcriptions.remove(call.getString("requestId").orEmpty())?.cancel()
+        call.resolve()
+    }
+
+    @PluginMethod
+    fun butlerRequest(call: PluginCall) = onWorker(call, voiceExecutor) {
+        val session = secureStore.session() ?: throw GatewayError("SESSION_EXPIRED", "请重新配对。")
+        if (call.getString("gateway") != displayedGateway(session)) {
+            throw GatewayError("GATEWAY_CHANGED", "配对电脑已变化，请重新打开管家。")
+        }
+        val action = call.getString("action").orEmpty()
+        if (action !in setOf("state", "refresh", "ask", "confirm", "cancel", "config", "clear")) {
+            throw GatewayError("BUTLER", "无效的管家操作。")
+        }
+        val builder = if (action == "state") {
+            val url = session.origin.toHttpUrl().newBuilder()
+                .addPathSegments("api/butler/state")
+                .apply { if (call.getBoolean("refresh", false) == true) addQueryParameter("refresh", "1") }
+                .build()
+            request(session, "api/butler/state").url(url)
+        } else {
+            val body = call.getObject("body") ?: JSObject()
+            request(session, "api/butler/$action").post(body.toString().toRequestBody(json))
+        }
+        val timeoutSeconds = if (action == "ask" || action == "confirm") 180L else 25L
+        val network = networkFor(session).newBuilder().retryOnConnectionFailure(false)
+            .followRedirects(false).readTimeout(timeoutSeconds, TimeUnit.SECONDS)
+            .writeTimeout(30L, TimeUnit.SECONDS).callTimeout(timeoutSeconds, TimeUnit.SECONDS).build()
+        network.newCall(builder.build()).execute().use { response ->
+            checkSession(response, session)
+            val source = response.body?.source()
+            if (!response.isSuccessful || source == null) {
+                val errText = source?.takeUnless { it.request(32 * 1024) }?.let {
+                    runCatching { JSObject(it.readUtf8()).optString("error") }.getOrNull()
+                }.orEmpty()
+                throw GatewayError("BUTLER", errText.ifBlank { "管家请求失败 (${response.code})。" })
+            }
+            if (source.request(4L * 1024 * 1024 + 1)) throw GatewayError("BUTLER", "管家返回数据过大。")
+            JSObject(source.readUtf8())
+        }
+    }
+
+    @PluginMethod
+    fun voiceRequest(call: PluginCall) = onWorker(call, voiceExecutor) {
+        val session = secureStore.session() ?: throw GatewayError("SESSION_EXPIRED", "请重新配对。")
+        if (call.getString("gateway") != displayedGateway(session)) {
+            throw GatewayError("GATEWAY_CHANGED", "配对电脑已变化，请重新打开原对话。")
+        }
+        val action = call.getString("action")
+        if (action !in setOf("status", "transcribe", "feedback")) throw GatewayError("VOICE", "无效的语音请求。")
+        val streaming = action == "transcribe"
+        val requestId = call.getString("requestId").orEmpty()
+        var tempFile: File? = null
+        val builder = request(session, "api/voice/$action")
+        if (action != "status") {
+            val body = call.getObject("body") ?: throw GatewayError("VOICE", "语音数据为空。")
+            val audioFilePath = if (streaming) body.optString("audioFilePath").takeIf { it.isNotBlank() } else null
+            if (audioFilePath != null) {
+                val allowedDir = File(context.cacheDir, "voice-recordings").canonicalFile
+                val candidate = File(audioFilePath).canonicalFile
+                if (!candidate.path.startsWith(allowedDir.path + File.separator) || !candidate.isFile) {
+                    throw GatewayError("VOICE", "录音文件不存在，请重试。")
+                }
+                tempFile = candidate
+                val url = session.origin.toHttpUrl().newBuilder()
+                    .addPathSegments("api/voice/transcribe")
+                    .addQueryParameter("stream", "1")
+                    .apply { if (body.optBoolean("skipStyle", false)) addQueryParameter("skipStyle", "1") }
+                    .build()
+                builder.url(url).post(candidate.asRequestBody("audio/wav".toMediaType()))
+            } else {
+                builder.post(body.toString().toRequestBody(json))
+            }
+        }
+        if (streaming) builder.header("Accept", "application/x-ndjson")
+        val readSeconds = if (streaming) 600L else 10L
+        val writeSeconds = if (streaming) 300L else 30L
+        val network = networkFor(session).newBuilder().retryOnConnectionFailure(false)
+            .followRedirects(false).readTimeout(readSeconds, TimeUnit.SECONDS)
+            .writeTimeout(writeSeconds, TimeUnit.SECONDS).callTimeout(readSeconds, TimeUnit.SECONDS).build()
+        val pending = network.newCall(builder.build())
+        if (streaming) transcriptions[requestId] = pending
+        try {
+            pending.execute().use { response ->
+                checkSession(response, session)
+                if (response.code == 404 && action == "status") return@use JSObject().apply { put("available", false) }
+                val input = response.body?.source()
+                if (!response.isSuccessful || input == null) {
+                    throw GatewayError("VOICE", if (response.code == 422) "未识别出语音，请重试。" else "电脑端语音服务暂不可用。")
+                }
+                if (streaming) {
+                    val first = JSObject(input.readUtf8LineStrict(512 * 1024))
+                    if (first.optString("stage") != "asr") throw GatewayError("VOICE", "语音响应格式错误。")
+                    first.put("requestId", requestId)
+                    notifyListeners("voiceAsr", first)
+                    JSObject(input.readUtf8LineStrict(512 * 1024))
+                } else {
+                    if (input.request(65537)) throw GatewayError("VOICE", "语音响应过长。")
+                    JSObject(input.readUtf8())
+                }
+            }
+        } finally {
+            if (streaming) transcriptions.remove(requestId, pending)
+            tempFile?.let { runCatching { it.delete() } }
+        }
+    }
+
+    @PluginMethod
+    fun uploadAttachmentImage(call: PluginCall) = onReader(call) {
+        val session = secureStore.session() ?: throw GatewayError("SESSION_EXPIRED", "请重新配对。")
+        if (call.getString("gateway") != displayedGateway(session)) {
+            throw GatewayError("GATEWAY_CHANGED", "配对电脑已变化，请重新打开原对话。")
+        }
+        requireImageTls(session)
+        val mime = call.getString("mime").orEmpty()
+        val data = call.getString("data").orEmpty()
+        if (mime !in setOf("image/webp", "image/png", "image/jpeg") || data.length !in 4..6_000_000 ||
+            data.length % 4 != 0 || !Regex("[A-Za-z0-9+/]+={0,2}").matches(data)) {
+            throw GatewayError("INVALID_IMAGE", "图片格式或大小无效。")
+        }
+        val body = JSONObject().put("mime", mime).put("data", data)
+        val upload = request(session, "api/attachments/upload").post(body.toString().toRequestBody(json)).build()
+        val network = networkFor(session).newBuilder().callTimeout(30, TimeUnit.SECONDS)
+            .writeTimeout(30, TimeUnit.SECONDS).build()
+        network.newCall(upload).execute().use { response ->
+            checkSession(response, session)
+            val source = response.body?.source()
+            val result = if (response.isSuccessful && source != null && !source.request(16L * 1024 + 1)) {
+                runCatching { JSONObject(source.readUtf8()) }.getOrNull()
+            } else null
+            val path = result?.opt("path") as? String
+            val wslPath = result?.opt("wslPath") as? String
+            if (path.isNullOrBlank() || wslPath.isNullOrBlank()) throw GatewayError("UPLOAD_FAILED", "图片上传失败。")
+            JSObject().apply { put("path", path); put("wslPath", wslPath) }
+        }
+    }
+
+    @PluginMethod
+    fun getChatGptStatus(call: PluginCall) = claudeCall(call, ClaudeAction.STATUS, true)
+
+    @PluginMethod
+    fun listChatGptConversations(call: PluginCall) = claudeCall(call, ClaudeAction.LIST, true)
+
+    @PluginMethod
+    fun readChatGptMessages(call: PluginCall) = claudeCall(call, ClaudeAction.HISTORY, true)
+
+    @PluginMethod
+    fun sendChatGptMessage(call: PluginCall) = claudeCall(call, ClaudeAction.SEND, true)
+
+    @PluginMethod
+    fun stopChatGpt(call: PluginCall) = claudeCall(call, ClaudeAction.STOP, true)
+
+    @PluginMethod
+    fun createChatGptConversation(call: PluginCall) = claudeCall(call, ClaudeAction.CREATE, true)
+
+    private fun claudeCall(call: PluginCall, action: ClaudeAction, chat: Boolean = false) {
+        fun reject(failure: AntigravityFailure) {
+            call.reject(failure.message, failure.code, JSObject().apply {
+                put("definite", failure.definite)
+                failure.httpStatus?.let { put("httpStatus", it) }
+            })
+        }
+        try {
+            (if (action == ClaudeAction.CREATE) claudeCreation else providerExecutor).execute {
+                try {
+                    val request = ClaudeRequest(action, call.data, chat)
+                    val session = secureStore.session()
+                        ?: throw AntigravityFailure("SESSION_EXPIRED", "会话已失效，请重新配对。")
+                    if (displayedGateway(session) != request.gateway) {
+                        throw AntigravityFailure("GATEWAY_CHANGED", "配对电脑已变化，请重新打开原对话。")
+                    }
+                    call.resolve(executeClaude(session, request))
+                } catch (error: AntigravityFailure) {
+                    reject(error)
+                } catch (_: Exception) {
+                    reject(AntigravityFailure("READ_FAILED", "暂时无法读取对话。"))
+                }
+            }
+        } catch (_: RejectedExecutionException) {
+            reject(AntigravityFailure("OFFLINE", "AgentRelay 连接已关闭。"))
+        }
+    }
+
+    private fun executeClaude(session: GatewaySession, request: ClaudeRequest): JSObject {
+        try {
+            val client = networkFor(session)
+            val network = if (request.create) client.newBuilder().readTimeout(0, TimeUnit.SECONDS).build() else client
+            return network.newCall(request.request(session)).execute().use { response ->
+                val source = response.body?.source()
+                if (!response.isSuccessful) {
+                    val payload = runCatching {
+                        source?.takeUnless { it.request(16L * 1024 + 1) }?.let { JSONObject(it.readUtf8()) }
+                    }.getOrNull()
+                    if (response.code == 401) submit {
+                        // A provider response for an expired cookie may arrive after renewal or re-pairing.
+                        if (secureStore.session() == session) {
+                            forgetSession()
+                            notifyListeners("connection", state(null))
+                        }
+                    }
+                    throw request.httpError(response.code, payload)
+                }
+                val payload = source?.takeUnless { it.request(4L * 1024 * 1024 + 1) }?.let {
+                    runCatching { JSObject(it.readUtf8()) }.getOrNull()
+                }
+                if (payload == null || !request.validates(payload)) {
+                    if (request.writes) throw request.unknownOperation(response.code)
+                    throw AntigravityFailure("READ_FAILED", "智能体返回了无法识别的数据。", httpStatus = response.code)
+                }
+                val currentOrigin = runCatching { secureStore.session()?.origin }.getOrNull()
+                if (currentOrigin != session.origin) {
+                    if (request.writes) throw request.unknownOperation(response.code)
+                    throw AntigravityFailure("GATEWAY_CHANGED", "配对电脑已变化，请重新打开原对话。")
+                }
+                payload
+            }
+        } catch (error: IOException) {
+            if (request.writes && !isBeforeSend(error)) throw request.unknownOperation()
+            throw AntigravityFailure("OFFLINE", "暂时无法连接电脑，请确认 AgentRelay 网关在线。")
+        }
+    }
+
+    @PluginMethod
+    fun readLocalUsage(call: PluginCall) = onReader(call) {
         val origin = call.getString("gateway") ?: throw GatewayError("INVALID_USAGE", "用量统计请求无效。")
         val from = call.getString("from")
         val hours = call.getInt("hours")
@@ -277,7 +636,7 @@ class GatewayClientPlugin : Plugin() {
     }
 
     @PluginMethod
-    fun listThreads(call: PluginCall) = onWorker(call) {
+    fun listThreads(call: PluginCall) = onReader(call) {
         val cursor = call.getString("cursor")
         if (cursor != null && cursor.length !in 1..2048) {
             throw GatewayError("INVALID_CURSOR", "对话列表分页标记无效，请刷新。")
@@ -317,15 +676,28 @@ class GatewayClientPlugin : Plugin() {
     @PluginMethod
     fun readHistoryDocument(call: PluginCall) = readHistoryMedia(call, HistoryMedia.DOCUMENT)
 
+    @PluginMethod
+    fun readHistoryDocumentPages(call: PluginCall) = readHistoryMedia(call, HistoryMedia.DOCUMENT_PAGES)
+
+    @PluginMethod
+    fun readHistoryDocumentPage(call: PluginCall) = readHistoryMedia(call, HistoryMedia.DOCUMENT_PAGE)
+
     private fun readHistoryMedia(call: PluginCall, media: HistoryMedia) {
         try {
             mediaExecutor.execute {
                 try {
-                    val mediaRequest = HistoryMediaRequest(call.getString("gateway").orEmpty(), call.getString("path").orEmpty(), media)
+                    val mediaRequest = HistoryMediaRequest(call.getString("gateway").orEmpty(), call.getString("path").orEmpty(),
+                        media, call.getInt("page"), call.getInt("width"), call.getString("revision"))
                     val session = secureStore.session()
                         ?: throw HistoryMediaFailure("SESSION_EXPIRED", "会话已失效，请重新配对。")
                     val request = mediaRequest.request(session)
-                    val result = networkFor(session).newCall(request).execute().use { response ->
+                    val client = networkFor(session)
+                    val network = when (media) {
+                        HistoryMedia.DOCUMENT_PAGES -> client.newBuilder().readTimeout(60, TimeUnit.SECONDS).build()
+                        HistoryMedia.DOCUMENT_PAGE -> client.newBuilder().readTimeout(30, TimeUnit.SECONDS).build()
+                        else -> client
+                    }
+                    val result = network.newCall(request).execute().use { response ->
                         readHistoryMediaData(session, mediaRequest, response)
                     }
                     if (secureStore.session() != session) {
@@ -355,17 +727,31 @@ class GatewayClientPlugin : Plugin() {
             }
             throw HistoryMediaFailure("SESSION_EXPIRED", "会话已失效，请重新配对。")
         }
-        if (response.code != 200) throw HistoryMediaFailure("ATTACHMENT_READ_FAILED", "暂时无法读取电脑上的附件。")
+        if (response.code != 200) {
+            val message = runCatching {
+                JSONObject(response.peekBody(8192L).string()).opt("error") as? String
+            }.getOrNull()?.takeIf { it.isNotBlank() && it.length <= 512 }
+            throw HistoryMediaFailure("ATTACHMENT_READ_FAILED", message ?: "暂时无法读取电脑上的附件。")
+        }
         val body = response.body ?: throw HistoryMediaFailure("ATTACHMENT_READ_FAILED", "电脑没有返回附件。")
-        if (request.media == HistoryMedia.DOCUMENT) {
+        if (request.media == HistoryMedia.DOCUMENT || request.media == HistoryMedia.DOCUMENT_PAGES) {
             val source = body.source()
             if (body.contentType()?.type != "application" || body.contentType()?.subtype != "json") {
-                throw HistoryMediaFailure("DOCUMENT_FORMAT", "电脑返回的附件不是可预览的文本。")
+                throw HistoryMediaFailure("DOCUMENT_FORMAT", "电脑返回的文档预览格式无效。")
             }
             if (body.contentLength() > MAX_HISTORY_DOCUMENT_RESPONSE || source.request(MAX_HISTORY_DOCUMENT_RESPONSE + 1)) {
                 throw HistoryMediaFailure("DOCUMENT_TOO_LARGE", "文件预览太大，请在电脑上查看。")
             }
-            val document = request.document(JSONObject(source.readUtf8()))
+            val payload = JSONObject(source.readUtf8())
+            if (request.media == HistoryMedia.DOCUMENT_PAGES) {
+                val pages = request.documentPages(payload)
+                return JSObject().apply {
+                    put("name", pages.name)
+                    put("pageCount", pages.pageCount)
+                    put("revision", pages.revision)
+                }
+            }
+            val document = request.document(payload)
             return JSObject().apply {
                 put("name", document.name)
                 put("text", document.text)
@@ -374,6 +760,9 @@ class GatewayClientPlugin : Plugin() {
         }
         val mime = historyImageMime(body.contentType()?.toString())
             ?: throw HistoryMediaFailure("IMAGE_FORMAT", "不支持这张图片的格式。")
+        if (request.media == HistoryMedia.DOCUMENT_PAGE && mime != "image/webp" && mime != "image/png") {
+            throw HistoryMediaFailure("IMAGE_FORMAT", "文档页面图像格式无效。")
+        }
         val source = body.source()
         if (body.contentLength() > MAX_HISTORY_IMAGE_BYTES || source.request(MAX_HISTORY_IMAGE_BYTES + 1)) {
             throw HistoryMediaFailure("IMAGE_TOO_LARGE", "图片太大，请在电脑上查看原图。")
@@ -391,13 +780,13 @@ class GatewayClientPlugin : Plugin() {
     }
 
     @PluginMethod
-    fun listCodexModels(call: PluginCall) = onWorker(call) {
+    fun listCodexModels(call: PluginCall) = onReader(call) {
         readPage("api/metadata", mapOf("kind" to "models", "fresh" to if (call.getBoolean("fresh", false) == true) "1" else null),
             "暂时无法读取 Codex 模型列表。")
     }
 
     @PluginMethod
-    fun readCodexModelDefaults(call: PluginCall) = onWorker(call) {
+    fun readCodexModelDefaults(call: PluginCall) = onReader(call) {
         val cwd = call.getString("cwd")
         if (cwd != null && (cwd.isBlank() || cwd.length > 4096 || '\u0000' in cwd)) {
             throw GatewayError("INVALID_DIRECTORY", "对话目录无效，无法读取桌面默认设置。")
@@ -423,6 +812,12 @@ class GatewayClientPlugin : Plugin() {
             else -> false
         }
         if (!allowed) throw GatewayError("INVALID_FRAME", "此操作不是安卓对话功能。")
+        val input = frame.optJSONObject("params")?.optJSONArray("input")
+        if (input != null && (0 until input.length()).any { input.optJSONObject(it)?.optString("type") == "image" }) {
+            val session = secureStore.session() ?: throw GatewayError("NOT_SENT", "请重新配对。")
+            if (call.getString("gateway") != displayedGateway(session)) throw GatewayError("NOT_SENT", "配对电脑已变化。")
+            requireImageTls(session)
+        }
         if (raw.length > 65_536 && (raw.toByteArray(Charsets.UTF_8).size > MAX_IMAGE_FRAME || !isBoundedImageMessage(frame))) {
             throw GatewayError("INVALID_FRAME", "图片或消息过大，请减少图片或文字。")
         }
@@ -434,9 +829,9 @@ class GatewayClientPlugin : Plugin() {
     }
 
     private val chatMethods = setOf(
-        "account/rateLimits/read",
+        "account/rateLimits/read", "skills/list", "thread/compact/start",
         "thread/start", "thread/name/set", "thread/resume", "turn/start",
-        "thread/queue/add", "turn/steer", "turn/interrupt",
+        "thread/queue/add", "thread/queue/list", "thread/queue/update", "thread/queue/delete", "turn/steer", "turn/interrupt",
     )
 
     @PluginMethod
@@ -463,6 +858,145 @@ class GatewayClientPlugin : Plugin() {
         return value.name + "=" + value.value
     }
 
+    private val updateExecutor = Executors.newSingleThreadExecutor()
+    private val updating = AtomicBoolean()
+
+    @PluginMethod
+    fun getAppVersion(call: PluginCall) {
+        call.resolve(JSObject().apply {
+            put("versionCode", BuildConfig.VERSION_CODE)
+            put("versionName", BuildConfig.VERSION_NAME)
+        })
+    }
+
+    private fun checkSession(response: Response, session: GatewaySession) {
+        if (response.code != 401) return
+        submit {
+            if (secureStore.session() == session) {
+                forgetSession()
+                notifyListeners("connection", state(null))
+            }
+        }
+        throw GatewayError("SESSION_EXPIRED", "会话已失效，请重新配对。")
+    }
+
+    private fun readJson(session: GatewaySession, endpoint: String): JSObject =
+        networkFor(session).newCall(request(session, endpoint).build()).execute().use { response ->
+            checkSession(response, session)
+            val source = response.body?.source()
+            if (!response.isSuccessful || source == null || source.request(131073L)) {
+                throw GatewayError("UPDATE_FAILED", "无法检查更新。")
+            }
+            JSObject(source.readUtf8())
+        }
+
+    @PluginMethod
+    fun checkAppUpdate(call: PluginCall) = onReader(call) {
+        val session = secureStore.session() ?: throw GatewayError("SESSION_EXPIRED", "请重新配对。")
+        readJson(session, "api/app/update/latest").apply {
+            put("currentVersionCode", BuildConfig.VERSION_CODE)
+            put("currentVersionName", BuildConfig.VERSION_NAME)
+        }
+    }
+
+    @PluginMethod
+    fun installAppUpdate(call: PluginCall) {
+        val hash = call.data.opt("sha256") as? String
+        val code = call.data.opt("versionCode") as? Int
+        if (hash == null || !hash.matches(Regex("[a-f0-9]{64}")) || code == null || code <= BuildConfig.VERSION_CODE) {
+            call.reject("更新信息无效。")
+            return
+        }
+        if (!updating.compareAndSet(false, true)) {
+            call.reject("正在下载更新。")
+            return
+        }
+        try {
+            updateExecutor.execute {
+                try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !context.packageManager.canRequestPackageInstalls()) {
+                        context.startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                            Uri.parse("package:" + context.packageName)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                        call.resolve(JSObject().apply {
+                            put("status", "permission_required")
+                            put("message", "请在打开的系统页面开启「允许安装未知应用」，返回后再次点击「立即更新」。")
+                        })
+                    } else {
+                        downloadUpdate(call, hash, code)
+                    }
+                } catch (_: Exception) {
+                    call.reject("更新失败，请检查连接、存储空间及安装权限。")
+                } finally {
+                    updating.set(false)
+                }
+            }
+        } catch (_: RejectedExecutionException) {
+            updating.set(false)
+            call.reject("更新服务已停止。")
+        }
+    }
+
+    private fun downloadUpdate(call: PluginCall, hash: String, code: Int) {
+        val session = secureStore.session() ?: throw IOException()
+        val client = networkFor(session).newBuilder().readTimeout(120, TimeUnit.SECONDS)
+            .followRedirects(false).build()
+        val dir = File(context.cacheDir, "updates").apply { mkdirs() }
+        val part = File(dir, "agentrelay-update.apk.part")
+        val apk = File(dir, "agentrelay-update.apk")
+        val digest = MessageDigest.getInstance("SHA-256")
+        try {
+            client.newCall(request(session, "api/app/update/apk").build()).execute().use { response ->
+                val body = response.body ?: throw IOException()
+                val total = body.contentLength()
+                if (response.code != 200 || total <= 0) throw IOException()
+                var received = 0L
+                var last = 0L
+                val buffer = ByteArray(65536)
+                part.outputStream().use { out ->
+                    val input = body.byteStream()
+                    while (true) {
+                        val count = input.read(buffer)
+                        if (count < 0) break
+                        out.write(buffer, 0, count)
+                        digest.update(buffer, 0, count)
+                        received += count
+                        val now = SystemClock.elapsedRealtime()
+                        if (now - last >= 150 || received == total) {
+                            last = now
+                            notifyListeners("appUpdateProgress", JSObject().apply {
+                                put("received", received)
+                                put("total", total)
+                                put("percent", received * 100 / total)
+                            })
+                        }
+                    }
+                }
+                if (received != total) throw IOException()
+            }
+            val expected = ByteArray(32) { hash.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
+            if (!MessageDigest.isEqual(digest.digest(), expected)) {
+                part.delete()
+                call.reject("安装包校验失败，已取消安装。")
+                return
+            }
+            if (!part.renameTo(apk)) throw IOException()
+            val info = context.packageManager.getPackageArchiveInfo(apk.absolutePath, 0)
+            if (info == null || info.packageName != context.packageName || info.versionCode != code) {
+                apk.delete()
+                call.reject("安装包应用或版本不匹配。")
+                return
+            }
+            val uri = FileProvider.getUriForFile(context, context.packageName + ".fileprovider", apk)
+            context.startActivity(Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            })
+            call.resolve(JSObject().apply { put("status", "installing") })
+        } finally {
+            part.delete()
+        }
+    }
+
     private fun request(session: GatewaySession, endpoint: String): Request.Builder =
         gatewayRequest(session, endpoint)
 
@@ -476,11 +1010,7 @@ class GatewayClientPlugin : Plugin() {
         val read = Request.Builder().url(url.build()).header("Cookie", session.cookie).build()
         val observed = BackgroundMonitor.revision()
         return networkFor(session).newCall(read).execute().use { response ->
-            if (response.code == 401) {
-                forgetSession()
-                notifyListeners("connection", state(null))
-                throw GatewayError("SESSION_EXPIRED", "会话已失效，请重新配对。")
-            }
+            checkSession(response, session)
             if (!response.isSuccessful) throw GatewayError("READ_FAILED", errorMessage)
             val source = response.body?.source() ?: throw GatewayError("READ_FAILED", errorMessage)
             if (source.request(4L * 1024 * 1024 + 1)) {
@@ -516,29 +1046,94 @@ class GatewayClientPlugin : Plugin() {
         }
     }
 
-    private fun startSocket(session: GatewaySession) {
+    private fun recordDrop(reason: String) {
+        lastDropHeader = formatDropHeader("fg", reason, openedAt?.let { SystemClock.elapsedRealtime() - it } ?: 0L)
+    }
+
+    private fun cancelWithReason(ws: WebSocket, reason: String) {
+        cancelling = true
+        recordDrop(reason)
+        ws.cancel()
+    }
+
+    @Synchronized private fun probeSocket() {
+        val ws = socket ?: return
+        if (connection != "connected" || probe != null || cancelling) return
+        val sentAt = SystemClock.elapsedRealtime()
+        if (!ws.send("""{"type":"ping"}""")) return cancelWithReason(ws, "probe_send_failed")
+        probe = object : Runnable {
+            override fun run() {
+                synchronized(this@GatewayClientPlugin) {
+                    if (socket !== ws || probe !== this) return
+                    probe = null
+                    if (lastFrameAt < sentAt) cancelWithReason(ws, "probe_timeout")
+                }
+            }
+        }.also { mainHandler.postDelayed(it, 10_000L) }
+    }
+
+    // Observe traffic before queued history reads can delay lifecycle callbacks.
+    @Synchronized private fun frameReceived(ws: WebSocket, opening: Boolean = false) {
+        if (socket !== ws || cancelling) return
+        lastFrameAt = SystemClock.elapsedRealtime()
+        probe?.let { mainHandler.removeCallbacks(it) }
+        probe = null
+        if (opening) {
+            openedAt = lastFrameAt
+            lastDropHeader = null
+            handshake?.let { mainHandler.removeCallbacks(it) }
+            handshake = null
+        }
+    }
+
+    @Synchronized private fun startSocket(session: GatewaySession) {
+        if (executor.isShutdown) return
         BackgroundMonitor.session(context, session.origin)
         connection = "connecting"
-        socket = networkFor(session).newWebSocket(request(session, "ws").build(), object : WebSocketListener() {
+        cancelling = false
+        openedAt = null
+        val upgrade = request(session, "ws")
+        lastDropHeader?.let { upgrade.header("X-DeskDuo-Last-Drop", it) }
+        val ws = tailnetNetwork(socketClient, session).newWebSocket(upgrade.build(), object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                frameReceived(webSocket, opening = true)
                 submit {
-                    if (socket !== webSocket) return@submit
+                    if (socket !== webSocket || cancelling) return@submit
                     connection = "connected"
                     notifyListeners("connection", state(session))
                 }
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
+                frameReceived(webSocket)
                 if (text.length > 1_048_576) return
                 submit {
                     if (socket === webSocket) {
                         val message = runCatching { JSONObject(text) }.getOrNull() ?: return@submit
+                        val msgType = message.optString("type")
+                        if (msgType == "pong") return@submit
+                        if (msgType == "notification.dismiss") {
+                            val dismissProvider = message.optString("provider")
+                            val dismissId = message.optString("conversationId")
+                            val dismissAt = message.optLong("at", 0L)
+                            if (dismissProvider.isNotBlank() && dismissId.isNotBlank()) {
+                                BackgroundMonitor.dismissConversation(
+                                    context.applicationContext,
+                                    dismissProvider,
+                                    dismissId,
+                                    dismissAt,
+                                    session.origin,
+                                )
+                            }
+                            return@submit
+                        }
                         if (notificationLookup.receive(context, message)) {
                             if (BackgroundMonitor.enabled(context) && BackgroundMonitor.hasPermission(context)) notificationLookup.request(webSocket)
                             return@submit
                         }
                         val provider = message.optString("provider")
                         if ((provider.isNotEmpty() && provider != "codex") || message.optString("method").startsWith("provider/")) {
+                            BackgroundMonitor.readProviderFrame(context, message)
                             notifyListeners("chatFrame", JSObject().put("frame", text))
                             return@submit
                         }
@@ -553,19 +1148,31 @@ class GatewayClientPlugin : Plugin() {
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                 webSocket.close(1000, null)
-                endSocket(webSocket, session, code == 1008)
+                endSocket(webSocket, session, code == 1008, "close_$code")
             }
 
             override fun onFailure(webSocket: WebSocket, error: Throwable, response: Response?) {
-                endSocket(webSocket, session, response?.code == 401)
+                endSocket(webSocket, session, response?.code == 401, error.javaClass.simpleName)
             }
         })
+        socket = ws
+        handshake = Runnable {
+            synchronized(this) {
+                if (socket === ws && handshake != null && connection == "connecting") {
+                    cancelWithReason(ws, "handshake_timeout")
+                }
+            }
+        }.also { mainHandler.postDelayed(it, 20_000L) }
     }
 
-    private fun endSocket(openSocket: WebSocket, session: GatewaySession, unauthorized: Boolean) {
+    private fun endSocket(openSocket: WebSocket, session: GatewaySession, unauthorized: Boolean, reason: String) {
         submit {
-            if (socket !== openSocket) return@submit
-            stopSocket()
+            synchronized(this) {
+                if (socket !== openSocket) return@submit
+                if (!cancelling) recordDrop(reason)
+                stopSocket()
+            }
+            client.connectionPool.evictAll()
             if (unauthorized) {
                 if (secureStore.session() == session) secureStore.clearSession()
                 BackgroundMonitor.session(context, null)
@@ -582,7 +1189,11 @@ class GatewayClientPlugin : Plugin() {
         BackgroundMonitor.session(context, null)
     }
 
-    private fun stopSocket() {
+    @Synchronized private fun stopSocket() {
+        handshake?.let { mainHandler.removeCallbacks(it) }
+        handshake = null
+        probe?.let { mainHandler.removeCallbacks(it) }
+        probe = null
         notificationLookup.clear()
         socket?.cancel()
         socket = null
@@ -597,32 +1208,72 @@ class GatewayClientPlugin : Plugin() {
         }
     }
 
-    private fun onWorker(call: PluginCall, operation: () -> JSObject) {
-        submit {
+    private fun onReader(call: PluginCall, operation: () -> JSObject) =
+        onWorker(call, readExecutor, operation)
+
+    private fun onWorker(call: PluginCall, pool: java.util.concurrent.Executor = executor, operation: () -> JSObject) {
+        submit(pool) {
             try {
                 call.resolve(operation())
             } catch (failure: GatewayError) {
                 call.reject(failure.message, failure.kind)
             } catch (_: IOException) {
-                call.reject("暂时无法连接电脑，请确认 Tailscale 和 AgentRelay 网关在线。", "OFFLINE")
+                call.reject("暂时无法连接电脑，请确认 AgentRelay 网关和云服务器中继或 Tailscale 在线。", "OFFLINE")
             } catch (_: Exception) {
                 call.reject("无法恢复本机配对，请在设置中断开后重新扫码。", "LOCAL_STATE")
             }
         }
     }
 
-    private fun submit(task: () -> Unit) {
-        try { executor.execute(task) } catch (_: RejectedExecutionException) { /* Activity has closed. */ }
+    private fun submit(pool: java.util.concurrent.Executor = executor, task: () -> Unit) {
+        try { pool.execute(task) } catch (_: RejectedExecutionException) { /* Activity has closed. */ }
     }
 
-    override fun handleOnResume() { BackgroundMonitor.activity(context, true) }
+    private fun syncRecentDismissalsOnResume() {
+        val appContext = context.applicationContext
+        readExecutor.execute {
+            runCatching {
+                val session = secureStore.session() ?: return@runCatching
+                BackgroundMonitor.restoreOrigin(session.origin)
+                val req = gatewayRequest(session, "api/notifications/recent").build()
+                networkFor(session).newCall(req).execute().use { response ->
+                    if (!response.isSuccessful) return@use
+                    val payload = JSONObject(response.body?.string() ?: return@use)
+                    val dismissed = payload.optJSONArray("dismissed") ?: return@use
+                    for (i in 0 until dismissed.length()) {
+                        val entry = dismissed.optJSONObject(i) ?: continue
+                        val p = entry.optString("provider")
+                        val cid = entry.optString("conversationId")
+                        val at = entry.optLong("at", 0L)
+                        if (p.isNotBlank() && cid.isNotBlank()) {
+                            BackgroundMonitor.dismissConversation(appContext, p, cid, at, session.origin)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    override fun handleOnResume() {
+        runCatching { secureStore.session()?.origin }.getOrNull()?.let { BackgroundMonitor.restoreOrigin(it) }
+        BackgroundMonitor.activity(context, true)
+        probeSocket()
+        syncRecentDismissalsOnResume()
+    }
     override fun handleOnPause() { BackgroundMonitor.activity(context, false) }
 
     override fun handleOnDestroy() {
-        socket?.cancel()
         executor.shutdownNow()
+        stopSocket()
+        readExecutor.shutdownNow()
+        claudeCreation.shutdownNow()
         providerExecutor.shutdownNow()
+        updateExecutor.shutdownNow()
         mediaExecutor.shutdownNow()
+        transcriptions.values.forEach { it.cancel() }
+        voiceExecutor.shutdownNow()
+        socketClient.dispatcher.cancelAll()
+        socketClient.connectionPool.evictAll()
         client.dispatcher.cancelAll()
         client.connectionPool.evictAll()
     }

@@ -1,20 +1,24 @@
+import { fitHistory, toolDetail } from '../history-budget.js';
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, open, realpath, type FileHandle } from 'node:fs/promises';
 import path from 'node:path';
 
 const UUID = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
-const SCAN_BYTES = 1024 * 1024;
-const RECORD_BYTES = 512 * 1024;
+const SCAN_BYTES = 16 * 1024 * 1024;
+const CHUNK_BYTES = 512 * 1024;
+const RECORD_BYTES = SCAN_BYTES;
 const PAGE_BYTES = 1024 * 1024;
 const ANCHOR_BYTES = 64;
 const LF = 10;
 
 export type AntigravityMessage = {
   id: string;
-  kind: 'user' | 'assistant' | 'systemNote';
+  kind: 'user' | 'assistant' | 'thinking' | 'activity' | 'systemNote';
   text: string;
   createdAt: string | null;
+  label?: string;
+  detailText?: string;
 };
 
 export type AntigravityConfirmedMessage = { conversationId: string; stepIndex: number; text: string };
@@ -38,7 +42,7 @@ type HistoryOptions = {
   confirmed?: readonly AntigravityConfirmedMessage[];
   sent?: readonly AntigravitySentMessage[];
 };
-type HistoryCursor = { end: number; below: number | null; discardTail: boolean; anchor: string };
+type HistoryCursor = { end: number; below: number | null; discardTail: boolean; anchor: string; full?: boolean };
 type CandidateWindow = { id: string; text: string; since: number; until: number };
 type SentIndex = ReadonlyMap<string, CandidateWindow[]>;
 
@@ -66,16 +70,23 @@ function parseCursor(value: string, id: string): HistoryCursor {
     const parsed: unknown = JSON.parse(Buffer.from(value.slice(4), 'base64url').toString('utf8'));
     if (!object(parsed) || parsed.id !== id || !natural(parsed.end) || parsed.end === 0
       || (parsed.below !== null && !natural(parsed.below))
+      || (parsed.full !== undefined && typeof parsed.full !== 'boolean')
       || typeof parsed.discardTail !== 'boolean' || typeof parsed.anchor !== 'string'
       || !/^[\da-f]{32}$/.test(parsed.anchor)) throw new Error();
-    return { end: parsed.end, below: parsed.below, discardTail: parsed.discardTail, anchor: parsed.anchor };
+    return { end: parsed.end, below: parsed.below, discardTail: parsed.discardTail, anchor: parsed.anchor, full: parsed.full === true };
   } catch {
     throw new AntigravityHistoryError('invalid_cursor');
   }
 }
 
-export async function openTranscript(root: string, id: string): Promise<FileHandle | undefined> {
+const transcriptFiles = ['transcript.jsonl', 'transcript_full.jsonl', 'powertools-telemetry.jsonl'] as const;
+
+export async function openTranscript(
+  root: string, id: string, target: boolean | typeof transcriptFiles[number] = false,
+): Promise<FileHandle | undefined> {
   if (!UUID.test(id)) throw new AntigravityHistoryError('invalid_conversation');
+  const filename = typeof target === 'boolean' ? transcriptFiles[target ? 2 : 0] : target;
+  if (!transcriptFiles.includes(filename)) throw new AntigravityHistoryError('history_unavailable');
   const missing = (error: unknown) => (error as NodeJS.ErrnoException)?.code === 'ENOENT';
   let file: string;
   try {
@@ -88,7 +99,7 @@ export async function openTranscript(root: string, id: string): Promise<FileHand
         throw new AntigravityHistoryError('history_unavailable');
       }
     }
-    file = path.join(current, 'transcript.jsonl');
+    file = path.join(current, filename);
     const entry = await lstat(file, { bigint: true });
     if (!entry.isFile() || entry.isSymbolicLink() || entry.nlink !== 1n || path.relative(file, await realpath(file))) {
       throw new AntigravityHistoryError('history_unavailable');
@@ -142,11 +153,11 @@ function indexSent(sent: readonly AntigravitySentMessage[]): SentIndex {
   return index;
 }
 
-function confirmedSentText(mode: AntigravitySentMessage['mode'], content: unknown, time: number, sent: SentIndex) {
+function confirmedSentText(mode: AntigravitySentMessage['mode'], content: unknown, time: number, sent: SentIndex, nativeUser = false) {
   if (!sent.size || !Number.isFinite(time) || typeof content !== 'string') return;
   let text: string;
   let observed = time;
-  if (mode === 'idle') {
+  if (mode === 'idle' && !nativeUser) {
     const header = '<SYSTEM_MESSAGE>\n[Message] timestamp=';
     const footer = '\n</SYSTEM_MESSAGE>';
     const start = content.lastIndexOf(header);
@@ -157,11 +168,11 @@ function confirmedSentText(mode: AntigravitySentMessage['mode'], content: unknow
     observed = utcTime(match[1]);
     text = match[2];
   } else {
-    const header = '<USER_REQUEST>\n';
-    const delimiter = '\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\n';
-    const end = content.indexOf(delimiter, header.length);
-    if (!content.startsWith(header) || end < 0) return;
-    text = content.slice(header.length, end);
+    if (!nativeUser && (!content.startsWith('<USER_REQUEST>\n') ||
+        !content.includes('\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\n'))) return;
+    const range = requestRange(content);
+    if (!range || range.end < 0) return;
+    text = content.slice(range.start, range.end).replace(/^\r?\n|\r?\n$/g, '');
   }
   const candidates = sent.get(mode + '\0' + text)?.filter(range =>
     time >= range.since && time <= range.until && observed >= range.since && observed <= range.until);
@@ -224,13 +235,45 @@ function projectRecord(line: Buffer, confirmed: ReadonlyMap<number, string>, sen
   let operationId: string | undefined;
   let kind: AntigravityMessage['kind'];
   if (row.type === 'PLANNER_RESPONSE' && row.source === 'MODEL') {
-    kind = 'assistant';
-    text = row.content;
+    const messages: AntigravityMessage[] = [];
+    if (typeof row.thinking === 'string' && row.thinking.trim()) {
+      messages.push({ id: id + ':thinking', kind: 'thinking', text: row.thinking.trim(), createdAt });
+    }
+    if (Array.isArray(row.tool_calls)) {
+      row.tool_calls.forEach((rawTool, index) => {
+        if (!object(rawTool)) return;
+        const label = typeof rawTool.name === 'string' && rawTool.name.trim() ? rawTool.name.trim() : 'tool';
+        const args = rawTool.args;
+        let summary = label;
+        let detailText: string | undefined;
+        if (args !== undefined) {
+          if (object(args) && typeof args.toolSummary === 'string' && args.toolSummary.trim()) {
+            summary = args.toolSummary.trim().replace(/^"(.*)"$/, '$1');
+          } else {
+            try { summary = JSON.stringify(args).slice(0, 160); } catch { summary = label; }
+          }
+          try { detailText = toolDetail(args); } catch { /* ignore */ }
+        }
+        messages.push({
+          id: id + ':tool:' + index,
+          kind: 'activity',
+          label,
+          text: summary.slice(0, 160),
+          ...(detailText ? { detailText } : {}),
+          createdAt,
+        });
+      });
+    }
+    if (typeof row.content === 'string' && row.content.trim()) {
+      messages.push({ id, kind: 'assistant', text: row.content, createdAt });
+    }
+    return messages.length ? { step, messages, operationId } : undefined;
   } else if (row.type === 'USER_INPUT' && row.source === 'USER_EXPLICIT' && typeof row.content === 'string') {
     const request = requestRange(row.content);
     const note = !request ? settingsNote(row.content) : request.end >= 0
       ? settingsNote(row.content.slice(request.end + '</USER_REQUEST>'.length)) : undefined;
     const user = visibleAntigravityUserText(row.content);
+    if (user && request) operationId = confirmedSentText('idle', row.content, time, sent, true)?.id;
     const messages: AntigravityMessage[] = [];
     if (user) messages.push({ id, kind: 'user', text: user, createdAt });
     if (note) messages.push({ id: id + ':settings', kind: 'systemNote', text: note, createdAt });
@@ -240,7 +283,11 @@ function projectRecord(line: Buffer, confirmed: ReadonlyMap<number, string>, sen
     kind = 'user';
     text = confirmed.get(step);
     if (text === undefined) {
-      const own = confirmedSentText(row.type === 'SYSTEM_MESSAGE' ? 'idle' : 'steer', row.content, time, sent);
+      // SDK steering envelopes include additional private metadata. Only a
+      // bare SDK request can also represent a native idle user message.
+      const bare = row.type === 'USER_INPUT' && typeof row.content === 'string' &&
+        row.content.startsWith('<USER_REQUEST>') && row.content.trimEnd().endsWith('</USER_REQUEST>');
+      const own = confirmedSentText(row.type === 'SYSTEM_MESSAGE' || bare ? 'idle' : 'steer', row.content, time, sent, bare);
       text = own?.text;
       operationId = own?.id;
     }
@@ -257,7 +304,9 @@ export async function readAntigravityHistory(
   if (!UUID.test(conversationId)) throw new AntigravityHistoryError('invalid_conversation');
   const cursor = options.before !== undefined ? parseCursor(options.before, conversationId) : undefined;
   const limit = natural(options.limit) ? Math.min(Math.max(options.limit, 1), 100) : 40;
-  const handle = await openTranscript(transcriptRoot, conversationId);
+  const fullHandle = !cursor || cursor.full
+    ? await openTranscript(transcriptRoot, conversationId, 'transcript_full.jsonl') : undefined;
+  const handle = fullHandle ?? (cursor?.full ? undefined : await openTranscript(transcriptRoot, conversationId));
   if (!handle) {
     if (cursor) throw new AntigravityHistoryError('invalid_cursor');
     return { items: [], nextCursor: null };
@@ -273,7 +322,6 @@ export async function readAntigravityHistory(
       .map(row => [row.stepIndex, row.text]));
     const sent = indexSent(options.sent ?? []);
     const start = Math.max(0, end - SCAN_BYTES);
-    const data = await readBytes(handle, start, end);
     const page: { messages: AntigravityMessage[]; operationId?: string | undefined }[] = [];
     let below = cursor?.below ?? null;
     let bytes = 0;
@@ -284,7 +332,7 @@ export async function readAntigravityHistory(
       if (boundary > 0) {
         const anchor = await cursorAnchor(handle, boundary);
         nextCursor = 'ag1.' + Buffer.from(JSON.stringify({
-          id: conversationId, end: boundary, below, discardTail, anchor,
+          id: conversationId, end: boundary, below, discardTail, anchor, ...(fullHandle ? { full: true } : {}),
         })).toString('base64url');
       }
       page.reverse();
@@ -296,41 +344,52 @@ export async function readAntigravityHistory(
         ...(matchedOpIds.length ? { matchedOpIds } : {}) };
     };
 
-    let lineEnd = data.length;
-    if (cursor?.discardTail) {
-      lineEnd = data.lastIndexOf(LF);
-      if (lineEnd < 0) return await finish(start, true);
-    } else if (data.at(-1) === LF) lineEnd--;
-    // Read a bounded suffix. Native step indexes grow monotonically, so the newest
-    // record for an index wins even if a duplicate is repeated in an older page.
-    while (lineEnd > 0) {
-      const separator = data.lastIndexOf(LF, lineEnd - 1);
-      if (separator < 0 && start > 0) {
-        // A record crossing this window is read on the next page, unless it is
-        // longer than the whole window. In that case skip its remaining bytes.
-        const boundary = start + (lineEnd < data.length ? lineEnd + 1 : lineEnd);
-        return await (boundary < end ? finish(boundary) : finish(start, true));
-      }
-      const row = projectRecord(data.subarray(separator + 1, lineEnd), confirmed, sent);
-      if (row && (below === null || row.step < below)
-        && (row.operationId === undefined || !projectedOperations.has(row.operationId))) {
-        const rowBytes = Buffer.byteLength(JSON.stringify(row.messages));
-        if (rowBytes > PAGE_BYTES) {
-          lineEnd = separator;
-          continue;
+    // Keep offsets in bytes. A separator belongs to the earlier record's cursor.
+    let boundary = end;
+    let discardTail = cursor?.discardTail ?? false;
+    const carry: Buffer[] = [];
+    let chunkEnd = end;
+    while (chunkEnd > start) {
+      const chunkStart = Math.max(start, chunkEnd - CHUNK_BYTES);
+      const data = await readBytes(handle, chunkStart, chunkEnd);
+      chunkEnd = chunkStart;
+      let lineEnd = data.length;
+      while (lineEnd > 0) {
+        const separator = data.lastIndexOf(LF, lineEnd - 1);
+        const fragment = data.subarray(separator + 1, lineEnd);
+        if (separator < 0 && chunkStart > 0) {
+          if (!discardTail) carry.push(fragment);
+          break;
         }
-        // Keep a request and its setting note on the same side of the cursor.
-        if ((messageCount && messageCount + row.messages.length > limit) || bytes + rowBytes > PAGE_BYTES) {
-          return await finish(start + lineEnd + (lineEnd < data.length ? 1 : 0));
+        const lineStart = chunkStart + separator + 1;
+        if (!discardTail) {
+          // Decode only complete lines, joining even a multi-chunk record just once.
+          const line = carry.length ? Buffer.concat([fragment, ...carry.reverse()]) : fragment;
+          carry.length = 0;
+          const row = projectRecord(line, confirmed, sent);
+          // Native step indexes grow monotonically. The newest copy wins across pages.
+          if (row && (below === null || row.step < below)
+            && (row.operationId === undefined || !projectedOperations.has(row.operationId))) {
+            const rowBytes = fitHistory(row.messages, PAGE_BYTES);
+            // Keep a request and its setting note on the same side of the cursor.
+            if ((messageCount && messageCount + row.messages.length > limit) || bytes + rowBytes > PAGE_BYTES) {
+              return await finish(boundary);
+            }
+            page.push(row);
+            if (row.operationId !== undefined) projectedOperations.add(row.operationId);
+            bytes += rowBytes;
+            messageCount += row.messages.length;
+            below = row.step;
+            if (messageCount >= limit || bytes >= PAGE_BYTES) return await finish(lineStart);
+          }
         }
-        page.push(row);
-        if (row.operationId !== undefined) projectedOperations.add(row.operationId);
-        bytes += rowBytes;
-        messageCount += row.messages.length;
-        below = row.step;
+        discardTail = false;
+        boundary = lineStart;
+        lineEnd = separator;
       }
-      lineEnd = separator;
     }
+    // Retry a partial record from its end, unless it already filled the entire window.
+    if (start > 0) return await (boundary < end ? finish(boundary) : finish(start, true));
     return await finish(start);
   } catch (error) {
     if (error instanceof AntigravityHistoryError) throw error;

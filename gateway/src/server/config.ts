@@ -1,12 +1,20 @@
 import 'dotenv/config';
 
+import { X509Certificate } from 'node:crypto';
+import { isIPv4 } from 'node:net';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { parseOriginList, resolvePublicOrigins } from './origin-policy.js';
+import { normalizeOrigin, parseOriginList, resolvePublicOrigins } from './origin-policy.js';
 import { proxyTrust } from './request-security.js';
 
 export interface AppConfig {
+  relayTlsPort?: number;
+  relayTlsHost?: string;
+  relayTlsCertFile?: string;
+  relayTlsKeyFile?: string;
+  relayOrigin: string | null;
+  relayCertSha256: string | null;
   host: string;
   port: number;
   publicOrigin: string | null;
@@ -95,6 +103,30 @@ function resolveCodexBinary(candidates: string[]): string {
 
 const dataDir = path.resolve(process.env.DATA_DIR?.trim() || 'data');
 const codexHome = path.resolve(process.env.CODEX_HOME?.trim() || path.join(os.homedir(), '.codex'));
+const relayValue = process.env.RELAY_ORIGIN?.trim() || null;
+const relayOrigin = normalizeOrigin(relayValue);
+if (relayValue && (!/^https:\/\/[^/?#@\\\s]+\/?$/i.test(relayValue) || !relayOrigin?.startsWith('https://'))) {
+  throw new Error('Invalid RELAY_ORIGIN: expected an HTTPS origin');
+}
+let relayCertSha256 = process.env.RELAY_CERT_SHA256?.trim().toLowerCase() || null;
+if (relayCertSha256 && !/^[0-9a-f]{64}$/.test(relayCertSha256)) {
+  throw new Error('Invalid RELAY_CERT_SHA256: expected 64 hexadecimal characters');
+}
+const relayTlsCertFile = process.env.RELAY_TLS_CERT_FILE?.trim();
+const relayTlsKeyFile = process.env.RELAY_TLS_KEY_FILE?.trim();
+const portText = process.env.RELAY_TLS_PORT?.trim();
+if (portText && (!/^[1-9]\d*$/.test(portText) || Number(portText) > 65535 || !relayTlsCertFile || !relayTlsKeyFile)) {
+  throw new Error('RELAY_TLS_PORT requires a valid port, RELAY_TLS_CERT_FILE and RELAY_TLS_KEY_FILE.');
+}
+if (relayTlsCertFile) {
+  const pin = new X509Certificate(fs.readFileSync(relayTlsCertFile)).fingerprint256.replaceAll(':', '').toLowerCase();
+  if (relayCertSha256 && relayCertSha256 !== pin) throw new Error('RELAY_CERT_SHA256 does not match RELAY_TLS_CERT_FILE.');
+  relayCertSha256 = pin;
+}
+if (relayOrigin && isIPv4(new URL(relayOrigin).hostname) && !relayCertSha256) {
+  throw new Error('IPv4 RELAY_ORIGIN requires RELAY_CERT_SHA256 or RELAY_TLS_CERT_FILE.');
+}
+
 const { publicOrigin, publicOrigins } = resolvePublicOrigins(
   process.env.PUBLIC_ORIGIN,
   process.env.PUBLIC_ORIGINS
@@ -110,12 +142,19 @@ const lanOrigins = lanPort && lanHost === 'lan' ? [...new Set([
 ])].map(address => `${process.env.LAN_CERT_FILE && process.env.LAN_KEY_FILE ? 'https' : 'http'}://${address}:${lanPort}`) : [];
 
 export const config: AppConfig = {
+  relayTlsHost: process.env.RELAY_TLS_HOST?.trim() || '127.0.0.1',
+  ...(portText ? { relayTlsPort: Number(portText) } : {}),
+  ...(relayTlsCertFile ? { relayTlsCertFile } : {}),
+  ...(relayTlsKeyFile ? { relayTlsKeyFile } : {}),
+  relayOrigin,
+  relayCertSha256,
   host: lanHost === 'tailscale' ? '127.0.0.1' : process.env.HOST?.trim() || '127.0.0.1',
   port: Number.parseInt(process.env.PORT?.trim() || '4545', 10),
   publicOrigin,
   publicOrigins,
   allowedOrigins: [...new Set([
     ...publicOrigins,
+    ...(relayOrigin ? [relayOrigin] : []),
     ...parseOriginList(process.env.ALLOWED_ORIGINS, 'ALLOWED_ORIGINS'),
     ...lanOrigins
   ])],

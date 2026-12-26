@@ -12,7 +12,7 @@ const limit = 100;
 function validRef(value: unknown): value is ConversationRef {
   const ref = value as Partial<ConversationRef> | undefined;
   return Boolean(ref && typeof ref.gateway === 'string' && ref.gateway.length <= 1024
-    && (ref.provider === 'codex' || ref.provider === 'antigravity')
+    && (ref.provider === 'codex' || ref.provider === 'antigravity' || ref.provider === 'claude' || ref.provider === 'chatgpt')
     && typeof ref.conversationId === 'string' && ref.conversationId.length > 0 && ref.conversationId.length <= 180);
 }
 

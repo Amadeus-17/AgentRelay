@@ -1,0 +1,9 @@
+torch>=2.2
+transformers>=4.46,<5
+peft>=0.13,<0.19
+trl>=0.12,<0.25
+datasets>=2.21
+accelerate>=1.0
+safetensors
+sentencepiece
+# bitsandbytes is optional. This recipe uses full-precision LoRA adapters.

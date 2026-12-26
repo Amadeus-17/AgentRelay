@@ -39,12 +39,9 @@ export function normalizeMathDelimiters(text: string): string {
     if (end < 0 || (ranges[range] && ranges[range]![0] < end + 2)) continue;
     const value = text.slice(start + 2, end);
     if (!value.trim() || (!display && /[\r\n]/.test(value))) continue;
-    const standalone = display && !/[\r\n]/.test(value) &&
-      !text.slice(text.lastIndexOf('\n', start - 1) + 1, start).trim() &&
-      !text.slice(end + 2, text.indexOf('\n', end + 2) < 0 ? text.length : text.indexOf('\n', end + 2)).trim();
-    const delimiter = display ? (standalone ? '$$\n' : '$$') : '$';
-    const suffix = display ? (standalone ? '\n$$' : '$$') : '$';
-    output += text.slice(cursor, start) + delimiter + (display ? value : value.trim()) + suffix;
+    const standalone = display && !text.slice(text.lastIndexOf('\n', start - 1) + 1, start).trim() &&
+      (/[\r\n]/.test(value) || /^[ \t]*(?:\r?\n|$)/.test(text.slice(end + 2)));
+    output += text.slice(cursor, start) + (standalone ? `$$\n${value.trim()}\n$$` : display ? `$$${value}$$` : `$${value.trim()}$`);
     cursor = end + 2;
   }
   return cursor ? output + text.slice(cursor) : text;
@@ -62,12 +59,19 @@ export function remarkMathText() {
           const fenceLength = /^[ \t]*(\${2,})/.exec(raw)?.[1]?.length ?? 2;
           const lastLine = raw.slice(raw.lastIndexOf('\n') + 1).replace(/^[ \t]*(?:>[ \t]*)*/, '').trim();
           const unclosed = node.type === 'math' && (firstBreak < 0 ||
-            !/^\$+$/.test(lastLine) || lastLine.length < fenceLength);
+            !new RegExp('\\${' + fenceLength + ',}$').test(lastLine));
           const currency = node.type === 'inlineMath' && !raw.startsWith('$$') &&
             (/^\$\s|\s\$$/.test(raw) || (/^\$\d/.test(raw) && /^\d/.test(source.slice(node.position!.end.offset))));
           if (protectedText || unclosed || currency) {
             const text: Nodes = { type: 'text', value: raw };
             return node.type === 'math' ? { type: 'paragraph' as const, children: [text] } : text;
+          }
+          if (node.type === 'math' && !/^\$+$/.test(lastLine)) {
+            // remark-math stores the opening line as metadata and keeps an attached closer in the body.
+            const first = raw.slice(fenceLength, firstBreak).trim();
+            node.value = [first, node.value.trimEnd().replace(/\$+$/, '')].filter(Boolean).join('\n');
+            const code = node.data?.hChildren?.[0];
+            if (code?.type === 'element') code.children = [{ type: 'text', value: node.value }];
           }
           if (node.type === 'inlineMath' && raw.startsWith('$$') && node.data) {
             node.data.hProperties = { className: ['language-math', 'math-display'] };

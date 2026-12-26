@@ -1,6 +1,13 @@
-# AgentRelay · 接力
+# AgentRelay · 接力（Amadeus-17 Fork）
 
-在安卓手机上接着用电脑里的 **Codex 桌面版** 和 **Antigravity 桌面版**：看对话、发消息、任务运行中插话、处理审批、看额度和用量。电脑上的智能体照常运行，手机只是另一个入口。
+> **上游出处与版本基线**：本仓库 Fork 自 [QianLei31/AgentRelay](https://github.com/QianLei31/AgentRelay)（遵循原 **MIT** 开源协议，见 [LICENSE](LICENSE)），基于上游 **`v0.6.22`** 源码进行二次开发与持续演进（上游最新主分支已同步保留在 `upstream-main` 分支供对照参考）。
+>
+> **本分支主要新增与扩展**：
+> - 新增 **Claude Code（WSL）** 与 **ChatGPT** 远程协作接入；
+> - 新增 **Butler 语音助手**、本地语音转写链路（ASR / 规则清理 / 风格改写脚本，详见 `tools/voice-asr-train/` 与 `tools/voice-style-train/`）；
+> - 新增可选 **云端 FRP 加密中转部署脚本**（`deploy/cloud-frp/`，需自行填入服务器地址与令牌）、Android 应用内更新提示及连接稳定性修复。
+
+在安卓手机上接着用电脑里的 **Codex 桌面版**、**Antigravity 桌面版** 与 **Claude Code（WSL）**：看对话、发消息、任务运行中插话、处理审批、看额度和用量。电脑上的智能体照常运行，手机只是另一个入口。
 
 > English summary: AgentRelay lets an Android phone continue conversations that run in Codex Desktop and the Antigravity desktop app on a Windows PC, over Tailscale. It has a Windows gateway (tray app + Node server) and a Capacitor Android app. Status: personal project, Windows + Android only, no prebuilt releases yet. See "Risks" before use.
 

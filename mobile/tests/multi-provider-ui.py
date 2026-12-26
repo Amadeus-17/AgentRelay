@@ -536,19 +536,21 @@ def test_antigravity_creation(page, comparison_dir):
     selector.click()
     page.get_by_role('dialog', name='选择项目').get_by_role('button', name='没有旧会话的项目', exact=False).click()
     expect(selector).to_contain_text('没有旧会话的项目')
-    model = page.get_by_role('button', name='初始模型')
-    expect(model).to_contain_text('Claude Sonnet 5.5 (Medium)')
+    expect(page.get_by_role('button', name='模型', exact=True)).to_contain_text('Claude Sonnet 5.5')
+    model = page.get_by_role('button', name='推理强度', exact=True)
+    expect(model).to_contain_text('中')
     model.click()
-    models = page.get_by_role('dialog', name='选择初始模型')
-    expect(models.get_by_role('button', name='Claude Sonnet 5.5 (Medium)', exact=False)).to_have_attribute('aria-pressed', 'true')
-    verified = models.get_by_role('button', name='Claude Sonnet 5.5 (Low)', exact=False)
+    models = page.get_by_role('dialog', name='模型与推理')
+    expect(models.get_by_role('button', name='中', exact=True)).to_have_attribute('aria-pressed', 'true')
+    verified = models.get_by_role('button', name='轻度', exact=True)
     expect(verified).to_be_visible()
     expect(models.get_by_text('synthetic/vendor-model')).to_have_count(0)
     expect(models.get_by_text('synthetic-unmatched-model')).to_have_count(0)
     if comparison_dir is not None:
         page.screenshot(path=comparison_dir / '06-antigravity-initial-model.png', animations='disabled')
     verified.click()
-    expect(model).to_contain_text('Claude Sonnet 5.5 (Low)')
+    models.get_by_role('button', name='完成').click()
+    expect(model).to_contain_text('轻度')
     first_message = '新会话首句\n继续保留换行'
     draft.fill(first_message)
     assert page.evaluate('providerFixture.creations.length') == 0
@@ -580,7 +582,24 @@ def test_antigravity_creation(page, comparison_dir):
     page.wait_for_function("""providerFixture.requests.some(r => r.method === 'getAntigravityOperation' &&
       r.params.opId === providerFixture.creations[0].opId)""")
     assert page.evaluate('providerFixture.creations.length') == 1
+    # Reopening creation must not bind the composer to the unconfirmed operation.
+    enter_new_chat('Antigravity 已有会话')
+    expect(draft).to_have_value('')
+    expect(selector).to_be_enabled()
+    next_message = '另一条独立的新对话'
+    draft.fill(next_message)
+    expect(send).to_be_enabled()
+    review = page.get_by_role('button', name='查看上次创建', exact=True)
+    review.click()
+    expect(draft).to_have_value(first_message)
+    expect(send).to_be_disabled()
+    page.get_by_role('button', name='另开新对话', exact=True).click()
+    expect(draft).to_have_value(next_message)
+    expect(send).to_be_enabled()
     page.evaluate("providerFixture.creationReceipt('applied'); providerFixture.publishCreation()")
+    expect(draft).to_have_value(next_message)
+    expect(review).to_be_visible()
+    review.click()
     created = page.get_by_role('heading', name='新建的模拟会话', exact=False)
     expect(created).to_contain_text('新建的模拟会话')
     assert page.evaluate('providerFixture.createdId') in created.get_attribute('aria-label')
@@ -589,6 +608,14 @@ def test_antigravity_creation(page, comparison_dir):
     assert page.evaluate("""providerFixture.creations.length === 1 && !providerFixture.posted.length &&
         providerFixture.requests.some(r => r.method === 'readAntigravityMessages' &&
           r.params.conversationId === providerFixture.createdId)""")
+    enter_new_chat('Antigravity 已有会话')
+    expect(draft).to_have_value(next_message)
+    send.click()
+    page.wait_for_function('providerFixture.creations.length === 2')
+    assert page.evaluate("""text => providerFixture.creations[1].text === text &&
+        providerFixture.creations[1].opId !== providerFixture.creations[0].opId""", next_message)
+    page.evaluate("providerFixture.creationReceipt('failed')")
+    expect(send).to_be_enabled()
 
 
 def test_antigravity_restart(page):
@@ -883,7 +910,8 @@ def test_antigravity_conversation_controls(page, comparison_dir):
     dock = page.get_by_role('region', name='等待中的审批')
     expect(dock.get_by_text('模拟 Antigravity 命令请求', exact=True)).to_be_visible()
     expect(dock.get_by_text('请选择颜色', exact=True)).to_be_visible()
-    expect(draft).to_have_attribute('placeholder', '请先处理上方请求')
+    expect(draft).to_have_attribute('placeholder', '可先输入草稿，处理上方请求后发送…')
+    expect(draft).to_be_editable()
     expect(dock.get_by_text('跨会话的模拟审批', exact=True)).to_have_count(0)
     expect(dock.get_by_text('旧轮次的模拟审批', exact=True)).to_have_count(0)
     capture('requests')
@@ -988,7 +1016,7 @@ def test_antigravity_conversation_controls(page, comparison_dir):
 def test_antigravity_control_receipts(page):
     draft = page.locator('.dd-composer textarea')
     send = page.get_by_role('button', name='发送', exact=True)
-    verify = page.get_by_role('button', name='我已在电脑上核对', exact=True)
+    verify = page.locator('.dd-draft-confirm')
     confirming = page.get_by_text('已受理，正在核对 Antigravity 原对话。', exact=True)
 
     enter_control_mode(page, 'v1.3')

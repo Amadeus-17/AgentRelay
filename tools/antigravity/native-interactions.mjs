@@ -96,6 +96,55 @@ export function collectPendingInteractions(steps, trajectoryId, stepOffset = 0) 
   return pending;
 }
 
+const approvalField = /permission|approval|confirm|ask_?question|user_?input|run_?command|open_?browser|browser_?(?:action|download|origin)|(?:^|_)mcp(?:_?tool)?$/i;
+
+function hint(value) {
+  if (typeof value !== 'string') return '';
+  return value.slice(0, 2048).replace(/[\s\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]+/gu, ' ')
+    .trim().slice(0, 160).replace(/[\ud800-\udbff]$/, '').trimEnd();
+}
+
+function approvalSummary(source) {
+  if (!isRecord(source)) return '';
+  return hint(source.actionDescription) || hint(source.title) || hint(source.message) || hint(source.description) ||
+    hint(source.origin) || hint(source.url) || hint(source.resource?.target) || hint(source.absolutePathUri) ||
+    hint(source.commandLine) || hint(source.questions?.[0]?.question);
+}
+
+// These hints describe a wait only. Only collectPendingInteractions can bind a reply.
+export function collectWaitingApprovals(steps, trajectoryId, stepOffset = 0,
+  entries = collectPendingInteractions(steps, trajectoryId, stepOffset)) {
+  if (!Array.isArray(steps) || typeof trajectoryId !== 'string' || !nativeId.test(trajectoryId) ||
+      !Number.isSafeInteger(stepOffset) || stepOffset < 0 || stepOffset + steps.length - 1 > maxStepIndex) return [];
+  const actionable = new Map(entries.map(entry => [entry.stepIndex, entry]));
+  const waiting = [];
+  for (let index = steps.length - 1; index >= 0 && waiting.length < maxPending; index--) {
+    const step = steps[index];
+    if (!isRecord(step) || ![9, 'CORTEX_STEP_STATUS_WAITING'].includes(step.status)) continue;
+    const request = isRecord(step.requestedInteraction) ? step.requestedInteraction : {};
+    const interactionKeys = Object.keys(request).sort();
+    const field = Object.keys(step).find(key => approvalField.test(key) && step[key]);
+    if (!interactionKeys.length && !field && !approvalField.test(hint(step.type)) && !hint(step.actionDescription) &&
+        !/^(?:allow|approve|confirm|grant permission)\b/i.test(approvalSummary(step))) continue;
+    const stepIndex = stepOffset + index;
+    const interactionType = hint(interactionKeys[0]) || hint(field) || hint(step.type) || 'approval';
+    const entry = actionable.get(stepIndex);
+    if (entry) {
+      const summary = approvalSummary(entry.public) || hint(entry.public.target) || interactionType;
+      waiting.push({ id: entry.id, kind: entry.kind, summary });
+      continue;
+    }
+    const summary = interactionKeys.slice(0, 16).map(key => approvalSummary(request[key]) || approvalSummary(step[key])).find(Boolean)
+      || approvalSummary(request) || approvalSummary(step) || (field && approvalSummary(step[field])) || interactionType;
+    const executionId = hasText(step.metadata?.executionId, 128) ? step.metadata.executionId : null;
+    const createdAt = hasText(step.metadata?.createdAt, 128) ? step.metadata.createdAt : null;
+    const fingerprint = JSON.stringify([trajectoryId, stepIndex, executionId, createdAt, step.type ?? null, interactionKeys, summary]);
+    const id = createHash('sha256').update(fingerprint).digest('hex');
+    waiting.push({ id, kind: 'desktop_approval', interactionType, summary });
+  }
+  return waiting;
+}
+
 function questionReply(questions, decision) {
   if (hasOnlyKeys(decision, ['cancelled']) && decision.cancelled === true) {
     return { cancelled: true, responses: questions.map(() => ({ selectedOptionIds: [], writeInResponse: '', skipped: true })) };
@@ -123,7 +172,7 @@ function questionReply(questions, decision) {
 }
 
 export function buildInteractionReply(entry, decision) {
-  if (!entry || !isRecord(decision)) return;
+  if (!entry?.public || !isRecord(decision)) return;
   const { trajectoryId, stepIndex } = entry;
   if (entry.kind === 'ask_question') {
     const answer = questionReply(entry.public.questions, decision);

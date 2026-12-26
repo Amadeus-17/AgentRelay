@@ -5,7 +5,6 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { AntigravityControlError, controlChanged, invalidControl, readControlIntent,
   type AntigravityControlSnapshot, type ControlRequest, type Intent } from './control.js';
-import type { CatalogueEntry } from './catalog.js';
 import { readAntigravityHistory } from './history.js';
 import { createRequest, modelId, type NativeControlReadRequest, type NativeControlWriteRequest,
   type OperationStatus } from './operations.js';
@@ -19,14 +18,9 @@ const executionKey = /^[a-z0-9][a-z0-9_.:-]{0,127}$/i;
 const unavailable = () => new AntigravityControlError(503, 'native_state_unavailable', '暂时无法确认 Antigravity 原会话的状态。');
 const operationConflict = () => new AntigravityControlError(409, 'operation_conflict', '这项操作已用于不同的内容或会话。');
 const notFound = () => new AntigravityControlError(404, 'not_found', '找不到这项 Antigravity 操作。');
-const qaProjectId = '30677004-e008-4bbb-9155-895e49778185';
 
 function enrollment(config: ProviderConfig) {
   return [config.directory, config.installationId, config.enabledAt].join('\0');
-}
-
-function isQaProject(target: Target): boolean {
-  return target.catalogue?.project.id === qaProjectId && target.catalogue.project.name === 'DeskDuo-AG-Test';
 }
 
 function modelChoices(input: unknown): Models | null {
@@ -55,23 +49,28 @@ async function readSidecar(config: ProviderConfig, conversationId: string, now: 
   mode: NativeControlReadRequest['mode']): Promise<unknown> {
   const opId = randomUUID();
   const request: NativeControlReadRequest = { opId, conversationId, mode, revision: opId,
+    // Ask the Sidecar to discard a late receipt if we time out and remove the probe.
+    ...(mode === 'native_pending' ? { healthProbe: true } : {}),
     text: '', createdAt: new Date(now).toISOString(), expiresAt: new Date(now + 20_000).toISOString() };
   if (!await installationEnabled(config) || !await createRequest(config.directory, request)) return null;
   const receiptPath = path.join(config.directory, 'receipts', opId + '.json');
-  const deadline = performance.now() + 6_500;
-  while (performance.now() < deadline) {
-    try {
-      const raw = await readLocal(receiptPath, config.directory, 128 * 1024);
-      const receipt = record(JSON.parse(raw));
-      if (receipt.opId !== opId) return null;
-      if (mode === 'native_pending') await cleanStateRead(config.directory, opId);
-      return receipt.status === 'applied' ? receipt.result : null;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return null;
+  const deadline = performance.now() + (mode === 'native_pending' ? 18_000 : 6_500);
+  try {
+    while (performance.now() < deadline) {
+      try {
+        const raw = await readLocal(receiptPath, config.directory, 128 * 1024);
+        const receipt = record(JSON.parse(raw));
+        if (receipt.opId !== opId) return null;
+        return receipt.status === 'applied' ? receipt.result : null;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return null;
+      }
+      await delay(50);
     }
-    await delay(150);
+    return null;
+  } finally {
+    if (mode === 'native_pending') await cleanStateRead(config.directory, opId);
   }
-  return null;
 }
 
 /** One account catalogue per currently permitted desktop enrollment. */
@@ -98,18 +97,26 @@ function createNativeModelReader(clock: () => number) {
 interface Target {
   config: ProviderConfig;
   conversation: Conversation;
-  catalogue?: CatalogueEntry | undefined;
 }
 
+export type PendingApproval = { id: string; summary?: string };
 type NativeState = {
   runState: 'idle' | 'running' | 'cancelling' | 'unknown';
   stateToken?: string;
   executionId?: string;
   currentModelId?: string;
   waiting: boolean;
+  pendingApprovals: PendingApproval[];
   interactionIds: string[];
   requests: ControlRequest[];
 };
+type PendingState = Pick<NativeState, 'runState' | 'waiting' | 'pendingApprovals'>;
+
+function approvalHint(value: unknown): string {
+  return typeof value === 'string' ? value.slice(0, 2048)
+    .replace(/[\s\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]+/gu, ' ')
+    .trim().slice(0, 160).replace(/[\ud800-\udbff]$/, '').trimEnd() : '';
+}
 
 function displayText(value: unknown, maxLength: number): value is string {
   return typeof value === 'string' && value.length <= maxLength && Boolean(value.trim()) && !value.includes('\0');
@@ -134,26 +141,28 @@ function questionRows(input: unknown) {
 
 function projectState(target: Target, value: unknown): NativeState | null {
   const input = record(value);
-  const { stateToken, runState, executionId, currentModelId, interactions } = input;
+  const { stateToken, runState, executionId, currentModelId, interactions, waitingApprovals } = input;
   if (runState !== 'idle' && runState !== 'running' && runState !== 'cancelling' && runState !== 'unknown' ||
     !Array.isArray(interactions) || interactions.length > 32) return null;
   const params = { threadId: target.conversation.id, turnId: target.conversation.revision ?? target.conversation.id };
   const requests: ControlRequest[] = [];
-  const seen = new Set<string>();
+  const approvals = new Map<string, PendingApproval>();
   for (const interaction of interactions) {
     const item = record(interaction);
     const { id, kind } = item;
-    if (typeof id !== 'string' || !nativeHash.test(id) || seen.has(id)) continue;
-    seen.add(id);
+    if (typeof id !== 'string' || !nativeHash.test(id) || approvals.has(id)) continue;
+    const summary = approvalHint(item.description) || approvalHint(item.target) || approvalHint(item.commandLine)
+      || (Array.isArray(item.questions) && approvalHint(record(item.questions[0]).question));
+    approvals.set(id, summary ? { id, summary } : { id });
     if (kind === 'ask_question') {
       const questions = questionRows(item.questions);
       if (questions) requests.push({ requestId: id, method: 'item/tool/requestUserInput', params: { ...params, canCancel: true, questions } });
-    } else if (isQaProject(target) && kind === 'run_command' && displayText(item.commandLine, 32767)) {
+    } else if (kind === 'run_command' && displayText(item.commandLine, 32767)) {
       requests.push({ requestId: id, method: 'item/commandExecution/requestApproval', params: {
         ...params, command: item.commandLine, availableDecisions: ['decline', 'accept'],
         ...(displayText(item.cwd, 4096) ? { cwd: item.cwd } : {}),
       } });
-    } else if (isQaProject(target) && (kind === 'permission' || kind === 'file_permission') &&
+    } else if ((kind === 'permission' || kind === 'file_permission') &&
       displayText(item.action, 256) && displayText(item.target, 8192)) {
       requests.push({ requestId: id, method: 'item/permissions/requestApproval', params: {
         ...params, permissions: { action: item.action, target: item.target },
@@ -163,7 +172,19 @@ function projectState(target: Target, value: unknown): NativeState | null {
       } });
     }
   }
-  return { runState, waiting: interactions.length > 0, requests, interactionIds: [...seen],
+  // Only main-trajectory interactions participate in dispatch and response confirmation.
+  const interactionIds = [...approvals.keys()];
+  if (Array.isArray(waitingApprovals)) {
+    // 32 per trajectory, including up to two direct children.
+    for (const raw of waitingApprovals.slice(0, 96)) {
+      const { id, summary: hint } = record(raw);
+      if (typeof id !== 'string' || !nativeHash.test(id) || approvals.get(id)?.summary) continue;
+      const summary = approvalHint(hint);
+      approvals.set(id, summary ? { id, summary } : { id });
+    }
+  }
+  const pendingApprovals = [...approvals.values()];
+  return { runState, waiting: interactions.length > 0 || pendingApprovals.length > 0, requests, interactionIds, pendingApprovals,
     ...(typeof stateToken === 'string' && nativeHash.test(stateToken) ? { stateToken } : {}),
     ...(typeof executionId === 'string' && executionKey.test(executionId) ? { executionId } : {}),
     ...(typeof currentModelId === 'string' && modelId.test(currentModelId) ? { currentModelId } : {}),
@@ -205,7 +226,7 @@ const statusValues = new Set<unknown>(['accepted', 'applied', 'state_changed', '
 const modesForAction = { send_model: 'native_model_send', respond: 'native_interact', stop: 'native_cancel' } as const;
 
 function transcriptStep(messageId?: string): number | undefined {
-  const index = /^step:(\d+)(?::settings)?$/.exec(messageId ?? '')?.[1];
+  const index = /^step:(\d+)(?::|$)/.exec(messageId ?? '')?.[1];
   const step = Number(index);
   return Number.isSafeInteger(step) ? step : undefined;
 }
@@ -242,6 +263,12 @@ type VersionedState = { state: NativeState; version: string; expires: number };
 
 export function createNativeControls(clock: () => number) {
   const modelReader = createNativeModelReader(clock);
+  let latest: { key: string; models: Models } | undefined;
+  async function readModels(config: ProviderConfig, id: string) {
+    const models = await modelReader(config, id);
+    if (models) latest = { key: enrollment(config), models };
+    return models;
+  }
   const reads = new Map<string, Promise<NativeState | null>>();
   const versions = new Map<string, VersionedState>();
   const applied = new Map<string, number>();
@@ -253,11 +280,12 @@ export function createNativeControls(clock: () => number) {
   };
 
   async function readState(target: Target) {
-    const key = keyFor(target);
+    const key = keyFor(target) + '\0' + (target.conversation.runRevision ?? target.conversation.revision ?? '');
     const pending = reads.get(key);
     if (pending) return pending;
     const read = readSidecar(target.config, target.conversation.id, clock(), 'native_pending')
-      .then(result => projectState(target, result)).catch(() => null).finally(() => reads.delete(key));
+      .then(async result => result && await installationEnabled(target.config) ? projectState(target, result) : null)
+      .catch(() => null).finally(() => reads.delete(key));
     reads.set(key, read);
     return read;
   }
@@ -266,8 +294,8 @@ export function createNativeControls(clock: () => number) {
     const { intent } = saved;
     if (intent.action !== 'send_model') return false;
     const dispatch = Date.parse(dispatchedAt);
-    // The native transcript records both input and model timestamps in whole seconds.
-    const start = new Date(Math.floor(dispatch / 1000) * 1000).toISOString();
+    // Native timestamps have whole-second precision and can lag the Sidecar clock.
+    const start = new Date(Math.floor(dispatch / 1000) * 1000 - 2000).toISOString();
     const end = new Date(dispatch + 60_000).toISOString();
     const { transcriptRoot } = target.config;
     const { conversationId } = saved;
@@ -275,15 +303,17 @@ export function createNativeControls(clock: () => number) {
       readAntigravityHistory(transcriptRoot, conversationId, { limit: 100 }),
       readAntigravityInvocation(transcriptRoot, conversationId),
     ]).catch(() => [] as const);
-    const observedAt = invocation?.usage.observedAt;
-    if (!history || !invocation || invocation.usage.model !== intent.model || !observedAt || observedAt < start) return false;
-    // Count uncollapsed native user rows so repeating a prompt cannot confirm a specific operation.
-    const inputs = history.items.filter(item => item.kind === 'user' && item.createdAt &&
-      item.createdAt >= start && item.createdAt <= observedAt && (transcriptStep(item.id) ?? -1) > (saved.beforeStep ?? -1));
-    const candidate = inputs.length === 1 ? inputs[0] : undefined;
+    // An accepted Sidecar send is delivered as soon as its user step appears.
+    // History is oldest first. Later inputs must not invalidate that step.
+    const text = intent.text.trim();
+    const candidate = history?.items.find(item => item.kind === 'user' && item.createdAt &&
+      item.createdAt >= start && item.createdAt <= end && (transcriptStep(item.id) ?? -1) > (saved.beforeStep ?? -1) &&
+      item.text.trim() === text);
     const step = transcriptStep(candidate?.id);
-    return candidate?.text === intent.text && !!candidate.createdAt && candidate.createdAt <= end &&
-      step !== undefined && step < invocation.stepIndex;
+    if (step === undefined) return false;
+    if (invocation && invocation.stepIndex > step && invocation.usage.observedAt && invocation.usage.observedAt >= start &&
+      invocation.usage.model && invocation.usage.model !== intent.model) return false;
+    return true;
   }
 
   async function receipt(target: Target, saved: SavedIntent): Promise<Receipt> {
@@ -333,24 +363,55 @@ export function createNativeControls(clock: () => number) {
   }
 
   return {
-    async read(target: Target): Promise<AntigravityControlSnapshot> {
+    async recoverModels(config: ProviderConfig, ids: string[]) {
+      for (const id of ids) {
+        const receipt = await rawReceipt(config, id);
+        const models = receipt?.status === 'applied' && modelChoices(receipt.result);
+        if (models) {
+          latest = { key: enrollment(config), models };
+          break;
+        }
+      }
+    },
+    async statusModels(config: ProviderConfig, target?: string) {
+      const prior = latest?.key === enrollment(config) ? latest.models : undefined;
+      if (target) {
+        const fresh = readModels(config, target);
+        if (!prior) return fresh;
+        void fresh.catch(() => undefined);
+      }
+      return prior;
+    },
+    async probePending(target: Target): Promise<PendingState | null> {
+      const state = await readState(target);
+      if (!state) return null;
+      const { runState, waiting, pendingApprovals } = state;
+      return { runState, waiting, pendingApprovals };
+    },
+    async read(target: Target, onPending?: (state: PendingState) => Promise<void>): Promise<AntigravityControlSnapshot> {
       const revision = target.conversation.revision ?? target.conversation.id;
-      const [models, state] = await Promise.all([modelReader(target.config, target.conversation.id), readState(target)]);
+      const [models, state] = await Promise.all([readModels(target.config, target.conversation.id),
+        readState(target).then(async state => {
+          // Publish a fresh wait without waiting for the independent model catalogue.
+          if (state) await onPending?.(state);
+          return state;
+        })]);
       if (!await installationEnabled(target.config)) throw unavailable();
       if (!state) return { revision, runState: 'unknown', models: models ?? [], requests: [], canStop: false,
         ...(target.conversation.status === 'running' ? { stopUnavailable: 'native_turn_unconfirmed' } as const : {}) };
       const key = keyFor(target);
       const current = versions.get(key);
       const version = current && isDeepStrictEqual(current.state, state) ? current.version : randomUUID();
-      versions.set(key, { version, state, expires: clock() + 20_000 });
+      versions.set(key, { version, state, expires: clock() + 120_000 });
       sweep(versions, 128);
       const runState = state.waiting ? 'waiting' : state.runState === 'cancelling' ? 'running' : state.runState;
-      const qa = isQaProject(target);
+      const waitingSummary = state.waiting && state.pendingApprovals.find(item => item.summary)?.summary;
       const currentModel = models?.find(model => model.id === state.currentModelId);
-      const stopUnavailable = state.runState === 'cancelling' ? 'cancelling' : state.runState === 'running'
-        ? !qa ? 'test_scope_only' : !state.stateToken ? 'native_turn_unconfirmed' : undefined : undefined;
+      const stopUnavailable = state.runState === 'cancelling' ? 'cancelling'
+        : state.runState === 'running' && !state.stateToken ? 'native_turn_unconfirmed' : undefined;
       return { revision, stateVersion: version, runState, models: models ?? [], requests: state.requests,
-        canStop: qa && state.runState === 'running' && !!state.stateToken, ...(stopUnavailable ? { stopUnavailable } : {}),
+        ...(waitingSummary ? { waitingSummary } : {}),
+        canStop: state.runState === 'running' && !!state.stateToken, ...(stopUnavailable ? { stopUnavailable } : {}),
         ...(currentModel ? { currentModel } : {}) };
     },
     async submit(target: Target, input: unknown): Promise<Receipt> {
@@ -379,14 +440,13 @@ export function createNativeControls(clock: () => number) {
         let native: NativeControlWriteRequest;
         if (intent.action === 'send_model') {
           if (state.runState !== 'idle' || state.waiting || !state.stateToken) return controlChanged();
-          const models = await modelReader(config, conversation.id);
+          const models = await readModels(config, conversation.id);
           if (!models?.some(model => model.id === intent.model)) return invalidControl();
           const history = await readAntigravityHistory(config.transcriptRoot, conversation.id, { limit: 1 }).catch(() => undefined);
           const beforeStep = transcriptStep(history?.items.at(-1)?.id);
           native = { ...request, mode: 'native_model_send', model: intent.model, text: intent.text, stateToken: state.stateToken,
             ...(beforeStep === undefined ? {} : { beforeStep }) };
         } else if (intent.action === 'stop') {
-          if (!isQaProject(target)) throw new AntigravityControlError(501, 'unsupported', '请在 Antigravity 桌面上立即停止。');
           if (state.runState !== 'running' || !state.stateToken) return controlChanged();
           native = { ...request, mode: 'native_cancel', text: '', stateToken: state.stateToken,
             ...(state.executionId ? { executionId: state.executionId } : {}) };

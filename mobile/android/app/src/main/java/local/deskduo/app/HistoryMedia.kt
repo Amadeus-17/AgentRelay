@@ -10,6 +10,7 @@ private const val MAX_HISTORY_DOCUMENT_TEXT = 1024 * 1024
 private const val MAX_HISTORY_IMAGE_SIDE = 8192
 private const val MAX_HISTORY_IMAGE_PIXELS = 24L * 1024 * 1024
 private val drivePath = Regex("[A-Za-z]:/.+")
+private val pagedExtensions = setOf("pdf", "ppt", "pptx", "doc", "docx", "xls", "xlsx", "odt", "ods", "odp", "rtf")
 
 internal enum class HistoryMedia(
     val endpoint: String, val accept: String, val extensions: Set<String>,
@@ -17,11 +18,16 @@ internal enum class HistoryMedia(
     IMAGE("api/local-image", "image/png,image/jpeg,image/webp,image/gif,image/bmp,image/avif",
         setOf("png", "jpg", "jpeg", "webp", "gif", "bmp", "avif")),
     DOCUMENT("api/file-preview", "application/json", setOf("md", "markdown", "txt", "csv", "tsv", "json", "log")),
+    DOCUMENT_PAGES("api/file-preview/pages", "application/json", pagedExtensions),
+    DOCUMENT_PAGE("api/file-preview/page", "image/webp,image/png", pagedExtensions),
 }
 
 internal class HistoryMediaFailure(val code: String, message: String) : Exception(message)
 
-internal class HistoryMediaRequest(private val gateway: String, private val path: String, val media: HistoryMedia) {
+internal class HistoryMediaRequest(
+    private val gateway: String, private val path: String, val media: HistoryMedia,
+    private val page: Int? = null, private val width: Int? = null, private val revision: String? = null,
+) {
     init {
         val valid = gateway.isNotBlank() && gateway.length <= 1024 &&
             path.length <= 4096 && drivePath.matches(path) &&
@@ -30,6 +36,14 @@ internal class HistoryMediaRequest(private val gateway: String, private val path
                     part.none { it.code < 32 || it.code == 127 || it in "\\<>:\"|?*" }
             } && path.substringAfterLast('.', "").lowercase() in media.extensions
         if (!valid) throw HistoryMediaFailure("INVALID_ATTACHMENT", "附件路径或格式无效。")
+        if (media == HistoryMedia.DOCUMENT_PAGE) {
+            if (page == null || page !in 1..500 || (width != null && width !in 480..1800) ||
+                (revision != null && (revision.isBlank() || revision.length > 256))) {
+                throw HistoryMediaFailure("INVALID_ATTACHMENT", "文档页码或图片宽度无效。")
+            }
+        } else if (page != null || width != null || revision != null) {
+            throw HistoryMediaFailure("INVALID_ATTACHMENT", "此附件不支持分页参数。")
+        }
     }
 
     fun request(session: GatewaySession): Request {
@@ -37,10 +51,26 @@ internal class HistoryMediaRequest(private val gateway: String, private val path
             throw HistoryMediaFailure("GATEWAY_CHANGED", "配对电脑已变化，请重新打开对话。")
         }
         val url = session.origin.toHttpUrl().newBuilder().addPathSegments(media.endpoint)
-            .addQueryParameter("path", path).build()
-        return Request.Builder().url(url).header("Cookie", session.cookie)
+            .addQueryParameter("path", path)
+        if (page != null) url.addQueryParameter("page", page.toString())
+        if (width != null) url.addQueryParameter("width", width.toString())
+        if (revision != null) url.addQueryParameter("revision", revision)
+        return Request.Builder().url(url.build()).header("Cookie", session.cookie)
             .header("Accept", media.accept)
             .build()
+    }
+
+    fun documentPages(payload: JSONObject): HistoryDocumentPages {
+        val returnedPath = (payload.opt("path") as? String)?.replace('\\', '/')
+        val name = payload.opt("name") as? String
+        val pageCount = payload.opt("pageCount") as? Int
+        val revision = payload.opt("revision") as? String
+        if (media != HistoryMedia.DOCUMENT_PAGES || !path.equals(returnedPath, ignoreCase = true) ||
+            name == null || !name.equals(path.substringAfterLast('/'), ignoreCase = true) ||
+            pageCount == null || pageCount !in 1..500 || revision.isNullOrBlank() || revision.length > 256) {
+            throw HistoryMediaFailure("DOCUMENT_FORMAT", "电脑返回的文档预览信息无效。")
+        }
+        return HistoryDocumentPages(name, pageCount, revision)
     }
 
     fun document(payload: JSONObject): HistoryDocument {
@@ -63,6 +93,7 @@ internal class HistoryMediaRequest(private val gateway: String, private val path
 }
 
 internal data class HistoryDocument(val name: String, val text: String, val truncated: Boolean)
+internal data class HistoryDocumentPages(val name: String, val pageCount: Int, val revision: String)
 
 internal fun historyImageMime(value: String?): String? = when (value?.substringBefore(';')?.trim()?.lowercase()) {
     "image/png" -> "image/png"

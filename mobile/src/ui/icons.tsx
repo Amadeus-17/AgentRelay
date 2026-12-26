@@ -14,6 +14,8 @@ function base({ size = 20, ...rest }: IconProps) {
 export const SidebarIcon = (p: IconProps) => <svg {...base(p)}><rect x="3.5" y="4.5" width="17" height="15" rx="3" /><path d="M9.5 4.5v15" /></svg>;
 export const HomeIcon = (p: IconProps) => <svg {...base(p)}><path d="M4 11.2 12 4.5l8 6.7" /><path d="M6.2 9.6V19h11.6V9.6" /><path d="M10 19v-4.5h4V19" /></svg>;
 export const PlusIcon = (p: IconProps) => <svg {...base(p)}><path d="M12 5v14M5 12h14" /></svg>;
+export const MicIcon = (p: IconProps) => <svg {...base(p)}><rect x="8.5" y="2.5" width="7" height="12" rx="3.5" /><path d="M5 10.5v.5a7 7 0 0 0 14 0v-.5M12 18v3.5M9 21.5h6" /></svg>;
+export const CloseVoiceIcon = (p: IconProps) => <svg {...base(p)}><path d="m6 6 12 12M6 18 18 6" /></svg>;
 export const SendIcon = (p: IconProps) => <svg {...base(p)}><path d="M12 19V5" /><path d="m6 11 6-6 6 6" /></svg>;
 export const StopIcon = (p: IconProps) => <svg {...base(p)}><rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor" stroke="none" /></svg>;
 export const ChevronRight = (p: IconProps) => <svg {...base(p)}><path d="m9 6 6 6-6 6" /></svg>;
@@ -55,7 +57,15 @@ export function DuoMark({ size = 40 }: { size?: number }) {
 }
 
 /** Generic, non-branded glyphs for the two agents. */
-export function AgentGlyph({ agent, size = 22 }: { agent: 'codex' | 'antigravity'; size?: number }) {
+export function AgentGlyph({ agent, size = 22 }: { agent: 'codex' | 'antigravity' | 'claude' | 'chatgpt'; size?: number }) {
+  if (agent === 'chatgpt') return <svg width={size} height={size} viewBox="0 0 24 24" aria-hidden="true"
+    fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round">
+    <path d="M21 11a9 9 0 0 1-12 8.5L3 21l1.5-5A9 9 0 1 1 21 11Z" /><path d="M8 10h8m-8 4h5" />
+  </svg>;
+  if (agent === 'claude') return <svg width={size} height={size} viewBox="0 0 24 24" aria-hidden="true"
+    fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round">
+    <path d="M12 4v16M4 12h16M6 6l12 12M6 18 18 6M9 5l6 14M5 15l14-6" />
+  </svg>;
   if (agent === 'codex') {
     return <svg width={size} height={size} viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
       <path d="m7 9 3 3-3 3" /><path d="M12.5 15.5H17" />

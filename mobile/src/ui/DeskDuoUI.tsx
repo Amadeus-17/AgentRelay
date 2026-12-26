@@ -1,13 +1,16 @@
+import type { AppUpdate } from '../app-update';
+import { AppUpdateBanner } from './AppUpdateBanner';
 import { useEffect, useRef, useState } from 'react';
-import { useVisibleNotificationConversation } from '../gateway';
 import type { ConversationRef, ProviderId } from '../conversation-ref';
+import { ChoiceSheet } from './ChoiceSheet';
+import { ButlerView } from './ButlerView';
 import { Chat } from './Chat';
 import { Drawer } from './Drawer';
 import { Pairing, RestoringPairing, Settings } from './Pairing';
 import { Workbench } from './Workbench';
 import { UsagePage, type LocalUsageView } from './UsagePage';
 import type {
-  AgentCardModel, ChatActions, ChatModel, LinkInfo, PairingActions, SettingsActions, ThreadSummaryModel,
+  AgentCreationActions, AgentCardModel, ChatActions, ChatModel, LinkInfo, PairingActions, SettingsActions, ThreadSummaryModel,
 } from './types';
 import './ui.css';
 
@@ -29,10 +32,14 @@ export interface DeskDuoUIProps {
   chat?: ChatModel;
   chatActions?: ChatActions;
   pairing: PairingActions;
+  update?: AppUpdate;
   settings: SettingsActions;
+  onNewChatGptThread?: () => void;
+  onNewClaudeThread?: () => void;
   onNewThread?: () => void;
   onNewAntigravityThread?: () => void;
   chatIntro?: React.ReactNode;
+  onOverlayChange?: (open: boolean) => void;
 }
 
 /**
@@ -43,14 +50,22 @@ export type BackEventDetail = { handled: boolean };
 
 export function DeskDuoUI(props: DeskDuoUIProps) {
   const { link, selected, onSelect, chat, chatActions } = props;
+  const [choosing, choose] = useState(false);
+  const create: AgentCreationActions = { codex: props.onNewThread, antigravity: props.onNewAntigravityThread,
+    claude: props.onNewClaudeThread, chatgpt: props.onNewChatGptThread };
+  const descriptions = { codex: '代码与本地工程', antigravity: '桌面端原生对话，可不归属项目',
+    claude: 'WSL Claude Code，可选目录与模型', chatgpt: 'ChatGPT / GPT-6 Pro，可选模型' };
   const [drawer, setDrawer] = useState(false);
   const [settings, setSettings] = useState(false);
   const [statistics, setStatistics] = useState(false);
+  const [butlerOpen, setButlerOpen] = useState(false);
   const [filter, setFilter] = useState<ProviderId | 'all'>('all');
-  useVisibleNotificationConversation(!props.chatIntro && !drawer && !settings && link.phase !== 'unpaired' && chat && props.chatActions ? selected : null);
-  const state = useRef({ drawer, settings, statistics, selected });
-  state.current = { drawer, settings, statistics, selected };
-  const openDrawer = (provider: ProviderId | 'all' = 'all') => { setFilter(provider); setDrawer(true); };
+  const overlayOpen = drawer || settings || statistics || butlerOpen;
+  const { onOverlayChange } = props;
+  useEffect(() => { onOverlayChange?.(overlayOpen); }, [onOverlayChange, overlayOpen]);
+  const state = useRef({ drawer, settings, statistics, butlerOpen, selected });
+  state.current = { drawer, settings, statistics, butlerOpen, selected };
+  const openDrawer = (provider: ProviderId) => { setFilter(provider); setDrawer(true); };
 
   useEffect(() => {
     const onBack = (event: Event) => {
@@ -60,6 +75,7 @@ export function DeskDuoUI(props: DeskDuoUIProps) {
       if (now.drawer) setDrawer(false);
       else if (now.settings) setSettings(false);
       else if (now.statistics) setStatistics(false);
+      else if (now.butlerOpen) setButlerOpen(false);
       else if (now.selected) onSelect(null);
       else return;
       if (detail) detail.handled = true;
@@ -75,29 +91,43 @@ export function DeskDuoUI(props: DeskDuoUIProps) {
 
   const open = (row: ThreadSummaryModel) => { setSettings(false); onSelect(row.ref); };
   const filteredList = filter === 'all' ? undefined : props.providerLists?.[filter];
-  const drawerEl = <Drawer open={drawer} threads={props.threads} current={selected} filter={filter} setFilter={setFilter}
+  const drawerEl = <Drawer onNew={() => { setDrawer(false); choose(true); }} open={drawer} threads={props.threads} current={selected} filter={filter} setFilter={setFilter}
     loading={filteredList?.loading ?? props.threadsLoading} hasMore={filteredList?.more ?? props.hasMoreThreads}
-    indexing={filter !== 'codex' && Boolean(props.antigravityIndexing)} onClose={() => setDrawer(false)}
+    indexing={(filter === 'all' || filter === 'antigravity') && Boolean(props.antigravityIndexing)} onClose={() => setDrawer(false)}
     onOpenThread={open} onLoadMore={filteredList?.loadMore ?? props.onLoadMoreThreads} onRefresh={props.onRefreshThreads} />;
 
   let body;
   if (settings) {
-    body = <Settings link={link} actions={props.settings} onBack={() => setSettings(false)} />;
+    body = <Settings update={props.update} link={link} actions={props.settings} onBack={() => setSettings(false)} />;
+  } else if (butlerOpen && !selected) {
+    body = <ButlerView origin={props.usageOrigin} connected={link.phase === 'connected'}
+      onBack={() => setButlerOpen(false)}
+      onOpenConversation={ref => { setButlerOpen(false); onSelect(ref); }} />;
   } else if (statistics && !selected) {
     body = <UsagePage origin={props.usageOrigin} usage={props.usage} onBack={() => setStatistics(false)} />;
   } else if (selected && chat && chatActions) {
-    body = <Chat chat={chat} actions={chatActions} link={link} agents={props.agents}
-      onOpenDrawer={() => openDrawer()} onHome={() => onSelect(null)}
-      onNewThread={selected.provider === 'codex' ? props.onNewThread : props.onNewAntigravityThread} intro={props.chatIntro} />;
+    body = <Chat onSwitchConversation={conversationId => onSelect({ ...chat.thread.ref, conversationId })} chat={chat} actions={chatActions} link={link} agents={props.agents}
+      onOpenDrawer={() => openDrawer(selected.provider)} onHome={() => onSelect(null)}
+      onNewThread={props.chatIntro ? undefined : create[selected.provider]} intro={props.chatIntro} />;
   } else {
     body = <Workbench link={link} agents={props.agents} threads={props.threads} loading={props.threadsLoading || Boolean(props.antigravityIndexing)}
-      error={props.threadsError} usage={props.usage} onOpenUsage={() => setStatistics(true)} onOpenThread={open} onOpenDrawer={() => openDrawer()}
+      error={props.threadsError} usage={props.usage} onOpenUsage={() => setStatistics(true)}
+      onOpenButler={props.usageOrigin ? () => setButlerOpen(true) : undefined}
+      onOpenThread={open} onOpenDrawer={() => setDrawer(true)}
       onOpenSettings={() => setSettings(true)} onRefresh={props.onRefreshThreads}
-      onOpenAgent={openDrawer} onNewThread={props.onNewThread} />;
+      onOpenAgent={openDrawer} onNewThread={() => choose(true)} />;
   }
 
   return <div className={'dd-app' + (selected && !settings ? '' : ' dd-glow')}>
+    {!settings && !statistics && !butlerOpen && !selected && props.update && <AppUpdateBanner update={props.update} />}
     {body}
     {drawerEl}
+    {choosing && <ChoiceSheet title="新对话" onClose={() => choose(false)}>
+      <div className="dd-model-list">{props.agents.map(agent => <button type="button" key={agent.id}
+        className="dd-model-option" disabled={!create[agent.id]} onClick={() => { choose(false); create[agent.id]?.(); }}>
+        <span><strong>{agent.name}</strong><small className="dd-create-detail">{descriptions[agent.id]}</small></span>
+        <span>{create[agent.id] ? '可用' : '暂不可用'}</span>
+      </button>)}</div>
+    </ChoiceSheet>}
   </div>;
 }

@@ -4,6 +4,7 @@ import type { ConversationRef } from './conversation-ref';
 
 export interface BackgroundNotificationsState {
   enabled: boolean;
+  batteryOptimizationIgnored: boolean;
   permission: 'granted' | 'prompt' | 'denied';
   running: boolean;
   connected: boolean;
@@ -13,6 +14,7 @@ export interface BackgroundNotificationsState {
 
 interface BackgroundNotificationsPlugin {
   consumeNotificationTarget(): Promise<{ target?: ConversationRef }>;
+  requestIgnoreBatteryOptimization(): Promise<BackgroundNotificationsState>;
   getState(): Promise<BackgroundNotificationsState>;
   setEnabled(options: { enabled: boolean }): Promise<BackgroundNotificationsState>;
   requestNotificationPermission(): Promise<BackgroundNotificationsState>;
@@ -22,7 +24,7 @@ interface BackgroundNotificationsPlugin {
 
 export const backgroundNotifications = registerPlugin<BackgroundNotificationsPlugin>('BackgroundNotifications');
 const initial: BackgroundNotificationsState = {
-  enabled: false, permission: 'prompt', running: false, connected: false,
+  batteryOptimizationIgnored: false, enabled: false, permission: 'prompt', running: false, connected: false,
   activeTasks: 0, pendingApprovals: 0,
 };
 
@@ -64,6 +66,7 @@ export function useBackgroundNotifications() {
   return {
     state, busy, error, supported: native,
     setEnabled: (enabled: boolean) => apply(() => backgroundNotifications.setEnabled({ enabled })),
+    requestBatteryExemption: () => apply(backgroundNotifications.requestIgnoreBatteryOptimization),
     requestPermission: () => apply(backgroundNotifications.requestNotificationPermission),
     refresh: () => apply(backgroundNotifications.getState),
   };

@@ -22,7 +22,7 @@ type CatalogState = { origin?: string; models: ModelInfo[]; status: 'loading' | 
 const inherit: Selection = { model: '', effort: '' };
 const nativeEmpty: NativeSettings = {};
 const noModels: ModelInfo[] = [];
-const effortNames: Record<string, string> = {
+export const effortNames: Record<string, string> = {
   none: '无', minimal: '极低', low: '轻度', medium: '中', high: '高', xhigh: '极高', max: 'Max', ultra: 'Ultra',
 };
 

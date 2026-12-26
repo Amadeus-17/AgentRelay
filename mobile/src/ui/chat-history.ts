@@ -8,6 +8,33 @@ export type HistoryRow =
   | { key: string; kind: 'thinkingGroup'; items: ChatMessageModel[] }
   | { key: string; kind: 'message'; message: ChatMessageModel };
 
+type Anchor = { rowKey: string; inset: number; viewportTop?: number };
+
+export function moveAnchor(anchor: Anchor, userDelta: number) {
+  anchor.inset += userDelta;
+  if (anchor.viewportTop !== undefined) anchor.viewportTop -= userDelta;
+}
+
+export function nearHistoryStart(offset: number, height: number) {
+  return offset < Math.max(800, height * 1.4);
+}
+
+export function prependPosition(before: HistoryRow[], rows: HistoryRow[], anchor?: Anchor) {
+  if (rows.length <= before.length) return;
+  // A leading timestamp or author can disappear when the two pages merge.
+  let oldIdx = before.findIndex(row => row.kind !== 'older');
+  if (oldIdx < 0) return;
+  let newIdx = rows.findIndex(row => row.key === before[oldIdx].key);
+  if (newIdx < 0) {
+    oldIdx = before.findIndex(row => ['message', 'activities', 'thinkingGroup'].includes(row.kind));
+    if (oldIdx < 0) return;
+    newIdx = rows.findIndex(row => row.key === before[oldIdx].key);
+  }
+  if (newIdx <= oldIdx) return;
+  if (anchor && rows.some(row => row.key === anchor.rowKey)) return anchor;
+  return { rowKey: rows[newIdx].key, inset: 0 };
+}
+
 const timeGap = 30 * 60 * 1000;
 
 export function thinkingGroupLabel(items: ChatMessageModel[]): string {
@@ -112,10 +139,10 @@ export function liveReplyUpdates(previous: ChatMessageModel[], current: ChatMess
   });
 }
 
-export const typingInterval = 50;
+export const typingInterval = 180;
 
 export function typedReplyLength(reply: LiveReply, elapsed: number): number {
-  return Math.min(reply.length, reply.from + 80 * (1 + Math.floor(Math.max(0, elapsed) / typingInterval)));
+  return Math.min(reply.length, reply.from + 180 * (1 + Math.floor(Math.max(0, elapsed) / typingInterval)));
 }
 
 export function replyPreview(text: string, length: number): string {
