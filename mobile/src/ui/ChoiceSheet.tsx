@@ -1,0 +1,43 @@
+import { useEffect, useRef, type ReactNode } from 'react';
+import { CloseIcon } from './icons';
+
+export function ChoiceSheet({ title, onClose, children }: {
+  title: string; onClose: () => void; children: ReactNode;
+}) {
+  const ref = useRef<HTMLDialogElement>(null);
+  const touchStart = useRef<number | null>(null);
+  useEffect(() => {
+    const dialog = ref.current;
+    if (!dialog) return;
+    dialog.showModal();
+    return () => { if (dialog.open) dialog.close(); };
+  }, []);
+  useEffect(() => {
+    const back = (event: Event) => {
+      (event as CustomEvent<{ handled: boolean }>).detail.handled = true;
+      event.stopImmediatePropagation();
+      onClose();
+    };
+    window.addEventListener('dd-back', back, true);
+    return () => window.removeEventListener('dd-back', back, true);
+  }, [onClose]);
+
+  return <dialog ref={ref} className="dd-card dd-choice-sheet" aria-label={title}
+    onCancel={event => { event.preventDefault(); onClose(); }} onClick={event => {
+      if (event.target !== event.currentTarget) return;
+      const { top, left, right } = event.currentTarget.getBoundingClientRect();
+      if (event.clientY < top || event.clientX < left || event.clientX > right) onClose();
+    }}>
+    <header className="dd-choice-head"
+      onTouchStart={event => { touchStart.current = event.touches[0]?.clientY ?? null; }}
+      onTouchEnd={event => {
+        if (touchStart.current !== null && event.changedTouches[0].clientY - touchStart.current > 55) onClose();
+        touchStart.current = null;
+      }}>
+      <div className="dd-sheet-handle" aria-hidden="true" />
+      <h2>{title}</h2>
+      <button className="dd-icon-btn" type="button" aria-label="关闭选择面板" onClick={onClose}><CloseIcon size={17} /></button>
+    </header>
+    {children}
+  </dialog>;
+}

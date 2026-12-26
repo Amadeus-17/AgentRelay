@@ -1,0 +1,8 @@
+@import './styles/base.css';
+@import './styles/navigation.css';
+@import './styles/workspace.css';
+@import './styles/conversation.css';
+@import './styles/composer.css';
+@import './styles/conversation-layout.css';
+@import './styles/document-attachments.css';
+@import './styles/responsive.css';

@@ -1,0 +1,225 @@
+import { createHash } from 'node:crypto';
+import { collectPendingInteractions, buildInteractionReply } from './native-interactions.mjs';
+import { projectNativeModels, buildNativeModelSend, configuredNativeModel } from './native-models.mjs';
+
+const uuid = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
+const executionKey = /^[a-z0-9][a-z0-9_.:-]{0,127}$/i;
+const tokenShape = /^[\da-f]{64}$/;
+const methods = Object.freeze({
+  conversation: 'product.v1.ConversationService/GetConversation',
+  models: 'exa.language_server_pb.LanguageServerService/GetAvailableModels',
+  trajectory: 'exa.language_server_pb.LanguageServerService/GetCascadeTrajectory',
+  steps: 'exa.language_server_pb.LanguageServerService/GetCascadeTrajectorySteps',
+  send: 'exa.language_server_pb.LanguageServerService/SendUserCascadeMessage',
+  interact: 'exa.language_server_pb.LanguageServerService/HandleCascadeUserInteraction',
+  cancel: 'exa.language_server_pb.LanguageServerService/CancelCascadeInvocation',
+});
+const modes = new Set(['native_models', 'native_pending', 'native_model_send', 'native_interact', 'native_cancel']);
+const definitiveErrors = new Set([400, 401, 403, 404, 405, 409, 422, 501]);
+const resolvedStepStatuses = new Set(['CORTEX_STEP_STATUS_DONE', 'CORTEX_STEP_STATUS_RUNNING']);
+const maxBody = 12 * 1024 * 1024;
+
+export const isDesktopControlMode = mode => modes.has(mode);
+
+export function validDesktopControlRequest(request) {
+  if (!modes.has(request.mode) || request.revision !== request.opId) return false;
+  const { mode, text, stateToken, interactionId, decision } = request;
+  if (mode === 'native_model_send') {
+    return Boolean(text.trim()) && typeof request.model === 'string' && tokenShape.test(stateToken ?? '');
+  }
+  if (text) return false;
+  if (mode === 'native_cancel') return tokenShape.test(stateToken ?? '');
+  if (mode === 'native_interact') {
+    return tokenShape.test(interactionId ?? '') && Boolean(decision) && typeof decision === 'object' &&
+      !Array.isArray(decision) && JSON.stringify(decision).length <= 12 * 1024;
+  }
+  return true;
+}
+
+async function readJson(response) {
+  const reader = response.body?.getReader();
+  if (!reader) return {};
+  const parts = [];
+  let length = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return length ? JSON.parse(Buffer.concat(parts).toString('utf8')) : {};
+      length += value.byteLength;
+      if (length > maxBody) return;
+      parts.push(value);
+    }
+  } finally { await reader.cancel().catch(() => {}); }
+}
+
+const fail = (code, status = 'failed') => ({ status, code });
+const digest = parts => createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+
+// The host supplies both values to its own Sidecar process. Neither value is
+// part of a request file, receipt, diagnostic entry, or API response.
+export function createDesktopControls({ env = process.env, fetch = globalThis.fetch, readActiveRun = async () => undefined } = {}) {
+  const address = /^(127\.0\.0\.1|\[::1\]|localhost):(\d{1,5})$/i.exec(env.ANTIGRAVITY_LS_ADDRESS?.trim() ?? '');
+  const token = env.ANTIGRAVITY_CSRF_TOKEN;
+  if (!address || +address[2] < 1 || +address[2] > 65535 || typeof token !== 'string' || !token ||
+      token.length > 4096 || /[\r\n]/.test(token)) return;
+  const origin = `http://${address[1].toLowerCase() === 'localhost' ? '127.0.0.1' : address[1]}:${address[2]}`;
+  let catalogue;
+  let catalogueAt = 0;
+
+  async function call(name, body, timeout = 4000) {
+    try {
+      const response = await fetch(`${origin}/${methods[name]}`, {
+        method: 'POST', body: JSON.stringify(body), redirect: 'error', signal: AbortSignal.timeout(timeout),
+        headers: { 'Content-Type': 'application/json', 'Connect-Protocol-Version': '1', 'x-antigravity-csrf-token': token },
+      });
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
+        return { http: response.status };
+      }
+      return { http: response.status, value: await readJson(response) };
+    } catch { return {}; }
+  }
+
+  async function getState(id) {
+    const [identity, current] = await Promise.all([
+      call('conversation', { conversationId: id }), call('trajectory', { cascadeId: id, disableRehydration: true }),
+    ]);
+    const conversation = identity.value?.conversation ?? identity.value;
+    const root = current.value?.trajectory;
+    const count = current.value?.numTotalSteps ?? 0;
+    if (conversation?.id?.toLowerCase() !== id || root?.cascadeId?.toLowerCase() !== id ||
+        !uuid.test(root?.trajectoryId ?? '') || !Number.isSafeInteger(count) || count < 0 || count > 1_000_000) return;
+    const statuses = { RUN_STATE_IDLE: 'idle', RUN_STATE_RUNNING: 'running', RUN_STATE_CANCELLING: 'cancelling' };
+    const nativeState = conversation.state?.runState;
+    const runState = statuses[nativeState] ?? 'unknown';
+    let tail = Array.isArray(root.steps) && (count === 0 || root.steps.length === count) ? root.steps.at(-1) : undefined;
+    if (!tail && count && (runState === 'running' || runState === 'cancelling')) {
+      const page = await call('steps', { cascadeId: id, stepOffset: count - 1 });
+      if (page.value?.steps?.length === 1) [tail] = page.value.steps;
+    }
+    const rawExecutionId = tail?.metadata?.executionId;
+    const executionId = typeof rawExecutionId === 'string' && executionKey.test(rawExecutionId) ? rawExecutionId : undefined;
+    const updatedAt = conversation.state?.updateTime;
+    const timed = typeof updatedAt === 'string' && Number.isFinite(Date.parse(updatedAt));
+    const active = runState === 'running' ? await readActiveRun(id) : undefined;
+    const stepAt = Date.parse(tail?.metadata?.createdAt);
+    const started = Date.parse(active?.at);
+    const anchored = active && uuid.test(active.id) && count > 0 && Number.isFinite(started) &&
+      typeof tail?.type === 'string' && stepAt >= started;
+    // Without a native execution ID, bind the exact native snapshot to a real
+    // local start boundary. A new turn or a changed tail invalidates the token.
+    const stateToken = runState === 'idle' && timed
+      ? digest([id, root.trajectoryId, runState, updatedAt, count])
+      : runState === 'running' && (executionId || anchored && timed && Date.parse(updatedAt) >= started)
+        ? digest([id, root.trajectoryId, runState, active?.id ?? null,
+          executionId ?? [updatedAt, count, tail.type, tail.metadata.createdAt]]) : null;
+    const executor = Array.isArray(root.executorMetadatas) ? root.executorMetadatas.findLast(row => row?.cascadeConfig) : undefined;
+    const config = executor?.cascadeConfig;
+    return { id, runState, stateToken, root, count, config, executionId };
+  }
+
+  async function stepsFrom(state, offset) {
+    const { value } = await call('steps', { cascadeId: state.id, stepOffset: offset });
+    if (!Array.isArray(value?.steps) || value.steps.length < state.count - offset) return;
+    return value.steps;
+  }
+
+  async function pending(state) {
+    if (!state.count) return { entries: [] };
+    const offset = Math.max(0, state.count - 80);
+    const steps = await stepsFrom(state, offset);
+    if (!steps) return;
+    return { entries: collectPendingInteractions(steps, state.root.trajectoryId, offset), steps, offset };
+  }
+
+  async function confirmInteraction(state, entry, before) {
+    const after = await getState(state.id);
+    if (after?.root.trajectoryId !== entry.trajectoryId || typeof before?.type !== 'string' || !before.metadata ||
+        typeof before.metadata.createdAt !== 'string' || !Number.isFinite(Date.parse(before.metadata.createdAt))) return;
+    const [step] = await stepsFrom(after, entry.stepIndex) ?? [];
+    return step?.type === before.type && step?.metadata?.executionId === before.metadata.executionId &&
+      step?.metadata?.createdAt === before.metadata.createdAt && resolvedStepStatuses.has(step.status) &&
+      (step.status !== 'CORTEX_STEP_STATUS_RUNNING' || entry.kind === 'run_command');
+  }
+
+  async function write(method, requestBody, isAllowed) {
+    if (!await isAllowed()) return fail('native_state_changed', 'state_changed');
+    const dispatchedAt = new Date().toISOString();
+    const reply = await call(method, requestBody, 10_000);
+    if (reply.value && reply.http >= 200 && reply.http < 300) return { status: 'accepted', dispatchedAt };
+    if (definitiveErrors.has(reply.http)) return { ...fail('native_rejected'), dispatchedAt };
+    return { ...fail('native_unconfirmed', 'unknown'), dispatchedAt };
+  }
+
+  return {
+    async handle(request, isAllowed) {
+      if (!validDesktopControlRequest(request) || !await isAllowed() || !uuid.test(request.conversationId)) {
+        return fail('native_state_changed', 'state_changed');
+      }
+      const id = request.conversationId.toLowerCase();
+      if (request.mode === 'native_models') {
+        const modelReply = await call('models', {});
+        catalogue = projectNativeModels(modelReply.value);
+        catalogueAt = Date.now();
+        const { models, defaultModelId } = catalogue;
+        return models.length ? { status: 'applied', result: { models, ...(defaultModelId ? { defaultModelId } : {}) } }
+          : fail('native_models_unavailable');
+      }
+
+      const state = await getState(id);
+      if (!state) return fail('native_state_unavailable');
+      if (request.mode === 'native_pending' || request.mode === 'native_interact') {
+        const snapshot = await pending(state);
+        if (!snapshot) return fail('native_state_changed', 'state_changed');
+        const { entries, steps, offset } = snapshot;
+        const { executionId } = state;
+        if (request.mode === 'native_pending') {
+          const currentModelId = configuredNativeModel(state.config, Date.now() - catalogueAt < 120_000 ? catalogue?.nativeById : undefined);
+          return { status: 'applied', result: { runState: state.runState, stateToken: state.stateToken,
+            interactions: entries.map(entry => entry.public),
+            ...(currentModelId ? { currentModelId } : {}),
+            ...(executionId && ['running', 'cancelling'].includes(state.runState) ? { executionId } : {}) } };
+        }
+        const entry = entries.find(candidate => candidate.id === request.interactionId);
+        const interaction = entry && buildInteractionReply(entry, request.decision);
+        if (!interaction) return fail('native_interaction_changed', 'state_changed');
+        const written = await write('interact', { cascadeId: id, interaction }, isAllowed);
+        if (written.status === 'accepted' && await confirmInteraction(state, entry, steps?.[entry.stepIndex - offset])) {
+          written.result = { interactionId: entry.id, interactionState: 'resolved' };
+        }
+        return written;
+      }
+
+      if (!state.stateToken || request.stateToken !== state.stateToken) return fail('native_state_changed', 'state_changed');
+      if (request.mode === 'native_cancel') {
+        if (state.runState !== 'running') return fail('native_state_changed', 'state_changed');
+        const written = await write('cancel', { cascadeId: id, killBackgroundTasks: false }, async () => {
+          if (!await isAllowed()) return false;
+          const latest = await getState(id);
+          return latest?.runState === 'running' && latest.stateToken === request.stateToken;
+        });
+        if (written.status === 'accepted') {
+          const current = await getState(id);
+          if (state.executionId && current?.root.trajectoryId === state.root.trajectoryId && current.executionId === state.executionId &&
+              ['idle', 'running', 'cancelling'].includes(current.runState)) {
+            written.result = { executionId: state.executionId, runState: current.runState };
+          }
+        }
+        return written;
+      }
+
+      const outstanding = state.runState === 'idle' ? await pending(state) : undefined;
+      if (!outstanding || outstanding.entries.length) return fail('native_state_changed', 'state_changed');
+      const modelReply = await call('models', {});
+      const { nativeById } = projectNativeModels(modelReply.value);
+      const body = buildNativeModelSend(request, nativeById, state.config);
+      if (!body) return fail('native_model_or_config_unavailable');
+      // Recheck again after reading the account's model catalogue.
+      const latest = await getState(id);
+      if (latest?.stateToken !== state.stateToken || (await pending(latest))?.entries.length !== 0) {
+        return fail('native_state_changed', 'state_changed');
+      }
+      return write('send', body, isAllowed);
+    },
+  };
+}

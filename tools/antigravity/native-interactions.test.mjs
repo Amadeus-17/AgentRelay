@@ -1,0 +1,125 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { buildInteractionReply, collectPendingInteractions } from './native-interactions.mjs';
+
+const trajectoryId = '11111111-2222-3333-4444-555555555555';
+const waiting = 'CORTEX_STEP_STATUS_WAITING';
+
+const permission = (approvalScopeFilter) => ({
+  status: waiting,
+  requestedInteraction: { permission: {
+    resource: { action: 'read_file', target: 'C:\\Example\\text.txt' },
+    actionDescription: 'Read the local file', approvalScopeFilter,
+  } },
+});
+
+const command = (commandLine, fields = {}) => ({
+  status: 9,
+  requestedInteraction: { runCommand: {} },
+  runCommand: { commandLine, cwd: 'C:\\Example', ...fields },
+});
+
+const question = () => ({
+  status: waiting,
+  requestedInteraction: { askQuestion: { questions: [
+    { question: 'Choose a single option', options: [ { id: 'n', text: 'No' }, { id: 'y', text: 'Yes' } ] },
+    { question: 'Choose several options', isMultiSelect: true, options: [ { id: 'a', text: 'A' }, { id: 'b', text: 'B' } ] },
+  ] } },
+});
+
+test('projects only genuine waiting interactions and binds each request to its absolute step', () => {
+  const text = '  Write-Output "hi"\r\nGet-Date  ';
+  const found = collectPendingInteractions([
+    permission(['PERMISSION_SCOPE_ONCE']),
+    { ...permission(), status: 'CORTEX_STEP_STATUS_DONE' },
+    command(text),
+    { status: waiting, requestedInteraction: { mcp: {} } },
+    { ...command('modified'), requestedInteraction: { runCommand: {}, permission: {} } },
+    command('wild', { sandboxOverride: true }),
+    command('old', { proposedCommandLine: 'changed' }),
+    { status: waiting, requestedInteraction: { runCommand: { commandLine: 'spec is not the native step' } } },
+  ], trajectoryId, 17);
+  assert.deepEqual(found.map(({ kind, trajectoryId: id, stepIndex }) => [kind, id, stepIndex]), [
+    ['run_command', trajectoryId, 19], ['permission', trajectoryId, 17],
+  ]);
+  assert.deepEqual(found[0].public, { id: found[0].id, kind: 'run_command', commandLine: text, cwd: 'C:\\Example' });
+  assert.match(found[0].id, /^[a-f0-9]{64}$/);
+  assert.equal(found[0].id, collectPendingInteractions([command(text)], trajectoryId, 19)[0].id);
+  assert.notEqual(found[0].id, collectPendingInteractions([command(text + '!')], trajectoryId, 19)[0].id);
+  assert.notEqual(found[0].id, collectPendingInteractions([command(text, { cwd: 'C:\\Another' })], trajectoryId, 19)[0].id);
+  assert.notEqual(found[0].id, collectPendingInteractions([command(text)], trajectoryId, 20)[0].id);
+  assert.deepEqual(collectPendingInteractions([permission()], 'with/slashes', 0), []);
+  assert.deepEqual(collectPendingInteractions([permission(), command(text)], trajectoryId, 0xffffffff), []);
+});
+
+test('permission only allows a native one-time scope and command review cannot edit the command', () => {
+  const [pending] = collectPendingInteractions([permission([1, 3])], trajectoryId);
+  assert.deepEqual(buildInteractionReply(pending, { allow: true }), {
+    trajectoryId, stepIndex: 0, permission: { allow: true, scope: 1 },
+  });
+  assert.equal(buildInteractionReply(pending, { allow: true, scope: 4 }), undefined);
+  assert.equal(buildInteractionReply(pending, { allow: true, editedTarget: 'C:\\' }), undefined);
+  assert.equal(buildInteractionReply(pending, { allow: 'false' }), undefined);
+  const [denyOnly] = collectPendingInteractions([permission(['PERMISSION_SCOPE_CONVERSATION'])], trajectoryId);
+  assert.equal(denyOnly.public.canAllow, false);
+  assert.equal(buildInteractionReply(denyOnly, { allow: true }), undefined);
+  assert.deepEqual(buildInteractionReply(denyOnly, { allow: false }), {
+    trajectoryId, stepIndex: 0, permission: { allow: false },
+  });
+  const [exec] = collectPendingInteractions([command(' Write-Output "测试" ')], trajectoryId, 24);
+  assert.deepEqual(buildInteractionReply(exec, { allow: true }), {
+    trajectoryId, stepIndex: 24, runCommand: { confirm: true, submittedCommandLine: ' Write-Output "测试" ' },
+  });
+  assert.equal(buildInteractionReply(exec, { allow: true, commandLine: 'another command' }), undefined);
+  assert.equal(buildInteractionReply(exec, { allow: true, sandboxOverride: true }), undefined);
+  assert.deepEqual(buildInteractionReply(exec, { allow: false }), {
+    trajectoryId, stepIndex: 24, runCommand: { confirm: false },
+  });
+});
+
+test('file access grants only the waiting native file URI and the one-time scope', () => {
+  const request = absolutePathUri => ({ status: waiting, requestedInteraction: { filePermission: { absolutePathUri } } });
+  const uri = 'file:///C:/Example/Outside/test.ini';
+  const [entry] = collectPendingInteractions([request(uri)], trajectoryId, 52);
+  assert.equal(entry.public.kind, 'file_permission');
+  assert.equal(entry.public.target, uri);
+  assert.deepEqual(buildInteractionReply(entry, { allow: true }), {
+    trajectoryId, stepIndex: 52, filePermission: { allow: true, scope: 1, absolutePathUri: uri },
+  });
+  assert.deepEqual(buildInteractionReply(entry, { allow: false }), {
+    trajectoryId, stepIndex: 52, filePermission: { allow: false, scope: 0, absolutePathUri: uri },
+  });
+  assert.equal(buildInteractionReply(entry, { allow: true, scope: 4 }), undefined);
+  assert.equal(buildInteractionReply(entry, { allow: true, absolutePathUri: 'file:///C:/Other' }), undefined);
+  assert.deepEqual(collectPendingInteractions([request('https://example.invalid/'), request('file://remote.example/file')], trajectoryId), []);
+  assert.notEqual(entry.id, collectPendingInteractions([request('file:///C:/Example/Outside/other.ini')], trajectoryId, 52)[0].id);
+});
+
+test('questions enforce native option IDs and selection count, and support explicit cancellation', () => {
+  const [pending] = collectPendingInteractions([question()], trajectoryId, 30);
+  assert.equal(pending.public.questions.length, 2);
+  assert.equal(pending.public.questions[0].isMultiSelect, false);
+  assert.deepEqual(buildInteractionReply(pending, { responses: [
+    { selectedOptionIds: ['y'] }, { selectedOptionIds: ['a', 'b'], writeInResponse: 'Other thought' },
+  ] }), { trajectoryId, stepIndex: 30, askQuestion: { cancelled: false, responses: [
+    { selectedOptionIds: ['y'], writeInResponse: '', skipped: false },
+    { selectedOptionIds: ['a', 'b'], writeInResponse: 'Other thought', skipped: false },
+  ] } });
+  assert.deepEqual(buildInteractionReply(pending, { cancelled: true }), {
+    trajectoryId, stepIndex: 30, askQuestion: { cancelled: true, responses: [
+      { selectedOptionIds: [], writeInResponse: '', skipped: true },
+      { selectedOptionIds: [], writeInResponse: '', skipped: true },
+    ] },
+  });
+  for (const answer of [
+    { selectedOptionIds: ['not-an-option'] },
+    { selectedOptionIds: ['y', 'y'] },
+    { selectedOptionIds: ['n', 'y'] },
+    { selectedOptionIds: [], writeInResponse: ' ' },
+    { selectedOptionIds: ['y'], skipped: true },
+  ]) assert.equal(buildInteractionReply(pending, { responses: [answer, { selectedOptionIds: ['a'] }] }), undefined);
+  assert.equal(buildInteractionReply(pending, { responses: [ { selectedOptionIds: ['y'] } ] }), undefined);
+  const invalidNative = question();
+  invalidNative.requestedInteraction.askQuestion.questions[0].options[0].id = '';
+  assert.deepEqual(collectPendingInteractions([invalidNative], trajectoryId), []);
+});

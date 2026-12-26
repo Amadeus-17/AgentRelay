@@ -1,0 +1,79 @@
+package local.deskduo.app
+
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.Request
+import org.json.JSONObject
+
+internal const val MAX_HISTORY_IMAGE_BYTES = 8L * 1024 * 1024
+internal const val MAX_HISTORY_DOCUMENT_RESPONSE = 2L * 1024 * 1024 + 4096
+private const val MAX_HISTORY_DOCUMENT_TEXT = 1024 * 1024
+private const val MAX_HISTORY_IMAGE_SIDE = 8192
+private const val MAX_HISTORY_IMAGE_PIXELS = 24L * 1024 * 1024
+private val drivePath = Regex("[A-Za-z]:/.+")
+
+internal enum class HistoryMedia(
+    val endpoint: String, val accept: String, val extensions: Set<String>,
+) {
+    IMAGE("api/local-image", "image/png,image/jpeg,image/webp,image/gif,image/bmp,image/avif",
+        setOf("png", "jpg", "jpeg", "webp", "gif", "bmp", "avif")),
+    DOCUMENT("api/file-preview", "application/json", setOf("md", "markdown", "txt", "csv", "tsv", "json", "log")),
+}
+
+internal class HistoryMediaFailure(val code: String, message: String) : Exception(message)
+
+internal class HistoryMediaRequest(private val gateway: String, private val path: String, val media: HistoryMedia) {
+    init {
+        val valid = gateway.isNotBlank() && gateway.length <= 1024 &&
+            path.length <= 4096 && drivePath.matches(path) &&
+            path.substring(3).split('/').all { part ->
+                part.isNotEmpty() && !part.endsWith('.') && !part.endsWith(' ') &&
+                    part.none { it.code < 32 || it.code == 127 || it in "\\<>:\"|?*" }
+            } && path.substringAfterLast('.', "").lowercase() in media.extensions
+        if (!valid) throw HistoryMediaFailure("INVALID_ATTACHMENT", "附件路径或格式无效。")
+    }
+
+    fun request(session: GatewaySession): Request {
+        if (displayedGateway(session) != gateway) {
+            throw HistoryMediaFailure("GATEWAY_CHANGED", "配对电脑已变化，请重新打开对话。")
+        }
+        val url = session.origin.toHttpUrl().newBuilder().addPathSegments(media.endpoint)
+            .addQueryParameter("path", path).build()
+        return Request.Builder().url(url).header("Cookie", session.cookie)
+            .header("Accept", media.accept)
+            .build()
+    }
+
+    fun document(payload: JSONObject): HistoryDocument {
+        val returnedPath = (payload.opt("path") as? String)?.replace('\\', '/')
+        val name = payload.opt("name") as? String
+        val text = payload.opt("text") as? String
+        val truncated = payload.opt("truncated") as? Boolean
+        val kind = when (path.substringAfterLast('.').lowercase()) {
+            "md", "markdown" -> "markdown"
+            else -> "text"
+        }
+        if (media != HistoryMedia.DOCUMENT || payload.opt("kind") != kind ||
+            !path.equals(returnedPath, ignoreCase = true) ||
+            name == null || !name.equals(path.substringAfterLast('/'), ignoreCase = true) ||
+            text == null || text.length > MAX_HISTORY_DOCUMENT_TEXT || '\u0000' in text || truncated == null) {
+            throw HistoryMediaFailure("DOCUMENT_FORMAT", "电脑返回的文件不符合文本预览格式。")
+        }
+        return HistoryDocument(name, text, truncated)
+    }
+}
+
+internal data class HistoryDocument(val name: String, val text: String, val truncated: Boolean)
+
+internal fun historyImageMime(value: String?): String? = when (value?.substringBefore(';')?.trim()?.lowercase()) {
+    "image/png" -> "image/png"
+    "image/jpeg" -> "image/jpeg"
+    "image/webp" -> "image/webp"
+    "image/gif" -> "image/gif"
+    "image/bmp", "image/x-ms-bmp" -> "image/bmp"
+    "image/avif" -> "image/avif"
+    else -> null
+}
+
+internal fun historyImageWithinDecodeBounds(width: Int, height: Int) =
+    width in 1..MAX_HISTORY_IMAGE_SIDE && height in 1..MAX_HISTORY_IMAGE_SIDE &&
+        width.toLong() * height <= MAX_HISTORY_IMAGE_PIXELS

@@ -1,0 +1,203 @@
+import { discardDraftImages, forgetDraftImages, maxImages, type DraftImage } from './codex-images';
+import { conversationKey, type ProviderId } from './conversation-ref';
+import { readingPositions } from './reading-positions';
+
+interface Draft {
+  text: string;
+  images?: DraftImage[];
+  uncertain: boolean;
+  working: boolean;
+}
+
+interface SavedDraft {
+  images?: DraftImage[];
+  origin: string;
+  /** Records saved by older versions without this field belong to Codex. */
+  provider?: ProviderId;
+  threadId: string;
+  text: string;
+  uncertain: boolean;
+  dispatched: boolean;
+  updatedAt: number;
+}
+
+type DraftStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
+const storageKey = 'deskduo:codex-drafts:v1';
+const maxAgeMs = 7 * 24 * 60 * 60 * 1000;
+const maxDrafts = 30;
+const maxText = 32_000;
+const maxStorage = 1_500_000;
+const empty: Draft = { text: '', uncertain: false, working: false };
+const keyOf = (origin: string, threadId: string, provider: ProviderId = 'codex') =>
+  conversationKey({ gateway: origin, provider, conversationId: threadId });
+
+function valid(value: unknown, now: number): value is SavedDraft {
+  if (!value || typeof value !== 'object') return false;
+  const draft = value as Partial<SavedDraft>;
+  return typeof draft.origin === 'string' && !!draft.origin && draft.origin.length <= 1024
+    && (draft.provider === undefined || draft.provider === 'codex' || draft.provider === 'antigravity')
+    && typeof draft.threadId === 'string' && /^[A-Za-z0-9_-]{1,180}$/.test(draft.threadId)
+    && typeof draft.text === 'string' && draft.text.length <= maxText
+    && (draft.images === undefined || Array.isArray(draft.images) && draft.images.length <= maxImages
+      && draft.images.every(image => image && typeof image.id === 'string' && /^[a-zA-Z0-9-]{1,64}$/.test(image.id)
+        && typeof image.name === 'string' && image.name.length <= 180 && Number.isSafeInteger(image.size) && image.size > 0))
+    && typeof draft.uncertain === 'boolean' && typeof draft.dispatched === 'boolean'
+    && typeof draft.updatedAt === 'number' && draft.updatedAt >= now - maxAgeMs && draft.updatedAt <= now + maxAgeMs;
+}
+
+interface LiveDraft {
+  state: Draft;
+  listeners: Set<() => void>;
+  origin: string;
+  active?: { dispatched: boolean };
+}
+
+export function createCodexDrafts(storage?: DraftStorage, now = Date.now) {
+  const saved = new Map<string, SavedDraft>();
+  const live = new Map<string, LiveDraft>();
+  try {
+    const raw = storage?.getItem(storageKey);
+    if (raw && raw.length <= maxStorage) {
+      const items: unknown = JSON.parse(raw);
+      if (Array.isArray(items)) {
+        for (const item of items.slice(0, maxDrafts)) {
+          if (valid(item, now())) saved.set(keyOf(item.origin, item.threadId, item.provider), item);
+        }
+      }
+    }
+  } catch { /* A damaged or unavailable store leaves drafts in memory. */ }
+
+  function flush() {
+    if (!storage) return;
+    const kept = [...saved.values()].filter(item => valid(item, now()))
+      .sort((a, b) => Number(b.dispatched || b.uncertain) - Number(a.dispatched || a.uncertain) || b.updatedAt - a.updatedAt)
+      .slice(0, maxDrafts);
+    let data = JSON.stringify(kept);
+    while (data.length > maxStorage) {
+      kept.pop();
+      data = JSON.stringify(kept);
+    }
+    saved.clear();
+    for (const item of kept) saved.set(keyOf(item.origin, item.threadId, item.provider), item);
+    try {
+      if (kept.length) storage.setItem(storageKey, data);
+      else storage.removeItem(storageKey);
+    } catch { /* The active draft is still available for the lifetime of the WebView. */ }
+  }
+
+  flush();
+  return {
+    open(origin: string | undefined, threadId: string, provider: ProviderId = 'codex') {
+      const host = origin ?? '';
+      const key = keyOf(host, threadId, provider);
+      const restored = saved.get(key);
+      const entry: LiveDraft = live.get(key) ?? {
+        state: restored && valid(restored, now()) ? {
+          text: restored.text, ...(restored.images?.length ? {images: restored.images} : {}),
+          uncertain: restored.uncertain || restored.dispatched, working: false,
+        } : empty,
+        listeners: new Set<() => void>(), origin: host,
+      };
+      live.set(key, entry);
+      const get = () => entry.state;
+      const update = (next: Draft) => {
+        if (live.get(key) !== entry) return;
+        const old = entry.state;
+        entry.state = next;
+        if (storage && host) {
+          const dispatched = entry.active?.dispatched === true;
+          const previous = saved.get(key);
+          if (next.text || next.images?.length || next.uncertain || dispatched) {
+            const text = next.text.slice(0, maxText);
+            if (previous?.text !== text || previous.uncertain !== next.uncertain || previous.dispatched !== dispatched
+              || previous.images !== next.images) {
+              saved.set(key, { origin: host, provider, threadId, text, images: next.images, uncertain: next.uncertain, dispatched, updatedAt: now() });
+              flush();
+            }
+          } else if (saved.delete(key)) flush();
+        }
+        if (next !== old) entry.listeners.forEach(listener => listener());
+      };
+      return {
+        get,
+        subscribe(listener: () => void) {
+          entry.listeners.add(listener);
+          return () => { entry.listeners.delete(listener); };
+        },
+        edit(text: string) { if (get().text !== text) update({ ...get(), text }); },
+        addImages(images: DraftImage[]) {
+          const current = get();
+          const combined = [...(current.images ?? []), ...images];
+          if (live.get(key) !== entry || current.working || current.uncertain || combined.length > maxImages) return false;
+          update({ ...current, images: combined });
+          return true;
+        },
+        removeImage(id: string) {
+          const current = get();
+          if (current.working || current.uncertain || !current.images) return;
+          const removed = current.images.filter(item => item.id === id);
+          if (removed.length) {
+            update({ ...current, images: current.images.filter(item => item.id !== id) });
+            void discardDraftImages(removed, { gateway: host, provider, conversationId: threadId }).catch(() => {});
+          }
+        },
+        acknowledge() { if (get().uncertain) update({ ...get(), uncertain: false }); },
+        begin(text?: string) {
+          if (live.get(key) !== entry || entry.active) return;
+          const action = { dispatched: false };
+          entry.active = action;
+          const submitted = { ...get(), text: text ?? get().text, working: true };
+          update(submitted);
+          const active = () => entry.active === action && live.get(key) === entry;
+          return {
+            dispatched() { if (active()) { action.dispatched = true; update(get()); } },
+            confirmed() {
+              if (!active()) return;
+              action.dispatched = false;
+              const current = get();
+              if (text === undefined) { update(current); return; }
+              const next = { ...current, text: current === submitted ? '' : current.text };
+              if (submitted.images?.length) {
+                delete next.images;
+                void discardDraftImages(submitted.images, { gateway: host, provider, conversationId: threadId }).catch(() => {});
+              }
+              update(next);
+            },
+            uncertain() {
+              if (!active()) return;
+              action.dispatched = false;
+              update({ ...get(), text: get().text || submitted.text, uncertain: true });
+            },
+            finish() {
+              if (!active()) return;
+              entry.active = undefined;
+              update({ ...get(), working: false });
+            },
+          };
+        },
+      };
+    },
+    clearOrigin(origin: string) {
+      for (const [key, item] of saved) if (item.origin === origin) saved.delete(key);
+      for (const [key, entry] of live) {
+        if (entry.origin !== origin) continue;
+        live.delete(key);
+        entry.state = empty;
+        entry.listeners.forEach(listener => listener());
+      }
+      flush();
+    },
+  };
+}
+
+function webViewStorage() {
+  try { return typeof window === 'undefined' ? undefined : window.localStorage; } catch { return undefined; }
+}
+
+const drafts = createCodexDrafts(webViewStorage());
+export const openCodexDraft = drafts.open;
+export function clearCodexDrafts(origin: string) {
+  drafts.clearOrigin(origin);
+  readingPositions.clearGateway(origin);
+  void forgetDraftImages(origin).catch(() => {});
+}

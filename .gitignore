@@ -1,0 +1,24 @@
+node_modules/
+dist/
+dist-server/
+dist-preview/
+.gradle/
+local.properties
+.env
+*.jks
+*.keystore
+/gateway/data/
+
+# Private working notes: they record local paths, network addresses and account details.
+/进度记录*.md
+/审阅意见.md
+/合并方案*.md
+/Antigravity接入方案.md
+
+# Superseded first prototype, including prebuilt binaries.
+/legacy/
+
+# Local tool output and caches.
+.playwright-cli/
+__pycache__/
+*.pyc

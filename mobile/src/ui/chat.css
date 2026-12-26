@@ -1,0 +1,152 @@
+.dd-app .dd-chat-scroll { min-height: 0; overflow-anchor: none; }
+.dd-history-list { position: relative; min-width: 0; }
+.dd-history-row { position: absolute; top: 0; width: 100%; min-width: 0; display: flow-root; }
+.dd-history-row .dd-steps { min-width: 0; grid-template-columns: minmax(0, 1fr); margin: 2px 0; }
+.dd-history-row :is(.dd-activity-group, .dd-step, .dd-think) { box-sizing: border-box; min-width: 0; max-width: 100%; }
+.dd-history-row .dd-step { width: 100%; }
+.dd-history-row .dd-step b { flex: 0 0 auto; max-width: 40%; }
+.dd-history-row .dd-step span { flex: 1 1 0; }
+.dd-history-row :is(.dd-step b, .dd-think span) { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dd-history-row .dd-think svg { flex: none; }
+.dd-history-row .dd-think-body { overflow-wrap: anywhere; }
+.dd-history-row .dd-step-detail { min-width: 0; max-width: 100%; box-sizing: border-box; }
+.dd-history-row .dd-step > svg:last-child { margin-left: auto; }
+.dd-app .dd-activity-group {
+  display: flex; align-items: center; gap: 7px; width: 100%; min-height: 36px; margin: 3px 0;
+  padding: 5px 8px; border: 1px solid var(--line); border-radius: 9px; text-align: left;
+  background: var(--surface); color: var(--muted); font-size: 12px; white-space: nowrap;
+}
+.dd-activity-group b { flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; font-weight: 600; }
+.dd-activity-group span { min-width: 0; flex: 1 1 0; overflow: hidden; text-overflow: ellipsis; font: 11px var(--mono); }
+.dd-activity-group > svg { flex: 0 0 auto; }
+.dd-activity-group > svg:last-child { margin-left: auto; }
+.dd-activity-entry { min-width: 0; margin-left: 15px; padding-left: 8px; border-left: 1px solid var(--line-2); }
+.dd-detail-status, .dd-detail-retry { display: block; margin: 4px 0; color: var(--muted); font-size: 12px; }
+.dd-app .dd-detail-retry { border: 0; background: none; min-height: 32px; padding: 0 4px; text-decoration: underline; }
+
+.dd-msg-agent[data-streaming=true]::after { content: '▍'; color: #93c5fd; animation: dd-blink 1s steps(2) infinite; margin-left: 1px; }
+.dd-reply-typing { white-space: pre-wrap; }
+.dd-system-message { margin: 3px 0; text-align: center; font-size: 12px; line-height: 22px;
+  color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dd-composer-row .dd-observed-model { min-width: 0; max-width: 75%; height: auto; min-height: 34px; padding-block: 4px; }
+.dd-composer-row .dd-observed-model > span { overflow: visible; white-space: normal; overflow-wrap: anywhere; line-height: 1.3; }
+.dd-usage-observed { display: flex; flex-wrap: wrap; gap: 3px 8px; font-size: 13px; }
+.dd-usage-metrics {
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; margin: 10px 0 0;
+}
+.dd-usage-metrics > div { padding: 7px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface-2); }
+.dd-usage-metrics dt { color: var(--muted); font-size: 12px; }
+.dd-usage-metrics dd { margin: 3px 0 0; font-size: 13px; font-weight: 600; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.dd-desktop-action { margin: 0; color: var(--muted); font-size: 13px; }
+.dd-run-step {
+  display: flex; gap: 6px; margin: 0 4px 8px; min-width: 0; color: var(--muted); font-size: 12.5px;
+}
+.dd-run-step > * { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dd-run-step strong { color: var(--text); font-weight: 600; }
+.dd-queued-message {
+  margin: 0 0 8px; border: 1px solid var(--line); border-radius: 11px; background: var(--surface-2);
+  color: var(--muted); font-size: 12.5px; min-width: 0;
+}
+.dd-queued-message summary, .dd-queued-status {
+  display: flex; align-items: center; gap: 7px; padding: 8px 10px;
+}
+.dd-queued-message summary { cursor: pointer; list-style: none; }
+.dd-queued-message summary::-webkit-details-marker { display: none; }
+.dd-queued-message strong { color: var(--text); font-weight: 600; }
+.dd-queued-message svg { flex: none; }
+.dd-queued-message span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dd-queued-message[open] summary > svg:last-child { transform: rotate(180deg); }
+.dd-queued-text {
+  max-height: 120px; overflow: auto; overflow-wrap: anywhere; white-space: pre-wrap;
+  margin: 0 10px 9px; padding-top: 7px; border-top: 1px solid var(--line); color: var(--text);
+}
+.dd-user-images { display: flex; flex-wrap: wrap; gap: 5px; max-width: 100%; }
+.dd-user-images img { width: min(160px, 100%); height: 112px; object-fit: contain; border-radius: 8px; background: var(--bg); }
+
+.dd-composer-row .dd-model-control { position: relative; height: auto; min-height: 36px; min-width: 0; max-width: 42vw;
+  flex: 0 1 auto; gap: 3px; padding: 4px 7px; color: var(--muted); font-size: var(--dd-detail-size); }
+.dd-composer-row .dd-model-control > span { overflow: visible; white-space: normal; overflow-wrap: anywhere; line-height: 1.3; }
+.dd-composer-row .dd-model-control[data-choice=effort] { flex-shrink: 0; }
+.dd-composer-row .dd-model-control[data-choice=effort] > span { white-space: nowrap; }
+.dd-composer-row .dd-model-control[data-choice=initial-model] { max-width: 75%; }
+@media (max-width: 360px) {
+  .dd-chat .dd-composer-row { gap: 3px; }
+}
+.dd-model-control > svg { flex: 0 0 auto; }
+.dd-model-control:focus-within { outline: 2px solid #93c5fd; outline-offset: 2px; }
+.dd-model-control[data-disabled=true] > svg { opacity: .5; }
+.dd-choice-sheet { position: fixed; inset: auto 0 0; margin: 0 auto; padding: 0 16px max(12px, env(safe-area-inset-bottom));
+  width: min(100%, 540px); max-height: 84dvh; color: var(--text); overflow-y: auto; overscroll-behavior: contain;
+  border-radius: 20px 20px 0 0; }
+.dd-choice-sheet::backdrop { background: rgb(0 0 0 / 57%); }
+.dd-choice-head { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; justify-content: space-between;
+  background: var(--surface); padding-block: 21px 8px; touch-action: pan-x; }
+.dd-choice-head h2 { font-size: 17px; margin: 0; }
+.dd-choice-head .dd-icon-btn { width: 34px; height: 34px; flex-basis: 34px; border-radius: 11px; }
+.dd-sheet-handle { position: absolute; top: 8px; left: 50%; translate: -50% 0; width: 32px; height: 4px; border-radius: 4px; background: var(--dim); }
+.dd-choice-sheet h3 { font-size: 13px; color: var(--muted); margin: 10px 0 6px; }
+.dd-model-list { max-height: 38dvh; overflow-y: auto; overscroll-behavior: contain; padding: 3px; }
+.dd-choice-sheet .dd-model-option { display: flex; width: 100%; min-height: 44px; align-items: center; justify-content: space-between;
+  gap: 10px; padding: 8px 11px; text-align: left; background: var(--surface-2); border: 1px solid var(--line); border-radius: 10px; }
+.dd-model-option + .dd-model-option { margin-top: 4px; }
+.dd-model-option strong { font-size: 14px; overflow-wrap: anywhere; }
+.dd-model-option small { display: block; color: var(--muted); overflow-wrap: anywhere; }
+.dd-choice-sheet button[aria-pressed=true] { background: var(--accent-soft); border-color: var(--accent); }
+.dd-choice-tick { color: var(--accent); font-weight: 700; flex: none; }
+.dd-effort-segments { display: flex; flex-wrap: wrap; gap: 5px; }
+.dd-effort-segments button { min-height: 36px; padding: 3px 9px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface-2); font-size: 13px; }
+.dd-choice-footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 13px; }
+.dd-choice-footer small, .dd-effort-options small { color: var(--muted); }
+.dd-choice-footer .dd-primary { width: auto; min-height: 37px; padding: 5px 16px; }
+.dd-new-chat { flex: 1; min-height: 0; display: grid; align-items: start; justify-items: center; padding: 22px var(--dd-page-gutter); overflow: auto; }
+.dd-new-chat > section { width: min(100%, 420px); }
+.dd-new-label { margin: 0 0 8px; color: var(--muted); font-size: var(--dd-detail-size); font-weight: 600; }
+.dd-new-chat .dd-model-option { place-items: center; min-height: 48px; display: flex; gap: 8px; width: 100%; border: 1px solid var(--line-2);
+  border-radius: 13px; padding: 8px 12px; text-align: left; background: var(--surface); }
+.dd-new-chat .dd-model-option span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.dd-model-error, .dd-draft-confirm { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); }
+.dd-model-error { padding-inline: 4px; }
+.dd-model-error button, .dd-draft-confirm button { flex: 0 0 auto; }
+.dd-draft-confirm { flex-wrap: wrap; padding-bottom: 6px; }
+.dd-draft-confirm .dd-notice { margin-block: 0; }
+.dd-draft-confirm button { min-height: 36px; }
+
+.dd-chat-native-requests { margin: 0 0 8px; padding: 0; min-width: 0; border: 0; }
+.dd-chat-native-requests .approval-dock { display: grid; gap: 8px; max-height: 34dvh; overflow-y: auto; overscroll-behavior: contain; }
+.dd-chat-native-requests .approval-card { min-width: 0; padding: 11px; border: 1px solid var(--line-2); border-radius: 14px; background: var(--surface); }
+.dd-chat-native-requests .approval-heading { display: flex; gap: 8px; align-items: flex-start; }
+.dd-chat-native-requests .approval-icon { flex: none; padding-top: 2px; color: #93c5fd; }
+.dd-chat-native-requests .approval-heading strong { font-size: 14px; }
+.dd-chat-native-requests .approval-heading p, .dd-chat-native-requests .question-block p { margin: 3px 0; color: var(--muted); font-size: 12.5px; }
+.dd-chat-native-requests .approval-command { margin: 7px 0; padding: 8px; max-height: 110px; overflow: auto; border-radius: 8px; background: var(--bg); color: var(--muted); font: 12px var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+.dd-chat-native-requests .approval-policy-detail { display: block; overflow-wrap: anywhere; font-size: 11px; }
+.dd-chat-native-requests .approval-actions { display: flex; flex-wrap: wrap; justify-content: end; gap: 6px; margin-top: 8px; }
+.dd-chat-native-requests button { min-height: 44px; padding: 6px 10px; border: 1px solid var(--line-2); border-radius: 10px; background: var(--surface-2); font-size: 13px; }
+.dd-chat-native-requests .primary-button { background: var(--accent-2); color: white; }
+.dd-chat-native-requests .question-block { min-width: 0; margin: 10px 0; padding: 6px 8px 8px; border: 1px solid var(--line); border-radius: 10px; }
+.dd-chat-native-requests .question-block legend { padding-inline: 4px; overflow-wrap: anywhere; font-size: 13px; }
+.dd-chat-native-requests .choice-grid { display: grid; gap: 5px; margin-top: 5px; }
+.dd-chat-native-requests .choice-button { text-align: left; }
+.dd-chat-native-requests .choice-button small { display: block; color: var(--muted); }
+.dd-chat-native-requests .choice-button--active { border-color: #93c5fd; background: var(--accent-soft); }
+.dd-question-record { padding: 9px 12px; border-left: 2px solid var(--violet); overflow-wrap: anywhere; }
+.dd-question-record strong { font-size: 14px; }
+.dd-question-record p, .dd-question-record small { color: var(--muted); }
+.dd-chat-native-requests .question-input { display: block; width: 100%; min-height: 44px; margin-top: 6px; padding-inline: 8px; border: 1px solid var(--line-2); border-radius: 8px; background: var(--bg); color: var(--text); font: inherit; }
+.dd-chat-native-requests .approval-details code { overflow-wrap: anywhere; }
+
+@media (prefers-reduced-motion: reduce) {
+  .dd-app .dd-msg-agent[data-streaming=true]::after,
+  .dd-app .dd-run .dd-dot[data-state=running] { animation: none; }
+}
+.dd-attach-image { flex: none; cursor: pointer; }
+.dd-attach-image:disabled { opacity: .45; }
+.dd-draft-images { display: flex; gap: 9px; padding: 5px 6px 8px 3px; overflow-x: auto; }
+.dd-image-hint { display: block; color: var(--muted); font-size: 11px; margin-bottom: 5px; }
+.dd-draft-image { position: relative; flex: none; width: 58px; height: 58px; }
+.dd-draft-image .dd-image-placeholder { font-size: 10px; line-height: 1.3; padding: 4px; color: var(--muted); }
+.dd-draft-image img, .dd-draft-image > span { display: block; width: 100%; height: 100%; object-fit: cover;
+  border-radius: 10px; background: var(--surface-2); border: 1px solid var(--line); overflow: hidden; }
+.dd-app .dd-draft-image > .image-thumbnail { display: block; width: 100%; height: 100%; }
+.dd-draft-image > .dd-draft-image-remove { position: absolute; right: -5px; top: -5px; width: 23px; height: 23px; padding: 0;
+  line-height: 1; border-radius: 50%; color: var(--text); border: 1px solid var(--line-2); background: var(--surface-3); }

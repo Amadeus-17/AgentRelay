@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108" width="108" height="108">
+  <!-- Android adaptive-icon foreground (108dp canvas, art kept inside the 66dp safe zone). Background color: #0B0B0E. -->
+  <defs>
+    <linearGradient id="back" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#B4A9F5"/>
+      <stop offset="1" stop-color="#6D5BD0"/>
+    </linearGradient>
+    <linearGradient id="front" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#7DB3FF"/>
+      <stop offset="1" stop-color="#2563EB"/>
+    </linearGradient>
+  </defs>
+  <path d="M35 33 L54 54 L35 75" fill="none" stroke="url(#back)" stroke-width="10" stroke-linecap="round" stroke-linejoin="round" opacity="0.92"/>
+  <path d="M54 33 L73 54 L54 75" fill="none" stroke="url(#front)" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
