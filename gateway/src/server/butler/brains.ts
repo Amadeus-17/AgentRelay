@@ -1,6 +1,8 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdir } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import type {
   ButlerBrain,
@@ -68,8 +70,8 @@ export interface ButlerBrainsDeps {
   runAntigravityTurn?: (input: { prompt: string; conversationId?: string }) => Promise<{ conversationId?: string; result: string }>;
 }
 
-const DEFAULT_WIN_WORKSPACE = process.env.AGENTRELAY_BUTLER_WIN_WORKSPACE || 'C:\\agentrelay-butler-workspace';
-const DEFAULT_WSL_WORKSPACE = process.env.AGENTRELAY_BUTLER_WSL_WORKSPACE || '/tmp/agentrelay-butler-workspace';
+const DEFAULT_WIN_WORKSPACE = process.env.DESKDUO_BUTLER_WIN_WORKSPACE ?? path.join(homedir(), '.deskduo', 'butler-workspace');
+const DEFAULT_WSL_WORKSPACE = process.env.DESKDUO_BUTLER_WSL_WORKSPACE ?? '/tmp/agentrelay-butler-workspace';
 const MAX_TURNS_BEFORE_ROLLOVER = 35;
 
 const FIND_CLAUDE_BIN = 'BIN=$(find "$HOME/.config/Claude/claude-code" -maxdepth 3 -type f -name claude 2>/dev/null | sort -V | tail -n 1); [ -n "$BIN" ] || BIN=$(command -v claude); ';
@@ -217,7 +219,7 @@ export class ButlerBrains {
     this.winWorkspace = deps.workspaceWinPath ?? DEFAULT_WIN_WORKSPACE;
     this.wslWorkspace = deps.workspaceWslPath ?? DEFAULT_WSL_WORKSPACE;
     this.distro = deps.wslDistro ?? process.env.DESKDUO_CLAUDE_WSL_DISTRO ?? 'Decodo-WSL';
-    this.wslUser = deps.wslUser ?? process.env.DESKDUO_CLAUDE_WSL_USER ?? process.env.USERNAME ?? 'user';
+    this.wslUser = deps.wslUser ?? process.env.DESKDUO_CLAUDE_WSL_USER ?? '';
   }
 
   async invoke(call: ButlerBrainCall): Promise<BrainResponse> {
@@ -278,7 +280,8 @@ export class ButlerBrains {
   private async spawnClaudeReadOnly(input: { prompt: string; sessionId?: string; effort: ButlerClaudeEffort }) {
     await mkdir(this.winWorkspace, { recursive: true }).catch(() => {});
     const resumePart = input.sessionId ? '--resume "$1" ' : '';
-    const cmd = FIND_CLAUDE_BIN
+    const cmd = 'mkdir -p ' + JSON.stringify(this.wslWorkspace) + ' && cd ' + JSON.stringify(this.wslWorkspace) + ' && '
+      + FIND_CLAUDE_BIN
       + 'exec "$BIN" -p '
       + resumePart
       + '--model claude-opus-5-6 --effort ' + input.effort
@@ -288,8 +291,7 @@ export class ButlerBrains {
       + ' --output-format json';
     const argv = [
       '-d', this.distro,
-      '-u', this.wslUser,
-      '--cd', this.wslWorkspace,
+      ...(this.wslUser ? ['-u', this.wslUser] : []),
       '-e', 'bash', '-lc', cmd,
       ...(input.sessionId ? ['--', input.sessionId] : []),
     ];

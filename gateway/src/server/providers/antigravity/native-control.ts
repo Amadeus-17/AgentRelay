@@ -134,7 +134,7 @@ function questionRows(input: unknown) {
       if (!displayText(id, 128) || !displayText(text, 2048) || choices.has(id)) return;
       choices.set(id, { id, label: text });
     }
-    rows.push({ id: 'question-' + index, header: '', question, isMultiSelect: isMultiSelect === true, options: [...choices.values()] });
+    rows.push({ id: 'question-' + index, header: '', question, isOther: true, isMultiSelect: isMultiSelect === true, options: [...choices.values()] });
   }
   return rows;
 }
@@ -204,12 +204,36 @@ function decisionFor(request: ControlRequest, input: unknown): object {
   const answers = record(fields.answers);
   if (questions.length !== Object.keys(answers).length) return invalidControl();
   return { responses: questions.map(question => {
-    const values = record(answers[question.id]).answers;
-    if (!Array.isArray(values) || !values.length || values.length > (question.isMultiSelect ? question.options.length : 1) ||
-      new Set(values).size !== values.length || !values.every(value => question.options.some(option => option.id === value))) {
+    const entry = record(answers[question.id]);
+    const rawValues = entry.answers;
+    const explicitWriteIn = entry.writeInResponse;
+    if (explicitWriteIn !== undefined && (typeof explicitWriteIn !== 'string' || explicitWriteIn.length > 4096 || explicitWriteIn.includes('\0'))) {
       return invalidControl();
     }
-    return { selectedOptionIds: values };
+    if (rawValues !== undefined && !Array.isArray(rawValues)) return invalidControl();
+    const values = Array.isArray(rawValues) ? rawValues : [];
+    const selectedOptionIds: string[] = [];
+    const customTexts: string[] = [];
+    for (const value of values) {
+      if (typeof value !== 'string' || !value.trim() || value.length > 4096 || value.includes('\0')) return invalidControl();
+      if (question.options.some(option => option.id === value)) {
+        if (selectedOptionIds.includes(value)) return invalidControl();
+        selectedOptionIds.push(value);
+      } else {
+        customTexts.push(value.trim());
+      }
+    }
+    if (typeof explicitWriteIn === 'string' && explicitWriteIn.trim()) {
+      const trimmed = explicitWriteIn.trim();
+      if (!customTexts.includes(trimmed)) customTexts.push(trimmed);
+    }
+    if (customTexts.length > 1) return invalidControl();
+    const writeInResponse = customTexts[0] ?? '';
+    const count = selectedOptionIds.length + Number(Boolean(writeInResponse));
+    if (count === 0 || (!question.isMultiSelect && count > 1) || selectedOptionIds.length > question.options.length) {
+      return invalidControl();
+    }
+    return { selectedOptionIds, ...(writeInResponse ? { writeInResponse } : {}) };
   }) };
 }
 

@@ -4,11 +4,11 @@ param(
     [string]$Notes = (-join [char[]](0x5e38,0x89c4,0x66f4,0x65b0,0x4e0e,0x4fee,0x590d)),
     [switch]$BumpVersion,
     [switch]$SkipTests,
-    [string]$WorkDir = (Resolve-Path (Join-Path $PSScriptRoot '..\..\..')).Path,
-    [string]$SyncDir = '',
+    [string]$WorkDir = 'D:\codex_use\paper2ppt\agentrelay-claude-relay',
+    [string]$SyncDir = 'D:\ANTIGRAVITY-USE\agentrelay-claude-relay',
     [string]$ReleaseDir = "$env:LOCALAPPDATA\DeskDuo\releases",
-    [string]$SigningProps = $(if ($env:AGENTRELAY_SIGNING_PROPS) { $env:AGENTRELAY_SIGNING_PROPS } else { "$env:USERPROFILE\.agentrelay\signing.properties" }),
-    [string]$AndroidToolsDir = $(if ($env:ANDROID_HOME) { $env:ANDROID_HOME } else { "$env:LOCALAPPDATA\Android\Sdk" })
+    [string]$SigningProps = 'D:\ANTIGRAVITY-USE\agentrelay-signing\signing.properties',
+    [string]$AndroidToolsDir = 'D:\ANTIGRAVITY-USE\android-build-tools'
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'

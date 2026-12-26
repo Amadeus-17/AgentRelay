@@ -239,10 +239,15 @@ function UserInputApproval({
     isMultiSelect?: boolean;
     options?: Array<{ id?: string; label: string; description?: string }> | null;
   }>;
-  const [answers, setAnswers] = useState<Record<string, string | string[]>>({});
-  const answerFor = (id: string): string[] => {
-    const value = answers[id];
-    return Array.isArray(value) ? value : value?.trim() ? [value] : [];
+  const [answers, setAnswers] = useState<Record<string, { selected: string[]; other: string }>>({});
+  const entryFor = (id: string) => answers[id] ?? { selected: [], other: '' };
+  const answerPayload = (question: typeof questions[number]) => {
+    const { selected, other } = entryFor(question.id);
+    const trimmed = other.trim();
+    const list = question.isMultiSelect
+      ? [...selected, ...(trimmed ? [trimmed] : [])]
+      : trimmed ? [trimmed] : selected;
+    return list;
   };
 
   return (
@@ -254,8 +259,7 @@ function UserInputApproval({
       />
       {questions.map((question) => {
         const options = question.options ?? [];
-        const answer = answers[question.id];
-        const selected = Array.isArray(answer) ? answer : [];
+        const { selected, other } = entryFor(question.id);
         return (
           <fieldset className="question-block" key={question.id}>
             <legend>{question.header || question.question}{question.isMultiSelect ? '（可多选）' : ''}</legend>
@@ -269,11 +273,10 @@ function UserInputApproval({
                     <button type="button" key={option.id ?? index} disabled={working}
                       className={`choice-button${checked ? ' choice-button--active' : ''}`} aria-pressed={checked}
                       onClick={() => setAnswers(current => {
-                        const pending = current[question.id];
-                        const previous = Array.isArray(pending) ? pending : [];
-                        const choices = !question.isMultiSelect ? [value] : previous.includes(value)
-                          ? previous.filter(item => item !== value) : [...previous, value];
-                        return { ...current, [question.id]: choices };
+                        const prev = current[question.id] ?? { selected: [], other: '' };
+                        const choices = !question.isMultiSelect ? [value] : prev.selected.includes(value)
+                          ? prev.selected.filter(item => item !== value) : [...prev.selected, value];
+                        return { ...current, [question.id]: { selected: choices, other: question.isMultiSelect ? prev.other : '' } };
                       })}>
                       <span>{option.label}</span>
                       {option.description && <small>{option.description}</small>}
@@ -287,12 +290,21 @@ function UserInputApproval({
                 className="question-input"
                 type={question.isSecret ? 'password' : 'text'}
                 disabled={working}
-                value={typeof answer === 'string' ? answer : ''}
+                value={other}
                 onChange={(event) => {
                   const value = event.currentTarget.value;
-                  setAnswers(current => ({ ...current, [question.id]: value }));
+                  setAnswers(current => {
+                    const prev = current[question.id] ?? { selected: [], other: '' };
+                    return {
+                      ...current,
+                      [question.id]: {
+                        selected: question.isMultiSelect ? prev.selected : (value.trim() ? [] : prev.selected),
+                        other: value,
+                      },
+                    };
+                  });
                 }}
-                placeholder={question.isOther ? '输入其他答案' : '输入答案'}
+                placeholder={question.isOther ? '或在此输入自定义答案（其他）…' : '输入答案'}
               />
             )}
           </fieldset>
@@ -300,9 +312,9 @@ function UserInputApproval({
       })}
       <div className="approval-actions">
         <button type="button" className="primary-button"
-          disabled={working || questions.length === 0 || questions.some(question => answerFor(question.id).length === 0)}
+          disabled={working || questions.length === 0 || questions.some(question => answerPayload(question).length === 0)}
           onClick={() => void onRespond({
-            answers: Object.fromEntries(questions.map(({ id }) => [id, { answers: answerFor(id) }])),
+            answers: Object.fromEntries(questions.map(q => [q.id, { answers: answerPayload(q) }])),
           })}>
           {working ? <LoaderCircle size={16} className="spin" aria-hidden="true" /> : null}
           提交回答

@@ -79,14 +79,17 @@ function matchesQuestionAnswers(request: ControlRequest, result: Record<string, 
     const { id, isOther, isMultiSelect, options } = record(raw);
     if (typeof id !== 'string' || seen.has(id) || !Object.hasOwn(answers, id)) return false;
     seen.add(id);
-    const values = record(answers[id]).answers;
-    if (!Array.isArray(values) || !values.length || values.length > (isMultiSelect === true ? 32 : 1) ||
-      new Set(values).size !== values.length || !values.every(value =>
+    const entry = record(answers[id]);
+    const values = Array.isArray(entry.answers) ? entry.answers : [];
+    const writeIn = typeof entry.writeInResponse === 'string' && entry.writeInResponse.trim() ? entry.writeInResponse.trim() : '';
+    const combined = [...values, ...(writeIn && !values.includes(writeIn) ? [writeIn] : [])];
+    if (!combined.length || combined.length > (isMultiSelect === true ? 33 : 1) ||
+      new Set(combined).size !== combined.length || !combined.every(value =>
         typeof value === 'string' && value.trim() && value.length <= 4096 && !value.includes('\0'))) return false;
     const choices = Array.isArray(options) ? options.map(record) : [];
     const hasOptionIds = choices.some(option => typeof option.id === 'string');
-    if (choices.length && (hasOptionIds || isOther !== true) &&
-      !values.every(value => choices.some(option => (hasOptionIds ? option.id : option.label) === value))) return false;
+    if (choices.length && isOther !== true &&
+      !combined.every(value => choices.some(option => (hasOptionIds ? option.id : option.label) === value))) return false;
   }
   return true;
 }

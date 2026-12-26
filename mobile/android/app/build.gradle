@@ -5,7 +5,7 @@ kotlin {
     jvmToolchain(21)
 }
 
-def signingFile = file(System.getenv('AGENTRELAY_SIGNING_PROPS') ?: "${System.getProperty('user.home')}/.agentrelay/signing.properties")
+def signingFile = file(System.getenv('AGENTRELAY_SIGNING_PROPS') ?: 'D:/ANTIGRAVITY-USE/agentrelay-signing/signing.properties')
 def credentials = new Properties()
 if (signingFile.isFile()) {
     signingFile.withInputStream { credentials.load(it) }

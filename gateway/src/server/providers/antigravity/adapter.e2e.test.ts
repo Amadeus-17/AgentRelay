@@ -543,7 +543,8 @@ it('routes native model changes and scoped interactions through the installed Si
     requests: [{ requestId: questionId, params: { threadId: mockChatId, turnId: revision } }, { requestId: approvalId }] });
   const answer = { opId: randomUUID(), revision, stateVersion: view.stateVersion, action: 'respond', requestId: questionId,
     result: { answers: { 'question-0': { answers: ['red'] } } } };
-  await result(await post(control(), { ...answer, result: { answers: { 'question-0': { answers: ['红色'] } } } }), 422);
+  await result(await post(control(), { ...answer, result: { answers: { 'question-0': { answers: ['   '] } } } }), 422);
+  await result(await post(control(), { ...answer, result: { answers: { 'question-0': { answers: ['red', '红色'] } } } }), 422);
   expect(await result(await post(control(), answer), 202)).toMatchObject({ action: 'respond', status: 'pending' });
   expect(await waitRequest('native_interact')).toMatchObject({ interactionId: questionId,
     decision: { responses: [{ selectedOptionIds: ['red'] }] } });

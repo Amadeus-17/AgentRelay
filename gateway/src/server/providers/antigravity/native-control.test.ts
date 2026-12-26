@@ -58,3 +58,74 @@ test('ignores preexisting steps, unrelated text and matching rows outside the di
 test('rejects a known wrong model on an invocation after the matched input', async t => {
   expect(await checkReceipt(t, [user(9, 500)], response(10, 'different'))).toBe('accepted');
 });
+
+test('ask_question exposes isOther=true and translates custom free-text answers into writeInResponse', async t => {
+  const { readFile, readdir } = await import('node:fs/promises');
+  const directory = await realpath(await mkdtemp(path.join(tmpdir(), 'deskduo-ag-ask-')));
+  t.onTestFinished(() => rm(directory, { recursive: true, force: true }));
+  const installationId = randomUUID();
+  const enabledAt = at(-60_000);
+  const conversationId = randomUUID();
+  const interactionId = 'a'.repeat(64);
+  const config = { directory, scope: 'global' as const, installationId, enabledAt, titles: {}, transcriptRoot: path.join(directory, 'transcripts') };
+  const conversation = { id: conversationId, status: 'running' as const, revision: null, canSteer: false, updatedAt: at(0), lastEvent: 'started' };
+  await mkdir(path.join(directory, 'requests'));
+  await mkdir(path.join(directory, 'receipts'));
+  await writeFile(path.join(directory, 'permit.json'), JSON.stringify({ scope: 'global', installationId, enabledAt }));
+
+  const controls = createNativeControls(() => dispatch);
+  const readPromise = controls.read({ config, conversation });
+  // Emulate Sidecar answering native_models + native_pending
+  const responded = new Set<string>();
+  const responder = setInterval(async () => {
+    const files = await readdir(path.join(directory, 'requests')).catch(() => []);
+    for (const f of files) {
+      if (!f.endsWith('.json') || responded.has(f)) continue;
+      responded.add(f);
+      const req = JSON.parse(await readFile(path.join(directory, 'requests', f), 'utf8'));
+      const result = req.mode === 'native_models'
+        ? { models: [{ id: 'gemini-4-neon-high', label: 'Gemini Neon (High)' }] }
+        : {
+          runState: 'running',
+          stateToken: 'b'.repeat(64),
+          interactions: [{
+            id: interactionId,
+            kind: 'ask_question',
+            questions: [
+              { question: '音色方案？', isMultiSelect: false, options: [{ id: 'opt-1', text: '方案一' }] },
+              { question: '多选偏好？', isMultiSelect: true, options: [{ id: 'opt-a', text: '选项A' }, { id: 'opt-b', text: '选项B' }] },
+            ],
+          }],
+        };
+      await writeFile(path.join(directory, 'receipts', f), JSON.stringify({ opId: req.opId, status: 'applied', result }));
+    }
+  }, 20);
+  const snap = await readPromise.finally(() => clearInterval(responder));
+  expect(snap.requests.length).toBe(1);
+  const qs = snap.requests[0]!.params.questions as Array<{ id: string; isOther?: boolean }>;
+  expect(qs[0]!.isOther).toBe(true);
+  expect(qs[1]!.isOther).toBe(true);
+
+  const submitOp = randomUUID();
+  const receipt = await controls.submit({ config, conversation }, {
+    opId: submitOp,
+    revision: snap.revision,
+    stateVersion: snap.stateVersion,
+    action: 'respond',
+    requestId: interactionId,
+    result: {
+      answers: {
+        'question-0': { answers: ['我自己的自定义方案'] },
+        'question-1': { answers: ['opt-a', '额外补充说明'] },
+      },
+    },
+  });
+  expect(receipt.status).toBe('pending');
+  const saved = JSON.parse(await readFile(path.join(directory, 'requests', submitOp + '.json'), 'utf8'));
+  expect(saved.decision).toEqual({
+    responses: [
+      { selectedOptionIds: [], writeInResponse: '我自己的自定义方案' },
+      { selectedOptionIds: ['opt-a'], writeInResponse: '额外补充说明' },
+    ],
+  });
+});

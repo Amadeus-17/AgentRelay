@@ -25,12 +25,10 @@ function Get-ClaudeVersion([switch]$Models) {
     if ($Models) {
         $command = $command.Split(';')[0] + '; [ -n "$BIN" ] || BIN=$(command -v claude); LC_ALL=C grep -aoP "(?<![a-zA-Z0-9_.-])claude-(opus|sonnet|haiku|mythos|fable)-[0-9]+-[0-9]+(?![a-zA-Z0-9_.-])" "$BIN" 2>/dev/null | sort -u'
     }
-    $wslDistro = if ($env:DESKDUO_CLAUDE_WSL_DISTRO) { $env:DESKDUO_CLAUDE_WSL_DISTRO } else { 'Decodo-WSL' }
-    $wslUser = if ($env:DESKDUO_CLAUDE_WSL_USER) { $env:DESKDUO_CLAUDE_WSL_USER } elseif ($env:USERNAME) { $env:USERNAME } else { 'user' }
     $proc = New-Object System.Diagnostics.Process
     try {
         $proc.StartInfo.FileName = "$env:SystemRoot\System32\wsl.exe"
-        $proc.StartInfo.Arguments = '-d ' + $wslDistro + ' -u ' + $wslUser + ' -e bash -lc "' + $command.Replace('"','\"') + '"'
+        $proc.StartInfo.Arguments = '-d Decodo-WSL -u siyan -e bash -lc "' + $command.Replace('"','\"') + '"'
         $proc.StartInfo.UseShellExecute = $false
         $proc.StartInfo.CreateNoWindow = $true
         $proc.StartInfo.RedirectStandardOutput = $true

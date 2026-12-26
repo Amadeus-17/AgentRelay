@@ -108,7 +108,7 @@ test('PreToolUse records cross-conversation dispatch targets without storing mes
   const peerA = randomUUID();
   const peerB = randomUUID();
   const peerC = randomUUID();
-  await f.hook('PreToolUse', { toolCall: { name: 'run_command', args: { CommandLine: `C:\\Users\\example\\.gemini\\antigravity\\bin\\agentapi.bat send-message ${peerA} "secret prompt body"` } } });
+  await f.hook('PreToolUse', { toolCall: { name: 'run_command', args: { CommandLine: `C:\\Users\\tester\\.gemini\\antigravity\\bin\\agentapi.bat send-message ${peerA} "secret prompt body"` } } });
   await f.hook('PreToolUse', { toolCall: { name: 'send_message', args: { Recipient: peerB, Message: 'another secret' } } });
   await f.hook('PreToolUse', { toolCall: { name: 'run_command', args: { CommandLine: `agentapi send-message ${peerA} "first"; agentapi send-message ${peerC} "second"` } } });
   await f.hook('PreToolUse', { toolCall: { name: 'send_message', args: { Recipient: f.conversationId, Message: 'self ignored' } } });
