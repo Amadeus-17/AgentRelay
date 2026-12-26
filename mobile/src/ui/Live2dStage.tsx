@@ -2,12 +2,17 @@ import { Capacitor } from '@capacitor/core';
 import * as PIXI from 'pixi.js';
 import { useEffect, useRef, useState } from 'react';
 import type { ButlerMood } from '../butler';
+import type { SyncedVoicePack, VoiceClipSlot } from '../butler-audio';
 import { gateway } from '../gateway';
 
 interface Live2dSyncResult {
   ready: boolean;
+  modelId?: string;
   corePath?: string;
   modelPath?: string;
+  backdropPath?: string;
+  logoPath?: string;
+  voiceClips?: Record<string, string[]>;
   credit?: string;
 }
 
@@ -31,7 +36,6 @@ function loadCubismCoreScript(src: string): Promise<void> {
     script.src = src;
     script.async = true;
     script.onload = () => {
-      // Wait briefly if Cubism Core WASM initializes asynchronously.
       const deadline = Date.now() + 5000;
       const check = () => {
         if ((window as unknown as { Live2DCubismCore?: unknown }).Live2DCubismCore) {
@@ -53,26 +57,50 @@ function loadCubismCoreScript(src: string): Promise<void> {
   return coreLoadPromise;
 }
 
+// AiPoetKurisu built-in switches: enable clean Amadeus lab-coat look and hide legacy overlay icons.
+const FIXED_MODEL_PARAMS: Array<[string, number]> = [
+  ['logo', 0.01],
+  ['music', 0],
+  ['guan_yu_zuo_zhe_', 0],
+  ['zuo_zhe', 0],
+  ['hu_dong', 1],
+  ['amadeus', 1],
+  ['connect_select', 1],
+  ['xl', 1],
+  ['bj', 0],
+];
+
+// Map Butler moods to AiPoetKurisu native expressions & motions.
 const MOOD_TO_EXPRESSION: Record<ButlerMood, string> = {
-  idle: 'calm',
-  listening: 'waiting',
-  thinking: 'thinking',
-  speaking: 'soft',
-  happy: 'pleased',
-  alert: 'alert',
-  uncertain: 'flustered',
+  idle: 'neutral',
+  listening: 'smile1',
+  thinking: 'unhappy',
+  speaking: 'smile2',
+  happy: 'joy',
+  alert: 'surprise',
+  uncertain: 'shy',
 };
 
 const MOOD_TO_MOTION: Partial<Record<ButlerMood, string>> = {
-  listening: 'notice',
-  thinking: 'Posture',
-  speaking: 'nod',
-  happy: 'Brighten',
-  alert: 'startle',
-  uncertain: 'tilt',
+  listening: 'smile1',
+  thinking: 'unhappy',
+  speaking: 'random3',
+  happy: 'joy',
+  alert: 'surprise',
+  uncertain: 'shy',
 };
 
-const TAP_MOTIONS = ['wink', 'giggle', 'shy', 'Flustered', 'oh', 'nod'];
+const TAP_MOTIONS = ['random2', 'shy', 'shy2', 'anger', 'smile1', 'surprise', 'random4'];
+
+function toVoicePackUrls(raw: Record<string, string[]> | undefined, mapUrl: (p: string) => string): SyncedVoicePack {
+  const out: SyncedVoicePack = {};
+  if (!raw) return out;
+  for (const [slot, list] of Object.entries(raw)) {
+    if (!Array.isArray(list) || !list.length) continue;
+    out[slot as VoiceClipSlot] = list.map(mapUrl);
+  }
+  return out;
+}
 
 export function Live2dStage({
   origin,
@@ -81,6 +109,7 @@ export function Live2dStage({
   mouthLevelRef,
   bubbleTyping,
   bubbleOpen,
+  onVoicePackReady,
   onTapCharacter,
 }: {
   origin: string | undefined;
@@ -89,6 +118,7 @@ export function Live2dStage({
   mouthLevelRef: React.MutableRefObject<number>;
   bubbleTyping: boolean;
   bubbleOpen: boolean;
+  onVoicePackReady?: (pack: SyncedVoicePack) => void;
   onTapCharacter?: () => void;
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -97,40 +127,41 @@ export function Live2dStage({
   const moodRef = useRef(mood);
   const typingRef = useRef(bubbleTyping);
   const bubbleOpenRef = useRef(bubbleOpen);
+  const voiceCbRef = useRef(onVoicePackReady);
   moodRef.current = mood;
   typingRef.current = bubbleTyping;
   bubbleOpenRef.current = bubbleOpen;
+  voiceCbRef.current = onVoicePackReady;
 
   const [phase, setPhase] = useState<'syncing' | 'loading' | 'ready' | 'fallback'>('syncing');
-  const [progressText, setProgressText] = useState('正在准备牧濑红莉栖 Live2D 模型…');
-  const [credit, setCredit] = useState('');
+  const [progressText, setProgressText] = useState('正在连接 Amadeus 终端并校验立绘与语音包…');
+  const [backdropUrl, setBackdropUrl] = useState('');
+  const [logoUrl, setLogoUrl] = useState('');
 
-  // Layout helper: shifts Kurisu smoothly left when side bubble is open so her face stays unobstructed.
+  // Portrait framing tuned for AiPoetKurisu lab-coat bust model (Steins;Gate 0 Amadeus style).
   const layoutModel = () => {
     const app = appRef.current;
     const model = modelRef.current;
     if (!app || !model) return;
     const w = app.renderer.width / app.renderer.resolution;
     const h = app.renderer.height / app.renderer.resolution;
-    const rawW = model.internalModel?.width || model.width || 1600;
-    const rawH = model.internalModel?.height || model.height || 3200;
-    // Portrait upper-body framing: show head, shoulders, jacket and tie clearly.
-    const scale = Math.max(h * 1.38 / rawH, w * 0.92 / rawW);
+    const rawW = model.internalModel?.width || model.width || 1000;
+    const rawH = model.internalModel?.height || model.height || 1000;
+    const scale = Math.min(h * 0.88 / rawH, w * 1.15 / rawW) * 0.96;
     model.scale.set(scale);
-    model.anchor.set(0.5, 0.08);
-    model.x = bubbleOpenRef.current ? w * 0.34 : w * 0.5;
-    model.y = h * 0.04;
+    model.anchor.set(0.5, 0.5);
+    model.x = bubbleOpenRef.current ? w * 0.36 : w * 0.5;
+    model.y = h * 0.46;
   };
 
   useEffect(() => {
     layoutModel();
   }, [bubbleOpen]);
 
-  // Apply expression & motion changes whenever Butler mood changes.
   useEffect(() => {
     const model = modelRef.current;
     if (!model) return;
-    const exp = MOOD_TO_EXPRESSION[mood] ?? 'calm';
+    const exp = MOOD_TO_EXPRESSION[mood] ?? 'neutral';
     try { void model.expression(exp); } catch { /* ignore */ }
     const motion = MOOD_TO_MOTION[mood];
     if (motion) {
@@ -145,7 +176,7 @@ export function Live2dStage({
 
     const mount = async () => {
       setPhase('syncing');
-      setProgressText('正在校验红莉栖 Live2D 模型缓存…');
+      setProgressText('正在校验 Amadeus 立绘与原声语音缓存…');
       let coreUrl = '';
       let modelUrl = '';
 
@@ -157,7 +188,7 @@ export function Live2dStage({
             if (cancelled) return;
             const pct = p.bytesTotal > 0 ? Math.min(99, Math.round((p.bytesDone / p.bytesTotal) * 100))
               : Math.round((p.done / Math.max(1, p.total)) * 100);
-            setProgressText(`首次同步牧濑红莉栖 Live2D 模型 ${pct}%（仅首次下载，后续秒开）`);
+            setProgressText(`首次同步 Amadeus 立绘与 10 组状态语音 ${pct}%（约 5 MB，仅首次同步）`);
           });
           const synced = await (gateway as unknown as {
             syncButlerLive2d(input: { gateway: string }): Promise<Live2dSyncResult>;
@@ -167,22 +198,26 @@ export function Live2dStage({
             setPhase('fallback');
             return;
           }
-          setCredit(synced.credit ?? '');
           coreUrl = Capacitor.convertFileSrc(synced.corePath);
           modelUrl = Capacitor.convertFileSrc(synced.modelPath);
+          if (synced.backdropPath) setBackdropUrl(Capacitor.convertFileSrc(synced.backdropPath));
+          if (synced.logoPath) setLogoUrl(Capacitor.convertFileSrc(synced.logoPath));
+          voiceCbRef.current?.(toVoicePackUrls(synced.voiceClips, p => Capacitor.convertFileSrc(p)));
         } else {
           const manifest = await (await fetch('/api/butler/live2d/manifest', { cache: 'no-store' })).json();
           if (cancelled || !manifest?.ready) {
             setPhase('fallback');
             return;
           }
-          setCredit(manifest.credit ?? '');
           coreUrl = `/api/butler/live2d/file/${manifest.coreFile}`;
           modelUrl = `/api/butler/live2d/file/${manifest.modelEntry}`;
+          if (manifest.backdropFile) setBackdropUrl(`/api/butler/live2d/file/${manifest.backdropFile}`);
+          if (manifest.logoFile) setLogoUrl(`/api/butler/live2d/file/${manifest.logoFile}`);
+          voiceCbRef.current?.(toVoicePackUrls(manifest.voiceClips, p => `/api/butler/live2d/file/${p}`));
         }
 
         setPhase('loading');
-        setProgressText('正在启动 Amadeus Live2D 引擎…');
+        setProgressText('正在接入 Amadeus 神经接口…');
         await loadCubismCoreScript(coreUrl);
         if (cancelled) return;
 
@@ -215,28 +250,70 @@ export function Live2dStage({
         app.stage.addChild(model as unknown as PIXI.DisplayObject);
         layoutModel();
 
-        // Start with Kurisu greeting motion & calm expression.
+        // Enforce clean Amadeus lab-coat switches before every Cubism update.
+        const applyFixedParams = () => {
+          const coreModel = model.internalModel?.coreModel as any;
+          if (!coreModel || typeof coreModel.setParameterValueById !== 'function') return;
+          for (const [id, value] of FIXED_MODEL_PARAMS) {
+            coreModel.setParameterValueById(id, value);
+          }
+        };
+        applyFixedParams();
         try {
-          void model.expression(MOOD_TO_EXPRESSION[moodRef.current] ?? 'calm');
-          void model.motion('hello');
+          void model.expression(MOOD_TO_EXPRESSION[moodRef.current] ?? 'neutral');
+          void model.motion('random1');
         } catch { /* ignore */ }
 
-        // Drive ParamMouthOpenY smoothly from voice-clip audio RMS or gentle typewriter talking pulse.
+        // Smooth lip-sync (voice audio RMS or typewriter), natural blinking, subtle breathing & head sway.
         let smoothedMouth = 0;
         let phaseClock = 0;
+        let blinkCooldown = 2.8;
+        let blinkProgress = -1;
+
         app.ticker.add((delta: number) => {
-          phaseClock += delta * 0.08;
+          const dtSec = Math.min(0.1, delta / 60);
+          phaseClock += dtSec;
+
           const audioLevel = mouthLevelRef.current;
-          const target = audioLevel > 0.02
-            ? audioLevel
+          const targetMouth = audioLevel > 0.015
+            ? Math.min(1, audioLevel * 1.15)
             : typingRef.current
-              ? 0.16 + 0.24 * Math.abs(Math.sin(phaseClock * 3.1) * Math.cos(phaseClock * 1.7))
+              ? 0.16 + 0.25 * Math.abs(Math.sin(phaseClock * 11.5) * Math.cos(phaseClock * 6.2))
               : 0;
-          smoothedMouth += (target - smoothedMouth) * Math.min(1, delta * 0.35);
+          smoothedMouth += (targetMouth - smoothedMouth) * Math.min(1, delta * 0.42);
+
+          // Natural blinking every 3.2 - 5.4s
+          let eyeOpen = 1;
+          if (blinkProgress >= 0) {
+            blinkProgress += dtSec;
+            const dur = 0.18;
+            if (blinkProgress >= dur) {
+              blinkProgress = -1;
+              blinkCooldown = 3.2 + Math.random() * 2.2;
+            } else {
+              const t = blinkProgress / dur;
+              eyeOpen = t < 0.5 ? 1 - t * 2 : (t - 0.5) * 2;
+            }
+          } else {
+            blinkCooldown -= dtSec;
+            if (blinkCooldown <= 0) blinkProgress = 0;
+          }
+
           try {
             const coreModel = model.internalModel?.coreModel as any;
             if (coreModel && typeof coreModel.setParameterValueById === 'function') {
+              for (const [id, value] of FIXED_MODEL_PARAMS) {
+                coreModel.setParameterValueById(id, value);
+              }
               coreModel.setParameterValueById('ParamMouthOpenY', Math.max(0, Math.min(1, smoothedMouth)));
+              if (smoothedMouth > 0.05) {
+                coreModel.setParameterValueById('ParamMouthForm', Math.min(1, 0.25 + smoothedMouth * 0.5));
+              }
+              coreModel.setParameterValueById('ParamEyeLOpen', eyeOpen);
+              coreModel.setParameterValueById('ParamEyeROpen', eyeOpen);
+              coreModel.setParameterValueById('ParamBreath', (Math.sin(phaseClock * 2.1) + 1) * 0.5);
+              coreModel.setParameterValueById('ParamAngleX', Math.sin(phaseClock * 0.7) * 4.5);
+              coreModel.setParameterValueById('ParamAngleY', Math.cos(phaseClock * 0.55) * 2.4);
             }
           } catch { /* ignore */ }
         });
@@ -297,24 +374,33 @@ export function Live2dStage({
   };
 
   return <div className="dd-amadeus-stage" onPointerDown={handleStageTap}>
-    <div className="dd-amadeus-grid" aria-hidden="true" />
+    {backdropUrl ? (
+      <img className="dd-amadeus-backdrop-img" src={backdropUrl} alt="" aria-hidden="true" />
+    ) : (
+      <div className="dd-amadeus-grid" aria-hidden="true" />
+    )}
+    <div className="dd-amadeus-scanlines" aria-hidden="true" />
     <div className="dd-amadeus-canvas-host" ref={containerRef} />
+
+    {logoUrl && phase === 'ready' && (
+      <img className="dd-amadeus-watermark" src={logoUrl} alt="Amadeus" aria-hidden="true" />
+    )}
 
     {phase !== 'ready' && (
       <div className="dd-amadeus-stage-overlay">
-        <div className="dd-amadeus-emblem-ring" data-loading={phase !== 'fallback' ? 'true' : undefined}>
-          <span>A</span>
-        </div>
+        {logoUrl ? (
+          <img className="dd-amadeus-boot-logo" src={logoUrl} alt="Amadeus" />
+        ) : (
+          <div className="dd-amadeus-emblem-ring" data-loading={phase !== 'fallback' ? 'true' : undefined}>
+            <span>A</span>
+          </div>
+        )}
         <p className="dd-amadeus-stage-hint">
           {phase === 'fallback'
-            ? 'Amadeus 终端待命中（电脑端未检测到 Live2D 模型目录时自动降级展示）'
+            ? 'Amadeus 终端待命中（电脑端未检测到 Live2D 目录时自动降级展示）'
             : progressText}
         </p>
       </div>
-    )}
-
-    {credit && phase === 'ready' && (
-      <div className="dd-amadeus-credit">Model: Kurisu04 (@linaqruf_)</div>
     )}
   </div>;
 }

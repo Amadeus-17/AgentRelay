@@ -10,6 +10,7 @@ import {
 import {
   VOICE_CLIP_SLOTS,
   useAmadeusVoiceClips,
+  type SyncedVoicePack,
   type VoiceClipSlot,
 } from '../butler-audio';
 import type { ConversationRef } from '../conversation-ref';
@@ -219,7 +220,8 @@ export function ButlerView({
 }) {
   const butler = useButler(origin, connected);
   const mouthLevelRef = useRef(0);
-  const clips = useAmadeusVoiceClips(level => { mouthLevelRef.current = level; });
+  const [voicePack, setVoicePack] = useState<SyncedVoicePack>({});
+  const clips = useAmadeusVoiceClips(level => { mouthLevelRef.current = level; }, voicePack);
 
   const [input, setInput] = useState('');
   const [brainMode, setBrainMode] = useState<ButlerBrainMode>('auto');
@@ -321,7 +323,7 @@ export function ButlerView({
   const runningCount = overview?.sections.running.length ?? 0;
 
   return <div className="dd-amadeus-root">
-    {/* Full-Screen Animated Makise Kurisu Live2D Stage */}
+    {/* Full-Screen Authentic Steins;Gate 0 Amadeus Live2D Stage */}
     <Live2dStage
       origin={origin}
       connected={connected}
@@ -329,6 +331,7 @@ export function ButlerView({
       mouthLevelRef={mouthLevelRef}
       bubbleTyping={bubbleTyping}
       bubbleOpen={bubbleOpen}
+      onVoicePackReady={setVoicePack}
       onTapCharacter={() => { void clips.play('tap'); }}
     />
 
@@ -355,8 +358,11 @@ export function ButlerView({
         <button type="button" className="dd-amadeus-hud-chip" onClick={() => setDrawer(d => d === 'overview' ? null : 'overview')}>
           总览{runningCount > 0 ? `(${runningCount})` : ''}
         </button>
+        <button type="button" className="dd-amadeus-hud-chip" onClick={() => clips.setMuted(!clips.muted)}>
+          {clips.muted ? '静音' : '有声'}
+        </button>
         <button type="button" className="dd-amadeus-hud-chip" onClick={() => setDrawer(d => d === 'clips' ? null : 'clips')}>
-          语音{clips.totalClips > 0 ? `(${clips.totalClips})` : ''}
+          语音({clips.totalClips})
         </button>
         <button type="button" className="dd-amadeus-hud-btn" aria-label="刷新索引" disabled={butler.loading}
           onClick={() => void butler.load(true)}>
@@ -523,17 +529,21 @@ export function ButlerView({
         {drawer === 'clips' && (
           <div className="dd-amadeus-drawer-content">
             <div className="dd-amadeus-clip-head">
-              <p>导入个人收藏的红莉栖短句语音（.mp3/.wav/.ogg），零 GPU / 0.05 秒发声并自动驱动 Live2D 嘴型。仅存本机手机，不上传。</p>
+              <p>
+                {clips.syncedCount > 0
+                  ? `系统已自动同步 ${clips.syncedCount} 条 Amadeus 原声短语音（覆盖全部 10 个状态，无需手动导入），实时驱动红莉栖口型。`
+                  : '正在从电脑端同步 Amadeus 原声语音包（首次打开自动缓存，之后离线可用）。'}
+              </p>
               <div className="dd-amadeus-clip-actions">
-                <button type="button" className="dd-butler-btn-primary" onClick={() => {
+                <button type="button" className="dd-butler-btn-primary" onClick={() => clips.setMuted(!clips.muted)}>
+                  {clips.muted ? '取消静音' : '静音全部语音'}
+                </button>
+                <button type="button" className="dd-butler-mini-btn" onClick={() => {
                   clipSlotRef.current = undefined;
                   clipInputRef.current?.click();
-                }}>批量按文件名导入</button>
-                <button type="button" className="dd-butler-mini-btn" onClick={() => clips.setMuted(!clips.muted)}>
-                  {clips.muted ? '已静音' : '音效:开'}
-                </button>
-                {clips.totalClips > 0 && (
-                  <button type="button" className="dd-butler-mini-btn" onClick={() => void clips.clearSlot()}>全部清空</button>
+                }}>可选自定义替换</button>
+                {clips.customCount > 0 && (
+                  <button type="button" className="dd-butler-mini-btn" onClick={() => void clips.clearSlot()}>恢复默认原声</button>
                 )}
               </div>
               {clipNotice && <p className="dd-amadeus-clip-note">{clipNotice}</p>}
@@ -543,7 +553,7 @@ export function ButlerView({
                 const count = clips.counts[info.slot] ?? 0;
                 return <div key={info.slot} className="dd-amadeus-clip-row">
                   <div className="dd-amadeus-clip-meta">
-                    <strong>{info.label} <code>{info.fileHint}</code></strong>
+                    <strong>{info.label}</strong>
                     <small>{info.hint}</small>
                   </div>
                   <div className="dd-amadeus-clip-btns">
@@ -552,10 +562,6 @@ export function ButlerView({
                         试听({count})
                       </button>
                     )}
-                    <button type="button" className="dd-butler-mini-btn" onClick={() => {
-                      clipSlotRef.current = info.slot;
-                      clipInputRef.current?.click();
-                    }}>导入</button>
                   </div>
                 </div>;
               })}
@@ -565,7 +571,7 @@ export function ButlerView({
               if (!files || !files.length) return;
               const explicit = clipSlotRef.current;
               void clips.importFiles(files, explicit).then(n => {
-                setClipNotice(n > 0 ? `已成功导入 ${n} 条常用语音！` : '未匹配到槽位名，请点单个槽位右侧「导入」。');
+                setClipNotice(n > 0 ? `已替换为 ${n} 条自定义语音！` : '未匹配到槽位名。');
               });
               e.target.value = '';
             }} />

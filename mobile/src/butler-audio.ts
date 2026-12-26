@@ -12,6 +12,8 @@ export type VoiceClipSlot =
   | 'approval_alert'
   | 'tap';
 
+export type SyncedVoicePack = Partial<Record<VoiceClipSlot, string[]>>;
+
 export interface VoiceClipSlotInfo {
   slot: VoiceClipSlot;
   label: string;
@@ -21,7 +23,7 @@ export interface VoiceClipSlotInfo {
 
 export const VOICE_CLIP_SLOTS: VoiceClipSlotInfo[] = [
   { slot: 'greeting', label: '上线打招呼', hint: '进入 Amadeus 管家时播放', fileHint: 'greeting' },
-  { slot: 'listening', label: '开始倾听', hint: '点语音输入或发送消息时', fileHint: 'listening' },
+  { slot: 'listening', label: '开始倾听', hint: '点语音输入时播放', fileHint: 'listening' },
   { slot: 'thinking', label: '思考查证中', hint: '检索四端对话与思考时', fileHint: 'thinking' },
   { slot: 'reply_normal', label: '日常答复', hint: '日常文字气泡弹出时', fileHint: 'reply_normal' },
   { slot: 'reply_experiment', label: '实验/科研答复', hint: '查证实验或切 Antigravity 时', fileHint: 'reply_experiment' },
@@ -29,7 +31,7 @@ export const VOICE_CLIP_SLOTS: VoiceClipSlotInfo[] = [
   { slot: 'dispatch_ready', label: '待确认派发', hint: '弹出开新/续老对话卡片时', fileHint: 'dispatch_ready' },
   { slot: 'dispatch_done', label: '派发完成', hint: '跨端任务确认发出后', fileHint: 'dispatch_done' },
   { slot: 'approval_alert', label: '待审批提醒', hint: '检测到有待审批任务时', fileHint: 'approval_alert' },
-  { slot: 'tap', label: '轻点立绘吐槽', hint: '支持多条随机轮播 (tap_1, tap_2…)', fileHint: 'tap' },
+  { slot: 'tap', label: '轻点立绘互动', hint: '多条经典台词随机轮播', fileHint: 'tap' },
 ];
 
 interface StoredClip {
@@ -121,25 +123,32 @@ export function inferVoiceSlotFromFilename(filename: string): VoiceClipSlot | nu
 
 const MUTE_KEY = 'agentrelay.amadeus.clipsMuted.v1';
 
-export function useAmadeusVoiceClips(onMouthLevel?: (level: number) => void) {
-  const [counts, setCounts] = useState<Partial<Record<VoiceClipSlot, number>>>({});
+export function useAmadeusVoiceClips(
+  onMouthLevel?: (level: number) => void,
+  syncedPack: SyncedVoicePack = {},
+) {
+  const [customCounts, setCustomCounts] = useState<Partial<Record<VoiceClipSlot, number>>>({});
   const [muted, setMutedState] = useState<boolean>(() => {
     try { return localStorage.getItem(MUTE_KEY) === '1'; } catch { return false; }
   });
   const [playingSlot, setPlayingSlot] = useState<VoiceClipSlot | null>(null);
-  const clipsRef = useRef<StoredClip[]>([]);
+  const customClipsRef = useRef<StoredClip[]>([]);
+  const syncedPackRef = useRef<SyncedVoicePack>(syncedPack);
   const audioCtxRef = useRef<AudioContext | null>(null);
+  const decodedCacheRef = useRef<Map<string, AudioBuffer>>(new Map());
   const activeSourceRef = useRef<AudioBufferSourceNode | null>(null);
   const rafRef = useRef<number>(0);
+  const lastPickRef = useRef<Partial<Record<VoiceClipSlot, string>>>({});
   const mouthCbRef = useRef(onMouthLevel);
   mouthCbRef.current = onMouthLevel;
+  syncedPackRef.current = syncedPack;
 
   const reload = useCallback(async () => {
     const all = await listAllClips();
-    clipsRef.current = all;
+    customClipsRef.current = all;
     const next: Partial<Record<VoiceClipSlot, number>> = {};
     for (const c of all) next[c.slot] = (next[c.slot] ?? 0) + 1;
-    setCounts(next);
+    setCustomCounts(next);
   }, []);
 
   useEffect(() => { void reload(); }, [reload]);
@@ -157,6 +166,7 @@ export function useAmadeusVoiceClips(onMouthLevel?: (level: number) => void) {
 
   useEffect(() => () => {
     stop();
+    decodedCacheRef.current.clear();
     void audioCtxRef.current?.close().catch(() => {});
   }, [stop]);
 
@@ -168,18 +178,43 @@ export function useAmadeusVoiceClips(onMouthLevel?: (level: number) => void) {
 
   const play = useCallback(async (slot: VoiceClipSlot) => {
     if (muted) return false;
-    const candidates = clipsRef.current.filter(c => c.slot === slot);
-    if (!candidates.length) return false;
-    const chosen = candidates[Math.floor(Math.random() * candidates.length)]!;
+    const customCandidates = customClipsRef.current.filter(c => c.slot === slot);
+    const builtinUrls = syncedPackRef.current[slot] ?? [];
+    if (!customCandidates.length && !builtinUrls.length) return false;
+
     stop();
     try {
       const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       if (!AudioCtx) return false;
       const ctx = audioCtxRef.current ?? new AudioCtx();
       audioCtxRef.current = ctx;
-      if (ctx.state === 'suspended') await ctx.resume();
-      const arrayBuf = await chosen.blob.arrayBuffer();
-      const decoded = await ctx.decodeAudioData(arrayBuf.slice(0));
+      if (ctx.state === 'suspended') {
+        await ctx.resume().catch(() => {});
+      }
+
+      let decoded: AudioBuffer;
+      if (customCandidates.length > 0) {
+        const chosen = customCandidates[Math.floor(Math.random() * customCandidates.length)]!;
+        const arrayBuf = await chosen.blob.arrayBuffer();
+        decoded = await ctx.decodeAudioData(arrayBuf.slice(0));
+      } else {
+        // Avoid repeating the same clip twice in a row when a slot has multiple clips.
+        const prev = lastPickRef.current[slot];
+        const pool = builtinUrls.length > 1 ? builtinUrls.filter(u => u !== prev) : builtinUrls;
+        const chosenUrl = pool[Math.floor(Math.random() * pool.length)]!;
+        lastPickRef.current[slot] = chosenUrl;
+        const cached = decodedCacheRef.current.get(chosenUrl);
+        if (cached) {
+          decoded = cached;
+        } else {
+          const resp = await fetch(chosenUrl);
+          if (!resp.ok) return false;
+          const arrayBuf = await resp.arrayBuffer();
+          decoded = await ctx.decodeAudioData(arrayBuf.slice(0));
+          decodedCacheRef.current.set(chosenUrl, decoded);
+        }
+      }
+
       const source = ctx.createBufferSource();
       source.buffer = decoded;
       const analyser = ctx.createAnalyser();
@@ -199,7 +234,7 @@ export function useAmadeusVoiceClips(onMouthLevel?: (level: number) => void) {
           sum += norm * norm;
         }
         const rms = Math.sqrt(sum / data.length);
-        const level = Math.min(1, Math.max(0, (rms - 0.015) * 4.5));
+        const level = Math.min(1, Math.max(0, (rms - 0.014) * 5.2));
         mouthCbRef.current?.(level);
         rafRef.current = requestAnimationFrame(tick);
       };
@@ -226,7 +261,6 @@ export function useAmadeusVoiceClips(onMouthLevel?: (level: number) => void) {
     for (const file of Array.from(files)) {
       const slot = explicitSlot ?? inferVoiceSlotFromFilename(file.name);
       if (!slot) continue;
-      // Non-tap slots keep 1 clip (overwrite cleanly); tap slot allows multiple clips for random banter.
       const id = slot === 'tap' ? `tap:${file.name}:${file.size}` : `${slot}:primary`;
       await putClip({ id, slot, name: file.name, blob: file });
       imported++;
@@ -241,7 +275,29 @@ export function useAmadeusVoiceClips(onMouthLevel?: (level: number) => void) {
     await reload();
   }, [reload, stop]);
 
+  const counts: Partial<Record<VoiceClipSlot, number>> = {};
+  let syncedCount = 0;
+  let customCount = 0;
+  for (const info of VOICE_CLIP_SLOTS) {
+    const s = syncedPack[info.slot]?.length ?? 0;
+    const c = customCounts[info.slot] ?? 0;
+    syncedCount += s;
+    customCount += c;
+    counts[info.slot] = c > 0 ? c : s;
+  }
   const totalClips = Object.values(counts).reduce((sum, n) => sum + (n ?? 0), 0);
 
-  return { counts, totalClips, muted, setMuted, playingSlot, play, stop, importFiles, clearSlot };
+  return {
+    counts,
+    syncedCount,
+    customCount,
+    totalClips,
+    muted,
+    setMuted,
+    playingSlot,
+    play,
+    stop,
+    importFiles,
+    clearSlot,
+  };
 }

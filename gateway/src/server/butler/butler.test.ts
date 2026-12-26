@@ -198,19 +198,31 @@ describe('ButlerService end-to-end dual-brain isolation, citation verification, 
 });
 
 describe('Live2D asset manifest and path traversal guard', () => {
-  it('lists valid Kurisu04 files and rejects traversal or unsupported file extensions', async () => {
+  it('lists valid Amadeus Kurisu files, backdrop, logo, and 10-slot voice clips while rejecting traversal', async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), 'agentrelay-live2d-test-'));
     try {
-      await mkdir(path.join(root, 'kurisu-04'), { recursive: true });
+      await mkdir(path.join(root, 'amadeus-kurisu'), { recursive: true });
+      await mkdir(path.join(root, 'bg'), { recursive: true });
+      await mkdir(path.join(root, 'voices', 'greeting'), { recursive: true });
       await writeFile(path.join(root, 'live2dcubismcore.min.js'), '/* core */');
-      await writeFile(path.join(root, 'kurisu-04', 'Kurisu04.model3.json'), '{"Version":3}');
+      await writeFile(path.join(root, 'amadeus-kurisu', 'kurisu.model3.json'), '{"Version":3}');
+      await writeFile(path.join(root, 'bg', 'amadeus-grid.png'), 'png');
+      await writeFile(path.join(root, 'bg', 'amadeus-logo.png'), 'png');
+      await writeFile(path.join(root, 'voices', 'greeting', 'hello.ogg'), 'ogg');
       await writeFile(path.join(root, 'secret.env'), 'TOKEN=nope');
 
       const manifest = await readLive2dManifest(root);
       expect(manifest.ready).toBe(true);
+      expect(manifest.modelId).toBe('amadeus-kurisu');
+      expect(manifest.backdropFile).toBe('bg/amadeus-grid.png');
+      expect(manifest.logoFile).toBe('bg/amadeus-logo.png');
+      expect(manifest.voiceClips.greeting).toEqual(['voices/greeting/hello.ogg']);
       expect(manifest.files.map(f => f.path)).toEqual([
-        'kurisu-04/Kurisu04.model3.json',
+        'amadeus-kurisu/kurisu.model3.json',
+        'bg/amadeus-grid.png',
+        'bg/amadeus-logo.png',
         'live2dcubismcore.min.js',
+        'voices/greeting/hello.ogg',
       ]);
 
       const makeRes = () => {
@@ -236,9 +248,9 @@ describe('Live2D asset manifest and path traversal guard', () => {
       expect(badExtRes.statusCode).toBe(403);
 
       const okRes = makeRes();
-      await serveLive2dFile({} as Request, okRes as unknown as Response, 'kurisu-04/Kurisu04.model3.json', root);
+      await serveLive2dFile({} as Request, okRes as unknown as Response, 'amadeus-kurisu/kurisu.model3.json', root);
       expect(okRes.statusCode).toBe(200);
-      expect(okRes.sentFile).toContain('Kurisu04.model3.json');
+      expect(okRes.sentFile).toContain('kurisu.model3.json');
     } finally {
       await rm(root, { recursive: true, force: true });
     }

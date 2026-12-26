@@ -35,8 +35,13 @@ export interface Live2dManifest {
   credit: string;
   coreFile: string;
   modelEntry: string;
+  backdropFile?: string;
+  logoFile?: string;
+  voiceClips: Record<string, string[]>;
   files: Live2dManifestFile[];
 }
+
+const AUDIO_EXT = new Set(['.ogg', '.mp3', '.wav']);
 
 async function collectFiles(root: string, relBase = ''): Promise<Live2dManifestFile[]> {
   const dir = relBase ? path.join(root, relBase) : root;
@@ -62,18 +67,38 @@ async function collectFiles(root: string, relBase = ''): Promise<Live2dManifestF
 export async function readLive2dManifest(root = defaultLive2dRoot()): Promise<Live2dManifest> {
   const base: Live2dManifest = {
     ready: false,
-    modelId: 'kurisu-04',
-    credit: 'Makise Kurisu Live2D fan model by @linaqruf_ (Linaqruf/kurisu-04, non-commercial fan license)',
+    modelId: 'amadeus-kurisu',
+    credit: 'Amadeus Makise Kurisu Live2D (lab coat) & voice pack staged locally',
     coreFile: 'live2dcubismcore.min.js',
-    modelEntry: 'kurisu-04/Kurisu04.model3.json',
+    modelEntry: 'amadeus-kurisu/kurisu.model3.json',
+    voiceClips: {},
     files: [],
   };
   if (!root) return base;
   const files = await collectFiles(root);
   files.sort((a, b) => a.path.localeCompare(b.path));
-  const hasCore = files.some(f => f.path === base.coreFile);
-  const hasModel = files.some(f => f.path === base.modelEntry);
-  return { ...base, ready: hasCore && hasModel, files };
+  const pathSet = new Set(files.map(f => f.path));
+  const hasCore = pathSet.has(base.coreFile);
+  const hasModel = pathSet.has(base.modelEntry);
+  const backdropFile = pathSet.has('bg/amadeus-grid.png') ? 'bg/amadeus-grid.png' : undefined;
+  const logoFile = pathSet.has('bg/amadeus-logo.png') ? 'bg/amadeus-logo.png' : undefined;
+  const voiceClips: Record<string, string[]> = {};
+  for (const f of files) {
+    const m = /^voices\/([a-z0-9_]+)\/[^/]+$/i.exec(f.path);
+    if (!m) continue;
+    const ext = path.extname(f.path).toLowerCase();
+    if (!AUDIO_EXT.has(ext)) continue;
+    const slot = m[1]!;
+    (voiceClips[slot] ??= []).push(f.path);
+  }
+  return {
+    ...base,
+    ...(backdropFile ? { backdropFile } : {}),
+    ...(logoFile ? { logoFile } : {}),
+    voiceClips,
+    ready: hasCore && hasModel,
+    files,
+  };
 }
 
 export async function serveLive2dFile(req: Request, res: Response, relPath: string, root = defaultLive2dRoot()) {

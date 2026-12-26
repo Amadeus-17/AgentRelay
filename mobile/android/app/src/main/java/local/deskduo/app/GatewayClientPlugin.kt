@@ -516,11 +516,40 @@ class GatewayClientPlugin : Plugin() {
             })
         }
         val coreFile = File(baseDir, manifest.optString("coreFile", "live2dcubismcore.min.js"))
-        val modelFile = File(baseDir, manifest.optString("modelEntry", "kurisu-04/Kurisu04.model3.json"))
+        val modelFile = File(baseDir, manifest.optString("modelEntry", "amadeus-kurisu/kurisu.model3.json"))
+        // Remove obsolete legacy model cache directory if present so phone storage stays lean.
+        File(baseDir, "kurisu-04").takeIf { it.exists() }?.deleteRecursively()
+        val backdropRel = manifest.optString("backdropFile", "")
+        val logoRel = manifest.optString("logoFile", "")
+        val backdropFile = if (backdropRel.isNotEmpty()) File(baseDir, backdropRel) else null
+        val logoFile = if (logoRel.isNotEmpty()) File(baseDir, logoRel) else null
+        val voiceMapOut = JSObject()
+        val rawVoices = manifest.optJSONObject("voiceClips")
+        if (rawVoices != null) {
+            val keys = rawVoices.keys()
+            while (keys.hasNext()) {
+                val slot = keys.next()
+                val arr = rawVoices.optJSONArray(slot) ?: continue
+                val localArr = org.json.JSONArray()
+                for (j in 0 until arr.length()) {
+                    val rel = arr.optString(j).replace('\\', '/').trimStart('/')
+                    if (rel.isEmpty() || rel.contains("..")) continue
+                    val vf = File(baseDir, rel)
+                    if (vf.isFile && vf.canonicalPath.startsWith(canonicalBase)) {
+                        localArr.put(vf.absolutePath)
+                    }
+                }
+                if (localArr.length() > 0) voiceMapOut.put(slot, localArr)
+            }
+        }
         JSObject().apply {
             put("ready", coreFile.isFile && modelFile.isFile)
+            put("modelId", manifest.optString("modelId", "amadeus-kurisu"))
             put("corePath", coreFile.absolutePath)
             put("modelPath", modelFile.absolutePath)
+            if (backdropFile?.isFile == true) put("backdropPath", backdropFile.absolutePath)
+            if (logoFile?.isFile == true) put("logoPath", logoFile.absolutePath)
+            put("voiceClips", voiceMapOut)
             put("credit", manifest.optString("credit"))
         }
     }
