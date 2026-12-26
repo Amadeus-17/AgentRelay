@@ -25,7 +25,8 @@
   function reply(message) {
     fixture.calls.push(message);
     if (message.type === 'sync.resume') {
-      if (!fixture.holdSync) frame({type:'sync.ready', epoch:'test-epoch', sequence:0, resumed:true});
+      if (!fixture.holdSync) frame({type:'sync.ready', epoch:'test-epoch', sequence:0, resumed:true,
+        ...(sessionStorage.getItem('synthetic-queue-actions') ? {capabilities:{providerRpc:true}} : {})});
       return;
     }
     if (message.type === 'server.request.respond') {
@@ -34,6 +35,14 @@
       return;
     }
     if (message.type !== 'rpc') return;
+    if (message.method === 'provider/antigravity/queue/update' && sessionStorage.getItem('synthetic-queue-actions')) {
+      const f = window.providerFixture;
+      fixture.finishQueueUpdate = () => {
+        f.setControlState(f.shared, {queuedOperation:null}, {waitingDelivery:[]}, false);
+        frame({type:'rpc.result',id:message.id,result:{...message.params,status:'applied'}});
+      };
+      return;
+    }
     let result = {};
     if (message.method === 'getAuthStatus') result = {authMethod:fixture.authMethod ?? 'apikey'};
     if (message.method === 'account/rateLimits/read' && fixture.rateLimitTimeout) {

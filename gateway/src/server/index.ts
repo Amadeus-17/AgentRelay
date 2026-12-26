@@ -1,4 +1,5 @@
 import { createPeerHub } from './peer-hub.js';
+import { butlerRouter } from './butler/router.js';
 import { threadRouter } from './thread-router.js';
 import { asyncRoute } from './http-route.js';
 import fs from 'node:fs';
@@ -205,11 +206,27 @@ const antigravity = (await import('./providers/antigravity/index.js')).antigravi
   signal: lifetime.signal, hasClients: () => hasForegroundClients(), checkWriteOrigin: origin => assertTrustedOrigin(origin, allowedOrigins()) });
 antigravityRpc = antigravity.rpc;
 app.use('/api/providers/antigravity', express.json({ limit: '2mb' }), antigravity);
-app.use(express.json({ limit: '1mb' }));
-app.use('/api/local-usage', (await import('./local-usage.js')).localUsageRouter(config.dataDir, config.codexHome, undefined, lifetime.signal));
 const claude = claudeProvider({ dataDir: config.dataDir, publish: broadcast,
   checkWriteOrigin: origin => assertTrustedOrigin(origin, allowedOrigins()) });
 claudeRpc = claude.rpc;
+const ownsPhoneSocket = (req: Request) => phoneEntry?.owns(req.socket) === true || privateLan?.owns(req.socket) === true;
+const readCodex = (method: import('../shared/protocol.js').ClientRpcMethod, params: unknown) => codexBridge.request(method, params);
+app.use('/api/butler', butlerRouter({
+  lifetime: lifetime.signal, dataDir: config.dataDir, ownsPhoneSocket,
+  session: req => readSessionCookie(req.headers.cookie, req.headers['user-agent']),
+  sources: {
+    codex: {
+      list: (_limit,cursor) => workspaceSnapshots.list(cursor ?? null,false,!cursor),
+      history: (id,limit,before) => before
+        ? historyCache.historyPage(readCodex,id,before,limit,true)
+        : historyCache.headPage(readCodex,id,limit),
+    },
+    claude: claude.reads,
+    antigravity: antigravity.reads,
+  },
+}));
+app.use(express.json({ limit: '1mb' }));
+app.use('/api/local-usage', (await import('./local-usage.js')).localUsageRouter(config.dataDir, config.codexHome, undefined, lifetime.signal));
 app.use('/api/providers/claude', claude.router);
 
 async function readProviderStatus() {
@@ -305,7 +322,7 @@ app.use(desktopPairing({
     return { urls: tailnet?.urls ?? [], ...lan, ready: Boolean(tailnet?.ready || lan.lanUrls.length),
       label: '等待局域网或 Tailscale 地址' };
   },
-  ownsPhoneSocket: req => phoneEntry?.owns(req.socket) === true || privateLan?.owns(req.socket) === true,
+  ownsPhoneSocket,
   version: gatewayVersion,
   startedAt: gatewayStartedAt,
   providerStatus: readProviderStatus,
@@ -543,6 +560,7 @@ app.get(
 );
 
 app.use(threadRouter({ requireAuth, codexBridge, workspaceSnapshots, pushNotifications,
+  isMobile: req => authenticatedSession(req)?.scope === 'mobile',
   authorizeDirectory: directory => fileAccess.authorizeDirectory(directory),
   localImages, recordQuestions, reportImageFailure, config, historyCache, latestContextUsage }));
 

@@ -306,7 +306,7 @@ describe('buildMdnsResponse', () => {
     const packet = buildMdnsResponse({
       fingerprint: SAMPLE_FINGERPRINT,
       port: 4547,
-      ipv4Addresses: ['10.181.65.171'],
+      ipv4Addresses: ['10.20.65.171'],
     });
 
     const parsed = parseDnsResponse(packet);
@@ -361,7 +361,7 @@ describe('buildMdnsResponse', () => {
     const goodbye = buildMdnsResponse({
       fingerprint: SAMPLE_FINGERPRINT,
       port: 4547,
-      ipv4Addresses: ['10.181.65.171', '192.168.3.7'],
+      ipv4Addresses: ['10.20.65.171', '192.168.10.7'],
       ttl: 0,
     });
 
@@ -376,32 +376,32 @@ describe('buildMdnsResponse', () => {
 describe('selectResponseIpv4s', () => {
   const multiHomedWindowsInterfaces: NodeJS.Dict<os.NetworkInterfaceInfo[]> = {
     'VMware Network Adapter VMnet8': [makeIpv4Entry('192.168.179.1', '255.255.255.0')],
-    Ethernet: [makeIpv4Entry('192.168.3.7', '255.255.255.0')],
-    'Wi-Fi': [makeIpv4Entry('10.181.65.171', '255.254.0.0')],
+    Ethernet: [makeIpv4Entry('192.168.10.7', '255.255.255.0')],
+    'Wi-Fi': [makeIpv4Entry('10.20.65.171', '255.254.0.0')],
   };
 
-  it('picks ONLY 10.181.65.171 for a phone on 10.181.201.161 over /15 (255.254.0.0) when VMware and Ethernet also listen', () => {
-    const listening = ['192.168.179.1', '192.168.3.7', '10.181.65.171'];
+  it('picks ONLY 10.20.65.171 for a phone on 10.20.201.161 over /15 (255.254.0.0) when VMware and Ethernet also listen', () => {
+    const listening = ['192.168.179.1', '192.168.10.7', '10.20.65.171'];
 
     expect(
-      selectResponseIpv4s('10.181.201.161', listening, multiHomedWindowsInterfaces),
-    ).toEqual(['10.181.65.171']);
+      selectResponseIpv4s('10.20.201.161', listening, multiHomedWindowsInterfaces),
+    ).toEqual(['10.20.65.171']);
 
-    // Also across the /15 boundary (10.180.x.x <-> 10.181.x.x share 10.180.0.0/15!) and IPv4-mapped IPv6
+    // Also across the /15 boundary (10.20.x.x <-> 10.21.x.x share 10.20.0.0/15!) and IPv4-mapped IPv6
     expect(
-      selectResponseIpv4s('::ffff:10.180.42.99', listening, multiHomedWindowsInterfaces),
-    ).toEqual(['10.181.65.171']);
+      selectResponseIpv4s('::ffff:10.21.42.99', listening, multiHomedWindowsInterfaces),
+    ).toEqual(['10.20.65.171']);
 
     // Ethernet peer gets ONLY Ethernet IP
     expect(
-      selectResponseIpv4s('192.168.3.50', listening, multiHomedWindowsInterfaces),
-    ).toEqual(['192.168.3.7']);
+      selectResponseIpv4s('192.168.10.50', listening, multiHomedWindowsInterfaces),
+    ).toEqual(['192.168.10.7']);
   });
 
   it('prefers physical standard LAN interfaces over virtual adapters when no subnet matches', () => {
-    const listening = ['192.168.179.1', '192.168.3.7', '10.181.65.171'];
+    const listening = ['192.168.179.1', '192.168.10.7', '10.20.65.171'];
     const fallback = selectResponseIpv4s(undefined, listening, multiHomedWindowsInterfaces);
-    expect(fallback).toEqual(['192.168.3.7', '10.181.65.171', '192.168.179.1']);
+    expect(fallback).toEqual(['192.168.10.7', '10.20.65.171', '192.168.179.1']);
   });
 });
 
@@ -411,10 +411,10 @@ describe('createLanDiscovery responder', () => {
     try {
       const socket = new FakeUdpSocket();
       let nowMs = 1_000;
-      let snapshotIps = ['192.168.179.1', '10.181.65.171'];
+      let snapshotIps = ['192.168.179.1', '10.20.65.171'];
       const interfaces: NodeJS.Dict<os.NetworkInterfaceInfo[]> = {
         'VMware Network Adapter VMnet8': [makeIpv4Entry('192.168.179.1', '255.255.255.0')],
-        'Wi-Fi': [makeIpv4Entry('10.181.65.171', '255.254.0.0')],
+        'Wi-Fi': [makeIpv4Entry('10.20.65.171', '255.254.0.0')],
       };
 
       const discovery = createLanDiscovery({
@@ -427,7 +427,7 @@ describe('createLanDiscovery responder', () => {
 
       expect(socket.boundPort).toBe(MDNS_PORT);
       expect(socket.memberships).toEqual(
-        new Set([`${MDNS_ADDRESS}@192.168.179.1`, `${MDNS_ADDRESS}@10.181.65.171`]),
+        new Set([`${MDNS_ADDRESS}@192.168.179.1`, `${MDNS_ADDRESS}@10.20.65.171`]),
       );
       // Initial 0ms announcement burst (one per listening interface)
       expect(socket.sent).toHaveLength(2);
@@ -442,10 +442,10 @@ describe('createLanDiscovery responder', () => {
 
       socket.sent.length = 0;
 
-      // QM multicast query from phone on 10.181.201.161:5353 -> multicast reply with ONLY 10.181.65.171
+      // QM multicast query from phone on 10.20.201.161:5353 -> multicast reply with ONLY 10.20.65.171
       const ptrQuery = buildQueryPacket([{ name: SERVICE_TYPE, qtype: DNS_TYPE_PTR, qu: false }]);
       socket.emit('message', ptrQuery, {
-        address: '10.181.201.161',
+        address: '10.20.201.161',
         family: 'IPv4',
         port: MDNS_PORT,
         size: ptrQuery.length,
@@ -453,7 +453,7 @@ describe('createLanDiscovery responder', () => {
       expect(socket.sent).toHaveLength(1);
       expect(socket.sent[0]!.address).toBe(MDNS_ADDRESS);
       expect(socket.sent[0]!.port).toBe(MDNS_PORT);
-      expect(socket.sent[0]!.multicastIf).toBe('10.181.65.171');
+      expect(socket.sent[0]!.multicastIf).toBe('10.20.65.171');
       const ptrReplyRecords = parseDnsResponse(socket.sent[0]!.packet).answers;
       const aRecords = ptrReplyRecords.filter(r => r.type === DNS_TYPE_A);
       expect(aRecords).toHaveLength(1);
@@ -462,7 +462,7 @@ describe('createLanDiscovery responder', () => {
       // Immediate duplicate PTR flood 10ms later from same peer is rate-limited
       nowMs += 10;
       socket.emit('message', ptrQuery, {
-        address: '10.181.201.161',
+        address: '10.20.201.161',
         family: 'IPv4',
         port: MDNS_PORT,
         size: ptrQuery.length,
@@ -478,13 +478,13 @@ describe('createLanDiscovery responder', () => {
         },
       ]);
       socket.emit('message', srvQuQuery, {
-        address: '10.181.201.161',
+        address: '10.20.201.161',
         family: 'IPv4',
         port: MDNS_PORT,
         size: srvQuQuery.length,
       });
       expect(socket.sent).toHaveLength(2);
-      expect(socket.sent[1]!.address).toBe('10.181.201.161');
+      expect(socket.sent[1]!.address).toBe('10.20.201.161');
       expect(socket.sent[1]!.port).toBe(MDNS_PORT);
 
       // _services._dns-sd._udp.local query from legacy unicast port (!== 5353) replies unicast
@@ -492,22 +492,22 @@ describe('createLanDiscovery responder', () => {
         { name: DNS_SD_SERVICES, qtype: DNS_TYPE_ANY, qu: false },
       ]);
       socket.emit('message', dnsSdQuery, {
-        address: '10.181.201.161',
+        address: '10.20.201.161',
         family: 'IPv4',
         port: 54321,
         size: dnsSdQuery.length,
       });
       expect(socket.sent).toHaveLength(3);
-      expect(socket.sent[2]!.address).toBe('10.181.201.161');
+      expect(socket.sent[2]!.address).toBe('10.20.201.161');
       expect(socket.sent[2]!.port).toBe(54321);
       const sdParsed = parseDnsResponse(socket.sent[2]!.packet);
       expect(sdParsed.answers[0]?.name).toBe(DNS_SD_SERVICES);
       expect(readUncompressedName(sdParsed.answers[0]!.rdata, 0).name).toBe(SERVICE_TYPE);
 
       // Removing VMware interface drops membership on update()
-      snapshotIps = ['10.181.65.171'];
+      snapshotIps = ['10.20.65.171'];
       discovery.update();
-      expect(socket.memberships).toEqual(new Set([`${MDNS_ADDRESS}@10.181.65.171`]));
+      expect(socket.memberships).toEqual(new Set([`${MDNS_ADDRESS}@10.20.65.171`]));
 
       // close() sends TTL=0 goodbye packet and closes socket
       socket.sent.length = 0;
@@ -532,7 +532,7 @@ describe('createLanDiscovery responder', () => {
 
       const discovery = createLanDiscovery({
         port: 4547,
-        getSnapshot: () => ({ fingerprint: SAMPLE_FINGERPRINT, ips: ['10.181.65.171'] }),
+        getSnapshot: () => ({ fingerprint: SAMPLE_FINGERPRINT, ips: ['10.20.65.171'] }),
         createSocket: () => failingSocket as unknown as dgram.Socket,
       });
 

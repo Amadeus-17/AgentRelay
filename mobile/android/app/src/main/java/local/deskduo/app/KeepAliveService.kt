@@ -33,7 +33,12 @@ class KeepAliveService : Service() {
         val initialize = !started
         val persistent = BackgroundMonitor.persistentConnection(this)
         val upgrade = !initialize && persistent && !promotedAsPersistent
-        val request = intent?.getLongExtra(KeepAliveStartState.REQUEST_EXTRA, 0L) ?: 0L
+        val request = if (intent == null && initialize) {
+            BackgroundMonitor.restoreMessagingService(this) ?: run {
+                stopSelfResult(startId)
+                return START_NOT_STICKY
+            }
+        } else intent?.getLongExtra(KeepAliveStartState.REQUEST_EXTRA, 0L) ?: 0L
         if (initialize || upgrade || request != 0L) {
             try {
                 TaskNotifications.registerChannels(this)
@@ -86,7 +91,7 @@ class KeepAliveService : Service() {
             GatewayConnectionEngine.get(this).setBackgroundServiceActive(true, true)
             updateIdleTimer()
         }
-        return START_NOT_STICKY
+        return if (persistent) START_STICKY else START_NOT_STICKY
     }
 
     private fun updateIdleTimer() {

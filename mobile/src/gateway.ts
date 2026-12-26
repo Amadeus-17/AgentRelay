@@ -6,8 +6,9 @@ import { forgetPairing } from './pairing-reset';
 import { createGatewaySession, type GatewaySessionDeps } from './gateway-session';
 import type { AntigravityImageAttachment } from './codex-images';
 import type { ConversationRef } from './conversation-ref';
-import type { ClaudeStatus, ClaudeModel, ClaudeProject, ClaudeConversationPage, ClaudeHistory, ClaudeOperation,
+import type { ClaudeStatus, ClaudeModels, ClaudeProject, ClaudeConversationPage, ClaudeHistory, ClaudeOperation,
   ClaudeCreateInput, ClaudeSendInput, ClaudeRespondInput, ClaudeFile } from '../../gateway/src/shared/claude';
+import type { PreviewSanitizedNulls } from '../../gateway/src/shared/file-preview';
 import type { UsageDetail, UsageSummary } from '../../gateway/src/shared/local-usage';
 
 export interface AntigravityCapabilities {
@@ -18,6 +19,7 @@ export interface AntigravityCapabilities {
   stop: boolean;
   nativeSend?: boolean;
   queue?: boolean;
+  queueActions?: boolean;
   stopNext?: boolean;
   createConversation?: boolean;
   setModel?: boolean;
@@ -74,6 +76,7 @@ export interface AntigravityHistory extends AntigravityConversationState {
 export type AntigravitySendMode = 'idle' | 'steer' | 'native' | 'queue';
 
 export interface AntigravityOperation {
+  code?: string;
   provider: 'antigravity';
   opId: string;
   conversationId: string;
@@ -94,6 +97,7 @@ export interface AntigravityControlSnapshot {
   requests: import('../../gateway/src/client/types').ServerRequest[];
   canStop: boolean;
   canSendModel?: boolean;
+  waitingDelivery?: { opId: string; preview: string; hasImages: boolean }[];
   stopUnavailable?: 'native_turn_unconfirmed' | 'test_scope_only' | 'background_only' | 'cancelling';
   runState?: AntigravityConversationState['status'];
   stateVersion?: string;
@@ -201,17 +205,54 @@ export interface GatewayReadFailure {
   computer: string;
 }
 
+export type MediaTransferStage = 'request' | 'ttfb' | 'transfer' | 'decode';
+
+export interface MediaTransferProgressEvent {
+  transferId: string;
+  stage: MediaTransferStage;
+  bytesRead: number;
+  totalBytes?: number;
+  attempt?: number;
+  resumedBytes?: number;
+  retrying?: boolean;
+  statusText?: string;
+}
+
+export interface GatewayMediaTransferRecord {
+  at: number;
+  media: 'pdf' | 'image' | 'document';
+  stage: MediaTransferStage;
+  outcome: 'ok' | 'failed' | 'cancelled';
+  httpStatus?: number;
+  bytesRead: number;
+  totalBytes?: number;
+  resumedBytes: number;
+  attempts: number;
+  elapsedMs: number;
+  ttfbMs?: number;
+  errorClass?: string;
+  reason?: string;
+}
+
 interface GatewayClientPlugin {
-  networkDiagnostics(): Promise<{ counts: Record<string, number>; events?: GatewayConnectionEvent[]; readFailures?: GatewayReadFailure[]; historyTimings?: GatewayHistoryTiming[] }>;
+  networkDiagnostics(): Promise<{
+    counts: Record<string, number>;
+    events?: GatewayConnectionEvent[];
+    readFailures?: GatewayReadFailure[];
+    historyTimings?: GatewayHistoryTiming[];
+    mediaTransfers?: GatewayMediaTransferRecord[];
+  }>;
   getClaudeFile(input: { gateway: string; conversationId: string; path: string }): Promise<ClaudeFile>;
   getClaudeStatus(input: { gateway: string }): Promise<ClaudeStatus>;
-  listClaudeModels(input: { gateway: string }): Promise<{ provider: 'claude'; data: ClaudeModel[]; effortSupported?: boolean }>;
+  listClaudeModels(input: { gateway: string }): Promise<ClaudeModels>;
   listClaudeProjects(input: { gateway: string }): Promise<{ provider: 'claude'; data: ClaudeProject[] }>;
   listClaudeConversations(input: { gateway: string; cursor?: string; limit?: number }): Promise<ClaudeConversationPage>;
-  readClaudeMessages(input: { gateway: string; conversationId: string; before?: string; limit?: number }): Promise<ClaudeHistory>;
+  readClaudeMessages(input: { gateway: string; conversationId: string; before?: string; limit?: number;
+    toolView?: 'summary' | 'detail' }): Promise<ClaudeHistory>;
   createClaudeConversation(input: ClaudeCreateInput & { gateway: string }): Promise<ClaudeOperation>;
   sendClaudeMessage(input: ClaudeSendInput & { gateway: string; conversationId: string }): Promise<ClaudeOperation>;
-  stopClaudeConversation(input: { gateway: string; conversationId: string; opId: string; runtimeKey?: string }): Promise<ClaudeOperation>;
+  configureClaudeDesktop(input: import('../../gateway/src/shared/claude').ClaudeDesktopInput & { gateway: string; conversationId: string }): Promise<ClaudeOperation>;
+  stopClaudeConversation(input: { gateway: string; conversationId: string; opId: string; runtimeKey?: string; desktopBinding?: string; desktopTurn?: string; cliTurn?: string }): Promise<ClaudeOperation>;
   releaseClaudeConversation(input: { gateway: string; conversationId: string; opId: string; runtimeKey?: string }): Promise<ClaudeOperation>;
   respondClaudeRequest(input: ClaudeRespondInput & { gateway: string; conversationId: string }): Promise<ClaudeOperation>;
   getClaudeOperation(input: { gateway: string; opId: string }): Promise<ClaudeOperation>;
@@ -219,7 +260,8 @@ interface GatewayClientPlugin {
   readLocalUsage(input: { gateway: string; from: string; hours: number }): Promise<UsageDetail>;
   setVisibleThread(options: { threadId: string | null; provider?: ConversationRef['provider']; gateway?: string }): Promise<void>;
   getAntigravityStatus(input: { gateway: string }): Promise<AntigravityStatus>;
-  listAntigravityProjects(input: { gateway: string }): Promise<{ provider: 'antigravity'; data: AntigravityProject[] }>;
+  listAntigravityProjects(input: { gateway: string }): Promise<{ provider: 'antigravity'; data: AntigravityProject[];
+    modelMenu?: { models: { id: string; label: string }[]; desktopId?: string } }>;
   createAntigravityConversation(input: {
     gateway: string; projectId: string; opId: string; text: string; model?: string;
   }): Promise<AntigravityCreateOperation>;
@@ -261,14 +303,18 @@ interface GatewayClientPlugin {
     contextUsage?: import('../../gateway/src/shared/context-usage').ContextWindowUsage;
   }>;
   readHistoryItem(input: { threadId: string; turnId: string; itemId: string }): Promise<{ data: unknown[] }>;
-  readHistoryImage(input: { gateway: string; path: string }): Promise<{ url: string }>;
-  readHistoryDocument(input: { gateway: string; path: string }): Promise<{ name: string; text: string; truncated: boolean }>;
+  readHistoryImage(input: { gateway: string; path: string; transferId?: string }): Promise<{ url: string }>;
+  openHistoryPdf(input: { gateway: string; path: string; page: number }): Promise<void>;
+  readHistoryDocument(input: { gateway: string; path: string }): Promise<{
+    name: string; text: string; truncated: boolean; sanitizedNulls?: PreviewSanitizedNulls;
+  }>;
   listCodexModels(input: { fresh?: boolean }): Promise<unknown>;
   readCodexModelDefaults(input: { cwd?: string }): Promise<unknown>;
   sendChatFrame(input: { frame: string }): Promise<void>;
   addListener(event: 'connection', handler: (state: GatewayState) => void): Promise<PluginListenerHandle>;
   addListener(event: 'routeChanged', handler: (event: { interrupted?: boolean; reason?: string }) => void): Promise<PluginListenerHandle>;
   addListener(event: 'chatFrame', handler: (event: { frame: string }) => void): Promise<PluginListenerHandle>;
+  addListener(event: 'mediaProgress', handler: (event: MediaTransferProgressEvent) => void): Promise<PluginListenerHandle>;
 }
 
 export const gateway = registerPlugin<GatewayClientPlugin>('GatewayClient');

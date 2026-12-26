@@ -25,9 +25,12 @@ export function permissionMode(value: unknown, fallback: ClaudePermissionMode = 
   if (value === 'default' || value === 'acceptEdits' || value === 'plan') return value;
   return fail(422, 'invalid_permission_mode', '仅支持标准审批、自动接受编辑或计划模式。');
 }
+export function isClaudeModelId(value: unknown): value is string {
+  return typeof value === 'string' && value.length <= 160 && /^[a-zA-Z0-9][a-zA-Z0-9._:/+@-]*(?:\[1m\])?$/i.test(value);
+}
 export function modelName(value: unknown, fallback = ''): string {
   if (value === undefined || value === '') return fallback;
-  if (typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,159}$/.test(value)) return value;
+  if (isClaudeModelId(value)) return value;
   return fail(422, 'invalid_model', '模型名称无效。');
 }
 export function effortLevel(value: unknown, model: string, fallback: ClaudeEffort = 'default'): ClaudeEffort {

@@ -4,14 +4,18 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { ClaudeConversation, ClaudeConversationPage, ClaudeEffort, ClaudeHistory, ClaudeMessage, ClaudeOperation,
   ClaudePermissionMode, ClaudePermissionRequest, ClaudeQuestion, ClaudeStatus, ClaudeUsage } from '../../../shared/claude.js';
 import { ClaudeProcess } from './process.js';
-import { claudeResponseId, projectClaudeRecord, readClaudeHistory, scanClaudeHistory,
+import { CLAUDE_FOLLOW, type ClaudeModels } from '../../../shared/claude.js';
+import { ClaudeModelCatalogue } from './models.js';
+import { claudeResponseId, internalClaudePrompt, projectClaudeRecord, readClaudeHistory, scanClaudeHistory,
   type HistorySession, type ProjectedClaudeMessage } from './history.js';
 import { ClaudeOperations } from './operations.js';
+import { DesktopBridge } from './desktop-bridge.js';
+import { conversationOpenElsewhere } from './session-occupancy.js';
 import { checkClaudeNetwork } from './launch-safety.js';
 import { ClaudeQuotaCache, claudeQuotaEvent } from './quota.js';
 import { claudeTokenCount, estimateClaudeContext, readClaudeContextInvocation, type ClaudeContextInvocation } from './context-usage.js';
 import { readClaudeFile } from './files.js';
-import { ClaudeError, cursorString, effortLevel, fail, loadClaudeConfig, modelName, parseId, permissionMode, promptText,
+import { ClaudeError, cursorString, effortLevel, fail, isClaudeModelId, loadClaudeConfig, modelName, parseId, permissionMode, promptText,
   nativeClaudeRuntimeKey, readJson, record, resolveClaudeCommand, samePath, uuid, writeJson, type ClaudeConfig } from './state.js';
 
 type ProcessOptions = ConstructorParameters<typeof ClaudeProcess>[0];
@@ -30,6 +34,7 @@ interface Runtime {
   requests: Map<string, ClaudePermissionRequest>;
   process?: ProcessHandle;
   launchedModel?: string;
+  followedDefault?: string;
   source?: HistorySession;
   usage?: ClaudeUsage;
   persistTimer?: ReturnType<typeof setTimeout>;
@@ -52,6 +57,7 @@ interface Runtime {
 interface Options {
   publish?: (conversation: ClaudeConversation) => void;
   processFactory?: (options: ProcessOptions) => ProcessHandle;
+  modelCatalogue?: ClaudeModelCatalogue;
   poll?: boolean;
   /** A local WSL worker supplies validated Linux config without editing native Claude settings. */
   loadConfig?: () => Promise<ClaudeConfig>;
@@ -109,10 +115,12 @@ const processFingerprint = (config: ClaudeConfig, runtime: Runtime) => JSON.stri
 
 export class ClaudeManager {
   private runtimes = new Map<string, Runtime>();
+  private readonly modelCatalogue: ClaudeModelCatalogue;
   private statusProbe?: { key: string; until: number; result: Promise<{ ready: boolean; message: string }> };
   private changing = new Set<string>();
   private starting = new Set<string>();
   private operations: ClaudeOperations;
+  private readonly desktopBridge: DesktopBridge;
   private readonly quota: ClaudeQuotaCache;
   private initialization: Promise<void> | undefined;
   private scan: { key: string; at: number; pending: boolean; promise: Promise<HistorySession[]> } | undefined;
@@ -121,7 +129,9 @@ export class ClaudeManager {
   private closed = false;
   private closing: Promise<void> | undefined;
   constructor(private dataDir: string, private options: Options = {}) {
+    this.modelCatalogue = options.modelCatalogue ?? new ClaudeModelCatalogue();
     this.operations = new ClaudeOperations(path.join(dataDir, 'claude', 'operations'));
+    this.desktopBridge = new DesktopBridge(dataDir);
     this.quota = new ClaudeQuotaCache(path.join(dataDir, 'claude', 'quota'));
     if (options.poll !== false) this.monitor = setInterval(() => { void this.checkProcesses().catch(() => {}); }, 1000).unref();
   }
@@ -161,12 +171,15 @@ export class ClaudeManager {
           const view = conversation as unknown as ClaudeConversation;
           view.permissionMode = permissionMode(view.permissionMode);
           view.model = modelName(view.model);
+          if (view.modelSelection !== undefined) view.modelSelection = modelName(view.modelSelection);
           const effort = effortLevel(undefined, view.model, view.effort);
           if (effort === 'default') delete view.effort;
           else view.effort = effort;
           view.status = 'idle'; view.canStop = false; view.canSend = true; view.requiresHandoff = true; view.canRelease = false;
           view.revision = randomUUID();
-          delete view.startedAt;
+          // A persisted workflow error belongs to the previous process. Keep the
+          // transcript's error note, but do not publish a stale live banner.
+          delete view.startedAt; delete view.cliTurn; delete view.error;
           this.runtimes.set(view.id, { claudeHome: snapshot.claudeHome, conversation: view,
             items: Array.isArray(snapshot.items) ? snapshot.items.filter(validMessage).slice(-maxItems) : [],
             requests: new Map(), stopping: false, partials: new Map() });
@@ -205,6 +218,7 @@ export class ClaudeManager {
         if (!current.process?.isAlive && source.updatedAt > current.conversation.updatedAt) {
           current.conversation.updatedAt = source.updatedAt;
           current.conversation.title = source.title;
+          if (source.model) current.conversation.model = source.model;
         }
         continue;
       }
@@ -220,7 +234,7 @@ export class ClaudeManager {
     const available = config.enabled && config.projects.length > 0;
     const { ready, message } = available ? await this.readNetworkStatus(config)
       : { ready: false, message: '在 Windows 托盘中启用 Claude CLI，并检查代理或可发现的会话。' };
-    const quota = await this.quota.read(config.claudeHome);
+    const quota = config.enabled ? await this.quota.status(config.claudeHome, config.wslHome) : undefined;
     return { provider: 'claude', status: !available ? 'unconfigured' : ready ? 'ready' : 'offline', message,
       ...(quota ? { quota } : {}),
       capabilities: { list: available, history: available, send: ready, stop: available,
@@ -245,6 +259,26 @@ export class ClaudeManager {
     this.statusProbe = probe;
     void result.then(() => { probe.until = Date.now() + 8000; });
     return result;
+  }
+  async models(): Promise<ClaudeModels> {
+    return this.modelCatalogue.list(await this.config(false));
+  }
+
+  private async modelSettings(config: ClaudeConfig, selection: string, input: unknown, previous?: ClaudeEffort) {
+    if (selection !== CLAUDE_FOLLOW && (input === undefined || input === 'default')) {
+      return { effort: effortLevel(input, selection, previous), followedDefault: '' };
+    }
+    const menu = await this.modelCatalogue.list(config);
+    const choice = menu.data.find(item => item.id === selection);
+    const actual = choice?.resolvedModel ?? selection;
+    const followedDefault = selection === CLAUDE_FOLLOW ? choice?.resolvedModel ?? '' : '';
+    const requested = input ?? previous;
+    if (choice?.efforts && requested !== undefined && requested !== 'default') {
+      const level = choice.efforts.find(level => level === requested);
+      if (!level && input !== undefined) return fail(422, 'invalid_effort', '此模型不支持选定的推理强度，请选择默认。');
+      return { effort: level ?? 'default' as ClaudeEffort, followedDefault };
+    }
+    return { effort: effortLevel(input, actual, previous), followedDefault };
   }
   async projects() { return (await this.config()).projects; }
   async list(limit: number, cursor?: string): Promise<ClaudeConversationPage> {
@@ -277,12 +311,16 @@ export class ClaudeManager {
     if (!runtime || !this.visible(runtime, config)) return fail(404, 'conversation_not_found', '未在允许的 Claude 项目中找到这条会话。');
     return runtime;
   }
-  async history(id: unknown, limit: number, before?: string): Promise<ClaudeHistory> {
-    const runtime = await this.target(id, await this.config());
+  async history(id: unknown, limit: number, before?: string, toolView?: 'summary' | 'detail'): Promise<ClaudeHistory> {
+    const config = await this.config();
+    const runtime = await this.target(id, config);
+    const desktopSupported = Boolean(config.wslHome && process.platform === 'linux');
+    const sent = desktopSupported && runtime.source ? await this.desktopBridge.sends(runtime.source.id) : [];
     let items: ProjectedClaudeMessage[] = [], nextCursor: string | null = null, truncated = false;
     if (runtime.source) {
       try {
-        const page = await readClaudeHistory(runtime.source, { limit, ...(before ? { before } : {}) });
+        const page = await readClaudeHistory(runtime.source, { limit, ...(before ? { before } : {}),
+          ...(toolView ? { toolView } : {}) }, sent);
         items = page.items; nextCursor = page.nextCursor; truncated = page.truncated === true;
       } catch {
         if (before) return fail(400, 'invalid_cursor', '历史分页无法读取，请返回最新消息后重试。');
@@ -307,7 +345,10 @@ export class ClaudeManager {
         return final === undefined || (item.status === 'running' && final !== item.text);
       })).slice(-Math.max(limit, runtime.process?.isAlive ? 300 : limit));
     }
-    return { provider: 'claude', conversationId: runtime.conversation.id, conversation: { ...runtime.conversation },
+    const desktop = desktopSupported && runtime.source && !runtime.process?.isAlive && !before
+      ? await this.desktopBridge.describe(config.claudeHome, runtime.source, sent).catch(() => undefined) : undefined;
+    return { provider: 'claude', conversationId: runtime.conversation.id, conversation: { ...runtime.conversation,
+        ...(desktopSupported ? { desktopSupported } : {}), ...(desktop ? { desktop } : {}) },
       items, nextCursor, requests: [...runtime.requests.values()], ...(runtime.usage ? { usage: runtime.usage } : {}),
       ...(truncated ? { truncated: true } : {}) };
   }
@@ -324,7 +365,7 @@ export class ClaudeManager {
     const project = config.projects.find(item => item.id === body.projectId);
     if (!project) return fail(422, 'project_unavailable', '请选择 Windows 本机设置中允许的项目。');
     const text = promptText(body.text), model = modelName(body.model), mode = permissionMode(body.permissionMode, config.defaultPermissionMode);
-    const effort = effortLevel(body.effort, model);
+    const { effort, followedDefault } = await this.modelSettings(config, model, body.effort);
     // Stable, namespaced UUID gives an uncertain create receipt a recoverable target
     // without reusing a phone-controlled ID as an arbitrary existing session ID.
     const bytes = createHash('sha256').update('agentrelay.claude.session:' + parseId(body.opId)).digest().subarray(0, 16);
@@ -338,13 +379,14 @@ export class ClaudeManager {
       const now = new Date().toISOString();
       if (this.runtimes.has(id)) return fail(409, 'session_exists', '这项新建操作对应的会话已经存在，请打开原会话。');
       const conversation: ClaudeConversation = { id, title: text.trim().replace(/\s+/g, ' ').slice(0, 100), project,
-        updatedAt: now, status: 'idle', revision: randomUUID(), managed: true, requiresHandoff: false, model,
+        updatedAt: now, status: 'idle', revision: randomUUID(), managed: true, requiresHandoff: false,
+        model: model === CLAUDE_FOLLOW ? followedDefault : model, modelSelection: model || CLAUDE_FOLLOW,
         permissionMode: mode, canSend: true, canStop: false };
       const runtime: Runtime = { claudeHome: config.claudeHome, conversation, items: [], requests: new Map(), stopping: false, partials: new Map() };
       this.runtimes.set(id, runtime);
       try {
         await this.persist(runtime);
-        await this.sendToRuntime(runtime, config, text, { model, mode, effort }, false);
+        await this.sendToRuntime(runtime, config, text, { model, mode, effort, followedDefault }, false);
       } catch (error) {
         if (!runtime.conversation.requiresHandoff && !runtime.shutdownUnconfirmed) {
           if (runtime.persistTimer) clearTimeout(runtime.persistTimer);
@@ -357,25 +399,48 @@ export class ClaudeManager {
       return id;
     });
   }
+  private async direct(kind: 'desktop' | 'send' | 'respond' | 'stop', id: unknown, input: unknown): Promise<ClaudeOperation> {
+    const config = await this.config(), body = record(input);
+    this.checkRuntime(body, config);
+    if (!config.wslHome || process.platform !== 'linux' || typeof body.runtimeKey !== 'string' ||
+        typeof body.desktopBinding !== 'string' || !/^[a-f0-9]{64}$/.test(body.desktopBinding))
+      return fail(409, 'desktop_unavailable', '请连接原会话所在的 WSL 桌面环境。');
+    const runtime = await this.target(id, config);
+    return this.operations.run(body.opId, kind, runtime.conversation.id, body, async () => {
+      const latest = await this.config();
+      if (this.closed || !runtime.source || runtime.process?.isAlive || this.changing.has(runtime.conversation.id) ||
+          runtime.shutdownUnconfirmed || !this.visible(runtime, latest) || !samePath(latest.claudeHome, config.claudeHome))
+        return fail(409, 'desktop_changed', '会话已变化或由 CLI 接管，请刷新。');
+      return this.desktopBridge.operate(config.claudeHome, runtime.source, kind, body);
+    });
+  }
+  desktop(id: unknown, input: unknown): Promise<ClaudeOperation> {
+    return this.direct('desktop', id, input);
+  }
   async send(id: unknown, input: unknown): Promise<ClaudeOperation> {
+    if (record(input).desktopBinding !== undefined || record(input).appendTo !== undefined) return this.direct('send', id, input);
+    if (record(input).images !== undefined) return fail(422, 'images_unavailable', '此消息含有图片，请选择桌面直连。');
     const body = record(input), config = await this.config();
     this.checkRuntime(body, config);
     const runtime = await this.target(id, config);
-    const text = promptText(body.text), model = modelName(body.model, runtime.conversation.model);
+    const text = promptText(body.text);
+    const model = modelName(body.model, runtime.conversation.modelSelection ?? runtime.conversation.model);
     const mode = permissionMode(body.permissionMode, runtime.conversation.permissionMode);
-    const effort = effortLevel(body.effort, model, runtime.conversation.effort);
+    const { effort, followedDefault } = await this.modelSettings(config, model, body.effort,
+      model === (runtime.conversation.modelSelection ?? runtime.conversation.model) ? runtime.conversation.effort : undefined);
     return this.operations.run(body.opId, 'send', runtime.conversation.id,
       { text, model, mode, handoffConfirmed: body.handoffConfirmed === true,
         ...(body.effort !== undefined || effort !== 'default' ? { effort } : {}) }, async () => {
         if (runtime.conversation.requiresHandoff && body.handoffConfirmed !== true) {
           return fail(409, 'handoff_required', '请先退出桌面版或其他终端中的这条 Claude 会话，释放会话后在手机确认继续。');
         }
-        await this.sendToRuntime(runtime, config, text, { model, mode, effort }, !!runtime.source || runtime.conversation.requiresHandoff);
+        await this.sendToRuntime(runtime, config, text, { model, mode, effort, followedDefault }, !!runtime.source || runtime.conversation.requiresHandoff);
         return runtime.conversation.id;
       });
   }
   private async sendToRuntime(runtime: Runtime, initial: ClaudeConfig, text: string,
-    { model, mode, effort }: { model: string; mode: ClaudePermissionMode; effort: ClaudeEffort }, resume: boolean): Promise<void> {
+    { model, mode, effort, followedDefault }: { model: string; mode: ClaudePermissionMode; effort: ClaudeEffort;
+      followedDefault: string }, resume: boolean): Promise<void> {
     const id = runtime.conversation.id;
     if (runtime.shutdownUnconfirmed) return fail(409, 'session_exit_unknown', '尚未确认上一条 CLI 连接已退出，请在电脑检查会话占用。');
     if (this.closed || this.changing.has(id) || liveStates.has(runtime.conversation.status) || runtime.stopping) {
@@ -393,7 +458,9 @@ export class ClaudeManager {
       if (!command) return fail(503, 'cli_missing', '未找到本机 Claude CLI，请在 Windows 托盘中设置。');
       // A desktop writer may have opened the session since our CLI was launched.
       if (runtime.process?.isAlive) await runtime.process.checkSessionAvailable?.();
-      const changesModel = model !== runtime.launchedModel && model !== runtime.conversation.model;
+      const selection = model || CLAUDE_FOLLOW;
+      const changesModel = selection !== runtime.launchedModel ||
+        (selection === CLAUDE_FOLLOW && !!followedDefault && followedDefault !== runtime.followedDefault);
       const changesEffort = effort !== (runtime.conversation.effort ?? 'default');
       if (runtime.process?.isAlive && (changesModel || changesEffort || mode !== runtime.conversation.permissionMode)) {
         await this.closeRuntime(runtime);
@@ -421,8 +488,11 @@ export class ClaudeManager {
         }
         startedHere = true;
         runtime.lastConfig = processFingerprint(config, runtime);
-        runtime.launchedModel = model;
-        runtime.conversation.model = model; runtime.conversation.permissionMode = mode;
+        runtime.launchedModel = selection;
+        runtime.followedDefault = followedDefault;
+        runtime.conversation.modelSelection = selection;
+        runtime.conversation.model = selection === CLAUDE_FOLLOW ? followedDefault : selection;
+        runtime.conversation.permissionMode = mode;
         if (effort === 'default') delete runtime.conversation.effort;
         else runtime.conversation.effort = effort;
         runtime.conversation.requiresHandoff = false; runtime.conversation.managed = true;
@@ -439,8 +509,11 @@ export class ClaudeManager {
         }
         const factory = this.options.processFactory ?? (options => new ClaudeProcess(options));
         let child: ProcessHandle;
+        // Claude --resume can restore the saved version even after the user
+        // cleared a phone override. Resolve follow again for this launch only.
+        const launchModel = selection !== CLAUDE_FOLLOW ? selection : resume ? followedDefault || 'default' : '';
         child = factory({ command: command.command, args: command.args, cwd: runtime.conversation.project.cwd,
-          sessionId: id, resume, ...(model ? { model } : {}), ...(effort !== 'default' ? { effort } : {}),
+          sessionId: id, resume, ...(launchModel ? { model: launchModel } : {}), ...(effort !== 'default' ? { effort } : {}),
           permissionMode: mode, claudeHome: config.claudeHome, network: config,
           onMessage: raw => { if (runtime.process === child) this.receive(runtime, raw); },
           onExit: error => { if (runtime.process === child) this.exited(runtime, error); } });
@@ -471,16 +544,21 @@ export class ClaudeManager {
     } catch (error) {
       if (startedHere || attemptedWrite) {
         await this.closeRuntime(runtime).catch(() => {});
-        runtime.conversation.status = 'error'; runtime.conversation.canSend = true; runtime.conversation.canStop = false;
+        // A rejected CLI handoff did not start a turn. Keep the rejection on its
+        // operation receipt, never on the live Desktop conversation.
+        const occupied = !attemptedWrite && error instanceof ClaudeError && error.code === conversationOpenElsewhere;
+        runtime.conversation.status = occupied ? 'idle' : 'error'; runtime.conversation.canSend = true; runtime.conversation.canStop = false;
         runtime.conversation.requiresHandoff = resume || attemptedWrite;
-        delete runtime.conversation.startedAt;
-        runtime.conversation.error = error instanceof Error ? takeText(error.message, 8000) : 'Claude CLI 连接失败。';
+        delete runtime.conversation.startedAt; delete runtime.conversation.cliTurn;
+        if (occupied) delete runtime.conversation.error;
+        else runtime.conversation.error = error instanceof Error ? takeText(error.message, 8000) : 'Claude CLI 连接失败。';
         this.changed(runtime);
       }
       throw error;
     } finally { this.changing.delete(id); this.starting.delete(id); }
   }
   async respond(id: unknown, input: unknown): Promise<ClaudeOperation> {
+    if (record(input).desktopBinding !== undefined) return this.direct('respond', id, input);
     const config = await this.config(), runtime = await this.target(id, config), body = record(input);
     this.checkRuntime(body, config);
     if (typeof body.requestId !== 'string' || body.requestId.length > 200 || typeof body.allow !== 'boolean') {
@@ -488,7 +566,10 @@ export class ClaudeManager {
     }
     const requestId = body.requestId, allow = body.allow;
     const answers = record(body.answers);
-    return this.operations.run(body.opId, 'respond', runtime.conversation.id, { requestId, allow, answers }, async () => {
+    const binding = body.cliTurn === undefined ? {} : { cliTurn: parseId(body.cliTurn) };
+    return this.operations.run(body.opId, 'respond', runtime.conversation.id, { requestId, allow, answers, ...binding }, async () => {
+      if (binding.cliTurn && binding.cliTurn !== runtime.conversation.cliTurn)
+        return fail(409, 'stale_turn', '此审批所属任务已结束，请核对当前请求。');
       const pending = runtime.requests.get(requestId);
       const child = runtime.process;
       if (!pending || !child?.isAlive || Date.parse(pending.expiresAt) <= Date.now()) {
@@ -498,7 +579,8 @@ export class ClaudeManager {
       if (!this.visible(runtime, latest) || runtime.lastConfig !== processFingerprint(latest, runtime)) {
         return fail(403, 'project_revoked', '此项目或 CLI 的本机设置已改变，请刷新会话。');
       }
-      if (runtime.requests.get(requestId) !== pending || runtime.process !== child || !child.isAlive) {
+      if (runtime.requests.get(requestId) !== pending || runtime.process !== child || !child.isAlive ||
+          Date.parse(pending.expiresAt) <= Date.now() || (binding.cliTurn && binding.cliTurn !== runtime.conversation.cliTurn)) {
         return fail(409, 'request_expired', '此权限请求已变化，请刷新会话。');
       }
       const updatedInput = { ...pending.input };
@@ -524,10 +606,14 @@ export class ClaudeManager {
     });
   }
   async stop(id: unknown, input: unknown): Promise<ClaudeOperation> {
+    if (record(input).desktopBinding !== undefined) return this.direct('stop', id, input);
     const config = await this.config(), body = record(input);
     this.checkRuntime(body, config);
     const runtime = await this.target(id, config);
-    return this.operations.run(body.opId, 'stop', runtime.conversation.id, {}, async () => {
+    const binding = body.cliTurn === undefined ? {} : { cliTurn: parseId(body.cliTurn) };
+    return this.operations.run(body.opId, 'stop', runtime.conversation.id, binding, async () => {
+      const turn = runtime.conversation.cliTurn;
+      if (binding.cliTurn && binding.cliTurn !== turn) return fail(409, 'stale_turn', '上一轮已结束，当前任务未被停止。');
       if (!runtime.process?.isAlive || !liveStates.has(runtime.conversation.status)) return fail(409, 'not_running', '这条会话当前没有可停止的网关任务。');
       if (runtime.stopping) return fail(409, 'already_stopping', '已经请求停止，请等待本次任务结束。');
       runtime.stopping = true;
@@ -535,9 +621,12 @@ export class ClaudeManager {
       runtime.requests.clear();
       runtime.conversation.canStop = false;
       this.changed(runtime);
-      const startedAt = runtime.conversation.startedAt;
-      try { await runtime.process.interrupt(); }
+      const child = runtime.process;
+      const sameTurn = () => runtime.process === child && runtime.conversation.cliTurn === turn;
+      try { await child.interrupt(); }
       catch (error) {
+        // A delayed pipe failure from an earlier turn must never close its successor.
+        if (!sameTurn()) throw error;
         // The interrupt is never repeated. Close only the owned child if its
         // acknowledgement is lost, keeping the write receipt uncertain.
         try {
@@ -550,9 +639,9 @@ export class ClaudeManager {
         }
         throw error;
       } finally {
-        if (runtime.stopping && liveStates.has(runtime.conversation.status) && runtime.conversation.startedAt === startedAt) {
+        if (runtime.stopping && liveStates.has(runtime.conversation.status) && sameTurn()) {
           runtime.stopTimer = setTimeout(() => {
-            if (runtime.stopping && runtime.conversation.startedAt === startedAt) {
+            if (runtime.stopping && sameTurn()) {
               void this.closeRuntime(runtime).then(() => this.exited(runtime)).catch(() => {
                 runtime.conversation.status = 'error'; runtime.conversation.canSend = false;
                 runtime.conversation.error = '尚未确认 CLI 已退出，请在电脑检查原会话。';
@@ -585,7 +674,7 @@ export class ClaudeManager {
         runtime.conversation.status = 'idle';
         runtime.conversation.canSend = true;
         runtime.conversation.requiresHandoff = true;
-        delete runtime.conversation.startedAt;
+        delete runtime.conversation.startedAt; delete runtime.conversation.cliTurn;
         delete runtime.conversation.error;
         this.scan = undefined;
         this.changed(runtime);
@@ -604,6 +693,7 @@ export class ClaudeManager {
   private setRunning(runtime: Runtime): void {
     runtime.stopping = false;
     runtime.conversation.status = 'running'; runtime.conversation.canSend = false;
+    runtime.conversation.cliTurn = randomUUID();
     runtime.conversation.canStop = true; runtime.conversation.startedAt = new Date().toISOString();
     delete runtime.conversation.error;
     delete runtime.activePromptId;
@@ -655,14 +745,20 @@ export class ClaudeManager {
         void this.closeRuntime(runtime).then(() => this.exited(runtime, new Error('CLI 会话标识不匹配。')));
         return;
       }
-      if (typeof raw.model === 'string') runtime.conversation.model = raw.model;
+      if (isClaudeModelId(raw.model)) {
+        runtime.conversation.model = raw.model;
+      }
       this.changed(runtime); return;
     }
     if (raw.type === 'stream_event') { this.partial(runtime, record(raw.event)); return; }
     if (raw.type === 'assistant' || raw.type === 'user') {
+      if (internalClaudePrompt(raw)) return;
       if (raw.type === 'assistant' && liveStates.has(runtime.conversation.status) && !raw.isMeta && !raw.error && !raw.aborted) {
         const invocation = readClaudeContextInvocation(raw.message, runtime.contextInvocation);
-        if (invocation) runtime.contextInvocation = invocation;
+        if (invocation) {
+          runtime.contextInvocation = invocation;
+          if (isClaudeModelId(invocation.model)) runtime.conversation.model = invocation.model;
+        }
       }
       const projected = projectClaudeRecord(raw);
       const reply = projected.find(item => item.kind === 'assistant');
@@ -713,13 +809,23 @@ export class ClaudeManager {
         }
       }
       if (runtime.stopTimer) clearTimeout(runtime.stopTimer);
+      // Claude Code 2.1.356 returns error_during_execution with an internal
+      // diagnostic even after a requested interrupt. Do not mask other errors.
+      const interrupted = runtime.stopping && liveStates.has(runtime.conversation.status)
+        && (raw.session_id === undefined || raw.session_id === runtime.conversation.id)
+        && raw.subtype === 'error_during_execution'
+        && (raw.terminal_reason === 'aborted_streaming' || raw.terminal_reason === 'aborted_tools');
+      const failed = raw.is_error === true && !interrupted;
       runtime.stopping = false; runtime.requests.clear();
-      this.settleStream(runtime, raw.is_error === true ? 'failed' : 'completed');
-      runtime.conversation.status = raw.is_error === true ? 'error' : 'idle';
+      this.settleStream(runtime, failed ? 'failed' : 'completed');
+      runtime.conversation.status = failed ? 'error' : 'idle';
       runtime.conversation.canSend = true; runtime.conversation.canStop = false;
-      delete runtime.conversation.startedAt;
+      delete runtime.conversation.startedAt; delete runtime.conversation.cliTurn;
       const errorText = Array.isArray(raw.errors) ? raw.errors.filter(item => typeof item === 'string').join('\n') : raw.result;
-      if (raw.is_error === true) {
+      if (interrupted) {
+        delete runtime.conversation.error;
+        runtime.items.push({ id: 'stopped:' + randomUUID(), kind: 'systemNote', text: '本轮已停止。', createdAt: new Date().toISOString() });
+      } else if (failed) {
         runtime.conversation.error = takeText(errorText, 8000) || 'Claude CLI 未完成本轮任务，请检查本机登录或额度。';
         runtime.items.push({ id: 'error:' + randomUUID(), kind: 'systemNote', text: runtime.conversation.error, createdAt: new Date().toISOString() });
       }
@@ -818,7 +924,7 @@ export class ClaudeManager {
     this.settleStream(runtime, error ? 'failed' : 'completed');
     runtime.conversation.status = error ? 'error' : 'idle'; runtime.conversation.canStop = false;
     runtime.conversation.canSend = true; runtime.conversation.requiresHandoff = true;
-    delete runtime.conversation.startedAt;
+    delete runtime.conversation.startedAt; delete runtime.conversation.cliTurn;
     if (error) runtime.conversation.error = takeText(error.message, 8000);
     runtime.releasing = this.releaseLock(runtime);
     this.scan = undefined;
@@ -914,12 +1020,15 @@ export class ClaudeManager {
   }
   private async closeAll(): Promise<void> {
     this.closed = true;
+    await this.desktopBridge.close();
+    this.modelCatalogue.close();
     if (this.monitor) clearInterval(this.monitor);
     await Promise.allSettled([...this.runtimes.values()].map(async runtime => {
       if (runtime.eventTimer) clearTimeout(runtime.eventTimer);
       if (runtime.persistTimer) clearTimeout(runtime.persistTimer);
       await this.closeRuntime(runtime);
       runtime.conversation.status = 'idle'; runtime.conversation.canSend = true;
+      delete runtime.conversation.cliTurn;
       await this.persist(runtime).catch(() => {});
     }));
   }

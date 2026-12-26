@@ -63,6 +63,19 @@ export async function generatePhoneLanIdentity(dataDir: string) {
   return identity;
 }
 
+// Keep listening on routed private networks, but advertise physical LAN
+// addresses before host-only VM networks. Network names are never identities.
+export function advertisedLanAddresses(interfaces: ReturnType<typeof networkInterfaces>, listening: Set<string>) {
+  const preferred: string[] = [];
+  const virtual: string[] = [];
+  for (const [name, entries] of Object.entries(interfaces)) {
+    const target = /VMware Network Adapter VMnet|VirtualBox Host-Only|vEthernet \((?:WSL|Default Switch)/i.test(name)
+      ? virtual : preferred;
+    for (const { address } of entries ?? []) if (listening.has(address)) target.push(address);
+  }
+  return [...new Set(preferred.length ? preferred : virtual)];
+}
+
 export function phoneLan(port: number, identity: Promise<{ cert: string; key: string }>, request: RequestListener,
   upgrade: (req: IncomingMessage, socket: Duplex, head: Buffer) => void) {
   const servers = new Map<string, { server: Server; sockets: Set<Socket> }>();
@@ -70,11 +83,14 @@ export function phoneLan(port: number, identity: Promise<{ cert: string; key: st
   let closed = false;
   let refreshing = false;
   const failures = new Map<string, { attempts: number; nextAt: number }>();
+  let interfaces: ReturnType<typeof networkInterfaces> = {};
+  const advertised = () => advertisedLanAddresses(interfaces,
+    new Set([...servers].filter(([, { server }]) => server.listening).map(([ip]) => ip)));
   const discovery = createLanDiscovery({
     port,
     getSnapshot: () => ({
       fingerprint,
-      ips: [...servers].filter(([, { server }]) => server.listening).map(([ip]) => ip),
+      ips: advertised(),
     }),
   });
   const credentials = identity.catch(() => {
@@ -89,7 +105,8 @@ export function phoneLan(port: number, identity: Promise<{ cert: string; key: st
       const options = await credentials;
       if (!options || closed) return;
       fingerprint ??= new X509Certificate(options.cert).fingerprint256.replaceAll(':', '').toLowerCase();
-      const addresses = new Set(Object.values(networkInterfaces()).flatMap(entries =>
+      interfaces = networkInterfaces();
+      const addresses = new Set(Object.values(interfaces).flatMap(entries =>
         (entries ?? []).filter(entry => !entry.internal && isPrivateIPv4(entry.address)).map(entry => entry.address)));
       for (const [ip, listener] of servers) {
         if (!addresses.has(ip)) {
@@ -145,8 +162,7 @@ export function phoneLan(port: number, identity: Promise<{ cert: string; key: st
       return Boolean(address && socket.localPort === port && servers.get(address)?.server.listening && allowsPhoneLanPeer(socket.remoteAddress));
     },
     status() {
-      const lanUrls = [...servers].filter(([, { server }]) => server.listening)
-        .slice(0, 12).map(([ip]) => `https://${ip}:${port}`);
+      const lanUrls = advertised().slice(0, 12).map(ip => `https://${ip}:${port}`);
       return { lanUrls, ...(lanUrls.length && fingerprint ? { fingerprint } : {}) };
     },
     close() {

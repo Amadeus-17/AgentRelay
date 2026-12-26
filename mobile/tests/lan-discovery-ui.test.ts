@@ -121,7 +121,7 @@ test('linkFrom projects subnet-mismatch diagnostics alongside route metadata', (
       route: 'lan',
       needsLanPairing: false,
       lanMismatch: true,
-      phoneIp: '10.181.65.42',
+      phoneIp: '10.20.65.42',
       savedLanHosts: ['192.168.1.100', '192.168.50.12'],
     }),
     {
@@ -130,7 +130,7 @@ test('linkFrom projects subnet-mismatch diagnostics alongside route metadata', (
       via: '局域网',
       needsLanPairing: false,
       lanMismatch: true,
-      phoneIp: '10.181.65.42',
+      phoneIp: '10.20.65.42',
       savedLanHosts: ['192.168.1.100', '192.168.50.12'],
     },
   );
@@ -138,12 +138,12 @@ test('linkFrom projects subnet-mismatch diagnostics alongside route metadata', (
 
 test('Workbench LanMismatchNotice renders only when offline with lanMismatch and formats phoneIp fallback', () => {
   assert.equal(
-    lanMismatchNoticeText('10.181.65.42'),
-    '当前 Wi-Fi（10.181.65.42）与上次保存的电脑局域网地址不一致。打开 Tailscale 或前往设置输入电脑局域网 IP 即可直连。',
+    lanMismatchNoticeText('10.20.65.42'),
+    '当前 Wi-Fi（10.20.65.42）暂未找到已配对的电脑。正在自动查找可用地址，也可以通过 Tailscale 连接。',
   );
   assert.equal(
     lanMismatchNoticeText(undefined),
-    '当前 Wi-Fi（新网段）与上次保存的电脑局域网地址不一致。打开 Tailscale 或前往设置输入电脑局域网 IP 即可直连。',
+    '当前 Wi-Fi（新网段）暂未找到已配对的电脑。正在自动查找可用地址，也可以通过 Tailscale 连接。',
   );
 
   for (const hiddenCase of [
@@ -156,7 +156,7 @@ test('Workbench LanMismatchNotice renders only when offline with lanMismatch and
     const html = renderToStaticMarkup(
       createElement(LanMismatchNotice, {
         shown: hiddenCase.shown,
-        link: { lanMismatch: hiddenCase.lanMismatch, phoneIp: '10.181.65.42' },
+        link: { lanMismatch: hiddenCase.lanMismatch, phoneIp: '10.20.65.42' },
         onOpenSettings: () => {},
       }),
     );
@@ -166,11 +166,11 @@ test('Workbench LanMismatchNotice renders only when offline with lanMismatch and
   const visibleHtml = renderToStaticMarkup(
     createElement(LanMismatchNotice, {
       shown: 'offline',
-      link: { lanMismatch: true, phoneIp: '10.181.65.42' },
+      link: { lanMismatch: true, phoneIp: '10.20.65.42' },
       onOpenSettings: () => {},
     }),
   );
-  assert.match(visibleHtml, /当前 Wi-Fi（10\.181\.65\.42）与上次保存的电脑局域网地址不一致。/);
+  assert.match(visibleHtml, /当前 Wi-Fi（10\.181\.65\.42）暂未找到已配对的电脑。/);
   assert.match(visibleHtml, />去设置连接<svg/);
 });
 
@@ -202,7 +202,7 @@ test('Settings auto-opens direct LAN IP probe section on lanMismatch and keeps c
         phase: 'offline',
         computer: 'QL',
         lanMismatch: true,
-        phoneIp: '10.181.65.42',
+        phoneIp: '10.20.65.42',
         savedLanHosts: ['192.168.1.100', '192.168.50.12'],
       },
       actions,
@@ -211,7 +211,7 @@ test('Settings auto-opens direct LAN IP probe section on lanMismatch and keeps c
   );
   assert.match(mismatchHtml, /<details class="dd-lan-probe" open=""/);
   assert.match(mismatchHtml, /局域网直连（同 Wi-Fi）/);
-  assert.ok(mismatchHtml.includes(lanMismatchDetailText('10.181.65.42', ['192.168.1.100', '192.168.50.12'])));
+  assert.ok(mismatchHtml.includes(lanMismatchDetailText('10.20.65.42', ['192.168.1.100', '192.168.50.12'])));
   assert.match(mismatchHtml, /192\.168\.1\.100、192\.168\.50\.12/);
   assert.match(mismatchHtml, /inputMode="decimal"|inputmode="decimal"/i);
   assert.match(mismatchHtml, /placeholder="电脑局域网 IP，如 10\.181\.65\.171"/);

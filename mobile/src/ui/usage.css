@@ -1,57 +1,445 @@
-.dd-use-page { display: grid; gap: var(--dd-section-gap); }
-.dd-use-page, .dd-use-card { container: usage-metrics / inline-size; }
-.dd-use-page .dd-page-bar { margin-bottom: 0; }
-.dd-use-page .dd-link-btn { min-height: 40px; }
-.dd-use-card { padding: 13px; }
-.dd-use-card h2 { margin: 0 0 11px; font-size: var(--dd-section-size); font-weight: 700; }
-.dd-use-card h2 small { color: var(--muted); font-weight: 400; }
-.dd-use-card-link { width: 100%; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
-  gap: 10px; padding: 0; border: 0; background: none; text-align: start; }
-.dd-use-card-link > strong { display: flex; align-items: center; gap: 6px; }
-.dd-use-card-link > strong > svg { color: var(--violet); }
-.dd-use-card-link > svg { color: var(--muted); }
-.dd-use-card-link > .dd-use-grid { flex-basis: 100%; }
-.dd-use-grid, .dd-use-months { display: grid; grid-template-columns: repeat(17, minmax(0, 1fr)); gap: 3px; }
-.dd-use-grid { grid-template-rows: repeat(7, auto); grid-auto-flow: column; }
-.dd-use-grid .dd-use-cell { aspect-ratio: 1; width: 100%; min-width: 0; padding: 0; border: 0; border-radius: 4px; background: var(--heat-0); }
+/* Usage Heatmap, KPI Strips, Hourly Chart & Breakdown Rings — Luminous Glass (Dark & Light) */
+
+.dd-app .dd-use-page {
+  display: grid;
+  gap: 14px;
+  /* Cohesive low-chroma OKLCH chart slices calibrated for Dark + Light + all accents */
+  --use-slice-0: var(--accent);
+  --use-slice-1: var(--ok, var(--good));
+  --use-slice-2: var(--warn);
+  --use-slice-3: var(--danger, var(--bad));
+  --use-slice-4: var(--dusk);
+  --use-slice-5: var(--faint);
+}
+
+:root[data-accent="amber"] .dd-app .dd-use-page {
+  --use-slice-2: var(--info);
+}
+
+:root[data-accent="dusk"] .dd-app .dd-use-page {
+  --use-slice-4: var(--info);
+}
+
+.dd-use-page,
+.dd-use-card {
+  container: usage-metrics / inline-size;
+}
+
+.dd-use-page .dd-page-bar {
+  margin-bottom: 2px;
+}
+
+.dd-use-page .dd-link-btn {
+  min-height: 40px;
+}
+
+/* Smooth r=22px glass card surface (blur-free for 60fps scrolling) */
+.dd-app .dd-use-card {
+  padding: 16px;
+  border-radius: 22px;
+  background: var(--glass-card);
+  border: 1px solid var(--glass-card-line);
+  box-shadow: inset 0 1px 0 var(--glass-card-rim);
+}
+
+.dd-app .dd-use-workbench {
+  padding: 14px 15px;
+}
+
+.dd-use-card h2 {
+  margin: 0 0 12px;
+  font-size: var(--dd-section-size);
+  font-weight: 600;
+  letter-spacing: -.015em;
+  color: var(--text);
+}
+
+.dd-use-card h2 small {
+  color: var(--faint);
+  font-weight: 400;
+  margin-left: 4px;
+  font-variant-numeric: tabular-nums;
+}
+
+.dd-use-card-link {
+  width: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text);
+  text-align: start;
+}
+
+.dd-use-card-link > strong {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--dd-body-size);
+  font-weight: 600;
+  letter-spacing: -.01em;
+}
+
+.dd-use-card-link > strong > svg {
+  color: var(--accent);
+}
+
+.dd-use-card-more {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  font-size: var(--dd-detail-size);
+  font-weight: 500;
+  color: var(--faint);
+}
+
+.dd-use-card-link > .dd-use-grid {
+  flex-basis: 100%;
+}
+
+/* Monochrome 5-step --heat-0..4 accent ramp */
+.dd-use-grid,
+.dd-use-months {
+  display: grid;
+  grid-template-columns: repeat(17, minmax(0, 1fr));
+  gap: 3px;
+}
+
+.dd-use-grid {
+  grid-template-rows: repeat(7, auto);
+  grid-auto-flow: column;
+}
+
+/* Slightly tighter workbench heatmap so Recent Threads peeks above the 852px fold */
+.dd-use-workbench .dd-use-grid {
+  gap: 2.5px;
+}
+
+.dd-use-grid .dd-use-cell {
+  aspect-ratio: 1;
+  width: 100%;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: var(--heat-0);
+}
+
+.dd-use-workbench .dd-use-grid .dd-use-cell {
+  aspect-ratio: 1.24;
+  border-radius: 3px;
+}
+
 .dd-use-grid .dd-use-cell[data-level='1'] { background: var(--heat-1); }
 .dd-use-grid .dd-use-cell[data-level='2'] { background: var(--heat-2); }
 .dd-use-grid .dd-use-cell[data-level='3'] { background: var(--heat-3); }
 .dd-use-grid .dd-use-cell[data-level='4'] { background: var(--heat-4); }
 .dd-use-grid .dd-use-cell[data-future] { visibility: hidden; }
-.dd-use-grid .dd-use-cell[aria-pressed='true'] { outline: 2px solid #f4f4f5; outline-offset: -1px; }
-.dd-use-months { margin-top: 7px; color: var(--muted); font-size: var(--dd-detail-size); white-space: nowrap; }
-.dd-use-months > span:last-child { justify-self: end; }
-.dd-use-tiles { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 6px; margin: 0; }
-.dd-use-card > .dd-use-tiles { margin-top: 10px; }
-.dd-use-tiles > div { padding: 7px 5px; min-width: 0; background: var(--surface-2); border: 1px solid var(--line); border-radius: 8px; }
-.dd-use-tiles dt { color: var(--muted); font-size: var(--dd-detail-size); line-height: 1.25; white-space: nowrap; }
-.dd-use-tiles dd { margin: 3px 0 0; font-size: var(--dd-body-size); line-height: 1.28; font-weight: 700; overflow-wrap: anywhere; }
+.dd-use-grid .dd-use-cell[aria-pressed='true'] {
+  outline: 2px solid var(--text);
+  outline-offset: 1px;
+}
+
+.dd-use-months {
+  margin-top: 8px;
+  color: var(--faint);
+  font-size: var(--dd-detail-size);
+  font-weight: 500;
+  line-height: 1.25;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.dd-use-heat-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  margin-top: 10px;
+}
+
+.dd-use-heat-foot .dd-use-note {
+  margin: 0;
+}
+
+.dd-use-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  color: var(--faint);
+  font-size: calc(var(--dd-detail-size) * .92);
+}
+
+.dd-use-legend > i {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border-radius: 2.5px;
+  background: var(--heat-0);
+}
+
+.dd-use-legend > i[data-level='1'] { background: var(--heat-1); }
+.dd-use-legend > i[data-level='2'] { background: var(--heat-2); }
+.dd-use-legend > i[data-level='3'] { background: var(--heat-3); }
+.dd-use-legend > i[data-level='4'] { background: var(--heat-4); }
+
+/* Grouped 8-KPI card inside UsagePage (borderless soft-tonal tabular grid) */
+.dd-use-tiles {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 7px;
+  margin: 0;
+}
+
+.dd-app .dd-use-kpi-card {
+  padding: 12px;
+}
+
+.dd-use-kpi-card > .dd-use-tiles {
+  margin-top: 0;
+}
+
+.dd-use-tiles > div {
+  padding: 10px 8px;
+  min-width: 0;
+  background: var(--glass-row);
+  border: 0;
+  border-radius: 12px;
+}
+
+.dd-use-tiles dt {
+  color: var(--muted);
+  font-size: var(--dd-detail-size);
+  font-weight: 400;
+  line-height: 1.25;
+  white-space: nowrap;
+}
+
+.dd-use-tiles dd {
+  margin: 4px 0 0;
+  color: var(--text);
+  font-size: var(--dd-body-size);
+  line-height: 1.25;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
 @media (max-width: 380px) {
-  .dd-use-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .dd-use-tiles {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
-@container usage-metrics (max-width: 22em) {
-  .dd-use-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+
+@container usage-metrics (max-width: 21.5em) {
+  .dd-use-tiles {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
-.dd-use-workbench > .dd-use-tiles { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
-.dd-use-workbench > .dd-use-tiles > div { padding-inline: 2px; }
-@container usage-metrics (max-width: 18em) {
-  .dd-use-workbench > .dd-use-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .dd-use-workbench > .dd-use-tiles > div { padding-inline: 5px; }
+
+/* Workbench UsageHeatCard: ONE borderless 4-column tabular metric strip */
+.dd-use-workbench > .dd-use-tiles {
+  margin-top: 11px;
+  padding: 10px 6px;
+  border-radius: 14px;
+  background: var(--glass-row);
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0;
 }
-.dd-use-note { margin: 8px 0 0; color: var(--muted); font-size: 12px; }
-.dd-use-chart { height: 108px; display: grid; grid-template-columns: repeat(24,minmax(0,1fr)); gap: 3px; align-items: end; border-bottom: 1px solid var(--line-2); }
-.dd-use-column { height: 100%; display: flex; align-items: flex-end; }
-.dd-use-column > span { width: 100%; background: var(--violet); border-radius: 3px 3px 0 0; }
-.dd-use-axis { display: flex; justify-content: space-between; margin-top: 4px; font-size: var(--dd-detail-size); color: var(--muted); }
-.dd-use-breakdown { display: flex; gap: 12px; align-items: center; }
-.dd-use-breakdown ul { flex: 1; min-width: 0; padding: 0; margin: 0; list-style: none; }
-.dd-use-breakdown li { display: flex; gap: 5px; align-items: center; justify-content: space-between; padding: 3px 0; font-size: 12px; }
-.dd-use-breakdown li > i { width: 7px; height: 7px; flex: 0 0 auto; border-radius: 50%; }
-.dd-use-breakdown li > span { flex: 1; overflow-wrap: anywhere; }
-.dd-use-breakdown li > b { flex: none; }
-.dd-use-breakdown li small { display: block; color: var(--muted); }
-.dd-use-ring { flex: 0 0 clamp(72px, 27vw, 120px); aspect-ratio: 1; border-radius: 50%; display: grid; place-items: center;
-  background: var(--slices); font-size: 15px; font-weight: 700; }
-.dd-use-ring > span { width: 70%; height: 70%; border-radius: 50%; background: var(--surface); display: grid; place-items: center; }
-.dd-agent-usage-totals { display: block; color: var(--violet); font-size: 12px; font-weight: 700; margin-top: 6px; }
+
+.dd-use-workbench > .dd-use-tiles > div {
+  padding: 1px 6px;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+}
+
+.dd-use-workbench > .dd-use-tiles > div + div {
+  border-left: 1px solid var(--glass-card-line);
+}
+
+@container usage-metrics (max-width: 20em) {
+  .dd-use-workbench > .dd-use-tiles {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px 12px;
+    padding: 10px;
+  }
+  .dd-use-workbench > .dd-use-tiles > div {
+    padding: 1px 2px;
+    border-left: 0;
+  }
+}
+
+.dd-use-note {
+  margin: 8px 0 0;
+  color: var(--faint);
+  font-size: var(--dd-detail-size);
+}
+
+/* Hourly Bar Chart */
+.dd-use-chart {
+  height: 112px;
+  display: grid;
+  grid-template-columns: repeat(24, minmax(0, 1fr));
+  gap: 3px;
+  align-items: end;
+  border-bottom: 1px solid var(--glass-card-line);
+  background-image: linear-gradient(to bottom, transparent 49.5%, var(--glass-card-line) 50%, transparent 50.5%);
+}
+
+.dd-use-column {
+  height: 100%;
+  display: flex;
+  align-items: flex-end;
+}
+
+.dd-use-column > span {
+  width: 100%;
+  background: var(--accent);
+  background: linear-gradient(180deg, var(--accent) 0%, rgba(var(--accent-rgb), .52) 100%);
+  border-radius: 3px 3px 0 0;
+}
+
+.dd-use-column > span[data-empty="true"] {
+  background: transparent;
+}
+
+.dd-use-axis {
+  display: flex;
+  justify-content: space-between;
+  margin-top: 7px;
+  font-size: var(--dd-detail-size);
+  font-variant-numeric: tabular-nums;
+  color: var(--faint);
+}
+
+/* Breakdown Donut Rings */
+.dd-use-breakdown {
+  display: flex;
+  gap: 16px;
+  align-items: center;
+}
+
+.dd-use-breakdown ul {
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  margin: 0;
+  list-style: none;
+}
+
+.dd-use-breakdown li {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 0;
+  font-size: var(--dd-detail-size);
+  color: var(--text);
+}
+
+.dd-use-breakdown li + li {
+  border-top: 1px solid var(--glass-card-line);
+}
+
+.dd-use-breakdown li > i {
+  width: 8px;
+  height: 8px;
+  flex: 0 0 auto;
+  border-radius: 50%;
+}
+
+.dd-use-breakdown li > span {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-weight: 400;
+}
+
+.dd-use-breakdown li > b {
+  flex: none;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.dd-use-breakdown li small {
+  display: block;
+  color: var(--faint);
+}
+
+.dd-use-ring {
+  flex: 0 0 clamp(76px, 27vw, 118px);
+  aspect-ratio: 1;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: var(--slices);
+  font-size: var(--dd-body-size);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+
+/* Solid card cutout prevents conic-gradient bleeding through translucent --glass-card */
+.dd-use-ring > span {
+  width: 70%;
+  height: 70%;
+  border-radius: 50%;
+  background: var(--surface-solid);
+  box-shadow: inset 0 0 0 1px var(--glass-card-line);
+  display: grid;
+  place-items: center;
+}
+
+/* Calm tabular footer inside Codex / Antigravity agent cards */
+.dd-agent-usage-totals {
+  display: block;
+  color: var(--muted);
+  font-size: var(--dd-detail-size);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  margin-top: auto;
+  padding-top: 8px;
+}
+
+/* ---------- Luminous Pure-White Light Mode Elevation (Zero Heavy Grey Borders!) ---------- */
+:root[data-theme="light"] .dd-app .dd-use-card {
+  background: color-mix(in srgb, #ffffff 94%, var(--glass-card));
+  border-color: transparent;
+  box-shadow: 0 2px 10px rgba(35, 55, 110, .055), 0 0.5px 1px rgba(35, 55, 110, .035);
+}
+
+:root[data-theme="light"] .dd-app .dd-use-tiles > div {
+  background: rgba(35, 55, 110, .036);
+}
+
+:root[data-theme="light"] .dd-app .dd-use-workbench > .dd-use-tiles {
+  background: rgba(35, 55, 110, .034);
+}
+
+:root[data-theme="light"] .dd-app .dd-use-workbench > .dd-use-tiles > div {
+  background: transparent;
+}
+
+:root[data-theme="light"] .dd-app .dd-use-workbench > .dd-use-tiles > div + div {
+  border-left-color: rgba(35, 55, 110, .065);
+}
+
+:root[data-theme="light"] .dd-app .dd-use-chart {
+  border-bottom-color: rgba(35, 55, 110, .08);
+  background-image: linear-gradient(to bottom, transparent 49.5%, rgba(35, 55, 110, .055) 50%, transparent 50.5%);
+}
+
+:root[data-theme="light"] .dd-app .dd-use-breakdown li + li {
+  border-top-color: rgba(35, 55, 110, .06);
+}
+
+:root[data-theme="light"] .dd-app .dd-use-ring > span {
+  background: #ffffff;
+  box-shadow: inset 0 0 0 1px rgba(35, 55, 110, .04);
+}

@@ -28,6 +28,17 @@ describe('phone RPC parameter boundary', () => {
     expect(JSON.stringify(params)).toBe(before);
   });
 
+  it('accepts only the queue action and message identity, never replacement content or native paths', () => {
+    const method = 'provider/antigravity/queue/update';
+    const input = { conversationId: '10000000-0000-4000-8000-000000000001', opId: '10000000-0000-4000-8000-000000000002',
+      targetOpId: '10000000-0000-4000-8000-000000000003', action: 'send_now' };
+    expect(() => validateMobileRpc(method, input)).not.toThrow();
+    expect(() => validateMobileRpc(method, { ...input, action: 'cancel' })).not.toThrow();
+    for (const extra of [{ action: 'stop' }, { targetOpId: 'wrong' }, { text: 'other' }, { messageId: input.opId }]) {
+      expect(() => validateMobileRpc(method, { ...input, ...extra })).toThrow();
+    }
+  });
+
   it('rejects unknown efforts without a catalog, and never adds effort to steer, queue or Claude', () => {
     for (const effort of ['future', 'bad value', 'bad/path', 'x'.repeat(65), { mode: 'persistent' }, false]) {
       expect(() => validateMobileRpc('turn/start', { ...message, effort })).toThrow();

@@ -397,7 +397,7 @@ function Update-BridgeRuntime([string]$AppRoot,[string]$State,[string]$Node,[str
     }
 
     $sources = [ordered]@{ 'bridge.mjs'=$Source }
-    foreach ($name in @('native-metadata.mjs','catalog.mjs','conversation-service.mjs','desktop-controls.mjs','native-interactions.mjs','native-models.mjs','loopback-fetch.mjs','bridge-lock.mjs')) {
+    foreach ($name in @('native-metadata.mjs','catalog.mjs','conversation-service.mjs','desktop-controls.mjs','native-interactions.mjs','native-models.mjs','native-queue.mjs','loopback-fetch.mjs','bridge-lock.mjs')) {
         $sources[$name] = Bridge-Path (Join-Path (Split-Path -Parent $Source) $name)
     }
     # Fresh Enable already copied this exact runtime; avoid an unnecessary
@@ -570,7 +570,7 @@ function Invoke-DeskDuoBridge(
         }
         $worker = Bridge-Path (Join-Path $State 'runtime\bridge.mjs')
         [IO.File]::Copy($Source, $worker, $true)
-        foreach ($dependency in @('native-metadata.mjs','catalog.mjs','conversation-service.mjs','desktop-controls.mjs','native-interactions.mjs','native-models.mjs','loopback-fetch.mjs','bridge-lock.mjs')) {
+        foreach ($dependency in @('native-metadata.mjs','catalog.mjs','conversation-service.mjs','desktop-controls.mjs','native-interactions.mjs','native-models.mjs','native-queue.mjs','loopback-fetch.mjs','bridge-lock.mjs')) {
             $original = Bridge-Path (Join-Path (Split-Path -Parent $Source) $dependency)
             $target = Bridge-Path (Join-Path $State ('runtime\' + $dependency))
             [IO.File]::Copy($original, $target, $true)

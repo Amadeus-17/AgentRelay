@@ -5,7 +5,7 @@ import { isTailnetIPv4, probeUnavailable, tailnetListener } from './tailnet-list
 
 it('rejects addresses outside the Tailscale IPv4 allocation', () => {
   expect(['100.64.0.0', '100.127.255.255'].every(isTailnetIPv4)).toBe(true);
-  expect(['0.0.0.0', '127.0.0.1', '192.168.3.7', '100.63.0.1', '100.128.0.1'].some(isTailnetIPv4)).toBe(false);
+  expect(['0.0.0.0', '127.0.0.1', '192.168.10.7', '100.63.0.1', '100.128.0.1'].some(isTailnetIPv4)).toBe(false);
 });
 
 it('enables TCP keepalive and TCP_NODELAY only for verified Tailscale peers', async () => {
@@ -62,7 +62,7 @@ it('polls after a lost address and rebinds only to the newly discovered Tailscal
     answer = undefined;
     await expect.poll(() => link.status().ready).toBe(false);
     expect(server.listening).toBe(false);
-    answer = { ip: '192.168.3.7' };
+    answer = { ip: '192.168.10.7' };
     await link.refresh();
     expect(server.addresses).toEqual(['100.80.0.8']);
     answer = { ip: '100.80.0.9' };

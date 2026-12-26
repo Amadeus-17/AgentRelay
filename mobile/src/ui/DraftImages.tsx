@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { readDraftImage, type DraftImage } from '../codex-images';
 import type { ProviderId } from '../conversation-ref';
+import { CloseIcon } from './icons';
 import { ImageThumbnail } from './ImageViewer';
 
 export function DraftImagePreview({ image, origin, threadId, provider = 'codex', disabled, remove }: {
@@ -21,6 +22,6 @@ export function DraftImagePreview({ image, origin, threadId, provider = 'codex',
   return <div className="dd-draft-image">
     {source && !error ? <ImageThumbnail key={source} src={source} alt={image.name} />
       : <span role="status" className="dd-image-placeholder">{error || '正在读取图片…'}</span>}
-    <button type="button" className="dd-draft-image-remove" disabled={disabled} aria-label={'移除图片 ' + image.name} onClick={remove}>×</button>
+    <button type="button" className="dd-draft-image-remove" disabled={disabled} aria-label={'移除图片 ' + image.name} onClick={remove}><CloseIcon size={12} /></button>
   </div>;
 }

@@ -1,10 +1,14 @@
+import { HistoryPagination } from './history-pagination';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ClaudeConversation, ClaudeEffort, ClaudeHistory, ClaudeModel, ClaudePermissionMode, ClaudeStatus } from '../../gateway/src/shared/claude';
 import type { CodexChannel } from './codex-channel';
 import { gateway, isGatewayReadInterrupted, nextInterruptedReadDelay } from './gateway';
 import { createClaudeTransport } from './provider-actions';
 import { readChatHistoryCache, useChatHistoryCacheWriter } from './history-cache';
+import { claudeModelPicker, type MobileClaudeModel } from './claude-model-label';
+import { CLAUDE_FOLLOW } from '../../gateway/src/shared/claude';
 import { useClaudeDraft } from './claude-draft';
+import { type DraftImage, claudeImageAttachments, discardDraftImages, importDraftImages, maxClaudeImages } from './codex-images';
 import { claudeEffortOptions, claudeHandoffToken, claudePromptLimit, claudeRuntimeKey, claudeStorageScope, mergeClaudeHistory, validClaudeHistory, visibleClaudeMessages } from './claude-contract';
 import { useClaudeOperation } from './claude-operations';
 import type { ConversationRef } from './conversation-ref';
@@ -27,10 +31,10 @@ function watchClaude(channel: CodexChannel, receive: (id: string, conversation?:
 }
 type ClaudeProviderPhase = ClaudeStatus['status'] | 'checking' | 'old-gateway' | 'error';
 
-export function useClaudeList(channel: CodexChannel, origin: string | undefined, connected: boolean, inChat = false) {
+export function useClaudeList(channel: CodexChannel, origin: string | undefined, connected: boolean, inChat = false, showModels = true) {
   const [providerStatus, setProviderStatus] = useState<{ origin: string; value?: ClaudeStatus }>();
   const status = providerStatus?.origin === origin ? providerStatus?.value : undefined;
-  const [models, setModels] = useState<ClaudeModel[]>([]);
+  const [models, setModels] = useState<MobileClaudeModel[]>([]);
   const [effortGateway, setEffortGateway] = useState<string>();
   const [rows, setRows] = useState<ClaudeConversation[]>([]);
   const [cursor, setCursor] = useState<string | null>(null);
@@ -72,37 +76,67 @@ export function useClaudeList(channel: CodexChannel, origin: string | undefined,
     generation.current++;
     readPending.current = false; seen.current.clear(); setRows([]); setCursor(null); setLoading(false); setError('');
   }, [runtimeKey]);
+  const statusGeneration = useRef(0);
   const checkStatus = useCallback(async (valid: () => boolean) => {
     if (!connected || !origin) return;
+    const sequence = ++statusGeneration.current;
     try {
       const value = await gateway.getClaudeStatus({ gateway: origin });
-      if (!valid()) return;
+      if (!valid() || sequence !== statusGeneration.current) return;
       if (value.provider !== 'claude') throw new Error('Claude 状态格式无效。');
       setProviderStatus({ origin, value });
       if (value.runtime || value.status === 'ready') setRuntime({ origin, key: claudeRuntimeKey(value.runtime), scope: claudeStorageScope(value.runtime) });
       setPhase(value.status);
     } catch (failure) {
-      if (valid()) { setProviderStatus({ origin }); setPhase((failure as { code?: string }).code === 'GATEWAY_UNSUPPORTED' ? 'old-gateway' : 'error'); }
+      if (valid() && sequence === statusGeneration.current) {
+        setProviderStatus({ origin });
+        setPhase((failure as { code?: string }).code === 'GATEWAY_UNSUPPORTED' ? 'old-gateway' : 'error');
+      }
     }
   }, [connected, origin]);
   useEffect(() => {
     if (!connected || !origin) return;
     let current = true;
     void checkStatus(() => current);
-    void gateway.listClaudeModels({ gateway: origin }).then(value => {
-      if (current && value.provider === 'claude' && Array.isArray(value.data)) {
-        setModels(value.data);
-        setEffortGateway(value.effortSupported === true ? origin : undefined);
-      }
-    }).catch(() => {});
     return () => { current = false; };
   }, [checkStatus, connected, origin, retry]);
+  useEffect(() => { setModels([]); setEffortGateway(undefined); }, [runtimeKey]);
+  useEffect(() => {
+    if (!connected || !origin || !showModels || status?.status !== 'ready') return;
+    let current = true, busy = false;
+    const refresh = async () => {
+      if (busy || document.hidden) return;
+      busy = true;
+      try {
+        const value = await gateway.listClaudeModels({ gateway: origin });
+        if (!current || value.provider !== 'claude' || !Array.isArray(value.data) ||
+            (value.runtimeKey && value.runtimeKey !== status.runtime?.key)) return;
+        const hint = value.source === 'fallback' ? '暂时无法读取模型列表，可继续跟随电脑端。'
+          : value.cliVersion && /^2\.1\.\d+$/.test(value.cliVersion) && Number(value.cliVersion.split('.')[2]) < 354 &&
+            !value.data.some(item => item.id === 'claude-opus-5-6')
+            ? 'Claude Code ' + value.cliVersion + ' 未列出 Opus 5.6。需要 2.1.354 或更高版本及账号支持。' : undefined;
+        setModels(value.data.map(item => item.id === CLAUDE_FOLLOW && hint ? { ...item, hint } : item));
+        setEffortGateway(value.effortSupported === true ? origin : undefined);
+      } catch { /* Preserve the last successful menu for this runtime. */ }
+      finally { busy = false; }
+    };
+    void refresh();
+    const timer = window.setInterval(refresh, 120_000);
+    document.addEventListener('visibilitychange', refresh);
+    return () => {
+      current = false;
+      document.removeEventListener('visibilitychange', refresh);
+      window.clearInterval(timer);
+    };
+  }, [connected, origin, retry, runtimeKey, status?.runtime?.key, status?.status, showModels]);
   useEffect(() => {
     if (!connected || !origin) return;
     let current = true;
-    const timer = window.setInterval(() => { if (!document.hidden) void checkStatus(() => current); }, inChat ? 45_000 : 20_000);
-    return () => { current = false; window.clearInterval(timer); };
-  }, [checkStatus, connected, origin, retry, inChat]);
+    const refreshStatus = () => { if (!document.hidden) void checkStatus(() => current); };
+    document.addEventListener('visibilitychange', refreshStatus);
+    const timer = window.setInterval(refreshStatus, phase === 'error' ? 5_000 : inChat ? 45_000 : 20_000);
+    return () => { current = false; document.removeEventListener('visibilitychange', refreshStatus); window.clearInterval(timer); };
+  }, [checkStatus, connected, origin, retry, inChat, phase]);
   useEffect(() => {
     if (!connected) return;
     let timer: number | undefined;
@@ -120,9 +154,9 @@ export function useClaudeList(channel: CodexChannel, origin: string | undefined,
     void read();
     return () => { unsubscribe(); document.removeEventListener('visibilitychange', onVisibility); window.clearTimeout(timer); };
   }, [channel, connected, read, retry]);
-  const quotaReadFailed = providerStatus?.origin === origin && (status?.status !== 'ready' || !status.quota?.windows?.length);
+  const quotaReadFailed = !connected || !status?.quota?.windows?.length;
   const statusLabel = { ready: status?.runtime?.kind === 'wsl' ? 'WSL 已就绪' : '已就绪', offline: 'CLI 未就绪',
-    unconfigured: '请在电脑启用', checking: '正在检查', 'old-gateway': '网关待升级', error: '暂时不可用' }[phase];
+    unconfigured: '请在电脑启用', checking: '正在检查', 'old-gateway': '网关待升级', error: '状态读取失败' }[phase];
   const visibleRows = useMemo(() => rows.filter(row => !row.runtime || claudeStorageScope(row.runtime) === scope), [rows, scope]);
   return { status, phase, rows: visibleRows, models, scope, effortSupported: Boolean(origin && effortGateway === origin),
     loading, error, runtimeKey, quotaReadFailed, more: Boolean(cursor), statusLabel: connected ? statusLabel : '未连接',
@@ -137,6 +171,13 @@ export function useClaudeConversation(ref: ConversationRef, thread: ThreadSummar
   // ClaudeView is remounted by scoped conversation identity. Never show an old
   // environment's preview during a switch, even when the two IDs match.
   const scope = ref.scope ?? claudeStorageScope(provider?.runtime);
+  const routeKey = JSON.stringify(['claude-route-v1', origin, scope, conversationId]);
+  const [choice, setChoice] = useState<'desktop' | 'cli' | undefined>(() => {
+    try { const saved = localStorage.getItem(routeKey); if (saved === 'desktop' || saved === 'cli') return saved; }
+    catch { /* Remember only during this view if storage isn't available. */ }
+  });
+  const [images, setImages] = useState<DraftImage[]>([]);
+  const sentImages = useRef<DraftImage[]>([]);
   const [cachedMessages] = useState(() => readChatHistoryCache(ref) ?? []);
   const [cursor, setCursor] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -154,9 +195,10 @@ export function useClaudeConversation(ref: ConversationRef, thread: ThreadSummar
   const readRetry = useRef(0);
   const readRetryAttempt = useRef(0);
   const lastHeadReadAt = useRef(0);
-  const seen = useRef(new Set<string>());
+  const [historyPages] = useState(() => new HistoryPagination());
   const historyRef = useRef(history); historyRef.current = history;
   const read = useCallback(async (before?: string) => {
+    if (before && !historyPages.accepts(before)) return;
     if (!connected) return;
     const epoch = readEpoch.current;
     if (reading.current === epoch) { if (!before) again.current = true; return; }
@@ -166,7 +208,7 @@ export function useClaudeConversation(ref: ConversationRef, thread: ThreadSummar
     setLoading(true);
     try {
       if (!before) lastHeadReadAt.current = Date.now();
-      const result = await gateway.readClaudeMessages({ gateway: origin, conversationId, before, limit: 60 });
+      const result = await gateway.readClaudeMessages({ gateway: origin, conversationId, before, limit: 60, toolView: 'summary' });
       if (!current()) return;
       if (!validClaudeHistory(result, conversationId) ||
           (result.conversation.runtime && claudeStorageScope(result.conversation.runtime) !== scope)) throw new Error('会话身份不匹配，请重新打开。');
@@ -174,14 +216,20 @@ export function useClaudeConversation(ref: ConversationRef, thread: ThreadSummar
         lastHeadReadAt.current = Date.now();
         setHistory(result);
       }
-      setMessages(previous => mergeClaudeHistory(previous, result.items, Boolean(before), Boolean(result.nextCursor)));
-      if (before) seen.current.add(before);
-      if (before || seen.current.size === 0) setCursor(result.nextCursor && !seen.current.has(result.nextCursor) ? result.nextCursor : null);
+      const anchor = before ? historyPages.anchor : undefined;
+      historyPages.accept(result.items.map(item => item.id), before, result.nextCursor);
+      setMessages(previous => mergeClaudeHistory(previous, result.items, Boolean(before), Boolean(result.nextCursor), anchor));
+      setCursor(historyPages.cursor);
       readRetryAttempt.current = 0;
       setError('');
     } catch (failure) {
       if (current()) {
-        if (isGatewayReadInterrupted(failure)) {
+        const status = (failure as { data?: { httpStatus?: number } })?.data?.httpStatus;
+        if (before && status === 400) {
+          historyPages.reset();
+          setCursor(null);
+          again.current = true;
+        } else if (isGatewayReadInterrupted(failure)) {
           const delay = nextInterruptedReadDelay(readRetryAttempt.current++);
           readRetry.current = window.setTimeout(() => { void read(before); }, delay);
         } else setError((failure as Error).message || '暂时无法读取 Claude 会话。');
@@ -191,10 +239,16 @@ export function useClaudeConversation(ref: ConversationRef, thread: ThreadSummar
       if (reading.current === epoch) reading.current = undefined;
       if (current()) { setLoading(false); if (again.current) { again.current = false; void read(); } }
     }
-  }, [connected, origin, conversationId, scope]);
+  }, [connected, origin, conversationId, scope, historyPages]);
   const claudeApi = useMemo(() => createClaudeTransport(channel), [channel]);
   const operation = useClaudeOperation(origin, conversationId, connected, (receipt, text) => {
     if (receipt.kind === 'send') {
+      if (sentImages.current.length) {
+        const completed = sentImages.current;
+        sentImages.current = [];
+        setImages(old => old.filter(file => !completed.some(item => item.id === file.id)));
+        void discardDraftImages(completed, ref).catch(() => {});
+      }
       if (text !== undefined && draft.get().text.trim() === text) draft.edit('');
       draft.acknowledge(); setHandoffFor(undefined); setReleased(false);
     }
@@ -220,26 +274,45 @@ export function useClaudeConversation(ref: ConversationRef, thread: ThreadSummar
     };
     document.addEventListener('visibilitychange', onVisibility);
     const timer = window.setInterval(() => {
+      const directState = historyRef.current?.conversation.desktop;
       const active = ['running', 'waiting'].includes(historyRef.current?.conversation.status ?? '');
       const now = Date.now();
-      if (!document.hidden && shouldPollClaudeFallback(now, lastHeadReadAt.current, active)) {
+      const due = directState ? now - lastHeadReadAt.current >= (directState.status === 'idle' ? 2500 : 1000)
+        : shouldPollClaudeFallback(now, lastHeadReadAt.current, active);
+      if (!document.hidden && due) {
         lastHeadReadAt.current = now;
         void read();
       }
     }, 1000);
     return () => { alive.current = false; readEpoch.current++; again.current = false; unsubscribe(); document.removeEventListener('visibilitychange', onVisibility); window.clearInterval(timer); window.clearTimeout(debounce); window.clearTimeout(readRetry.current); readRetryAttempt.current = 0; };
   }, [channel, conversationId, read]);
-  const conversation = history?.conversation;
+  const original = history?.conversation;
+  const choices = Boolean(original?.desktopSupported || choice === 'desktop');
+  const direct = choices && choice === 'desktop';
+  const desktop = original?.desktop;
+  const conversation = direct && original ? { ...original, status: desktop?.status ?? 'idle' as const,
+    requiresHandoff: false, canSend: desktop?.status === 'idle', canStop: Boolean(desktop?.turn),
+    canRelease: false, model: desktop?.model || original.model } : original;
+  const rawRequests = direct ? desktop?.requests ?? [] : history?.requests ?? [];
+  const owner = direct ? desktop?.binding : 'cli';
+  const turn = direct ? desktop?.turn : conversation?.cliTurn;
+  const stopKey = JSON.stringify(['stop', owner, turn ?? conversation?.startedAt ?? conversation?.revision]);
+  const stopped = operation.settled(stopKey);
+  const approvalKey = (request: typeof rawRequests[number]) =>
+    JSON.stringify(['approval', owner, turn, request.id, request.createdAt, request.toolUseId]);
+  const requests = stopped ? [] : rawRequests.filter(request => !operation.settled(approvalKey(request)));
   const runtime = conversation?.runtime ?? provider?.runtime;
   const handoffToken = conversation ? claudeHandoffToken(conversation, provider?.runtime) : undefined;
   const handoff = connected && writable && Boolean(handoffToken && handoffFor === handoffToken);
   const running = conversation?.status === 'running';
   const waiting = conversation?.status === 'waiting';
   const sameRuntime = !conversation?.runtime || !provider?.runtime || claudeRuntimeKey(conversation.runtime) === providerRuntimeKey;
-  const canWrite = connected && writable && provider?.status === 'ready' && Boolean(history) && sameRuntime &&
-    (!released || conversation?.requiresHandoff === true);
+  const usable = direct ? Boolean(desktop && runtime?.key) : provider?.status === 'ready' && !desktop;
+  const canWrite = connected && writable && usable && Boolean(history) && sameRuntime && (!choices || Boolean(choice)) &&
+    (direct || !released || conversation?.requiresHandoff === true);
   const canChange = canWrite && !running && !waiting && !operation.pending;
-  const requiresHandoff = conversation?.requiresHandoff === true;
+  const canAppend = direct && running && canWrite && !stopped && Boolean(desktop?.appendTo);
+  const requiresHandoff = !direct && conversation?.requiresHandoff === true;
   const canRequestHandoff = Boolean(canChange && conversation?.canSend && requiresHandoff);
   const displayState = connected ? conversation?.status : undefined;
   const displayMessages = useMemo(() => visibleClaudeMessages(messages, displayState), [messages, displayState]);
@@ -248,19 +321,58 @@ export function useClaudeConversation(ref: ConversationRef, thread: ThreadSummar
   const shownMessages = hasLiveHistory ? displayMessages : cachedMessages;
   const hasCachedPreview = !hasLiveHistory && cachedMessages.length > 0;
   const mode = permission ?? conversation?.permissionMode ?? 'default';
-  const modelId = model ?? conversation?.model ?? '';
-  const effortOptions = claudeEffortOptions(models, modelId || conversation?.model || '', effortSupported);
-  const chosenEffort = selectedEffort ?? (modelId && modelId !== conversation?.model ? undefined : conversation?.effort) ?? 'default';
+  const picker = claudeModelPicker(models, model, conversation);
+  const modelId = picker.selected;
+  const effortOptions = direct ? [] : claudeEffortOptions(models, modelId || conversation?.model || '', effortSupported);
+  const saved = conversation?.modelSelection ?? conversation?.model;
+  const chosenEffort = selectedEffort ?? (modelId && modelId !== saved ? undefined : conversation?.effort) ?? 'default';
   const effort = effortOptions.includes(chosenEffort) ? chosenEffort : 'default';
-  const modelOptions = models.map(item => item.id === '' ? { ...item, label: '保持会话当前模型' } : item);
-  const modelLabel = model === '' ? '保持会话当前模型' : models.find(item => item.id === modelId)?.label ?? (modelId || '会话默认模型');
   const actions: ChatActions = {
+    chooseClaudeRoute(route) {
+      if (operation.pending || images.length && route !== choice) {
+        operation.report(new Error('请先处理待发图片或未确认的操作。')); return;
+      }
+      if (route !== choice) operation.clearRouteError();
+      setChoice(route); setHandoffFor(undefined);
+      try { localStorage.setItem(routeKey, route); } catch { /* View-local choice remains active. */ }
+      void read();
+    },
+    async configureDesktop(enabled) {
+      if (!direct || !canChange || !desktop || !runtime?.key) return;
+      await operation.submit('desktop', opId => claudeApi.configureClaudeDesktop({ gateway: origin, conversationId, opId,
+        desktopBinding: desktop.binding, enabled, runtimeKey: runtime.key! }), conversationId);
+    },
+    ...(direct ? {
+      async addImages(files: File[]) {
+        const added = await importDraftImages(origin, conversationId, files, maxClaudeImages - images.length, 'claude');
+        setImages(old => [...old, ...added]);
+      },
+      removeImage(key: string) {
+        void discardDraftImages(images.filter(i => i.id === key), ref).catch(() => {});
+        setImages(old => old.filter(i => i.id !== key));
+      },
+    } : {}),
     loadOlder() { if (cursor) void read(cursor); }, refresh() { void read(); void operation.check(); },
+    async loadDetails(key) {
+      const row = messages.find(item => item.key === key);
+      if (!row?.deferred || !row.detailCursor || !row.detailVersion) return;
+      const epoch = readEpoch.current;
+      const page = await gateway.readClaudeMessages({ gateway: origin, conversationId,
+        before: row.detailCursor, limit: 1, toolView: 'detail' });
+      if (!alive.current || readEpoch.current !== epoch) throw new Error('对话已变化。');
+      const detail = page.items?.[0];
+      if (!validClaudeHistory(page, conversationId) || detail?.id !== key || detail.kind !== 'tool' ||
+          detail.detailVersion !== row.detailVersion || typeof detail.detailText !== 'string' ||
+          (page.conversation.runtime && claudeStorageScope(page.conversation.runtime) !== scope))
+        throw new Error('步骤已变化，请重新加载对话。');
+      setMessages(previous => previous.map(item => item.key === key && item.detailVersion === row.detailVersion
+        ? { ...item, detailText: detail.detailText, deferred: false } : item));
+    },
     draftChanged: draft.edit, restoreClaudeDraft: restore,
     acknowledgeDraft() { operation.acknowledge(); draft.acknowledge(); setHandoffFor(undefined); void read(); },
     reportError: operation.report,
     selectNextModel(id) {
-      if (canChange && models.some(item => item.id === id) && id !== modelId) {
+      if (canChange && picker.options.some(item => item.id === id) && id !== modelId) {
         setModel(id);
         setSelectedEffort(undefined);
       }
@@ -276,23 +388,38 @@ export function useClaudeConversation(ref: ConversationRef, thread: ThreadSummar
     },
     async send(text, sendMode) {
       const clean = text.trim();
-      if (sendMode !== 'idle' || !canWrite || !conversation?.canSend || running || waiting ||
-        conversation.requiresHandoff && !handoff || operation.pending) return false;
-      if (!clean || clean.length > claudePromptLimit || clean.includes('\0')) throw new Error('消息须为 1–32,000 字，且不能包含空字符。');
+      const appending = sendMode === 'steer' && canAppend;
+      if (!canWrite || !conversation || waiting || operation.pending ||
+          (!appending && (sendMode !== 'idle' || !conversation.canSend || running || conversation.requiresHandoff && !handoff))) return false;
+      if ((!clean && !(direct && images.length)) || clean.length > claudePromptLimit || clean.includes('\0')) throw new Error('消息须为 1–32,000 字，且不能包含空字符。');
+      if (direct) {
+        if (!desktop || !runtime?.key) return false;
+        const files = await claudeImageAttachments(origin, conversationId, images);
+        sentImages.current = images;
+        await operation.submit('send', opId => claudeApi.sendClaudeMessage({ gateway: origin, conversationId, opId,
+          text: clean || '请查看附图。', desktopBinding: desktop.binding, runtimeKey: runtime.key!,
+          ...(appending ? { appendTo: desktop.appendTo } : {}),
+          ...(files.length ? { images: files } : {}) }), conversationId, clean);
+        return false;
+      }
+      sentImages.current = [];
       await operation.submit('send', opId => claudeApi.sendClaudeMessage({ gateway: origin, conversationId, opId, text: clean,
         ...(modelId ? { model: modelId } : {}), ...(effortOptions.length ? { effort } : {}), permissionMode: mode, handoffConfirmed: handoff,
         ...(runtime?.key ? { runtimeKey: runtime.key } : {}) }), conversationId, clean);
       return false;
     },
     stop() {
-      if (canWrite && conversation?.canStop) void operation.submit('stop', opId => claudeApi.stopClaudeConversation({ gateway: origin, conversationId, opId,
-        ...(runtime?.key ? { runtimeKey: runtime.key } : {}) }), conversationId).catch(operation.report);
+      if (canWrite && !stopped && conversation?.canStop) void operation.submit('stop', opId => claudeApi.stopClaudeConversation({ gateway: origin, conversationId, opId,
+        ...(direct ? { desktopBinding: desktop!.binding, desktopTurn: desktop!.turn } : turn ? { cliTurn: turn } : {}),
+        ...(runtime?.key ? { runtimeKey: runtime.key } : {}) }), conversationId, undefined, stopKey).catch(operation.report);
     },
     answer(id, allow) { void actions.respondClaude?.(String(id), allow).catch(operation.report); },
     async respondClaude(requestId, allow, answers) {
-      if (!canWrite || !history?.requests.some(request => request.id === requestId)) throw new Error('这条权限请求已变化，请刷新。');
+      const current = requests.find(request => request.id === requestId);
+      if (!canWrite || !current || operation.settled(stopKey)) throw new Error('这条权限请求已变化，请刷新。');
       await operation.submit('respond', opId => claudeApi.respondClaudeRequest({ gateway: origin, conversationId, opId, requestId, allow, answers,
-        ...(runtime?.key ? { runtimeKey: runtime.key } : {}) }), conversationId);
+        ...(direct ? { desktopBinding: desktop!.binding, desktopTurn: desktop!.turn } : turn ? { cliTurn: turn } : {}),
+        ...(runtime?.key ? { runtimeKey: runtime.key } : {}) }), conversationId, undefined, approvalKey(current));
     },
   };
   const chat: ChatModel = {
@@ -301,23 +428,37 @@ export function useClaudeConversation(ref: ConversationRef, thread: ThreadSummar
     loading: loading && !hasLiveHistory && !hasCachedPreview, loadingOlder: loading && (hasLiveHistory || hasCachedPreview), ready: connected && hasLiveHistory,
     runningSince: conversation?.startedAt ? Date.parse(conversation.startedAt) || undefined : undefined,
     runningStep: waiting ? { label: '等待你的确认' } : undefined,
-    model: modelLabel,
-    nextModel: modelOptions.length ? { label: modelLabel,
-      selected: modelId, options: modelOptions } : undefined,
-    claude: { requests: history?.requests ?? [], permissionMode: mode, settingsEnabled: canChange,
+    model: direct ? '跟随桌面' : picker.label, draftImages: direct ? images : undefined, imageOrigin: direct ? origin : undefined,
+    nextModel: !direct && (models.length || modelId) ? picker : undefined,
+    claude: { requests, permissionMode: mode, settingsEnabled: !direct && canChange,
+      routeChoices: choices, route: choice, desktopControls: desktop?.controls, desktopControlPolicy: desktop?.controlPolicy,
+      desktopAvailable: Boolean(desktop),
       requiresHandoff, handoffConfirmed: handoff, handoffSnapshot: canRequestHandoff ? handoffToken : undefined, usage: history?.usage, runtime,
       effort, effortOptions,
       canRelease: Boolean(canChange && conversation?.canRelease),
       releasing: operation.pending?.kind === 'release', released: released && requiresHandoff },
     working: operation.working, uncertain: operation.uncertain || currentDraft.uncertain,
-    draft: currentDraft.text, error: error || operation.error || conversation?.error,
+    draft: currentDraft.text, error: error || operation.error || (direct ? undefined : conversation?.error),
+    steerLabel: '追加指令',
+    waitingDelivery: direct ? desktop?.queuedAppends?.map(item => ({ ...item, status: 'appended' as const })) : undefined,
+    draftPlaceholder: canAppend ? '追加指令，当前步骤结束后读取…'
+      : direct && (running || waiting) ? '可先写草稿，等当前任务结束后发送' : undefined,
     notice: operation.uncertain ? '操作结果未确认，草稿已保留。先核对本会话或电脑记录，再决定是否重新操作。'
       : !connected && currentDraft.text ? '未发送。恢复连接后请手动发送。'
-      : history?.truncated ? '这段历史已按大小限制截断，可在电脑查看完整记录。' : undefined,
+      : stopped && (running || waiting) ? '正在同步停止后的会话状态…'
+      : waiting && !requests.length && rawRequests.length ? '本次审批已结束，正在同步会话…'
+      : choices && !choice ? '请选择「桌面直连」或「WSL CLI」。'
+      : direct && !desktop ? original?.canRelease ? '当前由 CLI 持有，请切回 WSL CLI 交还后在电脑打开。' : '未找到桌面原会话，请在电脑打开这条对话。'
+      : !direct && desktop ? '桌面正在使用这条会话。可选桌面直连，或在电脑释放后接续。'
+      : direct && waiting && !requests.length ? '这个请求需要在电脑上处理。'
+      : direct && desktop?.controls === 'loading' ? '等待桌面加载审批、问答和停止。若一直未生效，请在电脑重开此会话并发一条消息。'
+      : direct && desktop?.controlPolicy === 'unavailable' ? '此项目未能接入控制，仍可发消息。已有本地设置已保留。'
+      : direct && desktop?.controls === 'off' && !desktop.controlPolicy && !canAppend ? '此网关需要手动开启审批与停止。'
+      : history?.truncated ? '部分历史未能完整显示，不影响发送。' : undefined,
     showUsage: true,
     contextUsage: history?.usage?.contextUsage,
     capabilities: { send: Boolean(canWrite && conversation?.canSend && !running && !waiting && (!requiresHandoff || handoff)),
-      queue: false, steer: false, stop: Boolean(canWrite && conversation?.canStop), approve: canWrite },
+      queue: false, steer: canAppend, stop: Boolean(canWrite && !stopped && conversation?.canStop), approve: canWrite && !stopped },
     stopLabel: '停止任务',
   };
   return { chat, actions };

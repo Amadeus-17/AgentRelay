@@ -47,7 +47,7 @@ with ThreadingHTTPServer(('127.0.0.1', 0), partial(Quiet, directory=dist)) as se
         queue = "JSON.parse(localStorage.getItem('agentrelay:outbox:v1') || '[]')"
         pending = page.evaluate(queue)
         assert len(pending) == 1
-        for label in ('回到工作台','设置','解除配对','确认解除配对'):
+        for label in ('全部对话','回到工作台','设置','解除配对','确认解除配对'):
             page.get_by_role('button',name=label,exact=True).click()
         expect(page.get_by_text('Synthetic unpair failed',exact=True)).to_be_visible()
         assert page.evaluate(queue) == pending

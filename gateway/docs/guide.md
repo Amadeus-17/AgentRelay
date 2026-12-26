@@ -1,5 +1,11 @@
 # Codex Remote Guide
 
+## AgentRelay butler
+
+In the Android workbench, open Butler beside the computer status. The first-use notice explains what gets sent to WorkBuddy through DeepSeek Harness. Model inputs may include your questions, persona, selected images and recent excerpts from matching conversations. Voice recognition runs locally on Android. Confirm the target and attachments before sending. The Windows gateway shares its paired phone HTTPS listener with this module. Set `AGENTRELAY_BUTLER=0` on the gateway process or create `butler.disabled` in its data directory to disable new requests. Other agent views work without DSH.
+
+## Workspace
+
 Remote preserves unsent image/skill drafts when switching chats, provides image
 previews above the input, and releases obsolete history spacing on return toward
 latest. Main-chat drafts restore ready document references, skills and bounded

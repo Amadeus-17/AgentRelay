@@ -48,6 +48,7 @@ export const rpcMethods = {
   'gitDiffToRemote': 'read',
   'getConversationSummary': 'read',
   'provider/antigravity/send': 'write',
+  'provider/antigravity/queue/update': 'write',
   'provider/antigravity/stopNext': 'write',
   'provider/antigravity/create': 'write',
   'provider/antigravity/control/submit': 'write',
@@ -57,6 +58,7 @@ export const rpcMethods = {
   'provider/claude/send': 'write',
   'provider/claude/stop': 'write',
   'provider/claude/respond': 'write',
+  'provider/claude/desktop': 'write',
   'provider/claude/release': 'write',
   'provider/claude/operation/get': 'read',
 } as const;

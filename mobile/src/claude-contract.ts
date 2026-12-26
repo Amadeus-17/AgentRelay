@@ -1,4 +1,5 @@
 import { claudeEffortLevels, type ClaudeConversation, type ClaudeEffort, type ClaudeHistory, type ClaudeMessage, type ClaudeModel, type ClaudeOperation, type ClaudeOperationKind, type ClaudeRunState, type ClaudeStatus } from '../../gateway/src/shared/claude';
+import { insertHistoryPage } from './history-pagination';
 import type { ChatMessageModel } from './ui/types';
 
 export const claudeUuid = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
@@ -7,10 +8,12 @@ export const claudePermissionLabels = {
   default: '逐项确认', acceptEdits: '允许文件编辑', plan: '只做计划',
 } as const;
 export function claudeEffortOptions(models: ClaudeModel[], id: string, supported: boolean): ClaudeEffort[] {
-  const documented = claudeEffortLevels(id);
-  if (!supported || !documented.length) return [];
-  const advertised = models.find(model => model.id === id)?.efforts;
-  const levels = advertised ? documented.filter(level => advertised.includes(level)) : documented;
+  if (!supported) return [];
+  const model = models.find(item => item.id === id);
+  const declared = model?.efforts;
+  const levels = Array.isArray(declared)
+    ? (['low', 'medium', 'high', 'xhigh', 'max'] as const).filter(level => declared.includes(level))
+    : claudeEffortLevels(model?.resolvedModel ?? id);
   return levels.length ? ['default', ...levels] : [];
 }
 // Older gateways expose only the configuration key. Prefer isolation on those hosts.
@@ -48,6 +51,7 @@ export function claudeMessage(item: ClaudeMessage): ChatMessageModel {
   return {
     key: item.id, kind: item.kind === 'tool' ? 'activity' : item.kind === 'systemNote' ? 'system' : item.kind,
     text: item.text, label: item.label, detailText: item.detailText, at,
+    ...(item.detailCursor ? { deferred: true, detailCursor: item.detailCursor, detailVersion: item.detailVersion } : {}),
     status: item.status === 'running' ? 'inProgress' : item.status,
     streaming: item.kind === 'assistant' && item.status === 'running',
     liveBody: item.kind === 'assistant' && item.status === 'running',
@@ -61,13 +65,18 @@ function lastClaudePrompt(items: ChatMessageModel[]): number {
 
 /** The recent page owns its order and membership. Keep only the prefix older than it. */
 export function mergeClaudeHistory(previous: ChatMessageModel[], incoming: ClaudeMessage[], before: boolean,
-  hasOlder = true): ChatMessageModel[] {
-  const next = incoming.map(claudeMessage);
-  const incomingIds = new Set(next.map(item => item.key));
-  if (before) {
-    const currentIds = new Set(previous.map(item => item.key));
-    return [...next.filter(item => !currentIds.has(item.key)), ...previous].slice(-5000);
+  hasOlder = true, anchor?: string): ChatMessageModel[] {
+  const next = [...new Map(incoming.map(item => [item.id, claudeMessage(item)])).values()];
+  if (before) return insertHistoryPage(previous, next, anchor);
+  const expanded = new Map(previous.filter(item => item.detailVersion && !item.deferred).map(item => [item.key, item]));
+  for (const item of next) {
+    const old = expanded.get(item.key);
+    if (old && old.detailVersion === item.detailVersion) {
+      item.detailText = old.detailText;
+      item.deferred = false;
+    }
   }
+  const incomingIds = new Set(next.map(item => item.key));
 
   const overlap = previous.findIndex(item => incomingIds.has(item.key));
   const earliest = next.find(item => item.at !== undefined)?.at;
@@ -85,7 +94,7 @@ export function mergeClaudeHistory(previous: ChatMessageModel[], incoming: Claud
       .find(item => item.kind === 'assistant' && item.key.startsWith('stream:') && item.text.trim());
     if (placeholder) next.push(placeholder);
   }
-  return [...older, ...next].slice(-5000);
+  return [...older, ...next];
 }
 /** Older gateways can leave a live copy alongside the recorded reply after a turn ends. */
 export function visibleClaudeMessages(messages: ChatMessageModel[], state?: ClaudeRunState): ChatMessageModel[] {

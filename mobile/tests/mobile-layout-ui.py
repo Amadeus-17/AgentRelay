@@ -33,9 +33,16 @@ def views(page, scale, assets, evidence):
       for (const sheet of document.styleSheets) adjust(sheet.cssRules);
     }""", scale)
     page.evaluate("""png => {
-      fixture.historyPage = () => ({items:[{turnId:'view-turn',item:{type:'userMessage', id:'view-msg',content:[
-        {type:'text',text:'请检查图片中的边缘，并确认处理结果。'},{type:'image',url:`data:image/png;base64,${png}`},
-      ]}}],nextCursor:null,activeTurnId:null});
+      fixture.historyPage = () => ({items:[
+        {turnId:'view-turn',item:{type:'userMessage', id:'view-msg',content:[
+          {type:'text',text:'请检查图片中的边缘，并确认处理结果。'},{type:'image',url:`data:image/png;base64,${png}`},
+        ]}},
+        {turnId:'view-turn',item:{type:'agentMessage', id:'view-reply',text:[
+          'Reviewing Anti Thread Software Issues — 已完成构建包与链接检查：',
+          'http://192.168.31.188:4556/downloads/AgentRelay-0.7.0-release-arm64-v8a-signed.apk',
+          '```ts\\nexport function clampTextZoom(scale: number): number {\\n  return Math.min(108, Math.max(100, Math.round(scale * 100)));\\n}\\n```',
+        ].join('\\n\\n')}},
+      ],nextCursor:null,activeTurnId:null});
       const data={grossInput:20800,cachedInput:14000,newInput:6800,output:14050,calls:1280,turns:120};
       const date=new Date(); date.setMinutes(0,0,0);
       fixture.usageRead = params => params.from ? {buckets:[{hour:+date,tool:'antigravity',project:{id:'usage-test',name:'测试项目'},model:'sample',...data}]} :
@@ -56,13 +63,16 @@ def views(page, scale, assets, evidence):
 
     expect(page.locator('.dd-wb-head h1')).to_have_text('工作台')
     capture('01-workbench', '.dd-wb-head h1')
-    no_clipping('.dd-wb-head h1, .dd-workbench-brand > span, .dd-agent-name, .dd-agent-foot, .dd-use-tiles dt')
+    no_clipping('.bl-fab, .dd-wb-head h1, .dd-workbench-brand > span, .dd-agent-name, .dd-agent-foot, .dd-use-tiles dt')
     page.get_by_role('button', name='全部对话', exact=True).click()
     capture('02-drawer', '.dd-drawer[data-open=true] h2')
     no_clipping('.dd-drawer-head h2, .dd-provider-filters .dd-chip')
     page.locator('.dd-drawer .dd-thread').filter(has_text='项目评审记录').first.click()
     capture('03-codex', '.dd-crumb-path b')
-    no_clipping('.dd-crumb-path b, .dd-composer-row')
+    no_clipping('.dd-chat-top, .dd-crumb-path b, .dd-chrome-model, .dd-composer')
+    expect(page.locator('.dd-code-head')).to_be_visible()
+    expect(page.locator('.dd-code-copy')).to_be_visible()
+    assert page.locator('.dd-md a').evaluate_all('els => els.every(el => el.getBoundingClientRect().right <= innerWidth + 1)')
     page.get_by_role('button', name='查看图片：已发送的图片 1').click()
     capture('08-image', '.dd-image-viewer[open]')
     no_clipping('.dd-image-viewer > header, .dd-image-viewer > header button')
@@ -70,9 +80,30 @@ def views(page, scale, assets, evidence):
     page.get_by_role('button', name='全部对话', exact=True).click()
     page.locator('.dd-drawer .dd-thread').filter(has_text='Antigravity 同 ID').first.click()
     capture('04-antigravity', '.dd-crumb-path b')
-    no_clipping('.dd-composer-row, .dd-crumb-path b')
-    page.get_by_role('button', name='回到工作台').click()
+    no_clipping('.dd-chat-top, .dd-crumb-path b, .dd-chrome-model, .dd-composer')
+    # Realistic long-English-title regression check (1-line clamp inside 44px chrome pill, zero overflow/overlap)
+    page.evaluate("""() => {
+      const b = document.querySelector('.dd-crumb-path b');
+      if (b) b.textContent = 'Reviewing Anti Thread Software Issues';
+    }""")
+    capture('04b-long-title', '.dd-crumb-path b')
+    no_clipping('.dd-chat-top, .dd-crumb-path b, .dd-chrome-model, .dd-composer')
+    assert page.locator('.dd-crumb.dd-chrome-pill').evaluate("""pill => {
+      const pillBox = pill.getBoundingClientRect();
+      const titleBox = pill.querySelector('.dd-crumb-path b').getBoundingClientRect();
+      const metaBox = pill.querySelector('.dd-crumb-meta').getBoundingClientRect();
+      return pillBox.height <= 45 &&
+        titleBox.top >= pillBox.top &&
+        titleBox.bottom <= metaBox.top + 2 &&
+        metaBox.bottom <= pillBox.bottom + 1 &&
+        titleBox.right <= pillBox.right + 1;
+    }""")
+    page.get_by_role('button', name='全部对话', exact=True).click()
+    page.get_by_role('complementary', name='全部对话').get_by_role('button', name='回到工作台', exact=True).click()
     page.get_by_role('button', name='新对话', exact=True).click()
+    chooser = page.get_by_role('dialog').filter(has_text='新建对话')
+    expect(chooser).to_be_visible()
+    chooser.get_by_role('button', name='Codex', exact=True).click()
     capture('05-new', '.dd-page-bar h1')
     no_clipping('.dd-page-bar h1, .dd-new-chat .dd-model-option')
     page.get_by_role('button', name='回到工作台').click()

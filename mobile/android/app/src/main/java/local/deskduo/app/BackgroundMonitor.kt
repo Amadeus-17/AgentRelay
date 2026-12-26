@@ -88,6 +88,18 @@ internal object BackgroundMonitor {
         reevaluate(context, allowStart = !visible || persistentConnection(context))
     }
 
+    // START_STICKY may recreate a service in a fresh process with no activity.
+    // Re-read the encrypted pairing. No UI operation or chat write is restored.
+    fun restoreMessagingService(context: Context): Long? {
+        val persistent = persistentConnection(context)
+        val blocked = blockedUntilForeground || pausedReason(context) != null
+        if (!persistent || blocked) return null
+        val saved = runCatching { SecureTokenStore(context.applicationContext).session()?.also(::requireSecurePhoneSession) }.getOrNull()
+        val request = keepAlive.requestSystemRestart(persistent, saved != null, blocked) ?: return null
+        session(context, saved?.origin)
+        return request
+    }
+
     fun keepAlivePromoted(service: KeepAliveService, request: Long): KeepAliveStartState.StartResult =
         keepAlive.promoted(request, service)
 

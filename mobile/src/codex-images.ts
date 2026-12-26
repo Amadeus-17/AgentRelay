@@ -21,6 +21,7 @@ function belongsTo(item: Partial<StoredImage>, origin: string, threadId: string,
 }
 export const maxImages = 20;
 export const maxAntigravityImages = 8;
+export const maxClaudeImages = 8;
 const maxSource = 10 * 1024 * 1024;
 // Leave space for the prompt, RPC envelope and the native 1 MiB event path.
 const imageBudget = 600 * 1024;
@@ -153,7 +154,7 @@ async function fitImage(blob: Blob, budget: number): Promise<Blob> {
 }
 
 export async function importDraftImages(origin: string, threadId: string, files: File[], room: number, provider: ProviderId = 'codex'): Promise<DraftImage[]> {
-  const limit = provider === 'antigravity' ? maxAntigravityImages : maxImages;
+  const limit = provider === 'antigravity' ? maxAntigravityImages : provider === 'claude' ? maxClaudeImages : maxImages;
   if (files.length > room) throw new Error(`每条消息最多添加 ${limit} 张图片。`);
   const images: StoredImage[] = [];
   for (const file of files) {
@@ -213,14 +214,24 @@ export async function antigravityImageAttachments(
   conversationId: string,
   images: readonly DraftImage[],
 ): Promise<AntigravityImageAttachment[]> {
+  return encodedAttachments(origin, conversationId, images, 'antigravity', maxAntigravityImages);
+}
+
+export async function claudeImageAttachments(origin: string, conversationId: string, images: readonly DraftImage[]) {
+  const files = await encodedAttachments(origin, conversationId, images, 'claude', maxClaudeImages);
+  return files.map(({ mimeType, data }) => ({ mimeType, data }));
+}
+
+async function encodedAttachments(origin: string, conversationId: string, images: readonly DraftImage[],
+  provider: 'antigravity' | 'claude', limit: number): Promise<AntigravityImageAttachment[]> {
   if (!images.length) return [];
-  if (images.length > maxAntigravityImages) throw new Error(`每条消息最多添加 ${maxAntigravityImages} 张图片。`);
+  if (images.length > limit) throw new Error(`每条消息最多添加 ${limit} 张图片。`);
   const allocations = allocateBudget(images);
   const attachments: AntigravityImageAttachment[] = [];
   let totalBytes = 0;
   let totalBase64 = 0;
   for (const [index, image] of images.entries()) {
-    const raw = await readDraftImage(origin, conversationId, image, 'antigravity');
+    const raw = await readDraftImage(origin, conversationId, image, provider);
     const budget = allocations[index]!;
     const prepared = raw.size <= budget && isAntigravityImageMime(raw.type) ? raw : await fitImage(raw, budget);
     if (!isAntigravityImageMime(prepared.type)) throw new Error('图片格式不支持，请选择 PNG、JPG 或 WebP 图片。');

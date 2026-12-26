@@ -10,6 +10,9 @@ export { isAllowedRpcMethod } from '../shared/rpc-methods.js';
 
 const RECONNECT_PROBE_MS = 100;
 const OFFLINE_GRACE_MS = 1500;
+const ACTIVE_RETRY_MS = 3000;
+const IDLE_RETRY_MS = 15_000;
+const ACTIVE_RECOVERY_MS = 30_000;
 
 export class CodexBridge extends EventEmitter {
   private status: 'starting' | 'ready' | 'restarting' | 'offline' = 'offline';
@@ -17,6 +20,7 @@ export class CodexBridge extends EventEmitter {
   private reconnectProbe: ReturnType<typeof setTimeout> | null = null;
   private offlineGrace: ReturnType<typeof setTimeout> | null = null;
   private stopped = false;
+  private activeRecoveryUntil = 0;
 
   constructor() {
     super();
@@ -38,6 +42,7 @@ export class CodexBridge extends EventEmitter {
         this.markOffline();
         return;
       }
+      this.preferFastRecovery();
       // Desktop reloads can close the CDP socket briefly. Probe once before
       // exposing an outage so clients do not restart every catalog/history read.
       this.reconnectProbe = setTimeout(() => {
@@ -78,6 +83,7 @@ export class CodexBridge extends EventEmitter {
 
   async ensureStarted(): Promise<void> {
     if (this.stopped) throw new Error('Remote 已停止。');
+    if (this.status !== 'ready') this.preferFastRecovery();
     const connected = await desktopBridge.connect();
     if (this.stopped) throw new Error('Remote 已停止。');
     if (connected) return;
@@ -86,12 +92,23 @@ export class CodexBridge extends EventEmitter {
     throw new Error('Codex Desktop 连接不可用，请检查原桌面应用及桌面桥连接。Remote 不会启动独立 App Server。');
   }
 
+  // A new read or a lost connection starts a short burst of fresh checks.
+  // When no client is waiting, avoid launching a process query every 3s.
+  private preferFastRecovery(): void {
+    const now = Date.now();
+    if (this.desktopRetry && this.activeRecoveryUntil <= now) {
+      clearTimeout(this.desktopRetry);
+      this.desktopRetry = null;
+    }
+    this.activeRecoveryUntil = now + ACTIVE_RECOVERY_MS;
+  }
+
   private retryDesktop(): void {
     if (this.stopped || this.desktopRetry) return;
     this.desktopRetry = setTimeout(() => {
       this.desktopRetry = null;
       void desktopBridge.connect().then((connected) => { if (!connected) this.retryDesktop(); });
-    }, 3000);
+    }, Date.now() < this.activeRecoveryUntil ? ACTIVE_RETRY_MS : IDLE_RETRY_MS);
     this.desktopRetry.unref();
   }
 

@@ -20,6 +20,11 @@ internal class KeepAliveStartState {
         return request
     }
 
+    fun requestSystemRestart(persistent: Boolean, paired: Boolean, blocked: Boolean): Long? {
+        if (!persistent || !paired || blocked) return null
+        return requestStart()
+    }
+
     /** False means let onStartCommand promote the service and then stop it safely. */
     fun mayStopNow(): Boolean {
         if (awaitingPromotion.isEmpty()) return true

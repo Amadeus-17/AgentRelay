@@ -94,8 +94,9 @@ def test_image_attachments(page):
         page.get_by_role('button', name='项目评审记录', exact=False).first.click()
 
     def pick(name, payload):
+        page.get_by_role('button', name='添加与本对话设置', exact=True).click()
         with page.expect_file_chooser() as event:
-            page.get_by_role('button', name='添加图片').click()
+            page.get_by_role('dialog', name='添加与本对话设置').get_by_role('button', name='添加图片', exact=True).click()
         event.value.set_files({'name': name, 'mimeType': 'image/png', 'buffer': payload})
         img = page.get_by_role('img', name=name)
         expect(img).to_be_visible()
@@ -127,8 +128,9 @@ def test_image_attachments(page):
     assert 65_536 < len(photo) < 600 * 1024
     send = page.get_by_role('button', name='发送', exact=True)
     # Android delivers the chosen file while writes are still suspended by App.pause.
+    page.get_by_role('button', name='添加与本对话设置', exact=True).click()
     with page.expect_file_chooser() as chooser:
-        page.get_by_role('button', name='添加图片').click()
+        page.get_by_role('dialog', name='添加与本对话设置').get_by_role('button', name='添加图片', exact=True).click()
     page.evaluate("fixture.nativeEvent('pause', {})")
     page.evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
     chooser.value.set_files({'name': '相册返回.png', 'mimeType': 'image/png', 'buffer': photo})

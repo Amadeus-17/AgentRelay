@@ -140,9 +140,8 @@ export class DesktopBridge extends EventEmitter {
   private retryAfter = 0;
   private closed = false;
   private readonly debugPorts: number[];
-  private activePort: number | null = null;
-  private discoveredPorts: number[] = [];
-  private discoveryCheckedAt = 0;
+  private lastReportedPort: number | null = null;
+  private noTargetReported = false;
   private lastActivity = 'connect';
 
   constructor(debugPorts: number | number[] = DEBUG_PORTS, private readonly commandTimeoutMs = 5000,
@@ -162,7 +161,12 @@ export class DesktopBridge extends EventEmitter {
     if (this.connecting) return this.connecting;
     if (this.isConnected()) return true;
     if (Date.now() < this.retryAfter) return false;
-    this.connecting = this.open().catch(() => {
+    this.connecting = this.open().then(connected => {
+      // Bound repeated UI reads while Desktop is down. Do not cache a port
+      // list or an empty discovery across the next scheduled attempt.
+      if (!connected) this.retryAfter = Date.now() + 1500;
+      return connected;
+    }).catch(() => {
       const socket = this.socket;
       if (socket) this.disconnectSocket(socket, new Error('Codex Desktop connection failed.'));
       this.retryAfter = Date.now() + 3000;
@@ -172,18 +176,15 @@ export class DesktopBridge extends EventEmitter {
   }
 
   private async open(): Promise<boolean> {
-    if (!this.discoveryCheckedAt || Date.now() - this.discoveryCheckedAt >= (this.discoveredPorts.length ? 30_000 : 60_000)) {
-      this.discoveredPorts = await this.discoverDebugPorts().catch(() => []);
-      this.discoveryCheckedAt = Date.now();
-    }
-    const orderedPorts = [...new Set([
-      ...(this.activePort ? [this.activePort] : []),
-      ...this.discoveredPorts,
-      ...this.debugPorts
-    ])];
+    // A launcher can replace Desktop and its loopback port in one account
+    // switch. Only current trusted processes and configured fallbacks qualify.
+    const discovered = await this.discoverDebugPorts().catch(() => []);
+    if (this.closed) return false;
+    const orderedPorts = [...new Set([...discovered, ...this.debugPorts])];
     let port: number | null = null;
     let page: DebugTarget | undefined;
     for (const candidate of orderedPorts) {
+      if (this.closed) return false;
       try {
         const response = await fetch(`http://127.0.0.1:${candidate}/json/list`, {
           signal: AbortSignal.timeout(1500)
@@ -202,11 +203,19 @@ export class DesktopBridge extends EventEmitter {
         continue;
       }
     }
-    if (port === null || !page) return false;
-    if (this.activePort !== port) {
-      console.debug('[desktop-bridge] debug target selected', { port, url: page.url });
+    if (this.closed) return false;
+    if (port === null || !page) {
+      if (!this.noTargetReported) console.debug('[desktop-bridge] waiting for desktop', {
+        at: new Date().toISOString(), discovered: discovered.length
+      });
+      this.noTargetReported = true;
+      return false;
     }
-    this.activePort = port;
+    if (this.lastReportedPort !== port || this.noTargetReported) {
+      console.debug('[desktop-bridge] debug target selected', { at: new Date().toISOString(), port });
+    }
+    this.noTargetReported = false;
+    this.lastReportedPort = port;
     const socket = new WebSocket(page.webSocketDebuggerUrl, { maxPayload: 16 * 1024 * 1024 });
     this.socket = socket;
     socket.on('message', (raw) => {
@@ -249,7 +258,7 @@ export class DesktopBridge extends EventEmitter {
     if (this.closed || this.socket !== socket || !this.isConnected()) {
       throw new Error('Codex Desktop did not answer the read-only RPC probe.');
     }
-    console.debug('[desktop-bridge] RPC ready', { transport: this.transport });
+    console.debug('[desktop-bridge] RPC ready', { at: new Date().toISOString(), transport: this.transport });
     this.emit('connected');
     return true;
   }
@@ -427,6 +436,7 @@ export class DesktopBridge extends EventEmitter {
     this.completedRelayTransfers.clear();
     this.approvals.clear();
     console.debug('[desktop-bridge] disconnected', {
+      at: new Date().toISOString(),
       message: error.message,
       closeCode: close?.code ?? null,
       closeReason: close?.detail || null,

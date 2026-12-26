@@ -257,7 +257,7 @@ describe('desktop-pairing-ui client runtime behavior', () => {
       entry: {
         ready: true,
         urls: ['https://100.64.0.83:4546'],
-        lanUrls: ['https://192.168.3.7:4547'],
+        lanUrls: ['https://192.168.10.7:4547'],
         fingerprint: 'abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789',
         label: '等待局域网或 Tailscale 地址',
       },

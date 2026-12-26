@@ -6,6 +6,8 @@ export type SessionScope = 'web' | 'mobile';
 // Phone credentials authorize conversation operations, never host administration.
 // Keep the allowlist explicit so new APIs cannot silently acquire phone access.
 export function mobileApiAllowed(path: string, method = 'GET'): boolean {
+  if (path === '/api/butler/status') return method === 'GET';
+  if (['/api/butler/ask','/api/butler/vision','/api/butler/sync','/api/butler/clear'].includes(path)) return method === 'POST';
   if (method === 'POST' && ['/api/app/pair', '/api/app/renew', '/api/auth/logout', '/api/connection'].includes(path)) return true;
   if (method === 'GET' && ['/health', '/api/auth/status', '/api/bootstrap', '/api/app/routes',
     '/api/connection', '/api/status', '/api/connections', '/api/desktop/status', '/api/side-chat', '/api/local-image', '/api/permissions'].includes(path)) return true;
@@ -31,6 +33,7 @@ const mobileMethods = new Set<ClientRpcMethod>([
   'model/list', 'permissionProfile/list', 'project/list', 'project/read',
   'getAuthStatus', 'account/read', 'account/rateLimits/read',
   'provider/antigravity/send',
+  'provider/antigravity/queue/update',
   'provider/antigravity/stopNext',
   'provider/antigravity/create',
   'provider/antigravity/control/submit',
@@ -40,6 +43,7 @@ const mobileMethods = new Set<ClientRpcMethod>([
   'provider/claude/send',
   'provider/claude/stop',
   'provider/claude/respond',
+  'provider/claude/desktop',
   'provider/claude/release',
   'provider/claude/operation/get',
 ]);

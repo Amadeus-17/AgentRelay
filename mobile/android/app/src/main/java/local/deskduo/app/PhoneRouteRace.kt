@@ -61,6 +61,7 @@ internal fun <T : Any> racePhoneRoutes(
     probe: (T, PhoneRouteProbe) -> Boolean,
     onProbeFinished: (T, Boolean?, IOException?, Long) -> Unit = { _, _, _, _ -> },
     staggerMs: Long = 300L,
+    startFirstPairTogether: Boolean = false,
 ): T? {
     require(staggerMs in 0..10_000)
     val lock = ReentrantLock()
@@ -140,7 +141,8 @@ internal fun <T : Any> racePhoneRoutes(
                     if (next < candidates.size) {
                         // Further LAN addresses share the third wave. Their number
                         // must not extend the stagger beyond the main three routes.
-                        val untilLaunch = minOf(next, 2) * stagger - elapsed
+                        val wave = if (startFirstPairTogether) maxOf(0, next - 1) else next
+                        val untilLaunch = minOf(wave, 2) * stagger - elapsed
                         if (untilLaunch <= 0) start(next) else changed.awaitNanos(untilLaunch)
                     } else if (attempts.all { it.finished }) {
                         if (rejected) return null

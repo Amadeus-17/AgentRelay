@@ -215,11 +215,14 @@ export async function prepareAntigravity(
   if (running && intent.model) throw new Retry();
   if (running && latest.revision) {
     const hasImages = intent.kind === 'message' && intent.images.length > 0;
-    const mode = hasImages
-      ? (latest.canQueue ? 'queue' : undefined)
-      : (intent.mode !== 'steer' && latest.canQueue ? 'queue' : latest.canSteer ? 'steer' : undefined);
+    const mode = intent.mode === 'queue' ? (latest.canQueue ? 'queue' : undefined)
+      : !hasImages && latest.canSteer ? 'steer' : undefined;
     if (mode) return { route: 'ag', mode, revision: latest.revision };
     throw new Retry();
+  }
+  if (!running && latest.backgroundRunning && intent.mode === 'queue') {
+    if (!latest.canQueue || !latest.revision) throw new Retry();
+    return { route: 'ag', mode: 'queue', revision: latest.revision };
   }
   if (!running && latest.revision) return { route: 'ag', mode: 'idle', revision: latest.revision };
   if (!running && latest.nativeRevision === ref.conversationId) return { route: 'ag', mode: 'native', revision: latest.nativeRevision };

@@ -1,26 +1,110 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import type { MarkdownLink } from '../../../gateway/src/client/components/MarkdownText';
 import { PreviewLink } from '../../../gateway/src/client/components/PreviewLinks';
 import { gateway } from '../gateway';
 import type { ConversationRef } from '../conversation-ref';
 import { historyFile, isLocalHistoryLink, isInlineHistoryImage, type HistoryImageSource } from '../history-media';
+import { ChevronRight, CloseIcon } from './icons';
 import { ImageThumbnail, ImageViewer, useMediaDialog } from './ImageViewer';
-import { acquireHistoryFile } from '../history-file-cache';
+import {
+  acquireHistoryFile,
+  classifyDocumentPreviewError,
+  classifyImagePreviewError,
+  formatImageTransferProgress,
+  formatSanitizedNullsNotice,
+  mediaProgressKey,
+  normalizeSanitizedNulls,
+  type DocumentPreviewError,
+  type ImagePreviewError,
+  type LoadedHistoryFile,
+} from '../history-file-cache';
 import './history-media.css';
 
-type HistoryFile = NonNullable<ReturnType<typeof historyFile>>;
+type FileTarget = NonNullable<ReturnType<typeof historyFile>>;
+type HistoryFile = Exclude<FileTarget, { type: 'pdf' }>;
+type FileKind = 'pdf' | 'image' | 'sheet' | 'doc' | 'code';
+
+function classifyFile(target: FileTarget): FileKind {
+  if (target.type === 'pdf') return 'pdf';
+  if (target.type === 'image') return 'image';
+  if (/\.(?:xlsx?|csv|tsv)$/i.test(target.path)) return 'sheet';
+  if (/\.(?:md|markdown|txt|log)$/i.test(target.path)) return 'doc';
+  return 'code';
+}
+
+function FileKindIcon({ kind }: { kind: FileKind }) {
+  const base = {
+    width: 15, height: 15, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor',
+    strokeWidth: 1.9, strokeLinecap: 'round' as const, strokeLinejoin: 'round' as const,
+    'aria-hidden': true,
+  };
+  if (kind === 'pdf') {
+    return <svg {...base}>
+      <path d="M7 3.5h6.5L18 8v11.5a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1v-15a1 1 0 0 1 1-1z" />
+      <path d="M13 3.5V8h5M9 13h6M9 16.5h4" />
+    </svg>;
+  }
+  if (kind === 'sheet') {
+    return <svg {...base}>
+      <rect x="4" y="4.5" width="16" height="15" rx="2.5" />
+      <path d="M4 9.5h16M4 14.5h16M10 4.5v15" />
+    </svg>;
+  }
+  if (kind === 'image') {
+    return <svg {...base}>
+      <rect x="3.5" y="5" width="17" height="14" rx="2.5" />
+      <circle cx="9" cy="10" r="1.4" />
+      <path d="m20 15.5-4-4a1.5 1.5 0 0 0-2.1 0L7.5 17.8" />
+    </svg>;
+  }
+  if (kind === 'code') {
+    return <svg {...base}>
+      <path d="m8.5 8-4 4 4 4M15.5 8l4 4-4 4M13.5 5.5l-3 13" />
+    </svg>;
+  }
+  return <svg {...base}>
+    <path d="M7 3.5h6.5L18 8v11.5a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1v-15a1 1 0 0 1 1-1z" />
+    <path d="M13 3.5V8h5M9 12.5h6M9 16h6" />
+  </svg>;
+}
+
+function FileChipContent({ kind, children }: { kind: FileKind; children: ReactNode }) {
+  return <>
+    <span className="dd-file-badge" data-kind={kind} aria-hidden="true"><FileKindIcon kind={kind} /></span>
+    <span className="dd-file-name">{children}</span>
+    <span className="dd-file-chevron" aria-hidden="true"><ChevronRight size={13} /></span>
+  </>;
+}
 type LoadedFile =
-  | { type: 'image'; url: string }
-  | { type: 'text'; name: string; text: string; truncated: boolean }
-  | { type: 'error'; message?: string };
+  | LoadedHistoryFile
+  | { type: 'error'; error: ImagePreviewError };
 
 function useHistoryFile(origin: string, { path, type }: HistoryFile, conversation?: ConversationRef) {
   const [file, setFile] = useState<LoadedFile>();
+  const [progressText, setProgressText] = useState<string>();
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     let active = true;
     setFile(undefined);
+    setProgressText(undefined);
+    const useNativeImageProgress = type === 'image' && conversation?.provider !== 'claude';
+    const transferId = useNativeImageProgress ? mediaProgressKey(origin, path) : undefined;
+    let progressHandle: { remove: () => Promise<void> } | undefined;
+    if (transferId && typeof gateway.addListener === 'function') {
+      try {
+        void Promise.resolve(gateway.addListener('mediaProgress', event => {
+          if (active && event?.transferId === transferId) {
+            setProgressText(formatImageTransferProgress(event));
+          }
+        })).then(handle => {
+          if (!active) void handle?.remove?.();
+          else progressHandle = handle;
+        }).catch(() => {});
+      } catch {
+        // Ignore in non-native environments without Capacitor event bridge.
+      }
+    }
     const cache = acquireHistoryFile(JSON.stringify([origin, conversation?.provider, conversation?.conversationId, path, type]), () => conversation?.provider === 'claude'
       ? gateway.getClaudeFile({ gateway: origin, conversationId: conversation.conversationId, path }).then(value => {
         if (value.provider !== 'claude' || value.conversationId !== conversation.conversationId) throw new Error('会话身份不匹配。');
@@ -29,32 +113,57 @@ function useHistoryFile(origin: string, { path, type }: HistoryFile, conversatio
           return { type: 'image' as const, url: value.url };
         }
         if (!['text', 'markdown'].includes(value.kind) || typeof value.text !== 'string') throw new Error('不是可预览的文本文件。');
-        return { type: 'text' as const, name: value.name, text: value.text, truncated: value.truncated };
+        const sanitizedNulls = normalizeSanitizedNulls((value as { sanitizedNulls?: unknown }).sanitizedNulls);
+        return {
+          type: 'text' as const, name: value.name, text: value.text, truncated: value.truncated,
+          ...(sanitizedNulls ? { sanitizedNulls } : {}),
+        };
       })
       : type === 'image'
       ? gateway.readHistoryImage({ gateway: origin, path }).then(({ url }) => {
         if (!isInlineHistoryImage(url)) throw new Error('Invalid image response');
         return { type: 'image' as const, url };
       })
-      : gateway.readHistoryDocument({ gateway: origin, path }).then(value => ({
-        type: 'text' as const, name: value.name, text: value.text, truncated: value.truncated,
-      })));
+      : gateway.readHistoryDocument({ gateway: origin, path }).then(value => {
+        const sanitizedNulls = normalizeSanitizedNulls(value.sanitizedNulls);
+        return {
+          type: 'text' as const, name: value.name, text: value.text, truncated: value.truncated,
+          ...(sanitizedNulls ? { sanitizedNulls } : {}),
+        };
+      }));
     void cache.promise.then(value => { if (active) setFile(value); })
-      .catch(error => { if (active) setFile({ type: 'error', message: conversation?.provider === 'claude' ? error?.message : undefined }); });
-    return () => { active = false; cache.release(); };
+      .catch(error => {
+        if (active) {
+          setFile({
+            type: 'error',
+            error: type === 'image' ? classifyImagePreviewError(error) : classifyDocumentPreviewError(error),
+          });
+        }
+      });
+    return () => {
+      active = false;
+      cache.release();
+      void progressHandle?.remove?.();
+    };
   }, [origin, path, type, attempt, conversation?.provider, conversation?.conversationId]);
-  return { file, retry: () => setAttempt(value => value + 1) };
+  return { file, progressText, retry: () => setAttempt(value => value + 1) };
 }
 
-function ImageStatus({ failed, retry }: { failed: boolean; retry: () => void }) {
-  return failed
-    ? <button type="button" className="dd-history-media-status" onClick={retry}>图片暂不可用，重试</button>
-    : <span className="dd-history-media-status" role="status">正在加载图片…</span>;
+function ImageStatus({ error, progressText, retry }: { error?: ImagePreviewError; progressText?: string; retry: () => void }) {
+  if (!error) {
+    return <span className="dd-history-media-status" role="status">{progressText || '正在加载图片…'}</span>;
+  }
+  if (error.retryable) {
+    return <button type="button" className="dd-history-media-status" data-error-kind={error.kind} data-error-stage={error.stage} onClick={retry}>{error.message}</button>;
+  }
+  return <span className="dd-history-media-status" role="alert" data-error-kind={error.kind} data-error-stage={error.stage}>{error.message}</span>;
 }
 
 function ComputerImage({ origin, path, alt, conversation }: { origin: string; path: string; alt: string; conversation?: ConversationRef }) {
-  const { file, retry } = useHistoryFile(origin, { path, type: 'image' }, conversation);
-  return file?.type === 'image' ? <ImageThumbnail key={file.url} src={file.url} alt={alt} /> : <ImageStatus failed={file?.type === 'error'} retry={retry} />;
+  const { file, progressText, retry } = useHistoryFile(origin, { path, type: 'image' }, conversation);
+  return file?.type === 'image'
+    ? <ImageThumbnail key={file.url} src={file.url} alt={alt} />
+    : <ImageStatus error={file?.type === 'error' ? file.error : undefined} progressText={progressText} retry={retry} />;
 }
 
 export function HistoryImage({ origin, source, alt, conversation }: { origin?: string; source?: HistoryImageSource; alt: string; conversation?: ConversationRef }) {
@@ -67,39 +176,69 @@ export function HistoryImage({ origin, source, alt, conversation }: { origin?: s
 }
 
 function ImageFileViewer({ origin, target, title, onClose, conversation }: { origin: string; target: HistoryFile; title: string; onClose: () => void; conversation?: ConversationRef }) {
-  const { file, retry } = useHistoryFile(origin, target, conversation);
+  const { file, progressText, retry } = useHistoryFile(origin, target, conversation);
   return <ImageViewer src={file?.type === 'image' ? file.url : undefined} title={title} onClose={onClose}
-    fallback={<ImageStatus failed={file?.type === 'error'} retry={retry} />} />;
+    fallback={<ImageStatus error={file?.type === 'error' ? file.error : undefined} progressText={progressText} retry={retry} />} />;
 }
 
 function DocumentViewer({ origin, target, title, onClose, conversation }: { origin: string; target: HistoryFile; title: string; onClose: () => void; conversation?: ConversationRef }) {
   const dialog = useMediaDialog(onClose);
   const { file, retry } = useHistoryFile(origin, target, conversation);
+  const error = file?.type === 'error' ? file.error : undefined;
   return createPortal(<dialog ref={dialog} className="dd-history-file-viewer" aria-label="文件预览"
     onCancel={event => { event.preventDefault(); onClose(); }}
     onClick={event => { if (event.target === event.currentTarget) onClose(); }}>
     <header><strong>{file?.type === 'text' ? file.name : title}</strong>
-      <button type="button" aria-label="关闭文件预览" onClick={onClose}>×</button>
+      <button type="button" aria-label="关闭文件预览" onClick={onClose}><CloseIcon size={19} /></button>
     </header>
+    {file?.type === 'text' && file.sanitizedNulls && (
+      <div className="dd-history-file-notice" role="status">
+        {formatSanitizedNullsNotice(file.sanitizedNulls)}
+      </div>
+    )}
     <div className="dd-history-file-stage">
       {file?.type === 'text' && <><pre>{file.text}</pre>{file.truncated && <p>仅显示文件开头，请在电脑上查看完整内容。</p>}</>}
-      {file?.type === 'error' && file.message && <p>{file.message}</p>}
-      {file?.type === 'error' && <button type="button" className="dd-history-media-status" onClick={retry}>文件暂不可用，重试</button>}
+      {error && (
+        <div className="dd-history-file-error" role="alert" data-error-kind={error.kind}>
+          <p className="dd-history-file-error-title">{error.message}</p>
+          {error.detail && <p className="dd-history-file-error-detail">{error.detail}</p>}
+          {error.retryable && (
+            <button type="button" className="dd-history-retry-primary" onClick={retry}>重试</button>
+          )}
+        </div>
+      )}
       {!file && <span className="dd-history-media-status" role="status">正在读取文件…</span>}
     </div>
   </dialog>, document.body);
+}
+
+function PdfLink({ origin, target, link }: { origin: string; target: Extract<FileTarget, { type: 'pdf' }>; link: MarkdownLink }) {
+  const [error, setError] = useState(false);
+  const open = () => {
+    setError(false);
+    void gateway.openHistoryPdf({ gateway: origin, path: target.path, page: target.page ?? 1 })
+      .catch(() => setError(true));
+  };
+  return <><button type="button" className="dd-history-file-link" data-file-kind="pdf" onClick={open}>
+    <FileChipContent kind="pdf">{link.children}</FileChipContent>
+  </button>
+    {error && <span className="dd-history-media-status" role="alert">PDF 未能打开，请点链接重试。</span>}</>;
 }
 
 export function HistoryFileLink({ origin, cwd, link, conversation }: { origin?: string; cwd?: string; link: MarkdownLink; conversation?: ConversationRef }) {
   const [open, setOpen] = useState(false);
   const target = link.href && historyFile(link.href, cwd, conversation?.provider);
   if (link.href && !target && isLocalHistoryLink(link.href, cwd)) {
-    return <span title="此类型暂不支持手机预览，请在电脑查看">{link.children}（在电脑查看）</span>;
+    return <span className="dd-history-file-local" title="此类型暂不支持手机预览，请在电脑查看">{link.children}（在电脑查看）</span>;
   }
   if (!origin || !target) return <PreviewLink {...link} />;
+  if (target.type === 'pdf') return <PdfLink origin={origin} target={target} link={link} />;
+  const kind = classifyFile(target);
   const title = typeof link.children === 'string' ? link.children : target.path.split('/').at(-1) || '文件';
   const FileViewer = target.type === 'image' ? ImageFileViewer : DocumentViewer;
-  return <><button type="button" className="dd-history-file-link" onClick={() => setOpen(true)}>{link.children}</button>
+  return <><button type="button" className="dd-history-file-link" data-file-kind={kind} onClick={() => setOpen(true)}>
+    <FileChipContent kind={kind}>{link.children}</FileChipContent>
+  </button>
     {open && <FileViewer key={origin + '\0' + target.path} origin={origin} target={target} title={title} conversation={conversation} onClose={() => setOpen(false)} />}
   </>;
 }

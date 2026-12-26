@@ -8,8 +8,9 @@ import { readGlobalNativeMetadata, readNativeConversationMetadata } from './nati
 import { isBridgeEntry, withBridgeLock } from './bridge-lock.mjs';
 import { createCatalogueWorker } from './catalog.mjs';
 import { createConversationService, validCreateModel } from './conversation-service.mjs';
+import { waitingMessages, removedMarker } from './native-queue.mjs';
 import { createDesktopControls, isDesktopControlMode, validDesktopControlRequest } from './desktop-controls.mjs';
-import { validateAntigravityImages } from './native-models.mjs';
+import { isOrchestratorId, validateAntigravityImages } from './native-models.mjs';
 
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const idleClaimShape = /^idle-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
@@ -257,7 +258,8 @@ async function readRequests(state, enabledAt) {
       if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) throw error;
     }
   }
-  return queued.sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.opId.localeCompare(b.opId));
+  return queued.sort((a, b) => Number(b.mode === 'native_queue_update') - Number(a.mode === 'native_queue_update') ||
+    a.createdAt.localeCompare(b.createdAt) || a.opId.localeCompare(b.opId));
 }
 
 async function claim(state, opId, { journal = true } = {}) {
@@ -650,13 +652,78 @@ async function attachHistory(cfg, cli, request, readMetadata) {
   });
 }
 
+// A queue can still belong to the bridge, or the desktop can already have
+// accepted the message. Claim the former under the dispatch lock. For the
+// latter require a live native marker tied to the original operation.
+async function updateQueue(cfg, action, local, controls, root) {
+  const { state } = cfg;
+  const { conversationId, targetOpId } = action;
+  const changed = { status: 'state_changed', code: 'queue_changed' };
+  const allowed = async () => !expired(action) && await enabled(cfg) && (await globalIds(cfg)).has(conversationId);
+  const waiting = async () => (await waitingMessages(cfg, conversationId, root))
+    .find(({ request }) => request.opId === targetOpId);
+  const entry = local ? undefined : await waiting();
+  const original = local ?? entry?.request;
+  if (!original || !controls.updateQueue) return changed;
+
+  if (local && action.action === 'cancel') {
+    await receipt(state, original, 'failed', 'queue_cancelled');
+    return { status: 'applied' };
+  }
+  const valid = async () => {
+    if (!await allowed()) return false;
+    if (!local) return true;
+    return !expired(local) && locked(state, async () => {
+      const events = await readEvents(state);
+      return matchesRequest(events, local, lastBoundary(events, conversationId));
+    });
+  };
+  const native = entry && {
+    id: entry.id,
+    async claimWaiting() {
+      const current = await waiting();
+      if (current?.id !== entry.id || JSON.stringify(current.request) !== JSON.stringify(original)) return false;
+      // Keep a fence even if the desktop loses its response. A timeout is
+      // never permission to issue another delete or a duplicate send.
+      return claim(state, 'delivery-' + entry.id, { journal: false });
+    },
+    async confirmRemoved() {
+      for (let i = 0; i < 5; i++) {
+        if (i) await sleep(75);
+        if (await removedMarker(conversationId, entry.id, root)) return true;
+      }
+      return false;
+    },
+  };
+  const outcome = await controls.updateQueue(action.action, original, valid, native);
+  const cancelled = action.action === 'cancel' && outcome.status === 'applied';
+  const sent = action.action === 'send_now' && outcome.status === 'accepted';
+  if (local || outcome.removed || cancelled) {
+    const status = cancelled ? 'failed' : outcome.status;
+    const code = cancelled ? 'queue_cancelled' : outcome.code;
+    if (local) await receipt(state, original, status, code, outcome.dispatchedAt, undefined, outcome.result);
+    else {
+      await publishJson(path.join(state, 'receipts', targetOpId + '.json'), {
+        opId: targetOpId, status, code, dispatchedAt: outcome.dispatchedAt, result: outcome.result,
+      }, true);
+      if ((cancelled || !sent && status !== 'unknown') && original.mode === 'idle') {
+        await releaseIdleClaim(state, 'idle-' + conversationId + '-' + original.revision);
+      }
+    }
+  }
+  if (sent || cancelled) return { status: 'applied', dispatchedAt: outcome.dispatchedAt };
+  if (outcome.removed && outcome.status !== 'unknown') return { status: 'failed', code: 'queue_removed_send_failed' };
+  return outcome;
+}
+
 export async function idleTick(cfg, cli, send = launch, readMetadata = readNativeConversationMetadata, creation, controls, options = {}) {
   const { state } = cfg;
   const dispatch = await locked(state, async () => {
     if (!await enabled(cfg)) return;
     const events = await readEvents(state);
     let verified;
-    for (const item of await readRequests(state, cfg.enabledAt)) {
+    const requests = await readRequests(state, cfg.enabledAt);
+    for (const item of requests) {
       const readOnly = ['native_models', 'native_pending', 'native_context', 'attach'].includes(item.mode);
       if (options.lane === 'read' && !readOnly || options.lane === 'write' && readOnly) continue;
       if (cfg.qaModelGuard && item.conversationId !== cfg.qaModelGuard.conversationId.toLowerCase()) continue;
@@ -679,6 +746,16 @@ export async function idleTick(cfg, cli, send = launch, readMetadata = readNativ
         if (expired(item)) await rejectRequest(state, item, 'request_expired', { journal: !readOnly });
         else if (cfg.scope !== 'global' || !controls) await rejectRequest(state, item, 'native_unavailable', { journal: !readOnly });
         else if (await claim(state, item.opId, { journal: !readOnly })) {
+          if (item.mode === 'native_queue_update') {
+            const local = requests.find(row => row.opId === item.targetOpId && row.mode === 'queue' &&
+              row.conversationId === item.conversationId);
+            if (local && (expired(local) || !matchesRequest(events, local, lastBoundary(events, local.conversationId)) ||
+                !await claim(state, local.opId))) {
+              await receipt(state, item, 'state_changed', 'queue_changed');
+              return;
+            }
+            return { request: item, local };
+          }
           const preBoundary = lastBoundary(events, item.conversationId);
           const preLatest = lastExecutionEvent(events, item.conversationId);
           return {
@@ -708,6 +785,11 @@ export async function idleTick(cfg, cli, send = launch, readMetadata = readNativ
       if (expired(item) || !matchesRequest(events, item, boundary) ||
           boundary?.kind === 'stopped' && latest?.id !== boundary.id) {
         await rejectRequest(state, item, 'execution_changed');
+      } else if (cfg.scope === 'global' && item.mode === 'queue' && boundary?.kind === 'stopped' &&
+          boundary.fullyIdle === false && item.revision === boundary.id && await claim(state, item.opId)) {
+        // No foreground run to wait on. Let the desktop own this explicit
+        // WHEN_IDLE message without reserving the ordinary input slot.
+        return { request: item, idleRevision: boundary.id };
       } else if (boundary?.kind === 'stopped' &&
           (item.mode === 'idle' && typeof boundary.fullyIdle === 'boolean' || item.mode === 'queue' && boundary.fullyIdle === true) &&
           await claim(state, item.opId)) {
@@ -730,13 +812,33 @@ export async function idleTick(cfg, cli, send = launch, readMetadata = readNativ
   try {
   if (request.mode === 'attach') return await attachHistory(cfg, cli, request, readMetadata);
   if (request.mode === 'create') {
-    const result = await creation.create(request, async () => !expired(request) && await enabled(cfg));
+    let chosen = request.model;
+    if (chosen === 'follow-desktop' || isOrchestratorId(chosen)) {
+      const picker = await controls?.modelMenu?.(await selectedDesktopModel(), true);
+      if (chosen === 'follow-desktop') chosen = picker?.desktopId;
+      if (!chosen || !picker?.models.some(entry => entry.id === chosen)) {
+        await receipt(state, request, 'failed', 'create_rejected');
+        return;
+      }
+    }
+    const result = await creation.create({ ...request, model: chosen }, async () => !expired(request) && await enabled(cfg));
     await receipt(state, request, result.status, result.code, result.dispatchedAt, result.createdConversationId);
     return result.createdConversationId;
+  }
+  if (request.mode === 'native_queue_update') {
+    const result = await updateQueue(cfg, request, dispatch.local, controls, options.brainRoot);
+    await receipt(state, request, result.status, result.code, result.dispatchedAt);
+    return;
   }
   if (isDesktopControlMode(request.mode)) {
     const result = await controls.handle(request, async () => !expired(request) && await enabled(cfg) &&
       (await globalIds(cfg)).has(request.conversationId));
+    if (request.mode === 'native_pending' && result.status === 'applied' && result.result) {
+      const items = await waitingMessages(cfg, request.conversationId, options.brainRoot);
+      if (items.length) result.result.waitingDelivery = items.slice(0, 8).map(({ request: target }) => ({
+        opId: target.opId, preview: target.text.slice(0, 160), hasImages: Boolean(target.images?.length),
+      }));
+    }
     const nowFn = options.now ?? Date.now;
     const idleSyncSettleMs = options.idleSyncSettleMs ?? 2_500;
     if (request.mode === 'native_cancel' && (result.status === 'accepted' || result.status === 'applied')) {
@@ -848,6 +950,18 @@ export async function pruneCompletedOperations(state) {
   dispatchCleanupCursor = dispatchFiles.length ? (dispatchCleanupCursor + dispatchCount) % dispatchFiles.length : 0;
 }
 
+// Only read the selected enum from the desktop app state. The state file
+// itself and the native enum never cross the sidecar boundary.
+async function selectedDesktopModel() {
+  const source = path.join(homedir(), '.gemini', 'antigravity', 'antigravity_state.pbtxt');
+  try {
+    const info = await lstat(source);
+    if (!info.isFile() || info.size > 1024 * 1024) return;
+    const data = await readFile(source, 'utf8');
+    return /^last_selected_agent_model:\s*(MODEL_[A-Z0-9_]+)\s*$/m.exec(data)?.[1];
+  } catch { return undefined; }
+}
+
 async function sidecar(cfg) {
   const cli = await findAgentapi();
   if (!cli) throw Error('Official agentapi is not available in the Sidecar environment');
@@ -866,6 +980,18 @@ async function sidecar(cfg) {
   }) : undefined;
   let dispatchHealthy = true;
   let createProjects = [];
+  let modelMenu;
+  let nextModelProbe = 0;
+  let probingModels = false;
+  const refreshModels = async () => {
+    if (!controls || probingModels || Date.now() < nextModelProbe) return;
+    probingModels = true;
+    try {
+      const menu = await controls.modelMenu(await selectedDesktopModel());
+      modelMenu = menu.models.length ? menu : undefined;
+    } catch { modelMenu = undefined; }
+    finally { probingModels = false; nextModelProbe = Date.now() + 15_000; }
+  };
   let nextProjectProbe = 0;
   let probingProjects = false;
   const refreshCreateProjects = async () => {
@@ -885,11 +1011,13 @@ async function sidecar(cfg) {
   const beat = async () => {
     if (await enabled(cfg)) {
       void refreshCreateProjects();
+      void refreshModels();
       await publishJson(heartbeat, { at: isoNow(), idleTransport: cli.idleTransport,
         queue: dispatchHealthy && cli.idleTransport === 'native', stopNext: dispatchHealthy, attachHistory: dispatchHealthy,
         ...(dispatchHealthy ? { backgroundSend: 1 } : { degraded: 'bridge_dispatch_unavailable' }),
         ...(createProjects.length ? { createConversation: true, createProjects } : {}),
-        ...(controls && dispatchHealthy ? { nativeControls: 1 } : {}) }, true);
+        ...(dispatchHealthy && modelMenu ? { modelMenu } : {}),
+        ...(controls && dispatchHealthy ? { nativeControls: 1, queueActions: 1 } : {}) }, true);
     }
   };
   await refreshCreateProjects();

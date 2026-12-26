@@ -1,0 +1,508 @@
+/* New Conversation Screens (Codex, Antigravity, Claude Code) — Centered Hero + 2x2 Quick Starter Grid.
+   Scoped under .dd-app main.dd-new-chat so rules cleanly supersede legacy .dd-new-chat blocks.
+   Performance rule: ZERO backdrop-filter on scrolling cards/tiles. */
+
+.dd-app main.dd-new-chat {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 14px var(--dd-page-gutter) 20px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  font-size: var(--dd-body-size);
+  container: new-chat / inline-size;
+}
+
+.dd-app main.dd-new-chat > .dd-new-shell {
+  width: min(100%, 428px);
+  margin: auto 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  min-width: 0;
+}
+
+/* ---------- Centered Provider Hero ---------- */
+.dd-app main.dd-new-chat .dd-new-hero {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 6px;
+  padding-top: 2px;
+  max-width: 100%;
+}
+
+.dd-app main.dd-new-chat .dd-agent-logo.dd-new-glyph {
+  display: grid;
+  place-items: center;
+  width: 52px;
+  height: 52px;
+  flex: none;
+  border-radius: 16px;
+  border: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+  box-shadow:
+    inset 0 1px 0 var(--glass-card-rim),
+    0 10px 26px -10px color-mix(in srgb, currentColor 42%, transparent);
+}
+
+.dd-app main.dd-new-chat .dd-agent-logo.dd-new-glyph[data-provider="codex"] {
+  background: var(--tool-plan-bg, rgba(45, 212, 191, .14));
+  color: var(--tool-plan-fg, #b2dad8);
+}
+
+.dd-app main.dd-new-chat .dd-agent-logo.dd-new-glyph[data-provider="antigravity"] {
+  background: var(--tool-read-bg, rgba(147, 177, 237, .16));
+  color: var(--tool-read-fg, #b6d6ef);
+}
+
+.dd-app main.dd-new-chat .dd-agent-logo.dd-new-glyph[data-provider="claude"] {
+  background: var(--tool-edit-bg, rgba(219, 179, 129, .16));
+  color: var(--tool-edit-fg, #e8cbad);
+}
+
+.dd-app main.dd-new-chat .dd-new-hero h2 {
+  margin: 4px 0 0;
+  font-size: var(--dd-nav-size, 20px);
+  font-weight: 700;
+  letter-spacing: -.02em;
+  line-height: 1.22;
+  color: var(--text);
+}
+
+.dd-app main.dd-new-chat .dd-new-sub {
+  margin: 0;
+  max-width: 100%;
+  color: var(--muted);
+  font-size: var(--dd-detail-size);
+  line-height: 1.42;
+  text-wrap: balance;
+}
+
+/* ---------- Centered Project Selector Glass-Pill Trigger ---------- */
+.dd-app main.dd-new-chat .dd-new-project {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.dd-app main.dd-new-chat .dd-model-option.dd-picker-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  width: auto;
+  min-width: min(100%, 204px);
+  max-width: 100%;
+  min-height: 44px;
+  padding: 8px 14px 8px 13px;
+  border-radius: 22px;
+  border: 1px solid var(--glass-pill-line);
+  background: var(--glass-pill);
+  box-shadow: inset 0 1px 0 var(--glass-pill-rim), 0 4px 14px rgba(0, 0, 0, .06);
+  color: var(--text);
+  font-size: calc(var(--dd-body-size) * .93);
+  line-height: 1.3;
+  text-align: left;
+  transition: transform .12s ease, background .15s ease, border-color .15s ease;
+}
+
+.dd-app main.dd-new-chat .dd-model-option.dd-picker-trigger:active:not(:disabled) {
+  transform: scale(.98);
+  background: var(--surface-3);
+}
+
+.dd-app main.dd-new-chat .dd-model-option.dd-picker-trigger:disabled {
+  opacity: .58;
+}
+
+.dd-app main.dd-new-chat .dd-model-option.dd-picker-trigger > svg:first-child {
+  flex: none;
+  color: var(--accent);
+}
+
+.dd-app main.dd-new-chat .dd-model-option.dd-picker-trigger > span {
+  flex: 0 1 auto;
+  min-width: 0;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.dd-app main.dd-new-chat .dd-model-option.dd-picker-trigger > svg:last-child {
+  flex: none;
+  color: var(--faint);
+}
+
+.dd-app main.dd-new-chat .dd-new-path {
+  margin: 0;
+  max-width: 100%;
+  padding: 0 10px;
+  color: var(--faint);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  line-height: 1.38;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
+/* ---------- Claude Quiet Runtime & Permissions Inset Card ---------- */
+.dd-app main.dd-new-chat .dd-new-claude-panel {
+  width: 100%;
+  min-width: 0;
+  padding: 10px 13px;
+  border-radius: 16px;
+  background: var(--glass-card);
+  border: 1px solid var(--glass-card-line);
+  box-shadow: inset 0 1px 0 var(--glass-card-rim);
+  display: grid;
+  gap: 0;
+}
+
+.dd-app main.dd-new-chat .dd-new-runtime-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 0 9px;
+  border-bottom: 1px solid var(--line);
+  font-size: var(--dd-detail-size);
+  min-width: 0;
+}
+
+.dd-app main.dd-new-chat .dd-new-runtime-label {
+  color: var(--faint);
+  font-weight: 600;
+  flex: none;
+}
+
+.dd-app main.dd-new-chat .dd-new-runtime-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: var(--r-pill);
+  background: var(--glass-row);
+  border: 1px solid var(--glass-card-line);
+  color: var(--muted);
+  font-weight: 600;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.dd-app main.dd-new-chat .dd-new-claude-panel .dd-claude-permissions {
+  margin: 2px 0 0;
+}
+
+.dd-app main.dd-new-chat .dd-new-claude-panel .dd-claude-permissions > summary {
+  padding: 8px 0 2px;
+  min-height: 36px;
+}
+
+.dd-app main.dd-new-chat .dd-new-claude-panel .dd-claude-permission-options {
+  padding: 8px 0 2px;
+  display: grid;
+  gap: 6px;
+}
+
+.dd-app main.dd-new-chat .dd-new-claude-panel .dd-claude-permission-options .dd-model-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  min-height: 44px;
+  padding: 9px 11px;
+  border-radius: 12px;
+  border: 1px solid transparent;
+  background: var(--glass-row);
+  color: var(--text);
+  text-align: left;
+}
+
+.dd-app main.dd-new-chat .dd-new-claude-panel .dd-claude-permission-options .dd-model-option > div {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.dd-app main.dd-new-chat .dd-new-claude-panel .dd-claude-permission-options .dd-model-option[aria-pressed="true"] {
+  background: var(--accent-container);
+  border-color: var(--accent-ring);
+  color: var(--on-accent-container);
+}
+
+.dd-app main.dd-new-chat .dd-new-claude-panel .dd-claude-permission-options .dd-model-option[aria-pressed="true"] small {
+  color: var(--on-accent-container);
+  opacity: .84;
+}
+
+/* ---------- 2x2 Quick Starter Grid ---------- */
+.dd-app main.dd-new-chat .dd-starter-grid {
+  width: 100%;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+@container new-chat (max-width: 16.5em) {
+  .dd-app main.dd-new-chat .dd-starter-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.dd-app main.dd-new-chat .dd-starter-tile {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  padding: 11px 12px;
+  border-radius: 16px;
+  background: var(--glass-card);
+  border: 1px solid var(--glass-card-line);
+  box-shadow: inset 0 1px 0 var(--glass-card-rim);
+  color: var(--text);
+  text-align: left;
+  transition: transform .12s ease, background .15s ease, border-color .15s ease;
+}
+
+.dd-app main.dd-new-chat .dd-starter-tile:active:not(:disabled) {
+  transform: scale(.98);
+  background: var(--glass-pill);
+}
+
+.dd-app main.dd-new-chat .dd-starter-tile[data-active="true"] {
+  background: var(--accent-container);
+  border-color: var(--accent-ring);
+  color: var(--on-accent-container);
+  box-shadow: inset 0 1px 0 var(--glass-card-rim), 0 0 0 1px var(--accent-ring);
+}
+
+.dd-app main.dd-new-chat .dd-starter-tile:disabled {
+  opacity: .56;
+}
+
+.dd-app main.dd-new-chat .dd-starter-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+}
+
+.dd-app main.dd-new-chat .dd-starter-icon {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  flex: 0 0 26px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, currentColor 16%, transparent);
+  box-shadow: inset 0 1px 0 var(--glass-card-rim);
+}
+
+.dd-app main.dd-new-chat .dd-starter-icon[data-tone="read"] {
+  background: var(--tool-read-bg);
+  color: var(--tool-read-fg);
+}
+
+.dd-app main.dd-new-chat .dd-starter-icon[data-tone="terminal"] {
+  background: var(--tool-terminal-bg);
+  color: var(--tool-terminal-fg);
+}
+
+.dd-app main.dd-new-chat .dd-starter-icon[data-tone="edit"] {
+  background: var(--tool-edit-bg);
+  color: var(--tool-edit-fg);
+}
+
+.dd-app main.dd-new-chat .dd-starter-icon[data-tone="plan"] {
+  background: var(--tool-plan-bg);
+  color: var(--tool-plan-fg);
+}
+
+.dd-app main.dd-new-chat .dd-starter-icon[data-tone="search"] {
+  background: var(--tool-search-bg);
+  color: var(--tool-search-fg);
+}
+
+.dd-app main.dd-new-chat .dd-starter-title {
+  flex: 1 1 0;
+  min-width: 0;
+  font-size: calc(var(--dd-body-size) * .9);
+  font-weight: 650;
+  line-height: 1.25;
+  color: inherit;
+  overflow-wrap: anywhere;
+}
+
+.dd-app main.dd-new-chat .dd-starter-sub {
+  display: -webkit-box;
+  -webkit-line-clamp: 1;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  width: 100%;
+  min-width: 0;
+  color: var(--faint);
+  font-size: var(--dd-detail-size);
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+@container new-chat (max-width: 16.5em) {
+  .dd-app main.dd-new-chat .dd-starter-sub {
+    -webkit-line-clamp: 2;
+  }
+}
+
+.dd-app main.dd-new-chat .dd-starter-tile[data-active="true"] .dd-starter-sub {
+  color: var(--on-accent-container);
+  opacity: .84;
+}
+
+/* ---------- Inline Starter Undo Banner ---------- */
+.dd-app main.dd-new-chat .dd-starter-undo {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+  padding: 8px 10px 8px 12px;
+  border-radius: 14px;
+  background: var(--glass-card);
+  border: 1px solid var(--accent-ring, var(--glass-card-line));
+  box-shadow: inset 0 1px 0 var(--glass-card-rim);
+  color: var(--muted);
+  font-size: var(--dd-detail-size);
+  line-height: 1.38;
+}
+
+.dd-app main.dd-new-chat .dd-starter-undo > span {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.dd-app main.dd-new-chat .dd-starter-undo-btn {
+  flex: 0 0 auto;
+  min-height: 32px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: var(--r-pill, 999px);
+  background: var(--accent-container);
+  color: var(--on-accent-container);
+  font-size: var(--dd-detail-size);
+  font-weight: 600;
+  white-space: nowrap;
+  transition: transform .12s ease, opacity .15s ease;
+}
+
+.dd-app main.dd-new-chat .dd-starter-undo-btn:active:not(:disabled) {
+  transform: scale(.96);
+}
+
+@media (max-height: 520px) {
+  .dd-app main.dd-new-chat {
+    padding-top: 8px;
+    padding-bottom: 10px;
+  }
+  .dd-app main.dd-new-chat > .dd-new-shell {
+    margin: 0;
+    gap: 10px;
+  }
+  .dd-app main.dd-new-chat .dd-agent-logo.dd-new-glyph {
+    width: 40px;
+    height: 40px;
+    border-radius: 13px;
+  }
+}
+
+/* ---------- Status Notices & Action Chips ---------- */
+.dd-app main.dd-new-chat .dd-new-notice {
+  width: 100%;
+  margin: 0;
+  text-align: center;
+}
+
+.dd-app main.dd-new-chat .dd-new-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 0;
+}
+
+/* ---------- Icon Style Presets (duotone / geometric / glassy) ---------- */
+:root:not([data-icon-style]) .dd-app main.dd-new-chat .dd-new-glyph[data-provider="antigravity"] svg path:first-child,
+:root[data-icon-style="duotone"] .dd-app main.dd-new-chat .dd-new-glyph[data-provider="antigravity"] svg path:first-child {
+  fill: color-mix(in srgb, currentColor 20%, transparent);
+}
+
+:root[data-icon-style="geometric"] .dd-app main.dd-new-chat .dd-agent-logo.dd-new-glyph,
+:root[data-icon-style="geometric"] .dd-app main.dd-new-chat .dd-starter-icon {
+  background: var(--surface-solid);
+  border: 1.5px solid color-mix(in srgb, currentColor 46%, transparent);
+  box-shadow: none;
+}
+
+:root[data-icon-style="geometric"] .dd-app main.dd-new-chat .dd-agent-logo.dd-new-glyph {
+  border-radius: 12px;
+}
+
+:root[data-icon-style="geometric"] .dd-app main.dd-new-chat .dd-starter-icon {
+  border-radius: 6px;
+}
+
+:root[data-icon-style="geometric"] .dd-app main.dd-new-chat .dd-agent-logo.dd-new-glyph svg,
+:root[data-icon-style="geometric"] .dd-app main.dd-new-chat .dd-starter-icon svg {
+  stroke-width: 2.2;
+}
+
+:root[data-icon-style="geometric"] .dd-app main.dd-new-chat .dd-new-glyph[data-provider="antigravity"] svg path:first-child {
+  fill: currentColor;
+  fill-opacity: .16;
+}
+
+:root[data-icon-style="glassy"] .dd-app main.dd-new-chat .dd-agent-logo.dd-new-glyph,
+:root[data-icon-style="glassy"] .dd-app main.dd-new-chat .dd-starter-icon {
+  background: linear-gradient(
+    145deg,
+    color-mix(in srgb, currentColor 28%, var(--glass-pill)) 0%,
+    color-mix(in srgb, currentColor 7%, transparent) 100%
+  );
+  border: 1px solid color-mix(in srgb, currentColor 32%, var(--glass-pill-line));
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, .44),
+    0 6px 18px -6px color-mix(in srgb, currentColor 28%, transparent);
+}
+
+:root[data-theme="light"][data-icon-style="glassy"] .dd-app main.dd-new-chat .dd-agent-logo.dd-new-glyph,
+:root[data-theme="light"][data-icon-style="glassy"] .dd-app main.dd-new-chat .dd-starter-icon {
+  background: linear-gradient(
+    145deg,
+    color-mix(in srgb, currentColor 18%, #ffffff) 0%,
+    color-mix(in srgb, currentColor 6%, rgba(255, 255, 255, .74)) 100%
+  );
+  border-color: color-mix(in srgb, currentColor 26%, rgba(15, 24, 48, .08));
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, .90),
+    0 6px 18px -6px color-mix(in srgb, currentColor 22%, transparent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dd-app main.dd-new-chat .dd-model-option.dd-picker-trigger,
+  .dd-app main.dd-new-chat .dd-starter-tile,
+  .dd-app main.dd-new-chat .dd-starter-undo-btn {
+    transition: none;
+  }
+}

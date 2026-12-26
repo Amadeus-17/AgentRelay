@@ -46,6 +46,19 @@ it('clears an expired Linux record when the PID is gone, was reused, or belongs 
   await expect(f.check({ ...linux([targetProcess()]), boot: 'badc0ffe'.repeat(4) })).resolves.toBeUndefined();
 });
 
+it('checks a sandboxed Desktop writer even when the sandbox has its own boot ID', async () => {
+  const f = await fixture(marker(4, { procStart: '431', pidDomain: `linux:${'badc0ffe'.repeat(4)}:${otherNamespace}` }));
+  const desktop = targetProcess({ namespacePid: 4, namespace: otherNamespace });
+  const unrelated = targetProcess({ pid: 4, namespacePid: 4, name: 'init' });
+  await expect(f.check(linux([unrelated, desktop]))).rejects.toMatchObject({ ...blocked, message: expect.stringContaining('正在电脑上') });
+  await expect(f.check(linux([unrelated]))).resolves.toBeUndefined();
+  await expect(f.check(linux([{ ...desktop, start: '432' }]))).resolves.toBeUndefined();
+  await expect(f.check(linux([{ ...desktop, namespace: 'pid:[446]' }]))).resolves.toBeUndefined();
+  await expect(f.check(linux([{ ...desktop, namespace: '' }]))).rejects.toMatchObject({ ...blocked, message: expect.stringContaining('无法确认') });
+  const launcher = { pid: 4320, parentPid: process.pid, start: '411', name: 'bwrap' };
+  await expect(f.check(linux([launcher, { ...desktop, parentPid: launcher.pid }]), launcher.pid)).resolves.toBeUndefined();
+});
+
 it('compares Windows process creation identities and blocks unverified live matching PIDs', async () => {
   const start = '134100000000000001';
   const f = await fixture(marker(4321, { procStart: start }));

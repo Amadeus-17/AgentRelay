@@ -1,3 +1,4 @@
+/* Compact dual-window quota strip — preserves equal window widths (±1px) and >=12px bar at 320/360/393px */
 .dd-compact-quota-strip {
   display: grid;
   grid-auto-flow: column;
@@ -29,6 +30,20 @@
   font-variant-numeric: tabular-nums;
 }
 
+.dd-compact-quota-window .dd-bar {
+  height: 5px;
+  border-radius: var(--r-pill, 999px);
+  background: var(--surface-3);
+  overflow: hidden;
+}
+
+.dd-compact-quota-window .dd-bar > i {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+}
+
 .dd-quota-row:has(> .dd-quota-reset) {
   row-gap: 2px;
 }
@@ -42,6 +57,6 @@
   text-align: right;
   font-size: 10px;
   line-height: 1.2;
-  color: var(--dim);
+  color: var(--faint);
   font-variant-numeric: tabular-nums;
 }

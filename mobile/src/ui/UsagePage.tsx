@@ -7,7 +7,52 @@ import './usage.css';
 
 export type LocalUsageView = ReturnType<typeof useLocalUsage>;
 const weeks = 17;
-const palette = ['#ad9eed', '#72c9cc', '#e4b487', '#7f9cdb', '#dd92a9', '#9ba1ae'];
+const palette = [
+  'var(--use-slice-0)',
+  'var(--use-slice-1)',
+  'var(--use-slice-2)',
+  'var(--use-slice-3)',
+  'var(--use-slice-4)',
+  'var(--use-slice-5)',
+];
+
+type MonthMark = { key: string; col: number; label: string };
+
+function monthMarks(cells: ReadonlyArray<{ date: Date; key: string; future: boolean }>): MonthMark[] {
+  const marks: MonthMark[] = [];
+  for (let index = 0; index < cells.length; index++) {
+    const cell = cells[index]!;
+    if (cell.future) continue;
+    if (cell.date.getDate() === 1) {
+      marks.push({ key: cell.key, col: Math.floor(index / 7), label: `${cell.date.getMonth() + 1}月` });
+    }
+  }
+  const first = cells[0];
+  if (first && !first.future) {
+    const firstMark = marks[0];
+    // Include the initial month when it spans at least 2 full week columns before the next month starts.
+    // When a new month begins in column 0 (e.g. Aug 31 + Sep 1), keep that month label instead of a 1-day stub.
+    if (!firstMark || firstMark.col >= 2) {
+      marks.unshift({ key: first.key, col: 0, label: `${first.date.getMonth() + 1}月` });
+    }
+  }
+  return marks;
+}
+
+function monthMarkStyle(col: number): CSSProperties {
+  if (col >= 15) {
+    return {
+      gridRow: 1,
+      gridColumn: `${Math.max(1, col - 2)} / ${Math.min(weeks + 1, col + 2)}`,
+      justifySelf: 'end',
+    };
+  }
+  return {
+    gridRow: 1,
+    gridColumn: `${col + 1} / ${Math.min(weeks + 1, col + 5)}`,
+    justifySelf: 'start',
+  };
+}
 
 function Calendar({ days, selected, select, months = false, todayKey = localDay(new Date()) }: {
   days?: Map<string, UsageCounts>; selected?: string; select?: (day: string) => void; months?: boolean; todayKey?: string;
@@ -23,6 +68,7 @@ function Calendar({ days, selected, select, months = false, todayKey = localDay(
     return { date, key, count: counts ? totalTokens(counts) : 0, future: key > localDay(today) };
   }), [days, todayKey]);
   const maximum = Math.max(1, ...cells.map(cell => cell.count));
+  const labels = useMemo(() => (months ? monthMarks(cells) : []), [cells, months]);
   return <>
     <div className="dd-use-grid" aria-label="最近十七周的每日 Token 用量">
       {cells.map(cell => {
@@ -36,8 +82,7 @@ function Calendar({ days, selected, select, months = false, todayKey = localDay(
       })}
     </div>
     {months && <div className="dd-use-months" aria-hidden="true">
-      {cells.filter((cell, index) => !cell.future && (index === 0 || cell.date.getDate() === 1 && index >= 14))
-        .map(cell => <span key={cell.key} style={{ gridColumnStart: Math.floor(cells.indexOf(cell) / 7) + 1 }}>{cell.date.getMonth() + 1}月</span>)}
+      {labels.map(mark => <span key={mark.key} style={monthMarkStyle(mark.col)}>{mark.label}</span>)}
     </div>}
   </>;
 }
@@ -53,7 +98,8 @@ export function UsageHeatCard({ usage, onOpen }: { usage?: LocalUsageView; onOpe
   const lifetime = usage?.summary?.totals;
   return <section className="dd-card dd-use-card dd-use-workbench" aria-label="用量热力图">
     <button type="button" className="dd-use-card-link" onClick={onOpen} aria-label="打开用量统计">
-      <strong><SparkIcon size={17} />用量热力图</strong><ChevronRight size={17} />
+      <strong><SparkIcon size={16} />用量热力图</strong>
+      <span className="dd-use-card-more" aria-hidden="true">统计<ChevronRight size={15} /></span>
       <Calendar days={usage?.days} />
     </button>
     <Tiles entries={[
@@ -97,7 +143,7 @@ function HourChart({ hours, date }: { hours: UsageCounts[]; date: string }) {
     <div className="dd-use-chart" aria-label="按手机时区统计的每小时用量">
       {values.map((value, index) => <div key={index} className="dd-use-column" role="img"
         aria-label={`${index.toString().padStart(2, '0')}:00 · ${formatTokens(value)} Token`}>
-        <span style={{ height: `${100 * value / maximum}%` }} />
+        <span data-empty={value === 0 ? 'true' : undefined} style={{ height: value ? `max(3px, ${100 * value / maximum}%)` : '0%' }} />
       </div>)}
     </div>
     <div className="dd-use-axis" aria-hidden="true">{['00', '04', '08', '12', '16', '20', '23'].map(value => <span key={value}>{value}</span>)}</div>
@@ -166,14 +212,23 @@ export function UsagePage({ origin, usage, onBack }: { origin?: string; usage?: 
     <section className="dd-card dd-use-card">
       <h2>用量热力图</h2>
       <Calendar todayKey={todayKey} days={usage?.days} selected={date} select={select} months />
-      <p className="dd-use-note">{date} · 手机本地时间</p>
+      <div className="dd-use-heat-foot">
+        <p className="dd-use-note">{date} · 手机本地时间</p>
+        <span className="dd-use-legend" aria-hidden="true">
+          <span>少</span>
+          <i data-level="0" /><i data-level="1" /><i data-level="2" /><i data-level="3" /><i data-level="4" />
+          <span>多</span>
+        </span>
+      </div>
     </section>
     <HourChart hours={breakdown.hours} date={date} />
-    <Tiles entries={[
-      ['总 Token', stat(totalTokens(day))], ['毛输入', stat(day.grossInput)], ['新增输入', stat(day.newInput)],
-      ['缓存命中', stat(day.cachedInput)], ['缓存命中率', ready ? cacheRate(day) : '—'], ['输出 Token', stat(day.output)],
-      ['对话轮次', unit(day.turns, '轮')], ['模型调用', unit(day.calls, '次')],
-    ]} />
+    <section className="dd-card dd-use-card dd-use-kpi-card" aria-label="当日用量明细">
+      <Tiles entries={[
+        ['总 Token', stat(totalTokens(day))], ['毛输入', stat(day.grossInput)], ['新增输入', stat(day.newInput)],
+        ['缓存命中', stat(day.cachedInput)], ['缓存命中率', ready ? cacheRate(day) : '—'], ['输出 Token', stat(day.output)],
+        ['对话轮次', unit(day.turns, '轮')], ['模型调用', unit(day.calls, '次')],
+      ]} />
+    </section>
     {detail.failed && <p className="dd-use-note" role="status">暂时无法读取当天的分组明细。</p>}
     <Ring title="项目用量" source={breakdown.projects} />
     <Ring title="分工具用量" source={breakdown.tools} cache />

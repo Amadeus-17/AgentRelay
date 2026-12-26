@@ -627,9 +627,10 @@ class GatewayConnectionEngineTest {
         return prefix + "a".repeat(padLength) + suffix
     }
 
-    @Test fun validateChatFrameAllowsAllTwelveProviderRpcMethodsRejectsUnknownAndEnforcesExactSizeBounds() {
+    @Test fun validateChatFrameAllowsAllProviderRpcMethodsRejectsUnknownAndEnforcesExactSizeBounds() {
         val antigravityMethods = listOf(
             "provider/antigravity/send",
+            "provider/antigravity/queue/update",
             "provider/antigravity/stopNext",
             "provider/antigravity/create",
             "provider/antigravity/control/submit",
@@ -647,9 +648,9 @@ class GatewayConnectionEngineTest {
             "provider/claude/operation/get",
         )
         val allProviderMethods = antigravityMethods + claudeTextMethods + claudeControlMethods
-        assertEquals(12, allProviderMethods.size)
+        assertEquals(13, allProviderMethods.size)
 
-        // All 12 provider WS RPC methods pass validation and register pending RPC receipts in SyncWatchGate.
+        // All listed provider WS RPC methods pass validation and register pending RPC receipts in SyncWatchGate.
         val gate = SyncWatchGate()
         gate.park()
         for ((index, method) in allProviderMethods.withIndex()) {

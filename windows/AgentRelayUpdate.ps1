@@ -263,7 +263,9 @@ function Get-RelayHealth {
 }
 
 function Start-RelayTray ([string]$Root) {
-    return Start-Process -FilePath (Join-Path $Root 'DeskDuo.exe') -WorkingDirectory $Root -WindowStyle Hidden -PassThru
+    # The interactive WinForms tray has no console and opens no window at launch.
+    # SW_HIDE would hide the first dialog the user explicitly opens after updating.
+    return Start-Process -FilePath (Join-Path $Root 'DeskDuo.exe') -WorkingDirectory $Root -WindowStyle Normal -PassThru
 }
 
 function Wait-RelayReady ([string]$Root, $Tray, [bool]$RequireCodex, [string[]]$PhoneListeners) {

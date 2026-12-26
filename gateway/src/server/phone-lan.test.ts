@@ -5,7 +5,7 @@ import { EventEmitter } from 'node:events';
 import { expect, it, vi } from 'vitest';
 
 const fixture = vi.hoisted(() => ({
-  address: '10.181.1.20',
+  address: '10.20.1.20',
   opened: [] as string[],
   closed: [] as string[],
   servers: [] as Array<EventEmitter & { keepAliveTimeout?: number; headersTimeout?: number }>,
@@ -43,7 +43,7 @@ vi.mock('node:https', () => ({
 import { generatePhoneLanIdentity, phoneLan } from './phone-lan.js';
 
 it('retires the previous LAN listener and advertises a renewed DHCP address on the same certificate', async () => {
-  fixture.address = '10.181.1.20';
+  fixture.address = '10.20.1.20';
   fixture.opened.length = 0;
   fixture.closed.length = 0;
   fixture.servers.length = 0;
@@ -54,12 +54,12 @@ it('retires the previous LAN listener and advertises a renewed DHCP address on t
   try {
     await vi.advanceTimersByTimeAsync(0);
     const original = listener.status();
-    expect(original.lanUrls).toEqual(['https://10.181.1.20:4547']);
-    fixture.address = '10.181.1.25';
+    expect(original.lanUrls).toEqual(['https://10.20.1.20:4547']);
+    fixture.address = '10.20.1.25';
     await vi.advanceTimersByTimeAsync(5000);
-    expect(listener.status()).toEqual({ lanUrls: ['https://10.181.1.25:4547'], fingerprint: original.fingerprint });
-    expect(fixture.opened).toEqual(['10.181.1.20', '10.181.1.25']);
-    expect(fixture.closed).toEqual(['10.181.1.20']);
+    expect(listener.status()).toEqual({ lanUrls: ['https://10.20.1.25:4547'], fingerprint: original.fingerprint });
+    expect(fixture.opened).toEqual(['10.20.1.20', '10.20.1.25']);
+    expect(fixture.closed).toEqual(['10.20.1.20']);
   } finally {
     listener.close();
     vi.useRealTimers();
@@ -68,7 +68,7 @@ it('retires the previous LAN listener and advertises a renewed DHCP address on t
 });
 
 it('configures keepalive timeouts and socket keepalive/TCP_NODELAY only for allowed LAN peers', async () => {
-  fixture.address = '10.181.1.30';
+  fixture.address = '10.20.1.30';
   fixture.opened.length = 0;
   fixture.closed.length = 0;
   fixture.servers.length = 0;
@@ -104,4 +104,14 @@ it('configures keepalive timeouts and socket keepalive/TCP_NODELAY only for allo
     vi.useRealTimers();
     await rm(data, { recursive: true, force: true });
   }
+});
+
+it('advertises the current physical LAN before any host-only VM adapters, including after DHCP renewal', async () => {
+  const { advertisedLanAddresses } = await import('./phone-lan.js');
+  const interfaces = {
+    'VMware Network Adapter VMnet1': [{ address: '192.168.179.1' }],
+    Ethernet: [{ address: '192.168.10.9' }],
+  } as ReturnType<typeof import('node:os').networkInterfaces>;
+  expect(advertisedLanAddresses(interfaces, new Set(['192.168.179.1', '192.168.10.9', '192.168.10.7']))).toEqual(['192.168.10.9']);
+  expect(advertisedLanAddresses(interfaces, new Set(['192.168.179.1']))).toEqual(['192.168.179.1']);
 });

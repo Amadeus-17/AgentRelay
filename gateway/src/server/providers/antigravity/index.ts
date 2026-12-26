@@ -1,5 +1,6 @@
 import express, { type Request } from 'express';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { readdir } from 'node:fs/promises';
 import type { ServerMessage } from '../../../shared/protocol.js';
 import { ProviderRpcError } from '../../../shared/provider-rpc.js';
@@ -8,8 +9,8 @@ import { AntigravityHistoryError, conversationTitleText, readAntigravityHistory,
 import { AntigravityImageStore, AntigravityImageStoreError } from './image-store.js';
 import { createRequest, defaultCreateModel, markReceiptApplied, modelId, parseAntigravityImages, pendingOperation, readOperation, readRequest, sameRequest,
   type AntigravityImageAttachment, type HostRequest, type Operation } from './operations.js';
-import { defaultConfigPath, installationEnabled, loadConfig, maxPrompt, provider, readHeartbeat, readJournal, record, utc, uuid,
-  type Conversation, type HostTransport, type ProviderConfig } from './state.js';
+import { defaultConfigPath, installationEnabled, loadConfig, maxPrompt, provider, readHeartbeat, readJournal, readLocal, record, summarizeAntigravityActivity, utc, uuid,
+  type BackgroundActivityState, type Conversation, type HostTransport, type ProviderConfig } from './state.js';
 import { readAntigravityUsage } from './usage.js';
 import { createAntigravityQuotaReader, type AntigravityQuota } from './quota.js';
 import { globalConversations, readCatalogue, type CatalogueEntry } from './catalog.js';
@@ -86,12 +87,23 @@ function view(conversation: Conversation, host: HostView) {
     startedAt: status === 'running' ? conversation.runStartedAt ?? null : null,
     lastEvent: conversation.lastHook,
   } : null;
-  const backgroundRunning = conversation.backgroundRunning === true;
-  return { id, updatedAt, status: status === 'running' ? status : 'idle' as const,
-    revision: backgroundRunning && !transport?.backgroundSend ? null : revision, canSteer,
-    ...(backgroundRunning ? { backgroundRunning } : {}),
+  const online = Boolean(transport);
+  const foregroundActive = status === 'running' || status === 'waiting';
+  const backgroundRunning = online && !foregroundActive && conversation.backgroundRunning === true;
+  const backgroundState: BackgroundActivityState | null = backgroundRunning
+    ? 'active'
+    : !foregroundActive && (conversation.backgroundState === 'stale' || (!online && conversation.backgroundRunning === true))
+      ? 'stale'
+      : null;
+  const backgroundUpdatedAt = backgroundState ? conversation.backgroundUpdatedAt ?? null : null;
+  const hasBackground = backgroundRunning || backgroundState === 'stale';
+  return { id, updatedAt, status: foregroundActive ? status : 'idle' as const,
+    revision: hasBackground && !transport?.backgroundSend ? null : revision, canSteer,
+    backgroundRunning,
+    backgroundState,
+    backgroundUpdatedAt,
     runtime, queuedOperation,
-    ...(transport?.queue ? { canQueue: canSteer } : {}),
+    ...(transport?.queue ? { canQueue: canSteer || Boolean(backgroundRunning && transport.queueActions) } : {}),
     ...(transport?.stopNext ? { canStopNext: canSteer } : {}),
     ...(conversation.completion ? { completion: conversation.completion } : {}),
     ...(catalogue ? { hasHistory: catalogue.hasHistory,
@@ -139,6 +151,10 @@ export interface AntigravityStatusSnapshot {
   indexing?: boolean;
   conversationCount?: number;
   runningCount?: number;
+  waitingCount?: number;
+  backgroundCount?: number;
+  staleBackgroundCount?: number;
+  activityVersion?: string;
   capabilities: Record<string, boolean>;
 }
 
@@ -282,7 +298,8 @@ export function antigravityRouter({
     for (const request of pending.values()) {
       if (request.mode !== 'queue' || reservedQueues.get(queueKey(request)) !== request.opId) continue;
       const conversation = conversations.get(request.conversationId);
-      const revision = conversation?.runRevision ?? conversation?.completion?.revision;
+      const revision = conversation?.backgroundRunning && conversation.revision === request.revision
+        ? conversation.revision : conversation?.runRevision ?? conversation?.completion?.revision;
       if (revision !== request.revision) continue;
       queues.set(request.conversationId, {
         opId: request.opId, revision, createdAt: request.createdAt, expiresAt: request.expiresAt, status: 'pending',
@@ -304,10 +321,28 @@ export function antigravityRouter({
       const [records, transport, scanned] = await Promise.all([
         readJournal(config.directory, now, config.enabledAt), readHeartbeat(config.directory, now), readCatalogue(config),
       ]);
-      const observed = new Map([...records].map(([id, conversation]) => [
-        id, transport ? conversation
-          : { ...conversation, status: 'unknown' as const, revision: null, canSteer: false },
-      ]));
+      const observed = new Map<string, Conversation>([...records].map(([id, conversation]) => {
+        if (transport) return [id, conversation];
+        const hadBackground = conversation.backgroundRunning === true || conversation.backgroundState === 'stale';
+        if (hadBackground) {
+          return [id, {
+            ...conversation,
+            status: 'unknown' as const,
+            revision: null,
+            canSteer: false,
+            backgroundRunning: false,
+            backgroundState: 'stale' as const,
+          }];
+        }
+        const { backgroundState: _bgState, backgroundUpdatedAt: _bgAt, ...rest } = conversation;
+        return [id, {
+          ...rest,
+          status: 'unknown' as const,
+          revision: null,
+          canSteer: false,
+          backgroundRunning: false,
+        }];
+      }));
       const conversations = config.scope === 'global' ? globalConversations(scanned, observed) : observed;
       if (!initialRead) await recoverOperations(config);
       for (const request of pending.values()) {
@@ -352,6 +387,10 @@ export function antigravityRouter({
       }
       const next = { conversations, transport, catalogue: scanned.items, queues: pendingQueues(conversations),
         indexing: config.scope === 'global' && scanned.indexing };
+      const activity = {
+        conversationCount: conversations.size,
+        ...summarizeAntigravityActivity(conversations.values(), Boolean(transport)),
+      };
       if (initialRead) {
         for (const [id, conversation] of conversations) {
           const before = host.conversations.get(id);
@@ -360,10 +399,12 @@ export function antigravityRouter({
           const previous = before && view(before, host);
           if (previous && !hasHistoryChanged && previous.status === latest.status && previous.revision === latest.revision &&
             previous.backgroundRunning === latest.backgroundRunning &&
+            previous.backgroundState === latest.backgroundState &&
+            previous.backgroundUpdatedAt === latest.backgroundUpdatedAt &&
             previous.canSteer === latest.canSteer && previous.canQueue === latest.canQueue &&
             previous.canStopNext === latest.canStopNext && previous.nativeRevision === latest.nativeRevision &&
             previous.queuedOperation?.opId === latest.queuedOperation?.opId) continue;
-          emit('conversation/changed', { ...latest, conversationId: id, historyChanged: hasHistoryChanged });
+          emit('conversation/changed', { ...latest, conversationId: id, historyChanged: hasHistoryChanged, activity });
         }
         if (config.scope === 'global' && (host.indexing !== next.indexing ||
           [...host.catalogue].some(([id, item]) => !next.catalogue.has(id) || item.title !== next.catalogue.get(id)?.title))) {
@@ -413,24 +454,23 @@ export function antigravityRouter({
       list: Boolean(config), history: Boolean(config), send: transport?.kind === 'native', steer: online, stop: controls,
       createConversation: config?.scope === 'global' && Boolean(transport?.createProjects.size), setModel: controls, approve: controls,
       ...(controls ? { conversationControl: true } : {}),
+      ...(native && transport?.queueActions ? { queueActions: true } : {}),
       ...(transport?.queue ? { queue: true } : {}), ...(transport?.stopNext ? { stopNext: true } : {}),
       ...(transport?.attachHistory ? { attachHistory: true } : {}),
       ...(config?.scope === 'global' && transport?.kind === 'native' ? { nativeSend: true } : {}),
       ...(config?.scope === 'global' && transport?.nativeControls === true ? { images: true } : {}),
     };
     const conversationCount = snapshot ? snapshot.conversations.size : 0;
-    let runningCount = 0;
-    if (snapshot) {
-      for (const c of snapshot.conversations.values()) {
-        const currentStatus: string = c.status;
-        if (currentStatus === 'running' || currentStatus === 'waiting') runningCount += 1;
-      }
-    }
+    const activity = snapshot
+      ? summarizeAntigravityActivity(snapshot.conversations.values(), online)
+      : { runningCount: 0, waitingCount: 0, backgroundCount: 0, staleBackgroundCount: 0, activityVersion: '0000000000000000' };
     return {
       http: {
         provider,
         status,
         capabilities,
+        conversationCount,
+        ...activity,
         ...(config?.scope === 'global' ? { scope: 'global' as const, indexing: snapshot?.indexing ?? true } : {}),
       },
       snapshot: {
@@ -439,7 +479,7 @@ export function antigravityRouter({
         ...(scope ? { scope } : {}),
         ...(indexing !== undefined ? { indexing } : {}),
         conversationCount,
-        runningCount,
+        ...activity,
         capabilities,
       } satisfies AntigravityStatusSnapshot,
     };
@@ -497,7 +537,7 @@ export function antigravityRouter({
     const config = await requireConfig();
     const { transport } = await refresh(config);
     const data = config.scope === 'global' && transport ? [...transport.createProjects.values()] : [];
-    res.json({ provider, data });
+    res.json({ provider, data, ...(data.length && transport?.modelMenu ? { modelMenu: transport.modelMenu } : {}) });
   });
 
   async function handleCreate(rawProjectId: unknown, rawBody: unknown) {
@@ -519,6 +559,9 @@ export function antigravityRouter({
       const { transport } = await refresh(config);
       if (config.scope !== 'global' || !transport?.createProjects.size || !await installationEnabled(config)) {
         return HttpError(503, 'create_unavailable', 'Antigravity 暂时无法新建会话，草稿已保留。');
+      }
+      if (proposal.model === 'follow-desktop' && !transport.modelMenu?.desktopId) {
+        return HttpError(409, 'state_changed', '暂时无法确认桌面模型，请重新选择。');
       }
       if (!transport.createProjects.has(projectId)) {
         return HttpError(404, 'project_not_verified', '该 Antigravity 项目暂不可选，草稿已保留。');
@@ -580,12 +623,11 @@ export function antigravityRouter({
     res.status(202).json(await readOperation(config.directory, stored, now));
   });
 
-  router.get('/conversations', async (req, res) => {
+  async function listConversations(limit: number, cursor?: string) {
     const config = await requireConfig();
     const snapshot = await refresh(config);
     const { conversations, catalogue, indexing } = snapshot;
-    const anchor = listAnchor(req.query.cursor);
-    const limit = readLimit(req.query.limit, 30);
+    const anchor = listAnchor(cursor);
     const ordered = [...conversations.values()].sort(sortOrder).filter(entry => !anchor || sortOrder(entry, anchor) > 0);
     const page = ordered.slice(0, limit);
     const data = [];
@@ -608,20 +650,30 @@ export function antigravityRouter({
     const last = page.at(-1);
     const nextCursor = ordered.length > limit && last
       ? Buffer.from(JSON.stringify({ id: last.id, updatedAt: last.updatedAt })).toString('base64url') : null;
-    res.json({ provider, data, nextCursor, ...(config.scope === 'global' ? { indexing } : {}) });
-  });
+    const activity = {
+      conversationCount: conversations.size,
+      ...summarizeAntigravityActivity(conversations.values(), Boolean(snapshot.transport)),
+    };
+    return { provider, data, nextCursor, activity, ...(config.scope === 'global' ? { indexing } : {}) };
+  }
 
-  router.get('/conversations/:id/messages', async (req, res) => {
+  async function conversationHistory(rawId: string, limit: number, before?: string) {
     const config = await requireConfig();
-    const id = parseId(req.params.id);
+    const id = parseId(rawId);
     const { conversation, current } = await confirmedConversation(config, id);
-    const before = optionalCursor(req.query.before);
     const sent = sentByConversation.get(id);
     const page = await readAntigravityHistory(config.transcriptRoot, id,
-      { limit: readLimit(req.query.limit, 40), ...(before ? { before } : {}), ...(sent ? { sent } : {}) });
+      { limit, ...(before ? { before } : {}), ...(sent ? { sent } : {}) });
     await reconcileHistory(page, id, config.directory);
-    res.json({ provider, conversationId: id, ...view(conversation, current),
-      items: page.items, nextCursor: page.nextCursor });
+    return { provider, conversationId: id, ...view(conversation, current),
+      items: page.items, nextCursor: page.nextCursor };
+  }
+
+  router.get('/conversations', async (req, res) => {
+    res.json(await listConversations(readLimit(req.query.limit, 30), optionalCursor(req.query.cursor)));
+  });
+  router.get('/conversations/:id/messages', async (req, res) => {
+    res.json(await conversationHistory(req.params.id, readLimit(req.query.limit, 40), optionalCursor(req.query.before)));
   });
 
   router.get('/conversations/:id/usage', async (req, res) => {
@@ -721,8 +773,9 @@ export function antigravityRouter({
         return stateChanged();
       }
     } else if (conversation.revision !== proposal.revision || (proposal.mode === 'idle' &&
-      (conversation.status !== 'idle' || conversation.backgroundRunning && !current.transport.backgroundSend))
-      || (proposal.mode !== 'idle' && !conversation.canSteer)) return stateChanged();
+      (conversation.status !== 'idle' || (conversation.backgroundRunning || conversation.backgroundState === 'stale') && !current.transport.backgroundSend))
+      || (proposal.mode !== 'idle' && !conversation.canSteer &&
+        !(proposal.mode === 'queue' && conversation.backgroundRunning && current.transport.queueActions))) return stateChanged();
     if (proposal.mode === 'queue' && !current.transport.queue || stop && !current.transport.stopNext) {
       return HttpError(501, 'unsupported', '请更新 Windows 上的 Antigravity 适配器。');
     }
@@ -793,6 +846,64 @@ export function antigravityRouter({
     }
   });
 
+  async function handleQueueUpdate(params: Record<string, unknown>) {
+    const conversationId = parseId(params.conversationId);
+    const opId = parseId(params.opId);
+    const targetOpId = parseId(params.targetOpId);
+    const { action } = params;
+    if (opId === targetOpId || action !== 'cancel' && action !== 'send_now' ||
+        Object.keys(params).some(key => !['conversationId', 'opId', 'targetOpId', 'action'].includes(key))) {
+      return HttpError(400, 'invalid_request', '排队操作参数无效。');
+    }
+    const config = await requireConfig();
+    const { current } = await confirmedConversation(config, conversationId);
+    if (config.scope !== 'global' || !config.installationId || !current.transport?.nativeControls ||
+        !current.transport.queueActions) return HttpError(503, 'unsupported', '请更新电脑端后再管理排队消息。');
+    const read = async (area: 'requests' | 'receipts', key: string) => record(JSON.parse(await readLocal(
+      path.join(config.directory, area, key + '.json'), config.directory, area === 'requests' ? 2 * 1024 * 1024 : 65536)));
+    const target = await read('requests', targetOpId).catch(() => null);
+    if (!target || target.opId !== targetOpId || target.conversationId !== conversationId || target.dispatchJournal !== 1 ||
+        !['queue', 'idle', 'native', 'native_model_send'].includes(String(target.mode)) ||
+        (config.enabledAt && (utc(target.createdAt) ?? '') < config.enabledAt)) return stateChanged();
+    const now = clock();
+    const identity = { opId, targetOpId, conversationId, action };
+    const created = await createRequest(config.directory, {
+      opId, targetOpId, conversationId, action, mode: 'native_queue_update', text: '', revision: opId,
+      createdAt: new Date(now).toISOString(), expiresAt: new Date(now + 15_000).toISOString(),
+    });
+    if (!created) {
+      const existing = await read('requests', opId);
+      if (existing.mode !== 'native_queue_update' || existing.opId !== opId || existing.action !== action ||
+          existing.targetOpId !== targetOpId || existing.conversationId !== conversationId) {
+        return HttpError(409, 'operation_conflict', '操作编号已被使用。');
+      }
+    }
+    // Only poll the action receipt. A timeout must never resubmit the turn.
+    for (let attempt = 0; attempt < 80; attempt++) {
+      const result = await read('receipts', opId).catch(() => null);
+      if (result?.opId === opId) {
+        const status = result.status;
+        if (status === 'applied') {
+          const original = pending.get(targetOpId);
+          if (original && reservedQueues.get(queueKey(original)) === targetOpId) reservedQueues.delete(queueKey(original));
+          pending.delete(targetOpId);
+          awaitingHistory.delete(targetOpId);
+          remembered.delete(targetOpId);
+          const messages = sentByConversation.get(conversationId);
+          if (messages) sentByConversation.set(conversationId, messages.filter(row => row.opId !== targetOpId));
+          if (action === 'send_now') {
+            const request = await readRequest(config.directory, targetOpId);
+            if (request) rememberSent(request, await readOperation(config.directory, request, clock()));
+          }
+        }
+        return { ...identity, status: status === 'applied' || status === 'failed' || status === 'state_changed'
+          ? status : 'unknown', ...(result.code === 'queue_removed_send_failed' ? { code: result.code } : {}) };
+      }
+      await delay(140);
+    }
+    return { ...identity, status: 'unknown' };
+  }
+
   async function rpc(method: string, rawParams: unknown): Promise<unknown> {
     const params = record(rawParams);
     const isRead = method === 'provider/antigravity/operation/get' || method === 'provider/antigravity/control/operation/get';
@@ -802,6 +913,7 @@ export function antigravityRouter({
           const { conversationId, ...body } = params;
           return await handleSend(conversationId, body, false);
         }
+        case 'provider/antigravity/queue/update': return await handleQueueUpdate(params);
         case 'provider/antigravity/stopNext': {
           const { conversationId, ...body } = params;
           return await handleSend(conversationId, { ...body, how: 'next_invocation' }, true);
@@ -834,6 +946,6 @@ export function antigravityRouter({
     }
   }
 
-  return Object.assign(router, { rpc, statusSnapshot });
+  return Object.assign(router, { rpc, statusSnapshot, reads: { list: listConversations, history: conversationHistory } });
 }
 

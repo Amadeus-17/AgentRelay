@@ -4,7 +4,13 @@ const config: CapacitorConfig = {
   appId: 'local.deskduo.app',
   appName: 'AgentRelay',
   webDir: 'dist',
-  backgroundColor: '#0B0B0E',
+  backgroundColor: '#1e222a',
+  android: {
+    // MainActivity installs a single unified WindowInsets listener covering
+    // systemBars, displayCutout, and docked IME so Capacitor's edgeToEdgeHandler
+    // never drops IME insets or fights our WebView margins.
+    adjustMarginsForEdgeToEdge: 'disable',
+  },
   server: {
     androidScheme: 'https',
   },

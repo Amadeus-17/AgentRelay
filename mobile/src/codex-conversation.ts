@@ -7,7 +7,7 @@ import type { CodexThread } from './codex-threads';
 import { ChatActionError, type CodexChannel } from './codex-channel';
 import { openCodexDraft } from './codex-drafts';
 import { discardDraftImages, imageTurnInput, importDraftImages, maxImages } from './codex-images';
-import { CodexHistoryPagination } from './codex-history-pagination';
+import { HistoryPagination } from './history-pagination';
 import { CodexRequests, requestCard, responseFor, type CodexRequestResponse } from './codex-requests';
 import { CodexTimeline, type CodexMessage } from './codex-timeline';
 import { gateway, isGatewayReadInterrupted, nextInterruptedReadDelay } from './gateway';
@@ -53,7 +53,7 @@ function conversationState(channel: CodexChannel, threadId: string, origin?: str
     draft: openCodexDraft(origin, threadId), snapshot: undefined as Snapshot | undefined,
     oldEpochs: new Set<string>(), messages: [] as CodexMessage[], cachedMessages,
     details: new Map<string, Promise<void>>(),
-    history: new CodexHistoryPagination(), readToken: null as symbol | null,
+    history: new HistoryPagination(), readToken: null as symbol | null,
     loaded: false, loading: false, readAgain: false, error: '', actionError: '', actionNotice: '',
     approvalProblem: undefined as string | undefined,
     frame: 0, readRetry: 0, readRetryAttempt: 0, connection: null as symbol | null,

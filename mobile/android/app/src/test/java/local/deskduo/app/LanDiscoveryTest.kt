@@ -15,11 +15,11 @@ class LanDiscoveryTest {
 
         // Matches 16-hex TXT fp prefix even with a custom service name.
         assertEquals(
-            "https://10.181.65.171:4547",
+            "https://10.20.65.171:4547",
             parseDiscoveredLanUrl(
                 serviceName = "DeskDuo-Desktop",
                 txtFp = "  ABCDEF0123456789 ",
-                host = "10.181.65.171",
+                host = "10.20.65.171",
                 port = 4547,
                 expectedFingerprint = expectedFp,
             ),
@@ -27,11 +27,11 @@ class LanDiscoveryTest {
 
         // Matches instance name agentrelay-<fp12> even without TXT fp.
         assertEquals(
-            "https://192.168.3.7:4547",
+            "https://192.168.10.7:4547",
             parseDiscoveredLanUrl(
                 serviceName = "agentrelay-abcdef012345",
                 txtFp = null,
-                host = "192.168.3.7",
+                host = "192.168.10.7",
                 port = 4547,
                 expectedFingerprint = expectedFp,
             ),
@@ -57,7 +57,7 @@ class LanDiscoveryTest {
             parseDiscoveredLanUrl(
                 serviceName = "agentrelay-000000000000",
                 txtFp = "0000000000000000",
-                host = "10.181.65.171",
+                host = "10.20.65.171",
                 port = 4547,
                 expectedFingerprint = expectedFp,
             ),
@@ -68,7 +68,7 @@ class LanDiscoveryTest {
             parseDiscoveredLanUrl(
                 serviceName = "custom-instance",
                 txtFp = "abcdef01234",
-                host = "10.181.65.171",
+                host = "10.20.65.171",
                 port = 4547,
                 expectedFingerprint = expectedFp,
             ),
@@ -79,16 +79,16 @@ class LanDiscoveryTest {
             parseDiscoveredLanUrl(
                 serviceName = "agentrelay-abcdef012345-evil",
                 txtFp = null,
-                host = "10.181.65.171",
+                host = "10.20.65.171",
                 port = 4547,
                 expectedFingerprint = expectedFp,
             ),
         )
 
         // Invalid expectedFingerprint formats.
-        assertNull(parseDiscoveredLanUrl("agentrelay-abcdef012345", null, "10.181.65.171", 4547, null))
-        assertNull(parseDiscoveredLanUrl("agentrelay-abcdef012345", null, "10.181.65.171", 4547, "short"))
-        assertNull(parseDiscoveredLanUrl("agentrelay-abcdef012345", null, "10.181.65.171", 4547, "A".repeat(64)))
+        assertNull(parseDiscoveredLanUrl("agentrelay-abcdef012345", null, "10.20.65.171", 4547, null))
+        assertNull(parseDiscoveredLanUrl("agentrelay-abcdef012345", null, "10.20.65.171", 4547, "short"))
+        assertNull(parseDiscoveredLanUrl("agentrelay-abcdef012345", null, "10.20.65.171", 4547, "A".repeat(64)))
 
         // Rejects public, Tailnet, loopback, link-local, IPv6, and null hosts.
         for (badHost in listOf(null, "", "8.8.8.8", "100.64.0.83", "127.0.0.1", "169.254.10.20", "fe80::1", "pc.local")) {
@@ -111,7 +111,7 @@ class LanDiscoveryTest {
                 parseDiscoveredLanUrl(
                     serviceName = "agentrelay-abcdef012345",
                     txtFp = "abcdef0123456789",
-                    host = "10.181.65.171",
+                    host = "10.20.65.171",
                     port = badPort,
                     expectedFingerprint = expectedFp,
                 ),
@@ -190,11 +190,11 @@ class LanDiscoveryTest {
 
     @Test
     fun normalizeManualLanOriginValidatesPrivateIpv4AndPortBounds() {
-        assertEquals("https://10.181.65.171:4547", normalizeManualLanOrigin("10.181.65.171"))
-        assertEquals("https://10.181.65.171:4547", normalizeManualLanOrigin("  10.181.65.171:4547  "))
-        assertEquals("https://192.168.3.7:4547", normalizeManualLanOrigin("https://192.168.3.7:4547"))
-        assertEquals("https://192.168.3.7:4547", normalizeManualLanOrigin("https://192.168.3.7:4547/"))
-        assertEquals("https://192.168.3.7:5001", normalizeManualLanOrigin("192.168.3.7", port = 5001))
+        assertEquals("https://10.20.65.171:4547", normalizeManualLanOrigin("10.20.65.171"))
+        assertEquals("https://10.20.65.171:4547", normalizeManualLanOrigin("  10.20.65.171:4547  "))
+        assertEquals("https://192.168.10.7:4547", normalizeManualLanOrigin("https://192.168.10.7:4547"))
+        assertEquals("https://192.168.10.7:4547", normalizeManualLanOrigin("https://192.168.10.7:4547/"))
+        assertEquals("https://192.168.10.7:5001", normalizeManualLanOrigin("192.168.10.7", port = 5001))
         assertEquals("https://172.16.0.9:8443", normalizeManualLanOrigin("172.16.0.9:8443"))
         assertEquals("https://172.31.255.254:65535", normalizeManualLanOrigin("https://172.31.255.254:65535"))
 
@@ -213,13 +213,13 @@ class LanDiscoveryTest {
             "169.254.1.5",
             "deskduo.local",
             "fixture.ts.net",
-            "http://10.181.65.171:4547",
-            "https://10.181.65.171:4547/api",
-            "https://user:pass@10.181.65.171:4547",
-            "10.181.65.171:0",
-            "10.181.65.171:65536",
-            "10.181.65.171:-1",
-            "10.181.65.171:abc",
+            "http://10.20.65.171:4547",
+            "https://10.20.65.171:4547/api",
+            "https://user:pass@10.20.65.171:4547",
+            "10.20.65.171:0",
+            "10.20.65.171:65536",
+            "10.20.65.171:-1",
+            "10.20.65.171:abc",
             "10.01.0.1",
         )
         for (bad in invalidInputs) {
@@ -227,9 +227,9 @@ class LanDiscoveryTest {
         }
 
         // Rejects out-of-range fallback port parameter.
-        assertNull(normalizeManualLanOrigin("10.181.65.171", port = 0))
-        assertNull(normalizeManualLanOrigin("10.181.65.171", port = -4547))
-        assertNull(normalizeManualLanOrigin("10.181.65.171", port = 65536))
+        assertNull(normalizeManualLanOrigin("10.20.65.171", port = 0))
+        assertNull(normalizeManualLanOrigin("10.20.65.171", port = -4547))
+        assertNull(normalizeManualLanOrigin("10.20.65.171", port = 65536))
     }
 
     @Test
@@ -238,18 +238,18 @@ class LanDiscoveryTest {
             parseDiscoveredLanUrl(
                 serviceName = "agentrelay-abcdef012345",
                 txtFp = "abcdef0123456789",
-                host = "10.181.65.171",
+                host = "10.20.65.171",
                 port = 4547,
                 expectedFingerprint = expectedFp,
             ),
         ).toHttpUrl().toString()
-        val manual = requireNotNull(normalizeManualLanOrigin("10.181.65.171")).toHttpUrl().toString()
-        assertEquals("https://10.181.65.171:4547/", discovered)
+        val manual = requireNotNull(normalizeManualLanOrigin("10.20.65.171")).toHttpUrl().toString()
+        assertEquals("https://10.20.65.171:4547/", discovered)
         assertEquals(discovered, manual)
 
         var stored: String? = null
         val memory = PhoneRouteMemory({ stored }, { stored = it })
-        val netKey = phoneRouteNetworkKey(listOf(InetAddress.getByName("10.181.70.12") to 16))
+        val netKey = phoneRouteNetworkKey(listOf(InetAddress.getByName("10.20.70.12") to 16))
         memory.remember(netKey, discovered)
         assertEquals(discovered, memory.remembered(netKey))
     }

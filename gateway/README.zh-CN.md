@@ -6,6 +6,8 @@
 
 通过手机或另一台电脑继续会话、审阅变更，并回答原生提问。
 
+AgentRelay 安卓版可选用[管家](docs/guide.zh-CN.md#agentrelay-管家)，沿用手机配对。WorkBuddy 会处理提问及匹配的会话片段。
+
 [English](README.md) · [简体中文](README.zh-CN.md)
 
 [![CI](https://github.com/CoralFlower325/Codex-remote/actions/workflows/ci.yml/badge.svg)](https://github.com/CoralFlower325/Codex-remote/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/CoralFlower325/Codex-remote?color=24292f)](https://github.com/CoralFlower325/Codex-remote/releases) ![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.19-43853d) [![MIT](https://img.shields.io/badge/license-MIT-0969da)](LICENSE)

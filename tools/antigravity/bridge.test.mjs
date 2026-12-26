@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, writeFileSync } from 'node:fs';
-import { appendFile, mkdir, mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, mkdtemp, readFile, rm, unlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -787,7 +787,7 @@ test('reads and prunes large image requests up to 2 MiB while rejecting malforme
   assert.equal(existsSync(oldReqFile), false);
 });
 
-test('global fullyIdle:false boundary rejects sends cleanly while LS is RUN_STATE_RUNNING and succeeds once LS enters RUN_STATE_IDLE', async t => {
+test('global fullyIdle:false boundary dispatches an ordinary message now and guards the same idle revision', async t => {
   const f = await makeGlobalFixture(t);
   const boundaryId = await f.addStop(false);
   const idleClaimKey = `idle-${f.conversationId}-${boundaryId}`;
@@ -824,22 +824,18 @@ test('global fullyIdle:false boundary rejects sends cleanly while LS is RUN_STAT
   const cli = { executable: 'unused.exe', idleTransport: 'native' };
   const tick = () => idleTick(f.cfg, cli, () => assert.fail('must not spawn'), undefined, undefined, controls);
 
-  // While LS is RUN_STATE_RUNNING, send is rejected with state_changed (no dispatchedAt) and releases the idle claim.
   const op1 = await f.queue('idle', boundaryId, '后台仍在运行');
   await tick();
-  assert.deepEqual(await f.receipt(op1), { opId: op1, status: 'state_changed', code: 'native_state_changed' });
-  assert.equal(sends.length, 0);
-  assert.equal(existsSync(f.below('claims', idleClaimKey)), false);
-
-  // Once LS reaches RUN_STATE_IDLE without emitting another Stop hook, a fresh opId on the same boundaryId dispatches cleanly.
+  const accepted = await f.receipt(op1);
+  assert.equal(accepted.status, 'accepted');
+  assert.deepEqual(accepted.result, { userInputStep: 4 });
+  assert.equal(sends[0].deliveryStrategy, 1);
+  assert.deepEqual(sends[0].items, [{ text: '后台仍在运行' }]);
   lsRunState = 'RUN_STATE_IDLE';
-  const op2 = await f.queue('idle', boundaryId, '后台已进入空闲');
+  const op2 = await f.queue('idle', boundaryId, '重复提交');
   await tick();
-  const receipt2 = await f.receipt(op2);
-  assert.equal(receipt2.status, 'accepted');
-  assert.deepEqual(receipt2.result, { userInputStep: 4 });
+  assert.equal((await f.receipt(op2)).status, 'state_changed');
   assert.equal(sends.length, 1);
-  assert.deepEqual(sends[0].items, [{ text: '后台已进入空闲' }]);
   assert.equal(existsSync(f.below('claims', idleClaimKey)), true);
 });
 
@@ -946,4 +942,155 @@ test('desktop manual stop without Stop hook heals via native_pending idle sync a
   assert.equal(events.at(-1).kind, 'stopped');
   assert.equal(events.at(-1).fullyIdle, true);
   assert.equal(events.at(-1).terminationReason, 'USER_CANCELED');
+});
+
+async function queueFixture(t, { keepMarker, loseDeleteReply, changeAfterDelete, failSend } = {}) {
+  const f = await makeGlobalFixture(t);
+  const brainRoot = path.join(f.root, 'brain');
+  const folder = path.join(brainRoot, f.conversationId, '.system_generated', 'messages');
+  const messageId = randomUUID(), trajectoryId = randomUUID();
+  const marker = path.join(folder, 'undelivered', messageId);
+  const file = path.join(folder, messageId + '.json');
+  const calls = [];
+  let count = 0;
+  const controls = createDesktopControls({
+    env: { ANTIGRAVITY_LS_ADDRESS: 'localhost:9876', ANTIGRAVITY_CSRF_TOKEN: 'fixture' },
+    async fetch(url, init) {
+      const method = url.split('/').at(-1);
+      const body = JSON.parse(init.body);
+      if (method === 'GetConversation') return Response.json({ conversation: {
+        id: f.conversationId, state: { runState: 'RUN_STATE_IDLE', updateTime: '2026-12-03T12:00:00Z' },
+      } });
+      if (method === 'GetCascadeTrajectory') return Response.json({ numTotalSteps: count, trajectory: {
+        cascadeId: f.conversationId, trajectoryId, executorMetadatas: [{ cascadeConfig: {
+          plannerConfig: { planModel: 'MODEL_GEMINI_FIXTURE', modelName: 'gemini-4-neon-high' },
+        } }],
+      } });
+      if (method === 'GetAvailableModels') return Response.json({ response: { models: {
+        'gemini-4-neon-high': { displayName: 'Gemini 4 Neon (High)', model: 'MODEL_GEMINI_FIXTURE', recommended: true },
+      } } });
+      if (['GetUserSettings', 'GetUserStatus'].includes(method)) return Response.json({});
+      calls.push({ method, body });
+      if (method === 'DeleteAgentMessage') {
+        if (!keepMarker) await unlink(marker);
+        if (changeAfterDelete) count++;
+        if (loseDeleteReply) throw Error('interrupted');
+      }
+      if (method === 'SendUserCascadeMessage' && failSend) return new Response(null, { status: 400 });
+      return Response.json({});
+    },
+  });
+  const tick = () => idleTick(f.cfg, { idleTransport: 'native' }, undefined, undefined, undefined, controls, { brainRoot });
+  const control = async (mode, data = {}) => {
+    const opId = randomUUID();
+    await writeFile(f.below('requests', opId + '.json'), JSON.stringify({
+      opId, mode, revision: opId, conversationId: f.conversationId, text: '', dispatchJournal: 1,
+      createdAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 30000).toISOString(), ...data,
+    }));
+    await tick();
+    return f.receipt(opId);
+  };
+  const update = (targetOpId, action) => control('native_queue_update', { targetOpId, action });
+  const native = async () => {
+    const revision = await f.addStop(false);
+    const target = await f.queue('idle', revision, 'fixture');
+    await mkdir(path.dirname(marker), { recursive: true });
+    await writeFile(marker, '');
+    const timestamp = new Date().toISOString();
+    const inner = Buffer.concat([Buffer.from([18, 7]), Buffer.from('fixture'), Buffer.from([154, 1, 36]), Buffer.from(target)]);
+    const stepPayload = Buffer.concat([Buffer.from([154, 1, inner.length]), inner]).toString('base64');
+    await writeFile(file, JSON.stringify({ sender: 'user', recipient: f.conversationId, id: messageId,
+      timestamp, deliveryStrategy: 'MESSAGE_DELIVERY_STRATEGY_WHEN_IDLE', stepPayload }));
+    await writeFile(f.below('receipts', target + '.json'), JSON.stringify({ opId: target, status: 'accepted', dispatchedAt: timestamp }));
+    const idleClaim = f.below('claims', 'idle-' + f.conversationId + '-' + revision);
+    await writeFile(idleClaim, '');
+    return { target, idleClaim };
+  };
+  return { ...f, tick, calls, native, control, update, marker, file, messageId };
+}
+
+test('recovers a legacy native wait by client ID and promotes exactly once, with no new message content', async t => {
+  const f = await queueFixture(t);
+  const { target } = await f.native();
+  const pending = await f.control('native_pending');
+  assert.deepEqual(pending.result.waitingDelivery, [{ opId: target, preview: 'fixture', hasImages: false }]);
+  assert.equal((await f.update(target, 'send_now')).status, 'applied');
+  assert.equal((await f.receipt(target)).status, 'accepted');
+  assert.deepEqual(f.calls.map(row => row.method), ['DeleteAgentMessage', 'SendUserCascadeMessage']);
+  assert.deepEqual(f.calls[0].body, { recipient: f.conversationId, messageId: f.messageId });
+  assert.equal(f.calls[1].body.clientMessageId, target);
+  assert.equal(f.calls[1].body.deliveryStrategy, 1);
+  assert.deepEqual(f.calls[1].body.items, [{ text: 'fixture' }]);
+  assert.equal((await f.update(target, 'send_now')).status, 'state_changed');
+  assert.equal(f.calls.length, 2);
+});
+
+test('cancelling a legacy native wait releases the idle revision without stopping a task', async t => {
+  const f = await queueFixture(t);
+  const { target, idleClaim } = await f.native();
+  assert.equal((await f.update(target, 'cancel')).status, 'applied');
+  assert.deepEqual(f.calls.map(row => row.method), ['DeleteAgentMessage']);
+  assert.equal((await f.receipt(target)).code, 'queue_cancelled');
+  assert.equal(existsSync(idleClaim), false);
+  assert.equal((await f.update(target, 'send_now')).status, 'state_changed');
+});
+
+test('rejects foreign recipients, non-user messages, malformed wire fields, and an already consumed marker', async t => {
+  const f = await queueFixture(t);
+  const { target } = await f.native();
+  const good = JSON.parse(await readFile(f.file, 'utf8'));
+  for (const overrides of [{ recipient: randomUUID() }, { sender: 'agent' }, { deliveryStrategy: 1 },
+    { stepPayload: Buffer.from(target).toString('base64') }, { stepPayload: 'mgH//////w8=' }]) {
+    await writeFile(f.file, JSON.stringify({ ...good, ...overrides }));
+    assert.equal((await f.update(target, 'send_now')).status, 'state_changed');
+  }
+  await writeFile(f.file, JSON.stringify(good));
+  await unlink(f.marker);
+  assert.equal((await f.update(target, 'cancel')).status, 'state_changed');
+  assert.deepEqual(f.calls, []);
+});
+
+test('never sends after an ambiguous withdrawal or a concurrent native step', async t => {
+  for (const options of [{ keepMarker: true }, { loseDeleteReply: true }, { changeAfterDelete: true }]) {
+    const f = await queueFixture(t, options);
+    const { target } = await f.native();
+    assert.equal((await f.update(target, 'send_now')).status, 'unknown');
+    await f.update(target, 'send_now');
+    assert.deepEqual(f.calls.map(row => row.method), ['DeleteAgentMessage']);
+  }
+});
+
+test('reports definite failure after a withdrawal and retains the original request without replay', async t => {
+  const f = await queueFixture(t, { failSend: true });
+  const { target } = await f.native();
+  assert.equal((await f.update(target, 'send_now')).code, 'queue_removed_send_failed');
+  assert.equal((await f.receipt(target)).status, 'failed');
+  assert.equal(JSON.parse(await readFile(f.below('requests', target + '.json'), 'utf8')).text, 'fixture');
+  await f.tick();
+  assert.equal(f.calls.length, 2);
+});
+
+test('fences an explicit queue before normal dispatch for promotion or cancellation', async t => {
+  for (const action of ['cancel', 'send_now']) {
+    const f = await queueFixture(t);
+    const target = await f.queue('queue', await f.addStop(true), 'fixture');
+    assert.equal((await f.update(target, action)).status, 'applied');
+    await f.tick();
+    assert.equal((await f.update(target, action)).status, 'state_changed');
+    assert.equal(f.calls.length, action === 'cancel' ? 0 : 1);
+    assert.equal((await f.receipt(target)).status, action === 'cancel' ? 'failed' : 'accepted');
+    if (action === 'send_now') assert.equal(f.calls[0].body.deliveryStrategy, 1);
+  }
+});
+
+test('explicit queue during background execution uses native idle wait without blocking immediate input', async t => {
+  const f = await queueFixture(t);
+  const boundary = await f.addStop(false);
+  const queued = await f.queue('queue', boundary, 'later');
+  await f.tick();
+  const immediate = await f.queue('idle', boundary, 'now');
+  await f.tick();
+  assert.equal((await f.receipt(queued)).status, 'accepted');
+  assert.equal((await f.receipt(immediate)).status, 'accepted');
+  assert.deepEqual(f.calls.map(({ body }) => body.deliveryStrategy), [2, 1]);
 });

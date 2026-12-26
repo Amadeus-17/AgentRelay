@@ -23,13 +23,13 @@ export function ChoiceSheet({ title, onClose, children }: {
     return () => { window.removeEventListener('dd-back', back, true); window.removeEventListener('agentrelay-close-media', onClose); };
   }, [onClose]);
 
-  return <dialog ref={ref} className="dd-card dd-choice-sheet" aria-label={title}
+  return <dialog ref={ref} className="dd-card dd-choice-sheet dd-sheet" aria-label={title}
     onCancel={event => { event.preventDefault(); onClose(); }} onClick={event => {
       if (event.target !== event.currentTarget) return;
       const { top, left, right } = event.currentTarget.getBoundingClientRect();
       if (event.clientY < top || event.clientX < left || event.clientX > right) onClose();
     }}>
-    <header className="dd-choice-head"
+    <header className="dd-choice-head dd-sheet-head"
       onTouchStart={event => { touchStart.current = event.touches[0]?.clientY ?? null; }}
       onTouchEnd={event => {
         if (touchStart.current !== null && event.changedTouches[0].clientY - touchStart.current > 55) onClose();
@@ -37,8 +37,8 @@ export function ChoiceSheet({ title, onClose, children }: {
       }}>
       <div className="dd-sheet-handle" aria-hidden="true" />
       <h2>{title}</h2>
-      <button className="dd-icon-btn" type="button" aria-label="关闭选择面板" onClick={onClose}><CloseIcon size={17} /></button>
+      <button className="dd-icon-btn dd-sheet-close" type="button" aria-label="关闭选择面板" onClick={onClose}><CloseIcon size={16} /></button>
     </header>
-    {children}
+    <div className="dd-sheet-body">{children}</div>
   </dialog>;
 }

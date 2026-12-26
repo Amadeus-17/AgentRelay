@@ -1,3 +1,4 @@
+import { HistoryPagination } from './history-pagination';
 import { writeCriticalStorage } from './mobile-storage';
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { antigravityConversationTitle, antigravityMessageProjection, antigravitySystemNote } from './antigravity-text';
@@ -14,13 +15,234 @@ import {
   maxAntigravityImages, type DraftImage,
 } from './codex-images';
 import { conversationKey, type ConversationRef } from './conversation-ref';
-import { gateway, isGatewayReadInterrupted, nextInterruptedReadDelay, type AntigravityConversation, type AntigravityConversationState, type AntigravityGatewayError,
-  type AntigravityHistory, type AntigravityOperation, type AntigravityStatus } from './gateway';
+import { gateway, isGatewayReadInterrupted, nextInterruptedReadDelay, type AntigravityControlSnapshot, type AntigravityConversation, type AntigravityConversationState, type AntigravityGatewayError,
+  type AntigravityHistory, type AntigravityOperation, type AntigravityPage, type AntigravityStatus } from './gateway';
 import { readChatHistoryCache, useChatHistoryCacheWriter } from './history-cache';
 import { desktopHistoryImage, type HistoryImageSource } from './history-media';
-import type { ChatActions, ChatMessageModel, ChatModel, ThreadSummaryModel } from './ui/types';
+import {
+  computeAgentActivityVersion,
+  countAgentActivity,
+  legacyGatewayNeedsActivityRefresh,
+  overviewNeedsListRefresh,
+  type AgentActivity,
+  type GlobalActivityOverview,
+} from './ui/agent-lights';
+import type { ChatActions, ChatMessageModel, ChatModel, ThreadBackgroundState, ThreadSummaryModel } from './ui/types';
 
 export const ANTIGRAVITY_STEER_IMAGES_ERROR = '下一步引导暂不支持附带图片，请等空闲或排队发送，草稿已保留。';
+export const ANTIGRAVITY_BACKGROUND_STALE_MS = 15 * 60_000;
+
+export type AntigravityConversationStateRecord = AntigravityConversationState & {
+  backgroundState?: ThreadBackgroundState | null;
+  backgroundUpdatedAt?: string | number | null;
+};
+
+export type AntigravityConversationRecord = AntigravityConversation & {
+  backgroundState?: ThreadBackgroundState | null;
+  backgroundUpdatedAt?: string | number | null;
+};
+
+export type AntigravityStatusOverview = AntigravityStatus & GlobalActivityOverview;
+export type AntigravityPageRecord = AntigravityPage & { activity?: GlobalActivityOverview };
+
+function parseTimestampMs(value: unknown): number | undefined {
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) return value;
+  if (typeof value === 'string') {
+    const parsed = Date.parse(value);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  return undefined;
+}
+
+function trustedBackgroundEvidenceMs(
+  input: Pick<AntigravityConversationStateRecord, 'backgroundUpdatedAt' | 'runtime'>,
+): number | undefined {
+  const direct = parseTimestampMs(input.backgroundUpdatedAt);
+  if (direct !== undefined) return direct;
+  // Legacy 0.6.85 gateways omit `backgroundUpdatedAt` but include the exact last `stopped` hook timestamp in `runtime.lastEvent`.
+  const hook = input.runtime?.lastEvent;
+  if (hook?.kind === 'stopped') return parseTimestampMs(hook.at);
+  return undefined;
+}
+
+export function normalizeAntigravityBackground(
+  input: Pick<AntigravityConversationStateRecord, 'backgroundRunning' | 'backgroundState' | 'backgroundUpdatedAt' | 'runtime'>,
+  now = Date.now(),
+): { backgroundRunning: boolean; backgroundState: ThreadBackgroundState | null; backgroundUpdatedAt: string | null } {
+  const parsedAt = trustedBackgroundEvidenceMs(input);
+  const isoAt = parsedAt !== undefined ? new Date(parsedAt).toISOString() : null;
+  if (input.backgroundState === null) {
+    return { backgroundRunning: false, backgroundState: null, backgroundUpdatedAt: null };
+  }
+  if (input.backgroundState === 'stale') {
+    return { backgroundRunning: false, backgroundState: 'stale', backgroundUpdatedAt: isoAt };
+  }
+  if (input.backgroundState === 'active' || input.backgroundRunning === true) {
+    // Missing timestamp (e.g. legacy 0.6.85 payload without hook evidence) NEVER asserts live active
+    // and NEVER stamps Date.now() on refresh — degrade cleanly to unverified `stale`.
+    if (parsedAt === undefined || now - parsedAt > ANTIGRAVITY_BACKGROUND_STALE_MS) {
+      return { backgroundRunning: false, backgroundState: 'stale', backgroundUpdatedAt: isoAt };
+    }
+    return { backgroundRunning: true, backgroundState: 'active', backgroundUpdatedAt: isoAt };
+  }
+  return { backgroundRunning: false, backgroundState: null, backgroundUpdatedAt: null };
+}
+
+export function mergeAntigravityConversationEvent(
+  row: AntigravityConversationRecord,
+  event: AntigravityConversationStateRecord & { updatedAt?: string },
+  now = Date.now(),
+): AntigravityConversationRecord {
+  // If a real live foreground->background transition is observed in-session on a legacy gateway
+  // that omitted both backgroundUpdatedAt and runtime.lastEvent.at, stamp that transition once.
+  const observedLiveTransition = row.status === 'running'
+    && event.status === 'idle'
+    && event.backgroundRunning === true
+    && event.backgroundState !== 'stale'
+    && trustedBackgroundEvidenceMs(event) === undefined;
+  const normalizedInput = observedLiveTransition
+    ? { ...event, backgroundUpdatedAt: new Date(now).toISOString() }
+    : event;
+  const bg = normalizeAntigravityBackground(normalizedInput, now);
+  return {
+    ...row,
+    ...event,
+    backgroundRunning: bg.backgroundRunning,
+    backgroundState: bg.backgroundState,
+    backgroundUpdatedAt: bg.backgroundUpdatedAt,
+  };
+}
+
+export function resolveAntigravityControlState(
+  session: AntigravityConversationStateRecord | undefined,
+  controlSnapshot: AntigravityControlSnapshot | undefined,
+  capabilities: Pick<AntigravityStatus['capabilities'], 'stop' | 'approve'> | undefined,
+  connected: boolean,
+  lastControls: AntigravityControlSnapshot | undefined,
+  now = Date.now(),
+) {
+  const sessionBg = session ? normalizeAntigravityBackground(session, now) : undefined;
+  const backgroundRunning = sessionBg?.backgroundRunning === true;
+  const backgroundStale = session?.status !== 'running'
+    && session?.status !== 'waiting'
+    && sessionBg?.backgroundState === 'stale';
+  const backgroundOnly = session?.status !== 'running'
+    && session?.status !== 'waiting'
+    && (backgroundRunning || backgroundStale);
+  const isUnobservedNative = session?.status === 'idle'
+    && session.revision === null
+    && Boolean(session.nativeRevision);
+  const hasFreshForegroundTurn = session?.status === 'running'
+    || session?.status === 'waiting'
+    || (!backgroundOnly && isUnobservedNative);
+  const nativeState = controlSnapshot?.runState;
+  const allowNativeActive = !backgroundOnly && hasFreshForegroundTurn;
+  const effectiveState = backgroundOnly
+    ? ('idle' as const)
+    : nativeState === 'waiting' && allowNativeActive
+      ? ('waiting' as const)
+      : nativeState && nativeState !== 'unknown' && (nativeState === 'idle' || allowNativeActive)
+        ? nativeState
+        : session?.status;
+  const waiting = effectiveState === 'waiting';
+  const running = effectiveState === 'running';
+  const canStopImmediate = Boolean(allowNativeActive && capabilities?.stop && controlSnapshot?.canStop);
+  const nativeRequests = allowNativeActive && (capabilities?.approve || !connected)
+    ? controlSnapshot?.requests ?? (!connected ? lastControls?.requests : undefined)
+    : undefined;
+  return {
+    sessionBg,
+    backgroundRunning,
+    backgroundStale,
+    backgroundOnly,
+    hasFreshForegroundTurn,
+    effectiveState,
+    waiting,
+    running,
+    canStopImmediate,
+    nativeRequests,
+  };
+}
+
+export function reconcileAntigravitySnapshot(
+  previous: readonly AntigravityConversationRecord[],
+  incoming: readonly AntigravityConversationRecord[],
+  deltas: ReadonlyMap<string, AntigravityConversationStateRecord & { updatedAt?: string }>,
+  append: boolean,
+  now = Date.now(),
+): AntigravityConversationRecord[] {
+  const merged = new Map<string, AntigravityConversationRecord>((append ? previous : []).map(row => [row.id, row]));
+  for (const rawRow of incoming) {
+    const bg = normalizeAntigravityBackground(rawRow, now);
+    const normalized: AntigravityConversationRecord = {
+      ...rawRow,
+      backgroundRunning: bg.backgroundRunning,
+      backgroundState: bg.backgroundState,
+      backgroundUpdatedAt: bg.backgroundUpdatedAt,
+    };
+    const delta = deltas.get(rawRow.id);
+    merged.set(rawRow.id, delta ? mergeAntigravityConversationEvent(normalized, delta, now) : normalized);
+  }
+  return [...merged.values()];
+}
+
+export function downgradeAntigravityOfflineRow(row: AntigravityConversationRecord): AntigravityConversationRecord {
+  const hasBg = row.backgroundRunning === true || row.backgroundState === 'stale';
+  if (!hasBg && row.status !== 'running' && row.status !== 'waiting') return row;
+  return {
+    ...row,
+    status: 'idle',
+    backgroundRunning: false,
+    backgroundState: hasBg ? 'stale' : null,
+    backgroundUpdatedAt: hasBg ? row.backgroundUpdatedAt ?? null : null,
+  };
+}
+
+export function hasLiveAntigravityRow(
+  row: Pick<AntigravityConversationStateRecord, 'status' | 'backgroundRunning'>,
+): boolean {
+  return row.status === 'running' || row.status === 'waiting' || row.backgroundRunning === true;
+}
+
+export function hasLiveAntigravityEvent(
+  event: Pick<AntigravityConversationStateRecord, 'status' | 'backgroundRunning'>,
+  overview?: GlobalActivityOverview,
+): boolean {
+  return event.status === 'running'
+    || event.status === 'waiting'
+    || event.status === 'idle'
+    || event.backgroundRunning === true
+    || ((overview?.runningCount ?? 0) + (overview?.waitingCount ?? 0) + (overview?.backgroundCount ?? 0) > 0);
+}
+
+export function shouldApplyAntigravityStatus(requestSeq: number, statusAppliedSeq: number): boolean {
+  return requestSeq >= statusAppliedSeq;
+}
+
+export function extractAntigravityOverview(input: unknown): GlobalActivityOverview | undefined {
+  if (!input || typeof input !== 'object') return undefined;
+  const raw = input as Record<string, unknown>;
+  const count = (key: string) => typeof raw[key] === 'number' && Number.isFinite(raw[key]) && raw[key] >= 0 ? raw[key] as number : undefined;
+  const conversationCount = count('conversationCount');
+  const runningCount = count('runningCount');
+  const waitingCount = count('waitingCount');
+  const backgroundCount = count('backgroundCount');
+  const staleBackgroundCount = count('staleBackgroundCount');
+  const activityVersion = typeof raw.activityVersion === 'string' && raw.activityVersion.trim()
+    ? raw.activityVersion.trim()
+    : undefined;
+  if (runningCount === undefined && waitingCount === undefined && backgroundCount === undefined && staleBackgroundCount === undefined) {
+    return undefined;
+  }
+  return {
+    ...(conversationCount !== undefined ? { conversationCount } : {}),
+    ...(runningCount !== undefined ? { runningCount } : {}),
+    ...(waitingCount !== undefined ? { waitingCount } : {}),
+    ...(backgroundCount !== undefined ? { backgroundCount } : {}),
+    ...(staleBackgroundCount !== undefined ? { staleBackgroundCount } : {}),
+    ...(activityVersion !== undefined ? { activityVersion } : {}),
+  };
+}
 
 export function projectAntigravityHistoryItems(items: AntigravityHistory['items']): ChatMessageModel[] {
   return items.flatMap<ChatMessageModel>(item => {
@@ -56,8 +278,11 @@ export function selectAntigravitySendMode(
 ): { mode: 'idle' | 'queue' | 'steer' | 'native'; revision: string } | { error: string } | undefined {
   if (hasImages && requestedMode === 'steer') return { error: ANTIGRAVITY_STEER_IMAGES_ERROR };
   const active = latest.status === 'running' && !latest.backgroundRunning;
+  if (requestedMode === 'queue' && latest.backgroundRunning && latest.status !== 'waiting') {
+    return latest.revision && latest.canQueue && capabilities?.queue ? { mode: 'queue', revision: latest.revision } : undefined;
+  }
   const sendMode = active
-    ? (requestedMode !== 'steer' && latest.canQueue && capabilities?.queue ? 'queue'
+    ? (requestedMode === 'queue' ? (latest.canQueue && capabilities?.queue ? 'queue' : undefined)
       : latest.canSteer && capabilities?.steer ? 'steer' : undefined)
     : latest.status === 'waiting' ? undefined
       : latest.revision && (latest.status === 'idle' || latest.backgroundRunning) ? 'idle'
@@ -68,21 +293,35 @@ export function selectAntigravitySendMode(
   return { mode: sendMode, revision: targetRevision };
 }
 
-export function antigravityRow(row: AntigravityConversation, origin: string): ThreadSummaryModel {
+export function antigravityRow(row: AntigravityConversationRecord, origin: string, now = Date.now()): ThreadSummaryModel {
+  const bg = normalizeAntigravityBackground(row, now);
+  const bgAt = bg.backgroundUpdatedAt ? Date.parse(bg.backgroundUpdatedAt) || undefined : undefined;
   return { id: row.id, agent: 'antigravity', ref: { gateway: origin, provider: 'antigravity', conversationId: row.id },
     title: antigravityConversationTitle(row.title), project: row.project.name,
-    updatedAt: Date.parse(row.updatedAt) || 0, state: row.status === 'unknown' ? 'idle' : row.status };
+    ...((row.project.workspaces?.length ?? 0) <= 1 && (row.project.workspace || row.project.workspaces?.[0])
+      ? { cwd: row.project.workspace || row.project.workspaces?.[0] } : {}),
+    updatedAt: Date.parse(row.updatedAt) || 0,
+    state: row.status === 'unknown' ? 'idle' : row.status,
+    backgroundRunning: bg.backgroundRunning,
+    ...(bg.backgroundState ? { backgroundState: bg.backgroundState } : {}),
+    ...(bgAt ? { backgroundUpdatedAt: bgAt } : {}) };
 }
 
-type ProviderState = AntigravityStatus['status'] | 'old-gateway' | 'checking' | 'disconnected';
+type ProviderState = AntigravityStatus['status'] | 'old-gateway' | 'checking' | 'disconnected' | 'error';
 const statusLabels: Record<ProviderState, string> = {
   ready: '已连接', offline: '桌面离线', unconfigured: '项目未启用',
-  'old-gateway': '网关待升级', checking: '正在检查', disconnected: '未连接',
+  'old-gateway': '网关待升级', checking: '正在检查', disconnected: '未连接', error: '状态读取失败',
 };
 const changed = 'provider/antigravity/conversation/changed';
 const operationChanged = 'provider/antigravity/operation/changed';
 const catalogueChanged = 'provider/antigravity/catalogue/changed';
-type StateEvent = AntigravityConversationState & { provider: 'antigravity'; conversationId: string; historyChanged?: boolean };
+type StateEvent = AntigravityConversationStateRecord & {
+  provider: 'antigravity';
+  conversationId: string;
+  updatedAt?: string;
+  historyChanged?: boolean;
+  activity?: GlobalActivityOverview;
+};
 type EventListener = Parameters<CodexChannel['subscribe']>[0];
 
 function conversationEvents(channel: CodexChannel, receive: (event: StateEvent) => void,
@@ -98,15 +337,32 @@ function conversationEvents(channel: CodexChannel, receive: (event: StateEvent) 
 }
 
 export function useAntigravityList(channel: CodexChannel, origin: string | undefined, connected: boolean, inChat = false) {
-  const [result, setResult] = useState<{ origin: string; value: AntigravityStatus }>();
+  const [result, setResult] = useState<{ origin: string; value: AntigravityStatusOverview }>();
   const [phase, setPhase] = useState<ProviderState>('checking');
-  const [rows, setRows] = useState<AntigravityConversation[]>([]);
+  const [rows, setRows] = useState<AntigravityConversationRecord[]>([]);
+  const [serverOverview, setServerOverview] = useState<{
+    overview: GlobalActivityOverview;
+    baseline?: AgentActivity;
+    preferLoaded?: boolean;
+  }>();
   const [cursor, setCursor] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [catalogueIndexing, setCatalogueIndexing] = useState<boolean>();
   const [error, setError] = useState('');
   const current = useRef<symbol | undefined>(undefined);
+  const rowsRef = useRef<AntigravityConversationRecord[]>([]);
+  const loadedRef = useRef(false);
+  const cursorRef = useRef<string | null>(null);
+  const indexingRef = useRef(false);
+  const stateSeq = useRef(0);
+  const statusAppliedSeq = useRef(0);
+  const overviewAppliedSeq = useRef(0);
+  const phaseRef = useRef<ProviderState>('checking');
+  const syncedOverviewRef = useRef<GlobalActivityOverview | undefined>(undefined);
+  const reconcileRefreshTimer = useRef<number | undefined>(undefined);
+  const readRef = useRef<(next?: string) => Promise<void>>(async () => {});
+  const prevPhase = useRef<ProviderState>('checking');
   const knownIds = useRef(new Set<string>());
   const pendingChanges = useRef(new Map<string, StateEvent>());
   const cursors = useRef(new Set<string>());
@@ -114,24 +370,88 @@ export function useAntigravityList(channel: CodexChannel, origin: string | undef
   const refreshAgain = useRef(false);
   const listScope = useRef({ origin, mounted: true });
   listScope.current.origin = origin;
+  rowsRef.current = rows;
+  loadedRef.current = loaded;
+  cursorRef.current = cursor;
+  phaseRef.current = phase;
   useEffect(() => { listScope.current.mounted = true; return () => { listScope.current.mounted = false; }; }, []);
   const status = result?.origin === origin ? result?.value : undefined;
   const canList = status?.capabilities.list === true;
   const indexing = connected && canList && (catalogueIndexing ?? status?.indexing === true);
+  indexingRef.current = indexing;
+
+  const baselineFor = useCallback((list: readonly AntigravityConversationRecord[], targetOrigin: string) =>
+    countAgentActivity(list.map(row => antigravityRow(row, targetOrigin))).antigravity, []);
+
+  const scheduleReconcileRefresh = useCallback(() => {
+    if (current.current) {
+      refreshAgain.current = true;
+      return;
+    }
+    if (reconcileRefreshTimer.current !== undefined) return;
+    reconcileRefreshTimer.current = window.setTimeout(() => {
+      reconcileRefreshTimer.current = undefined;
+      void readRef.current();
+    }, 80);
+  }, []);
 
   const check = useCallback(async (valid: () => boolean) => {
     if (!connected || !origin) return;
+    const requestSeq = ++stateSeq.current;
     try {
-      const info = await gateway.getAntigravityStatus({ gateway: origin });
-      if (!valid()) return;
+      const info = await gateway.getAntigravityStatus({ gateway: origin }) as AntigravityStatusOverview;
+      if (!valid() || !shouldApplyAntigravityStatus(requestSeq, statusAppliedSeq.current)) return;
+      statusAppliedSeq.current = requestSeq;
       setResult({ origin, value: info });
+      phaseRef.current = info.status;
       setPhase(info.status);
+      if (info.status === 'ready') {
+        const overview = extractAntigravityOverview(info);
+        if (overview && requestSeq >= overviewAppliedSeq.current) {
+          overviewAppliedSeq.current = requestSeq;
+          // Preserve the snapshot-bound baseline (never re-baseline off stale rowsRef.current!)
+          // and mark overview authoritative so drops (1 -> 0) and cross-bucket moves reconcile immediately.
+          setServerOverview(previous => ({
+            overview,
+            baseline: previous?.baseline,
+            preferLoaded: false,
+          }));
+          if (loadedRef.current) {
+            const now = Date.now();
+            const loadedThreads = rowsRef.current.map(row => antigravityRow(row, origin, now));
+            const loadedActivity = countAgentActivity(loadedThreads).antigravity;
+            const loadedActivityVersion = computeAgentActivityVersion(loadedThreads, 'antigravity');
+            const needsRefresh = overviewNeedsListRefresh(loadedActivity, overview, {
+              incomplete: Boolean(cursorRef.current) || indexingRef.current,
+              loadedCount: rowsRef.current.length,
+              previousOverview: syncedOverviewRef.current,
+              loadedActivityVersion,
+            });
+            if (needsRefresh) scheduleReconcileRefresh();
+          }
+        } else if (!overview && loadedRef.current) {
+          const loadedActivity = baselineFor(rowsRef.current, origin);
+          if (legacyGatewayNeedsActivityRefresh(loadedActivity, undefined)) {
+            scheduleReconcileRefresh();
+          }
+        }
+      } else {
+        overviewAppliedSeq.current = Math.max(overviewAppliedSeq.current, requestSeq);
+        syncedOverviewRef.current = undefined;
+        setServerOverview(undefined);
+      }
     } catch (failure) {
-      if (!valid()) return;
+      if (!valid() || !shouldApplyAntigravityStatus(requestSeq, statusAppliedSeq.current)) return;
+      statusAppliedSeq.current = requestSeq;
+      overviewAppliedSeq.current = Math.max(overviewAppliedSeq.current, requestSeq);
       setResult(undefined);
-      setPhase((failure as AntigravityGatewayError).code === 'GATEWAY_UNSUPPORTED' ? 'old-gateway' : 'offline');
+      syncedOverviewRef.current = undefined;
+      setServerOverview(undefined);
+      const nextPhase = (failure as AntigravityGatewayError).code === 'GATEWAY_UNSUPPORTED' ? 'old-gateway' : 'error';
+      phaseRef.current = nextPhase;
+      setPhase(nextPhase);
     }
-  }, [connected, origin]);
+  }, [baselineFor, connected, origin, scheduleReconcileRefresh]);
 
   const read = useCallback(async (next?: string) => {
     if (!connected || !origin || !canList) return;
@@ -139,38 +459,79 @@ export function useAntigravityList(channel: CodexChannel, origin: string | undef
       if (!next) refreshAgain.current = true;
       return;
     }
+    if (reconcileRefreshTimer.current !== undefined) {
+      window.clearTimeout(reconcileRefreshTimer.current);
+      reconcileRefreshTimer.current = undefined;
+    }
     const token = Symbol();
+    const requestSeq = ++stateSeq.current;
     current.current = token;
     pendingChanges.current.clear();
     setLoading(true);
     try {
       const visited = next ? new Set(cursors.current) : new Set<string>();
-      const incoming: AntigravityConversation[] = [];
+      const incoming: AntigravityConversationRecord[] = [];
       let pageCursor: string | null | undefined = next;
       let lastIndexing: boolean | undefined;
+      let pageOverview: GlobalActivityOverview | undefined;
       let pages = 0;
       // Refresh the loaded range. Replacing only the first page would drop old rows each time
       // indexing publishes another batch, and keeping all old rows would retain deleted conversations.
       do {
         if (pageCursor) visited.add(pageCursor);
-        const page = await gateway.listAntigravityConversations({ gateway: origin, cursor: pageCursor || undefined, limit: 30 });
+        const page = await gateway.listAntigravityConversations({ gateway: origin, cursor: pageCursor || undefined, limit: 30 }) as AntigravityPageRecord;
         if (current.current !== token) return;
-        incoming.push(...page.data);
+        incoming.push(...(page.data as AntigravityConversationRecord[]));
         lastIndexing = page.indexing;
+        const extracted = extractAntigravityOverview(page.activity);
+        if (extracted) pageOverview = extracted;
         pageCursor = page.nextCursor && !visited.has(page.nextCursor) ? page.nextCursor : null;
         pages++;
       } while (!next && pages < depth.current && pageCursor);
       const deltas = new Map(pendingChanges.current);
+      let latestDeltaOverview: GlobalActivityOverview | undefined;
+      let deltaWithoutOverview = false;
+      for (const delta of deltas.values()) {
+        const extracted = extractAntigravityOverview(delta.activity);
+        if (extracted) {
+          latestDeltaOverview = extracted;
+          deltaWithoutOverview = false;
+        } else {
+          deltaWithoutOverview = true;
+        }
+      }
       cursors.current = visited;
       if (next) depth.current++;
       setCursor(pageCursor ?? null);
       if (lastIndexing !== undefined) setCatalogueIndexing(lastIndexing);
-      setRows(old => {
-        const merged = new Map((next ? old : []).map(row => [row.id, row]));
-        for (const row of incoming) merged.set(row.id, { ...row, ...deltas.get(row.id) });
-        knownIds.current = new Set(merged.keys());
-        return [...merged.values()];
-      });
+      const nextRows = reconcileAntigravitySnapshot(rowsRef.current, incoming, deltas, Boolean(next));
+      rowsRef.current = nextRows;
+      knownIds.current = new Set(nextRows.map(row => row.id));
+      setRows(nextRows);
+      const resolvedOverview = latestDeltaOverview ?? pageOverview;
+      const nextBaseline = baselineFor(nextRows, origin);
+      const hasLiveData = nextRows.some(hasLiveAntigravityRow)
+        || ((resolvedOverview?.runningCount ?? 0) + (resolvedOverview?.waitingCount ?? 0) + (resolvedOverview?.backgroundCount ?? 0) > 0);
+      if (hasLiveData) {
+        statusAppliedSeq.current = Math.max(statusAppliedSeq.current, requestSeq);
+      }
+      if (requestSeq >= overviewAppliedSeq.current || latestDeltaOverview) {
+        overviewAppliedSeq.current = Math.max(overviewAppliedSeq.current, requestSeq);
+        if (resolvedOverview) {
+          syncedOverviewRef.current = resolvedOverview;
+          setServerOverview({
+            overview: resolvedOverview,
+            baseline: nextBaseline,
+            preferLoaded: deltaWithoutOverview,
+          });
+        } else {
+          setServerOverview(previous => {
+            if (!previous) return undefined;
+            syncedOverviewRef.current = previous.overview;
+            return { ...previous, baseline: nextBaseline, preferLoaded: deltaWithoutOverview };
+          });
+        }
+      }
       setError('');
       setLoaded(true);
     } catch (failure) {
@@ -182,7 +543,8 @@ export function useAntigravityList(channel: CodexChannel, origin: string | undef
         if (refreshAgain.current) { refreshAgain.current = false; void read(); }
       }
     }
-  }, [connected, origin, canList]);
+  }, [baselineFor, connected, origin, canList]);
+  readRef.current = read;
 
   useEffect(() => {
     if (!connected || !canList || !error) return;
@@ -201,23 +563,43 @@ export function useAntigravityList(channel: CodexChannel, origin: string | undef
   useEffect(() => {
     let valid = true;
     if (!connected || !origin) return;
-    const timer = window.setInterval(() => { if (!document.hidden) void check(() => valid); }, inChat ? 45_000 : 20_000);
-    return () => { valid = false; window.clearInterval(timer); };
-  }, [check, connected, origin, inChat]);
+    const refreshStatus = () => { if (!document.hidden) void check(() => valid); };
+    document.addEventListener('visibilitychange', refreshStatus);
+    const timer = window.setInterval(refreshStatus, phase === 'error' ? 5_000 : inChat ? 45_000 : 20_000);
+    return () => { valid = false; document.removeEventListener('visibilitychange', refreshStatus); window.clearInterval(timer); };
+  }, [check, connected, origin, inChat, phase]);
 
   useEffect(() => {
     current.current = undefined;
     refreshAgain.current = false;
     depth.current = 1;
     cursors.current.clear();
+    if (reconcileRefreshTimer.current !== undefined) {
+      window.clearTimeout(reconcileRefreshTimer.current);
+      reconcileRefreshTimer.current = undefined;
+    }
+    stateSeq.current = 0;
+    statusAppliedSeq.current = 0;
+    overviewAppliedSeq.current = 0;
+    syncedOverviewRef.current = undefined;
     setLoading(false);
     setLoaded(false);
     setCatalogueIndexing(undefined);
+    rowsRef.current = [];
     setRows([]);
+    setServerOverview(undefined);
     knownIds.current.clear();
     setCursor(null);
     setError('');
   }, [canList, origin]);
+
+  useEffect(() => {
+    const previous = prevPhase.current;
+    prevPhase.current = phase;
+    if (connected && canList && phase === 'ready' && previous !== 'ready') {
+      void read();
+    }
+  }, [canList, connected, phase, read]);
 
   useEffect(() => {
     if (!connected || !origin || !canList) return;
@@ -228,8 +610,25 @@ export function useAntigravityList(channel: CodexChannel, origin: string | undef
       debounce = window.setTimeout(() => { debounce = undefined; void read(); }, 320);
     };
     const unsubscribe = conversationEvents(channel, event => {
+      const eventSeq = ++stateSeq.current;
+      overviewAppliedSeq.current = Math.max(overviewAppliedSeq.current, eventSeq);
       if (current.current) pendingChanges.current.set(event.conversationId, event);
-      setRows(rows => rows.map(row => row.id === event.conversationId ? { ...row, ...event } : row));
+      const nextRows = rowsRef.current.map(row => row.id === event.conversationId ? mergeAntigravityConversationEvent(row, event) : row);
+      rowsRef.current = nextRows;
+      setRows(nextRows);
+      const eventOverview = extractAntigravityOverview(event.activity);
+      if (hasLiveAntigravityEvent(event, eventOverview)) {
+        statusAppliedSeq.current = Math.max(statusAppliedSeq.current, eventSeq);
+        if (phaseRef.current !== 'ready') {
+          void check(() => listScope.current.mounted && listScope.current.origin === origin);
+        }
+      }
+      if (eventOverview) {
+        syncedOverviewRef.current = eventOverview;
+        setServerOverview({ overview: eventOverview, baseline: baselineFor(nextRows, origin), preferLoaded: false });
+      } else {
+        setServerOverview(previous => previous ? { ...previous, preferLoaded: true } : undefined);
+      }
       if (event.historyChanged || !knownIds.current.has(event.conversationId)) schedule();
     }, undefined, scanning => {
       if (scanning === true) setCatalogueIndexing(true);
@@ -247,8 +646,12 @@ export function useAntigravityList(channel: CodexChannel, origin: string | undef
       refreshAgain.current = false;
       setLoading(false);
       window.clearTimeout(debounce);
+      if (reconcileRefreshTimer.current !== undefined) {
+        window.clearTimeout(reconcileRefreshTimer.current);
+        reconcileRefreshTimer.current = undefined;
+      }
     };
-  }, [canList, channel, connected, origin, read]);
+  }, [baselineFor, canList, channel, check, connected, origin, read]);
 
   useEffect(() => {
     if (!indexing) return;
@@ -260,7 +663,10 @@ export function useAntigravityList(channel: CodexChannel, origin: string | undef
     status, phase, rows: canList ? rows : [], statusLabel: statusLabels[connected ? phase : 'disconnected'],
     incompatible: connected && (phase === 'old-gateway' || phase === 'unconfigured'),
     loading: loading || (canList && !loaded && !error), indexing, more: Boolean(cursor), error,
-    refresh() { void check(() => listScope.current.mounted && listScope.current.origin === origin); void read(); },
+    overview: connected && phase === 'ready' ? serverOverview?.overview : undefined,
+    overviewBaseline: connected && phase === 'ready' ? serverOverview?.baseline : undefined,
+    overviewPreferLoaded: connected && phase === 'ready' ? Boolean(serverOverview?.preferLoaded) : false,
+    refresh() { void read(); void check(() => listScope.current.mounted && listScope.current.origin === origin); },
     loadMore() { if (cursor) void read(cursor); },
   };
 }
@@ -310,6 +716,7 @@ function pendingNotice(op: Pending): string {
 }
 
 function resultNotice(op: AntigravityOperation): string {
+  if (op.code === 'queue_cancelled') return '已取消排队。';
   if (op.status === 'applied') {
     if (op.mode === 'stop_next') return 'Antigravity 已确认下一步停止。';
     if (op.mode === 'steer') return '补充指令已进入原任务。';
@@ -523,7 +930,7 @@ export function useAntigravityConversation(ref: ConversationRef, thread: ThreadS
     return () => { activeDraft.current = null; };
   }, [draft]);
   const current = useSyncExternalStore(draft.subscribe, draft.get);
-  const [session, setSession] = useState<AntigravityConversationState>();
+  const [session, setSession] = useState<AntigravityConversationStateRecord>();
   const runningState = useRef(false);
   runningState.current = session?.status === 'running';
   const [messages, setMessages] = useState<ChatMessageModel[]>([]);
@@ -549,12 +956,14 @@ export function useAntigravityConversation(ref: ConversationRef, thread: ThreadS
   const historyRetryAttempt = useRef(0);
   const [pending, setPending] = useState(() => ({ message: loadPending(ref, 'message'), queue: loadPending(ref, 'queue'), stop: loadPending(ref, 'stop') }));
   const pendingRef = useRef(pending);
+  const [updatingQueue, setUpdatingQueue] = useState<string>();
+  const queueUpdate = useRef<string | undefined>(undefined);
   const submittingIds = useRef(new Set<string>());
   const stateRevision = useRef(0);
   const lifetime = useRef(Symbol());
   const request = useRef<symbol | undefined>(undefined);
   const refreshAgain = useRef(false);
-  const seen = useRef(new Set<string>());
+  const [historyPages] = useState(() => new HistoryPagination());
   const [lastInvocation, setLastInvocation] = useState<ChatModel['lastInvocation']>();
   const [contextUsage, setContextUsage] = useState<ChatModel['contextUsage']>();
   const [accountReading, setAccountReading] = useState<ReturnType<typeof antigravityQuotaReading>>();
@@ -631,6 +1040,7 @@ export function useAntigravityConversation(ref: ConversationRef, thread: ThreadS
   }, [canRead, origin, conversationId]);
 
   const read = useCallback(async (before?: string) => {
+    if (before && !historyPages.accepts(before)) return;
     if (!canRead) return;
     if (request.current) { if (!before) refreshAgain.current = true; return; }
     const token = Symbol();
@@ -644,9 +1054,10 @@ export function useAntigravityConversation(ref: ConversationRef, thread: ThreadS
       if (page.conversationId !== conversationId || page.provider !== 'antigravity') throw new Error('对话已变化，请重新打开。');
       if (stateRevision.current === revision && !before) setSession(page);
       const incoming = projectAntigravityHistoryItems(page.items);
-      setMessages(old => reconcileAntigravityHistory(old, incoming, Boolean(before)));
-      if (before) seen.current.add(before);
-      if (before || !seen.current.size) setCursor(page.nextCursor && !seen.current.has(page.nextCursor) ? page.nextCursor : null);
+      const anchor = before ? historyPages.anchor : undefined;
+      historyPages.accept(incoming.map(item => item.key), before, page.nextCursor);
+      setMessages(old => reconcileAntigravityHistory(old, incoming, Boolean(before), anchor));
+      setCursor(historyPages.cursor);
       setError('');
       setLoaded(true);
       historyRetryAttempt.current = 0;
@@ -656,7 +1067,12 @@ export function useAntigravityConversation(ref: ConversationRef, thread: ThreadS
       }
     } catch (failure) {
       if (request.current === token) {
-        if (isGatewayReadInterrupted(failure)) {
+        const status = (failure as { data?: { httpStatus?: number } })?.data?.httpStatus;
+        if (before && status === 400) {
+          historyPages.reset();
+          setCursor(null);
+          refreshAgain.current = true;
+        } else if (isGatewayReadInterrupted(failure)) {
           const delay = nextInterruptedReadDelay(historyRetryAttempt.current++);
           historyRetry.current = window.setTimeout(() => { void read(before); }, delay);
         } else setError((failure as Error).message || '暂时无法读取对话。');
@@ -668,7 +1084,7 @@ export function useAntigravityConversation(ref: ConversationRef, thread: ThreadS
         if (refreshAgain.current) { refreshAgain.current = false; void read(); }
       }
     }
-  }, [canRead, origin, conversationId, readUsage]);
+  }, [canRead, origin, conversationId, readUsage, historyPages]);
 
   const hasPending = operationSlots.some(slot => Boolean(pending[slot]));
   const writeApi = useMemo(() => createAntigravityTransport(channel), [channel]);
@@ -751,7 +1167,18 @@ export function useAntigravityConversation(ref: ConversationRef, thread: ThreadS
       if (event.conversationId !== conversationId) return;
       lastEvent = Date.now();
       stateRevision.current++;
-      setSession(event);
+      setSession(previous => {
+        const observedLiveTransition = previous?.status === 'running'
+          && event.status === 'idle'
+          && event.backgroundRunning === true
+          && event.backgroundState !== 'stale'
+          && trustedBackgroundEvidenceMs(event) === undefined;
+        const normalizedInput = observedLiveTransition
+          ? { ...event, backgroundUpdatedAt: new Date(lastEvent).toISOString() }
+          : event;
+        const bg = normalizeAntigravityBackground(normalizedInput, lastEvent);
+        return { ...event, backgroundRunning: bg.backgroundRunning, backgroundState: bg.backgroundState, backgroundUpdatedAt: bg.backgroundUpdatedAt };
+      });
       if (event.historyChanged) void read();
     }, reconcile);
     let lastCheck = Date.now();
@@ -802,16 +1229,21 @@ export function useAntigravityConversation(ref: ConversationRef, thread: ThreadS
       if (control.snapshot.models.length) writePreference(catalogueKey, control.snapshot.models);
     }
   }, [catalogueKey, control.snapshot]);
-  const backgroundRunning = session?.backgroundRunning === true;
-  const effectiveState = nativeState === 'waiting' ? 'waiting' : backgroundRunning ? 'idle'
-    : nativeState && nativeState !== 'unknown' ? nativeState : session?.status;
-  const waiting = effectiveState === 'waiting';
-  const running = effectiveState === 'running';
+  const {
+    sessionBg,
+    backgroundRunning,
+    backgroundOnly,
+    effectiveState,
+    waiting,
+    running,
+    canStopImmediate,
+    nativeRequests,
+  } = resolveAntigravityControlState(session, control.snapshot, status?.capabilities, connected, lastControls);
   const runningRevision = running && session?.status === 'running' ? session.revision : null;
   const canSteer = Boolean(canWrite && running && status?.capabilities.steer && (session?.canSteer || !runningRevision));
-  const canQueue = Boolean(write && running && status?.capabilities.queue && (session?.canQueue || !runningRevision));
+  const canQueue = Boolean(write && status?.capabilities.queue && (running && (session?.canQueue || !runningRevision) ||
+    backgroundOnly && !waiting && session?.canQueue && status.capabilities.queueActions && !nextModelId));
   const canStopNext = Boolean(canWrite && status?.capabilities.stopNext && runningRevision && session?.canStopNext);
-  const canStopImmediate = Boolean(!backgroundRunning && status?.capabilities.stop && control.snapshot?.canStop);
   const rememberedModels = useMemo(() => readPreference<{ id: string; label: string }[]>(catalogueKey), [catalogueKey]);
   const catalogue = control.snapshot?.models.length ? control.snapshot.models :
     lastControls?.models.length ? lastControls.models : Array.isArray(rememberedModels) ? rememberedModels : [];
@@ -822,8 +1254,6 @@ export function useAntigravityConversation(ref: ConversationRef, thread: ThreadS
   const currentModelLabel = control.snapshot?.currentModel?.label ?? lastControls?.currentModel?.label ??
     (observedModelId ? antigravityObservedModelLabel(observedModelId, catalogue) : undefined);
   const modelLabel = nextModel?.label ?? currentModelLabel ?? '模型未知';
-  const nativeRequests = status?.capabilities.approve || !connected
-    ? control.snapshot?.requests ?? (!connected ? lastControls?.requests : undefined) : undefined;
   const canSendIdle = write && session?.status === 'idle' && Boolean(session.revision);
   const isIdle = session?.status === 'idle' || session?.status === 'unknown';
   const canSendNative = write && status?.capabilities.nativeSend === true && isIdle &&
@@ -834,7 +1264,7 @@ export function useAntigravityConversation(ref: ConversationRef, thread: ThreadS
   const stopBlocked = control.working || control.uncertain || Boolean(pending.stop) ||
     !canStopImmediate && Boolean(current.working || current.uncertain || pending.message || queueBusy);
   const stopUnavailable = control.snapshot?.stopUnavailable;
-  const stopHint = !backgroundRunning && (running || waiting) && status?.capabilities.stop && !canStopImmediate && !canStopNext
+  const stopHint = !backgroundOnly && (running || waiting) && status?.capabilities.stop && !canStopImmediate && !canStopNext
     ? stopUnavailable === 'test_scope_only' ? '此对话请在电脑上立即停止。'
       : stopUnavailable === 'cancelling' ? 'Antigravity 正在停止当前执行。'
         : '电脑尚未确认当前执行轮次，如需立即停止请在电脑上操作。'
@@ -869,7 +1299,57 @@ export function useAntigravityConversation(ref: ConversationRef, thread: ThreadS
     } finally { action.finish(); }
   };
 
+  const canManage = controlEnabled && status?.capabilities.queueActions && channel.supportsProviderRpc();
+  const waitingDelivery: NonNullable<ChatModel['waitingDelivery']> = [];
+  if (canManage) {
+    for (const item of control.snapshot?.waitingDelivery ?? []) {
+      waitingDelivery.push({ id: item.opId, text: [item.preview, item.hasImages ? '含图片' : ''].filter(Boolean).join(' · '), status: 'queued' });
+    }
+    const queued = session?.queuedOperation ?? (pending.queue?.submitted && pending.queue.status === 'pending'
+      ? { opId: pending.queue.id } : undefined);
+    if (queued && !waitingDelivery.some(item => item.id === queued.opId)) {
+      const local = pending.queue?.id === queued.opId ? pending.queue : undefined;
+      waitingDelivery.push({ id: queued.opId, status: 'queued', text: local?.text || (local?.images?.length ? '图片' : undefined) });
+    }
+  }
+  const inQueue = (id?: string) => Boolean(id && waitingDelivery.some(item => item.id === id));
   const actions: ChatActions = {
+    updateQueue: canManage ? async (targetOpId, action) => {
+      if (!inQueue(targetOpId) || queueUpdate.current) return;
+      const life = lifetime.current;
+      const opId = crypto.randomUUID();
+      queueUpdate.current = opId;
+      setUpdatingQueue(targetOpId);
+      setNotice(undefined);
+      try {
+        const response = await writeApi.updateAntigravityQueue({ conversationId, targetOpId, opId, action });
+        if (lifetime.current !== life) return;
+        if (response.status !== 'applied') {
+          setNotice({ text: response.code === 'queue_removed_send_failed' ? '消息已移出队列，但未发出。请核对草稿。'
+            : response.status === 'state_changed' ? '排队状态已变化，正在重新读取。' : '排队操作未完成，请核对原对话。' });
+          return;
+        }
+        const cancelled = action === 'cancel';
+        let matched = control.queueUpdated(targetOpId, action);
+        for (const slot of ['queue', 'message'] as const) {
+          const local = pendingRef.current[slot];
+          if (local?.id !== targetOpId) continue;
+          matched = true;
+          remember(slot, cancelled ? undefined : { ...local, submitted: true, status: 'accepted', since: Date.now() });
+        }
+        if (matched && cancelled) draft.acknowledge();
+        setSession(previous => previous?.queuedOperation?.opId === targetOpId ? { ...previous, queuedOperation: null } : previous);
+        setNotice({ text: cancelled ? '已取消排队。' : '已请求立即发送，正在核对原对话。', temporary: true });
+      } catch {
+        if (lifetime.current === life) setNotice({ text: '排队操作结果未确认，请先核对原对话，避免重复发送。' });
+      } finally {
+        if (queueUpdate.current === opId) {
+          queueUpdate.current = undefined;
+          setUpdatingQueue(undefined);
+        }
+        if (lifetime.current === life) { control.reread(); void read(); }
+      }
+    } : undefined,
     stop() {
       if (!connected || !verified || stopBlocked || pendingRef.current.stop) return;
       if (canStopImmediate) {
@@ -880,7 +1360,7 @@ export function useAntigravityConversation(ref: ConversationRef, thread: ThreadS
     },
     answer() {},
     selectNextModel: controlModels.length ? id => {
-      if (id === '' || controlModels.some(model => model.id === id)) selectModelId(id === currentModelId ? '' : id);
+      if (id === '' || controlModels.some(model => model.id === id)) selectModelId(id);
     } : undefined,
     respond: nativeRequests?.length ? async (id, result) => {
       if (!nativeRequests.some(request => request.requestId === id)) {
@@ -909,9 +1389,12 @@ export function useAntigravityConversation(ref: ConversationRef, thread: ThreadS
     } : undefined,
     removeImage: draft.removeImage,
     acknowledgeDraft() {
-      for (const slot of operationSlots) if (pendingRef.current[slot]?.status === 'unknown') remember(slot);
+      for (const slot of operationSlots) {
+        const op = pendingRef.current[slot];
+        if (op?.status === 'unknown' && !inQueue(op.id)) remember(slot);
+      }
       draft.acknowledge();
-      if (control.uncertain) control.acknowledge();
+      if (control.uncertain && !inQueue(control.pendingOpId)) control.acknowledge();
       setNotice(undefined);
     },
     async send(text, mode) {
@@ -988,30 +1471,40 @@ export function useAntigravityConversation(ref: ConversationRef, thread: ThreadS
     ...(typeof stepIndex === 'number' && Number.isSafeInteger(stepIndex) && stepIndex >= 0
       ? { detail: '步骤 ' + (stepIndex + 1) } : {}) } : undefined;
   const runningSince = running && session?.runtime?.startedAt ? Date.parse(session.runtime.startedAt) || undefined : undefined;
-  const activeNotices = [notice?.text, control.accepted ? '已受理，正在核对 Antigravity 原对话。'
+  const activeNotices = [notice?.text, control.accepted && !inQueue(control.pendingOpId) ? '已受理，正在核对 Antigravity 原对话。'
     : control.checkingPrevious ? '正在核对 Antigravity 原对话。' : undefined,
-    ...unsettled.filter(op => op.mode !== 'queue' || op.status === 'unknown').map(pendingNotice)].filter(Boolean).join(' ');
+    ...unsettled.filter(op => !inQueue(op.id) && (op.mode !== 'queue' || op.status === 'unknown')).map(pendingNotice)].filter(Boolean).join(' ');
   const shownMessages = loaded ? messages : cachedMessages;
   const hasCachedPreview = !loaded && cachedMessages.length > 0;
+  const sessionBgAt = sessionBg?.backgroundUpdatedAt ? Date.parse(sessionBg.backgroundUpdatedAt) || undefined : undefined;
   return { actions, chat: {
-    thread: { ...thread, state: effectiveState === 'unknown' ? 'idle' : effectiveState ?? thread.state },
+    thread: {
+      ...thread,
+      state: effectiveState === 'unknown' ? 'idle' : effectiveState ?? thread.state,
+      backgroundRunning,
+      backgroundState: sessionBg?.backgroundState ?? undefined,
+      backgroundUpdatedAt: sessionBgAt,
+    },
     messages: shownMessages, running,
     targetTurnId: runningRevision ?? undefined, selectedNextModel: nextModel?.id,
     requests: [], nativeRequests, hasOlder: loaded && !!cursor, loadingOlder: loading && (loaded || hasCachedPreview), loading: loading && !loaded && !hasCachedPreview, runningSince, runningStep, pendingQueue,
+    waitingDelivery, updatingQueue,
     ready: connected && verified, steerLabel: '下一步引导', stopLabel: '立即停止',
     stopBlocked, stopHint,
     lastInvocation, accountQuota: accountReading?.quota, accountQuotaReadFailed: accountReading?.readFailed,
     contextUsage, model: modelLabel,
     nextModel: controlModels.length ? { label: modelLabel, selected: nextModelId || currentModelId || '',
-      options: [...(controlModels.some(model => model.id === currentModelId) ? [] : [{ id: '', label: currentModelLabel ?? '会话当前模型' }]),
-        ...controlModels] } : undefined,
+      following: !nextModelId, desktopLabel: currentModelLabel,
+      options: [{ id: '', label: '跟随桌面' }, ...controlModels] } : undefined,
     draft: current.text, draftImages: current.images, imageOrigin: origin, draftPlaceholder: '先写草稿，对话可发送时再发…',
-    working: current.working || control.working ||
+    working: Boolean(updatingQueue) || current.working || control.working || inQueue(control.pendingOpId) ||
+      inQueue(pending.message?.id) ||
       unsettled.some(op => op.status !== 'unknown' && (op.mode !== 'queue' || !op.submitted)),
-    uncertain: current.uncertain || control.uncertain || unsettled.some(op => op.status === 'unknown'),
+    uncertain: current.uncertain || control.uncertain && !inQueue(control.pendingOpId) ||
+      unsettled.some(op => op.status === 'unknown' && !inQueue(op.id)),
     capabilities: { send: !waiting && Boolean(!running && (canSendIdle || canSendNative || verifiedIdleModel) || canSteer || canQueue), steer: canSteer, queue: canQueue,
       stop: canStopImmediate || canStopNext, approve: Boolean(nativeRequests?.length) },
-    backgroundRunning,
+    backgroundRunning: backgroundRunning || Boolean(session?.backgroundRunning === true && backgroundOnly && canQueue),
     error, notice: activeNotices || (running && !canSteer && !canQueue
       ? lastEvent?.kind === 'stopped' ? 'Antigravity 仍在后台处理，暂未开放排队和引导。'
         : '暂未确认可操作的轮次，可以先写草稿。'

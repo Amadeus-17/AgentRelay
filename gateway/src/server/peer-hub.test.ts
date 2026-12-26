@@ -19,7 +19,8 @@ afterEach(async () => {
   sessions.splice(0).forEach(session => session.dispose());
   for (const directory of directories.splice(0)) await fs.rm(directory, { recursive: true, force: true });
 });
-function fixture(actionLedger?: ActionLedger) {
+function fixture(actionLedger?: ActionLedger, desktopStatus: 'ready' | 'offline' = 'ready') {
+  const ensureStarted = vi.fn(async () => {});
   const native = vi.fn(async (_method: string, _params: unknown): Promise<unknown> => ({}));
   const sessionConnections = new SessionConnections();
   sessions.push(sessionConnections);
@@ -29,7 +30,7 @@ function fixture(actionLedger?: ActionLedger) {
   const respondToServerRequest = vi.fn(async () => {});
   const metadataReader = new MetadataReader(native);
   const hub = createPeerHub({
-    codexBridge: { getBinary: () => 'synthetic', getStatus: () => 'ready',
+    codexBridge: { getBinary: () => 'synthetic', getStatus: () => desktopStatus, ensureStarted,
       getPendingServerRequests: () => pendingRequests, respondToServerRequest },
     eventJournal, questionTracker: new QuestionTracker(), metadataReader,
     workspaceSnapshots: { action: vi.fn() }, ephemeralChats,
@@ -43,8 +44,27 @@ function fixture(actionLedger?: ActionLedger) {
     return { socket, received };
   };
   const send = (socket: RemotePeer, message: ClientMessage) => hub.handleClientMessage(socket, JSON.stringify(message));
-  return { ...hub, native, peer, send, eventJournal, ephemeralChats, pendingRequests, respondToServerRequest, metadataReader };
+  return { ...hub, ensureStarted, native, peer, send, eventJournal, ephemeralChats, pendingRequests, respondToServerRequest, metadataReader };
 }
+it('checks an offline desktop on foreground mobile resume without holding sync or sending a user request', async () => {
+  const hub = fixture(undefined, 'offline');
+  const phone = hub.peer();
+  hub.connectClient(phone.socket, undefined, 'mobile');
+  const resume = { type: 'sync.resume' as const, threadId: null, epoch: null, after: 0 };
+  await hub.send(phone.socket, { ...resume, background: true });
+  expect(hub.ensureStarted).not.toHaveBeenCalled();
+  hub.ensureStarted.mockImplementationOnce(() => new Promise<void>(() => {}));
+  await hub.send(phone.socket, resume);
+  expect(hub.ensureStarted).toHaveBeenCalledOnce();
+  expect(phone.received.at(-1)).toMatchObject({ type: 'sync.ready' });
+  expect(hub.native).not.toHaveBeenCalled();
+  const healthy = fixture();
+  const peer = healthy.peer();
+  healthy.connectClient(peer.socket, undefined, 'mobile');
+  await healthy.send(peer.socket, resume);
+  expect(healthy.ensureStarted).not.toHaveBeenCalled();
+});
+
 describe('mobile Codex reasoning choices', () => {
   const start = (options: Record<string, unknown>): ClientMessage => ({
     type: 'rpc', method: 'turn/start', id: 'synthetic',
@@ -117,6 +137,15 @@ describe('mobile Codex reasoning choices', () => {
 });
 
 describe('shared realtime peer policy', () => {
+  it('restores current Desktop status after a missed mobile recovery', async () => {
+    const hub = fixture(), mobile = hub.peer();
+    hub.connectClient(mobile.socket, undefined, 'mobile');
+    hub.broadcast({ type: 'bridge.status', status: 'offline' });
+    await hub.send(mobile.socket, { type: 'sync.resume', threadId: null, epoch: null, after: 0 });
+    expect(mobile.received.at(-4)).toMatchObject({ type: 'bridge.status', status: 'ready' });
+    expect(mobile.received.at(-1)).toMatchObject({ type: 'sync.ready', resumed: false });
+  });
+
   it.each([[1, 60 * 1024], [140, 8]])('bounds mobile foreground replay (%i frames of %i bytes)', async (count, bytes) => {
     const hub = fixture();
     const mobile = hub.peer();

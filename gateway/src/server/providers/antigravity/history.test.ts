@@ -215,6 +215,26 @@ test('bounds the amount of transcript read while continuing past an oversized na
   expect(seen).toEqual(['old', 'recent']);
 });
 
+test('keeps large visible steps even when adjacent metadata spans several read windows', async () => {
+  const root = await fixture();
+  const longText = 'A'.repeat(680 * 1024);
+  await transcript(root, chat, user(0, 'oldest'), assistant(1, longText),
+    { ...user(2, 'question'), metadata: 'x'.repeat(2 * 1024 * 1024) },
+    assistant(3, '字'.repeat(512 * 1024)), assistant(4, 'last'));
+  let before: string | undefined;
+  const items = [];
+  do {
+    const page = await readAntigravityHistory(root, chat, { limit: 2, ...(before ? { before } : {}) });
+    expect(Buffer.byteLength(JSON.stringify(page.items))).toBeLessThanOrEqual(1024 * 1024);
+    items.unshift(...page.items);
+    before = page.nextCursor ?? undefined;
+  } while (before);
+  expect(items.map(row => row.id)).toEqual(['step:0', 'step:1', 'step:2', 'step:3', 'step:4']);
+  expect(items[1]!.text).toBe(longText);
+  expect(items[2]!.text).toBe('question');
+  expect(items[3]!.text).toContain('单条内容过长');
+});
+
 test('returns an empty history when the authorized transcript has not been materialized', async () => {
   const root = await fixture();
   await expect(readAntigravityHistory(root, chat)).resolves.toEqual({ items: [], nextCursor: null });

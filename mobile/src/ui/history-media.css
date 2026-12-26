@@ -1,22 +1,156 @@
+/* AgentRelay Deliverable File Chips/Cards & Portaled Media Viewers
+   Uses hoisted :root tokens from tokens.css so portaled dialogs on document.body
+   automatically track Dark/Light mode and all 5 OKLCH accent presets. */
+
+/* ---------- Tonal Inline File Chips ---------- */
 .dd-app .dd-history-file-link {
-  display: inline;
-  padding: 0;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-  color: #a9caff;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  margin: 2px 2px 2px 0;
+  padding: 3px 8px 3px 4px;
+  border: 1px solid var(--glass-pill-line, var(--line));
+  border-radius: var(--r-sm, 10px);
+  background: var(--glass-pill, var(--surface-2));
+  color: var(--text);
+  font-size: 0.92em;
+  font-weight: 500;
+  line-height: 1.35;
   text-align: start;
-  text-decoration: underline;
+  text-decoration: none;
+  vertical-align: middle;
+  transition: background .14s ease, border-color .14s ease, transform .1s ease;
+}
+.dd-app .dd-history-file-link:active { transform: scale(.98); }
+
+.dd-app .dd-history-file-link .dd-file-badge {
+  display: inline-grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  flex: 0 0 22px;
+  border-radius: var(--r-xs, 6px);
+  background: var(--tool-read-bg, var(--info-bg));
+  color: var(--tool-read-fg, var(--info));
+}
+.dd-app .dd-history-file-link .dd-file-badge[data-kind="pdf"] {
+  background: var(--tool-pdf-bg, var(--danger-bg, var(--bad-bg)));
+  color: var(--tool-pdf-fg, var(--danger, var(--bad)));
+}
+.dd-app .dd-history-file-link .dd-file-badge[data-kind="sheet"] {
+  background: var(--tool-web-bg, var(--ok-bg, var(--good-bg)));
+  color: var(--tool-web-fg, var(--ok, var(--good)));
+}
+.dd-app .dd-history-file-link .dd-file-badge[data-kind="image"] {
+  background: var(--accent-container);
+  color: var(--on-accent-container);
+}
+.dd-app .dd-history-file-link .dd-file-badge[data-kind="doc"] {
+  background: var(--tool-read-bg, var(--info-bg));
+  color: var(--tool-read-fg, var(--info));
+}
+.dd-app .dd-history-file-link .dd-file-badge[data-kind="code"] {
+  background: var(--tool-search-bg, var(--dusk-container));
+  color: var(--tool-search-fg, var(--on-dusk-container, var(--dusk)));
+}
+
+.dd-app .dd-history-file-link .dd-file-name {
+  min-width: 0;
   overflow-wrap: anywhere;
 }
 
-.dd-app .dd-history-media-status, .dd-history-file-viewer .dd-history-media-status,
-.dd-image-viewer .dd-history-media-status, .dd-image-viewer-fallback button {
-  padding: 5px 9px;
-  border: 1px solid #34353d;
-  border-radius: 8px;
-  background: #1b1c22;
-  color: #c5c5cf;
+.dd-app .dd-history-file-link .dd-file-chevron {
+  display: inline-grid;
+  place-items: center;
+  flex: 0 0 auto;
+  color: var(--faint, var(--muted));
+}
+
+.dd-app .dd-history-file-local {
+  color: var(--muted);
+  font-size: 0.94em;
+}
+
+/* ---------- Cohesive Glass Deliverable Card for File Lists (:has, flat non-nested) ---------- */
+.dd-app .dd-md :is(ul, ol):has(> li > .dd-history-file-link),
+.dd-app .dd-md :is(ul, ol):has(> li > p > .dd-history-file-link) {
+  list-style: none;
+  margin: .68em 0;
+  padding: 7px;
+  display: grid;
+  gap: 5px;
+  border-radius: 18px;
+  border: 1px solid var(--glass-card-line, var(--line));
+  background: var(--glass-card, var(--surface-solid));
+  box-shadow: var(--sheet-tile-shadow, none), inset 0 1px 0 var(--glass-card-rim, transparent);
+}
+
+.dd-app .dd-md :is(ul, ol):has(> li > .dd-history-file-link) > li,
+.dd-app .dd-md :is(ul, ol):has(> li > p > .dd-history-file-link) > li {
+  margin: 0;
+  padding: 0;
+  border-radius: var(--r-md, 14px);
+  background: var(--glass-row);
+}
+
+.dd-app .dd-md :is(ul, ol):has(> li > .dd-history-file-link) > li:not(:has(.dd-history-file-link)),
+.dd-app .dd-md :is(ul, ol):has(> li > p > .dd-history-file-link) > li:not(:has(.dd-history-file-link)) {
+  padding: 8px 10px;
+}
+
+.dd-app .dd-md :is(ul, ol):has(> li > .dd-history-file-link) > li > p,
+.dd-app .dd-md :is(ul, ol):has(> li > p > .dd-history-file-link) > li > p {
+  margin: 0;
+}
+
+.dd-app .dd-md :is(ul, ol):has(> li > .dd-history-file-link) .dd-history-file-link,
+.dd-app .dd-md :is(ul, ol):has(> li > p > .dd-history-file-link) .dd-history-file-link {
+  display: flex;
+  width: 100%;
+  min-height: 46px;
+  margin: 0;
+  padding: 7px 10px 7px 8px;
+  gap: 10px;
+  border: 0;
+  border-radius: var(--r-md, 14px);
+  background: transparent;
+}
+
+.dd-app .dd-md :is(ul, ol):has(> li > .dd-history-file-link) .dd-file-badge,
+.dd-app .dd-md :is(ul, ol):has(> li > p > .dd-history-file-link) .dd-file-badge {
+  width: 34px;
+  height: 34px;
+  flex-basis: 34px;
+  border-radius: var(--r-sm, 10px);
+}
+.dd-app .dd-md :is(ul, ol):has(> li > .dd-history-file-link) .dd-file-badge svg,
+.dd-app .dd-md :is(ul, ol):has(> li > p > .dd-history-file-link) .dd-file-badge svg {
+  width: 18px;
+  height: 18px;
+}
+
+.dd-app .dd-md :is(ul, ol):has(> li > .dd-history-file-link) .dd-file-name,
+.dd-app .dd-md :is(ul, ol):has(> li > p > .dd-history-file-link) .dd-file-name {
+  flex: 1 1 auto;
+  font-weight: 500;
+}
+
+.dd-app .dd-md :is(ul, ol):has(> li > .dd-history-file-link) .dd-file-chevron,
+.dd-app .dd-md :is(ul, ol):has(> li > p > .dd-history-file-link) .dd-file-chevron {
+  margin-left: auto;
+}
+
+/* ---------- Media Status & Thumbnails ---------- */
+.dd-app .dd-history-media-status,
+.dd-history-file-viewer .dd-history-media-status,
+.dd-image-viewer .dd-history-media-status,
+.dd-image-viewer-fallback button {
+  padding: 6px 11px;
+  border: 1px solid var(--glass-pill-line, var(--line-2));
+  border-radius: var(--r-sm, 10px);
+  background: var(--glass-pill, var(--surface-2));
+  color: var(--muted);
   font: inherit;
   font-size: 13px;
 }
@@ -26,45 +160,152 @@
   display: inline-grid;
   max-width: 100%;
   padding: 0;
-  border: 1px solid var(--line-2);
-  border-radius: 8px;
-  background: var(--surface);
+  border: 1px solid var(--glass-card-line, var(--line-2));
+  border-radius: var(--r-md, 14px);
+  background: var(--surface-code);
   overflow: hidden;
 }
 .dd-app .image-thumbnail img { display: block; max-width: 100%; max-height: 260px; object-fit: contain; }
 .dd-app .dd-user-images .image-thumbnail img { object-fit: cover; }
-.dd-app .image-thumbnail-label { position: absolute; right: 4px; bottom: 4px; padding: 2px 5px; background: #101116; font-size: 11px; }
-.dd-app .image-unavailable { padding: 12px; }
+.dd-app .image-thumbnail-label {
+  position: absolute;
+  right: 6px;
+  bottom: 6px;
+  padding: 2px 7px;
+  border-radius: var(--r-pill, 999px);
+  background: var(--glass-chrome, var(--surface-solid));
+  border: 1px solid var(--glass-chrome-line, var(--line));
+  color: var(--text);
+  font-size: 11px;
+  font-weight: 600;
+}
+.dd-app .image-unavailable { padding: 12px; color: var(--muted); }
 
+/* ---------- Portaled Document Viewer ---------- */
 .dd-history-file-viewer {
   width: min(calc(100vw - 24px), 680px);
   max-width: calc(100vw - 24px);
   max-height: calc(100dvh - 36px);
   padding: 0;
-  border: 1px solid #3a3b43;
-  border-radius: 16px;
-  background: #16171d;
-  color: #f4f4f5;
-  font: 14px/1.5 system-ui, sans-serif;
+  border: 1px solid var(--glass-sheet-line, var(--line-2));
+  border-radius: var(--r-lg, 20px);
+  background: var(--glass-sheet, var(--surface-solid));
+  box-shadow: var(--glass-sheet-shadow, 0 12px 36px rgba(0, 0, 0, .35)), inset 0 1px 0 var(--glass-sheet-rim, transparent);
+  backdrop-filter: blur(var(--glass-sheet-blur, 24px)) saturate(130%);
+  -webkit-backdrop-filter: blur(var(--glass-sheet-blur, 24px)) saturate(130%);
+  color: var(--text);
+  font: var(--dd-body-size, 15px)/1.5 var(--sans, system-ui, sans-serif);
+  overflow: hidden;
 }
-.dd-history-file-viewer::backdrop { background: #000b; }
-.dd-history-file-viewer > header { display: flex; align-items: center; gap: 5px; padding: 5px 8px 5px 14px; }
-.dd-history-file-viewer > header > strong, .dd-image-viewer > header > strong { flex: 1; min-width: 0;
-  font-size: var(--dd-body-size); font-weight: 600; line-height: 1.3; overflow-wrap: anywhere; max-block-size: 3.9em; overflow-y: auto; }
-.dd-history-file-viewer > header > button, .dd-image-viewer > header > :is(button, a) {
+.dd-history-file-viewer[open] {
+  display: flex;
+  flex-direction: column;
+}
+.dd-history-file-viewer::backdrop { background: var(--scrim, rgba(0, 0, 0, .5)); }
+.dd-history-file-viewer > header {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px 8px 16px;
+  border-bottom: 1px solid var(--glass-chrome-line, var(--line));
+  background: var(--glass-chrome, var(--surface-solid));
+}
+.dd-history-file-notice {
+  flex: 0 0 auto;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--glass-chrome-line, var(--line));
+  background: var(--warn-bg);
+  color: var(--on-warn-bg);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+.dd-history-file-viewer > header > strong,
+.dd-image-viewer > header > strong {
+  flex: 1 1 0;
+  min-width: 0;
+  font-size: var(--dd-body-size, 15px);
+  font-weight: 600;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+  max-block-size: 3.9em;
+  overflow-y: auto;
+}
+.dd-history-file-viewer > header > button,
+.dd-image-viewer > header > :is(button, a) {
   display: grid;
   place-items: center;
   min-width: 40px;
   min-height: 40px;
   padding: 0;
-  border: 1px solid #3a3b43;
-  border-radius: 10px;
-  background: #202128;
-  color: inherit;
+  border: 1px solid var(--glass-chrome-line, var(--line-2));
+  border-radius: var(--r-pill, 999px);
+  background: var(--glass-chrome, var(--surface-2));
+  box-shadow: inset 0 1px 0 var(--glass-chrome-rim, transparent);
+  color: var(--text);
+  cursor: pointer;
 }
-.dd-history-file-stage { padding: 10px; overflow: auto; max-height: calc(100dvh - 104px); }
-.dd-history-file-stage pre { margin: 0; white-space: pre; }
+.dd-history-file-stage {
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 12px 14px;
+  overflow: auto;
+  max-height: calc(100dvh - 110px);
+  background: var(--surface-code);
+}
+.dd-history-file-stage pre {
+  margin: 0;
+  white-space: pre;
+  font: 13px/1.6 var(--mono, ui-monospace, Consolas, monospace);
+  color: var(--text);
+}
+.dd-history-file-stage p {
+  margin: 10px 0 0;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.dd-history-file-error {
+  display: grid;
+  justify-items: start;
+  gap: 10px;
+  padding: 14px 16px;
+  border: 1px solid var(--glass-card-line, var(--line));
+  border-radius: var(--r-md, 14px);
+  background: var(--glass-card, var(--surface-solid));
+}
+.dd-history-file-error[data-error-kind="format"],
+.dd-history-file-error[data-error-kind="forbidden"],
+.dd-history-file-error[data-error-kind="too_large"] {
+  border-color: color-mix(in srgb, var(--warn, #dbb381) 36%, transparent);
+  background: color-mix(in srgb, var(--warn-bg, #422e14) 52%, var(--surface-solid));
+}
+.dd-history-file-stage .dd-history-file-error-title {
+  margin: 0;
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 1.45;
+}
+.dd-history-file-stage .dd-history-file-error-detail {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+.dd-history-file-viewer .dd-history-retry-primary {
+  min-height: 38px;
+  padding: 7px 16px;
+  border: 1px solid transparent;
+  border-radius: var(--r-sm, 10px);
+  background: var(--accent);
+  color: var(--on-accent);
+  font: inherit;
+  font-size: 13.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
 
+/* ---------- Portaled Fullscreen Image Viewer ---------- */
 .dd-image-viewer[open] {
   position: fixed;
   inset: 0;
@@ -79,24 +320,55 @@
   margin: 0;
   padding: 0 0 env(safe-area-inset-bottom, 0px);
   border: 0;
-  background: #0b0b0e;
-  color: #f4f4f5;
-  font: var(--dd-body-size)/1.5 system-ui, sans-serif;
+  background: var(--bg);
+  color: var(--text);
+  font: var(--dd-body-size, 15px)/1.5 var(--sans, system-ui, sans-serif);
   font-variant-numeric: tabular-nums;
   overflow: hidden;
 }
-.dd-image-viewer::backdrop { background: #0b0b0e; }
+.dd-image-viewer::backdrop { background: var(--bg); }
 .dd-image-viewer > header {
   display: flex;
   align-items: center;
   min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
   gap: 6px;
-  padding: calc(6px + env(safe-area-inset-top, 0px)) var(--dd-page-gutter) 6px;
-  border-bottom: 1px solid #ffffff18;
-  background: #141519;
+  padding: calc(6px + env(safe-area-inset-top, 0px)) var(--dd-page-gutter, 16px) 6px;
+  border-bottom: 1px solid var(--glass-chrome-line, var(--line));
+  background: var(--glass-chrome, var(--surface-solid));
+  backdrop-filter: blur(var(--glass-chrome-blur, 18px)) saturate(130%);
+  -webkit-backdrop-filter: blur(var(--glass-chrome-blur, 18px)) saturate(130%);
 }
-.dd-image-viewer > header > :is(button, a) { flex: none; min-width: 40px; min-height: 40px; padding: 0; font: inherit; }
-.dd-image-viewer > header > .dd-image-viewer-zoom { padding: 0 8px; font-variant-numeric: tabular-nums; }
-.dd-image-viewer-stage { position: relative; min-height: 0; overflow: hidden; touch-action: none; overscroll-behavior: contain; user-select: none; }
-.dd-image-viewer-stage > img { position: absolute; inset: 0 auto auto 0; display: block; max-width: none; transform-origin: 0 0; pointer-events: none; }
+.dd-image-viewer > header > :is(button, a) {
+  flex: 0 0 auto;
+  min-width: 40px;
+  min-height: 40px;
+  padding: 0;
+  font: inherit;
+  white-space: nowrap;
+}
+.dd-image-viewer > header > .dd-image-viewer-zoom {
+  width: auto;
+  padding: 0 11px;
+  font-size: 13px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.dd-image-viewer-stage {
+  position: relative;
+  min-height: 0;
+  overflow: hidden;
+  touch-action: none;
+  overscroll-behavior: contain;
+  user-select: none;
+}
+.dd-image-viewer-stage > img {
+  position: absolute;
+  inset: 0 auto auto 0;
+  display: block;
+  max-width: none;
+  transform-origin: 0 0;
+  pointer-events: none;
+}
 .dd-image-viewer-fallback { display: grid; height: 100%; place-items: center; }

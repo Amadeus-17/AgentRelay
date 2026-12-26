@@ -1,0 +1,11 @@
+.dd-app.ar-lab { height: 100dvh; display: flex; flex-direction: column; overflow: hidden; }
+.dd-app.ar-lab > nav, .dd-app.ar-lab > aside { display: flex; gap: 6px; padding: 6px 12px; flex: 0 0 auto; }
+.ar-lab > nav button, .ar-lab > aside button {
+  flex: 1; min-height: 36px; border: 1px solid #373944; border-radius: 12px; background: #1c1d22;
+  color: #ecedf1; padding: 5px 4px; white-space: nowrap; font-size: 13px;
+}
+.ar-lab > nav button[aria-pressed=true] { background: #182945; border-color: #4779bc; color: #aed2ff; }
+.dd-app.ar-lab > .dd-chat { flex: 1; min-height: 0; height: auto; position: relative; inset: auto; }
+.ar-lab .dd-claude-session { padding: 2px 18px; color: #a5a8b1; }
+.ar-sample { display:flex; height: 13px; border: 1px solid #343643; border-radius: 4px; overflow: hidden; margin: 2px 14px; flex-shrink: 0; }
+.ar-sample span { flex: 1; }

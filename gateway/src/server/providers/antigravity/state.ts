@@ -7,7 +7,8 @@ export const provider = 'antigravity' as const;
 export const uuid = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
 // The host applies the Windows command-line limit after quoting native argv.
 export const maxPrompt = 32_767;
-const maximumRunningAgeMs = 15 * 60_000;
+export const maximumRunningAgeMs = 15 * 60_000;
+export const maximumBackgroundAgeMs = 15 * 60_000;
 const heartbeatLifetimeMs = 15_000;
 const maxJournalBytes = 4 * 1024 * 1024;
 const journalKinds = new Set(['started', 'tool', 'step', 'stopped', 'attached']);
@@ -31,9 +32,19 @@ export function defaultConfigPath() {
       ? path.join(process.env.LOCALAPPDATA, 'DeskDuo', 'AntigravityBridge', 'config.json') : undefined);
 }
 
+export type BackgroundActivityState = 'active' | 'stale';
+
+export interface AntigravityActivitySummary {
+  runningCount: number;
+  waitingCount: number;
+  backgroundCount: number;
+  staleBackgroundCount: number;
+  activityVersion?: string;
+}
+
 export interface Conversation {
   id: string;
-  status: 'idle' | 'running' | 'unobserved' | 'unknown';
+  status: 'idle' | 'running' | 'waiting' | 'unobserved' | 'unknown';
   revision: string | null;
   canSteer: boolean;
   updatedAt: string;
@@ -42,6 +53,8 @@ export interface Conversation {
   runRevision?: string;
   runStartedAt?: string;
   backgroundRunning?: boolean;
+  backgroundState?: BackgroundActivityState;
+  backgroundUpdatedAt?: string;
   lastHook?: { kind: 'started' | 'tool' | 'step' | 'stopped'; at: string };
   completion?: { revision: string; endedAt: string; outcome: 'finished' | 'cancelled' | 'failed' | 'unknown' };
 }
@@ -158,7 +171,9 @@ export function projectEvents(contents: string, now: number, enabledAt?: string)
     if (kind === 'attached') continue;
     if (kind === 'started' || kind === 'stopped' || kind === 'step' || kind === 'tool') current.lastHook = { kind, at };
     if (kind === 'started') {
-      delete current.backgroundRunning;
+      current.backgroundRunning = false;
+      delete current.backgroundState;
+      delete current.backgroundUpdatedAt;
       current.status = 'running';
       current.revision = event.id;
       current.canSteer = true;
@@ -167,7 +182,15 @@ export function projectEvents(contents: string, now: number, enabledAt?: string)
       current.lastActiveAt = at;
       delete current.completion;
     } else if (kind === 'stopped') {
-      current.backgroundRunning = event.fullyIdle === false;
+      if (event.fullyIdle === false) {
+        current.backgroundRunning = true;
+        current.backgroundState = 'active';
+        current.backgroundUpdatedAt = at;
+      } else {
+        current.backgroundRunning = false;
+        delete current.backgroundState;
+        delete current.backgroundUpdatedAt;
+      }
       current.status = typeof event.fullyIdle === 'boolean' ? 'idle' : 'unknown';
       current.revision = current.status === 'idle' ? event.id : null;
       current.canSteer = false;
@@ -181,7 +204,9 @@ export function projectEvents(contents: string, now: number, enabledAt?: string)
       }
     } else if (kind === 'step' || kind === 'tool') {
       if (current.status !== 'running') {
-        delete current.backgroundRunning;
+        current.backgroundRunning = false;
+        delete current.backgroundState;
+        delete current.backgroundUpdatedAt;
         current.status = 'running';
         current.revision = null;
         delete current.completion;
@@ -196,8 +221,79 @@ export function projectEvents(contents: string, now: number, enabledAt?: string)
       conversation.revision = null;
       conversation.canSteer = false;
     }
+    if (conversation.backgroundRunning === true) {
+      const evidenceAt = conversation.backgroundUpdatedAt ? Date.parse(conversation.backgroundUpdatedAt) : Number.NaN;
+      if (!Number.isFinite(evidenceAt) || now - evidenceAt > maximumBackgroundAgeMs) {
+        conversation.backgroundRunning = false;
+        conversation.backgroundState = 'stale';
+      } else {
+        conversation.backgroundState = 'active';
+      }
+    }
   }
   return conversations;
+}
+
+type ActivityBucket = 0 | 1 | 2 | 3 | 4; // 0: idle, 1: stale, 2: background, 3: running, 4: waiting
+const EMPTY_ACTIVITY_VERSION = '0000000000000000';
+
+function hashActivityEntries(entries: ReadonlyArray<readonly [string, number]>): string {
+  if (entries.length === 0) return EMPTY_ACTIVITY_VERSION;
+  const sorted = [...entries].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  let h1 = 0x811c9dc5;
+  let h2 = 0x811c9dc5 ^ 0x9e3779b9;
+  for (const [id, bucket] of sorted) {
+    const token = `${id}:${bucket}\n`;
+    for (let i = 0; i < token.length; i++) {
+      const code = token.charCodeAt(i);
+      h1 ^= code;
+      h1 = Math.imul(h1, 0x01000193);
+      h2 ^= code;
+      h2 = Math.imul(h2, 0x85ebca6b);
+    }
+  }
+  return (h1 >>> 0).toString(16).padStart(8, '0') + (h2 >>> 0).toString(16).padStart(8, '0');
+}
+
+export function summarizeAntigravityActivity(
+  conversations: Iterable<Pick<Conversation, 'id' | 'status' | 'backgroundRunning' | 'backgroundState'>>,
+  online = true,
+): AntigravityActivitySummary & { activityVersion: string } {
+  const bySession = new Map<string, ActivityBucket>();
+  for (const conversation of conversations) {
+    const id = conversation.id.toLowerCase();
+    let bucket: ActivityBucket = 0;
+    if (!online) {
+      if (conversation.backgroundRunning === true || conversation.backgroundState === 'stale') bucket = 1;
+    } else if (conversation.status === 'waiting') {
+      bucket = 4;
+    } else if (conversation.status === 'running') {
+      bucket = 3;
+    } else if (conversation.backgroundRunning === true || conversation.backgroundState === 'active') {
+      bucket = 2;
+    } else if (conversation.backgroundState === 'stale') {
+      bucket = 1;
+    }
+    const previous = bySession.get(id) ?? 0;
+    if (bucket > previous) bySession.set(id, bucket);
+  }
+  const activeEntries: Array<[string, ActivityBucket]> = [];
+  const summary: AntigravityActivitySummary & { activityVersion: string } = {
+    runningCount: 0,
+    waitingCount: 0,
+    backgroundCount: 0,
+    staleBackgroundCount: 0,
+    activityVersion: EMPTY_ACTIVITY_VERSION,
+  };
+  for (const [id, bucket] of bySession) {
+    if (bucket === 4) summary.waitingCount += 1;
+    else if (bucket === 3) summary.runningCount += 1;
+    else if (bucket === 2) summary.backgroundCount += 1;
+    else if (bucket === 1) summary.staleBackgroundCount += 1;
+    if (bucket > 0) activeEntries.push([id, bucket]);
+  }
+  summary.activityVersion = hashActivityEntries(activeEntries);
+  return summary;
 }
 
 const parsedJournals = new Map<string, { text: string; now: number; rows: Map<string, Conversation> }>();
@@ -223,8 +319,10 @@ export interface HostTransport {
   stopNext: boolean;
   attachHistory: boolean;
   nativeControls: boolean;
+  queueActions?: boolean;
   backgroundSend?: boolean;
   createProjects: Map<string, Pick<Project, 'id' | 'name'>>;
+  modelMenu?: { models: { id: string; label: string }[]; desktopId?: string };
 }
 
 export async function readHeartbeat(directory: string, now: number): Promise<HostTransport | undefined> {
@@ -241,9 +339,23 @@ export async function readHeartbeat(directory: string, now: number): Promise<Hos
           createProjects.set(id.toLowerCase(), { id: id.toLowerCase(), name: name.replace(/[\x00-\x1f\x7f]/g, ' ').trim() });
         }
       }
+      const menu = record(heartbeat.modelMenu);
+      const choices: { id: string; label: string }[] = [];
+      if (heartbeat.nativeControls === 1 && Array.isArray(menu.models)) {
+        const seen = new Set<string>();
+        for (const row of menu.models.slice(0, 128)) {
+          const { id, label } = record(row);
+          if (typeof id !== 'string' || !/^[a-z0-9][a-z0-9._-]{0,95}$/.test(id) || id === 'follow-desktop' || seen.has(id) ||
+              typeof label !== 'string' || label.length > 160 || !label.trim() || /[\x00-\x1f\x7f]/.test(label)) continue;
+          seen.add(id);
+          choices.push({ id, label });
+        }
+      }
+      const desktopId = choices.find(item => item.id === menu.desktopId)?.id;
       return { kind: heartbeat.idleTransport, queue: heartbeat.queue === true,
+        ...(choices.length ? { modelMenu: { models: choices, ...(desktopId ? { desktopId } : {}) } } : {}),
         stopNext: heartbeat.stopNext === true, attachHistory: heartbeat.attachHistory === true,
-        nativeControls: heartbeat.nativeControls === 1, backgroundSend: heartbeat.backgroundSend === 1, createProjects };
+        nativeControls: heartbeat.nativeControls === 1, queueActions: heartbeat.queueActions === 1, backgroundSend: heartbeat.backgroundSend === 1, createProjects };
     }
   } catch { /* A heartbeat can disappear while the host stops. */ }
 }

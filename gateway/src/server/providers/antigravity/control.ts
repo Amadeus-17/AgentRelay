@@ -17,6 +17,7 @@ export interface AntigravityControlSnapshot {
   requests: ControlRequest[];
   canStop: boolean;
   canSendModel?: boolean;
+  waitingDelivery?: { opId: string; preview: string; hasImages: boolean }[];
   stopUnavailable?: 'native_turn_unconfirmed' | 'background_only' | 'cancelling';
 }
 

@@ -368,7 +368,13 @@ export function useAntigravityControl(origin: string, conversationId: string, re
   };
 
   const checkingPrevious = pending?.status === 'unknown' && enabled && checkedOp !== pending.opId;
-  return { snapshot, submit, working: Boolean(pending && (pending.status !== 'unknown' || checkingPrevious)),
+  function queueUpdated(target: string, action: 'cancel' | 'send_now') {
+    const op = pendingRef.current;
+    if (op?.action !== 'send_model' || op.opId !== target) return false;
+    remember(action === 'cancel' ? null : { ...op, since: Date.now(), status: 'accepted' });
+    return true;
+  }
+  return { snapshot, submit, queueUpdated, pendingOpId: pending?.opId, working: Boolean(pending && (pending.status !== 'unknown' || checkingPrevious)),
     checkingPrevious, uncertain: pending?.status === 'unknown' && !checkingPrevious, accepted: pending?.status === 'accepted', reread, acknowledge: () => {
     if (submitting.current) return;
     remember(null);

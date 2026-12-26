@@ -23,6 +23,28 @@
   }
   const data = window.claudeFixture = { managed, external, project, runtime, posts:[], answers:[], creates:[], releases:[], reads:[], files:[], legacyFiles:[], loseNext:false,
     unknown:false, setState, emit,
+    detailReads:0,
+    addStep() {
+      history.get(external).push({id:'tool:1',kind:'tool',text:'Read',label:'Read',detailCursor:'cl2.step',
+        detailVersion:'first',createdAt:new Date().toISOString(),status:'completed'});
+      emit(external);
+    },
+    desktopReply() {
+      history.get(external).push({id:'desktop-answer',kind:'assistant',text:'桌面原会话已收到',createdAt:new Date().toISOString(),status:'completed'});
+      setState(external,{desktop:{...rows.get(external).desktop,status:'running'}});
+    },
+    showDesktopTimeline(items) {
+      history.set(external,items);
+      // No explicit refresh event: Desktop history must also work by polling.
+    },
+    liveDesktop(state) {
+      setState(external,{desktop:{...rows.get(external).desktop,...state}});
+    },
+    readAppend() {
+      const note=rows.get(external).desktop.queuedAppends[0];
+      history.get(external).push({...note,kind:'user',createdAt:new Date().toISOString()});
+      data.liveDesktop({queuedAppends:[]});
+    },
     reply(finished) {
       const earlier = history.get(managed).filter(item => !['reply-prompt','reply-final','stream:fixture-reply'].includes(item.id));
       const createdAt = new Date().toISOString();
@@ -49,7 +71,7 @@
     resolve() { data.unknown=false; for (const receipt of receipts.values()) receipt.status='applied'; },
   };
   const names=['getClaudeStatus','listClaudeModels','listClaudeProjects','listClaudeConversations','readClaudeMessages',
-    'createClaudeConversation','sendClaudeMessage','stopClaudeConversation','releaseClaudeConversation','respondClaudeRequest','getClaudeOperation','getClaudeFile'];
+    'createClaudeConversation','sendClaudeMessage','stopClaudeConversation','releaseClaudeConversation','respondClaudeRequest','getClaudeOperation','getClaudeFile','configureClaudeDesktop'];
   Capacitor.PluginHeaders.find(h=>h.name==='GatewayClient').methods.push(...names.map(name=>({name,rtype:'promise'})));
   const original=Capacitor.nativePromise;
   Capacitor.nativePromise=async (plugin,method,params) => {
@@ -61,10 +83,21 @@
       quota:{windows:[{window:'five_hour',usedPercent:25,resetsAt:Math.round(Date.now()/1000)+3600,observedAt:Date.now()},
         {window:'seven_day',usedPercent:40,resetsAt:Math.round(Date.now()/1000)+86400,observedAt:Date.now()}]},capabilities:{
       list:true,history:true,send:true,stop:true,approve:true,createConversation:true,resume:true,steer:false,queue:false,images:false}};
-    if(method==='listClaudeModels') return {provider:'claude',effortSupported:true,data:[{id:'sonnet',label:'Sonnet'},
+    if(method==='listClaudeModels') return {provider:'claude',effortSupported:true,source:'cli',cliVersion:'2.1.354',
+      runtimeKey:runtime.key,data:[
+      {id:'follow-desktop',label:'跟随桌面',resolvedModel:'claude-opus-5-6',defaultEffort:'medium',efforts:['low','medium','high','xhigh','max']},
+      {id:'claude-opus-5-6',label:'Opus 5.6',efforts:['low','medium','high','xhigh','max']},
+      {id:'claude-opus-5-5',label:'Opus 5.5',efforts:['low','medium','high','xhigh','max']},
+      {id:'sonnet',label:'Sonnet'},{id:'claude-fable-5-2',label:'Fable 5.2'},
       {id:'claude-opus-4-7',label:'Opus',efforts:['low','medium','high','xhigh','max']}]};
     if(method==='listClaudeProjects') return {provider:'claude',data:[project]};
     if(method==='listClaudeConversations') return {provider:'claude',data:[...rows.values()],nextCursor:null};
+    if(method==='readClaudeMessages' && params.toolView==='detail') {
+      if(params.conversationId!==external || params.before!=='cl2.step' || params.limit!==1) throw Error('wrong detail');
+      data.detailReads++;
+      return {provider:'claude',conversationId:external,conversation:rows.get(external),requests:[],nextCursor:null,
+        items:[{id:'tool:1',kind:'tool',text:'Read',detailVersion:'first',detailText:'detail-loaded-on-demand',createdAt:null}]};
+    }
     if(method==='readClaudeMessages') return {provider:'claude',conversationId:params.conversationId,conversation:rows.get(params.conversationId),
       items:history.get(params.conversationId)||[],requests:requests.get(params.conversationId)||[],nextCursor:null,
       usage:{inputTokens:5,outputTokens:8,cacheReadTokens:3,cacheCreationTokens:0,
@@ -86,10 +119,24 @@
     if(params.runtimeKey!==runtime.key) throw Object.assign(new Error('runtime changed'),{data:{definite:true,httpStatus:409}});
     if(method==='sendClaudeMessage') {
       data.posts.push(params); kind='send';
-      if(rows.get(id).requiresHandoff && params.handoffConfirmed!==true) throw Object.assign(new Error('handoff required'),{data:{definite:true}});
-      history.set(id,[...(history.get(id)||[]),{id:params.opId,kind:'user',text:params.text,createdAt:new Date().toISOString()}]);
-      setState(id,{managed:true,requiresHandoff:false,status:'running',canSend:false,canStop:true,model:params.model||'sonnet',
+      if(rows.get(id).requiresHandoff && params.handoffConfirmed!==true && !params.desktopBinding) throw Object.assign(new Error('handoff required'),{data:{definite:true}});
+      if (params.appendTo) {
+        const desktop=rows.get(id).desktop;
+        if (desktop.status!=='running'||desktop.appendTo!==params.appendTo||desktop.binding!==params.desktopBinding)
+          throw new Error('stale append');
+        data.liveDesktop({queuedAppends:[{id:params.opId,text:params.text}]});
+      } else history.set(id,[...(history.get(id)||[]),{id:params.opId,kind:'user',text:params.text,createdAt:new Date().toISOString()}]);
+      if (params.desktopBinding) {
+        if (params.desktopBinding !== rows.get(id)?.desktop?.binding) throw new Error('desktop changed');
+        emit(id);
+      } else setState(id,{managed:true,requiresHandoff:false,status:'running',canSend:false,canStop:true,model:params.model||'sonnet',
         permissionMode:params.permissionMode,effort:params.effort});
+    }
+    if (method==='configureClaudeDesktop') {
+      kind='desktop';
+      const desktop=rows.get(id).desktop;
+      setState(id,{desktop:{...desktop,controls:params.enabled?'ready':'off',
+        ...(desktop.controlPolicy ? {controlPolicy:params.enabled?'auto':'disabled'} : {})}});
     }
     if(method==='createClaudeConversation') {
       kind='create'; id='20000000-0000-4000-8000-000000000013'; data.creates.push(params);
@@ -102,7 +149,11 @@
       kind='release'; data.releases.push(params);
       setState(id,{requiresHandoff:true,status:'idle',canSend:true,canStop:false});
     }
-    if(method==='respondClaudeRequest') {kind='respond';data.answers.push(params);requests.set(id,[]);setState(id,{status:'running',canSend:false,canStop:true});}
+    if(method==='respondClaudeRequest') {
+      kind='respond'; data.answers.push(params);
+      if(params.desktopBinding) data.liveDesktop({status:'running',requests:[]});
+      else { requests.set(id,[]); setState(id,{status:'running',canSend:false,canStop:true}); }
+    }
     const receipt={provider:'claude',opId:params.opId,kind,conversationId:id,status:data.unknown?'unknown':'applied',createdAt:new Date().toISOString()};
     receipts.set(params.opId,receipt);
     if(data.loseNext){data.loseNext=false;throw Object.assign(new Error('response lost'),{data:{definite:false}});}

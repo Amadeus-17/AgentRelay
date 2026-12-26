@@ -11,6 +11,67 @@ class ClaudeGatewayTest {
     private val op = "30000000-0000-4000-8000-000000000001"
     private val session = GatewaySession("Test", "https://test.ts.net:4546/", "sample-cookie", 0, fingerprint = "a".repeat(64))
     private fun options() = JSONObject().put("gateway", session.origin).put("conversationId", id).put("opId", op)
+    @Test fun historyKeepsSummaryAndDetailBoundToTheCurrentConversation() {
+        val input = options().put("toolView", "summary")
+        val head = ClaudeRequest(ClaudeAction.HISTORY, input).request(session).url
+        assertEquals("summary", head.queryParameter("toolView"))
+        assertTrue(runCatching { ClaudeRequest(ClaudeAction.HISTORY, input.put("toolView", "detail")) }.isFailure)
+        val detail = ClaudeRequest(ClaudeAction.HISTORY, input.put("before", "cl2.test").put("limit", 1)).request(session).url
+        assertEquals("/api/providers/claude/conversations/$id/messages", detail.encodedPath)
+        assertEquals("detail", detail.queryParameter("toolView"))
+        assertEquals("cl2.test", detail.queryParameter("before"))
+    }
+
+    @Test fun desktopModePreservesBoundRequestsAndOnlyCarriesImageBytes() {
+        val binding = "b".repeat(64)
+        val payload = options().put("runtimeKey", "c".repeat(64)).put("desktopBinding", binding)
+        val control = ClaudeRequest(ClaudeAction.DESKTOP, JSONObject(payload.toString()).put("enabled", true)).request(session)
+        assertEquals("/api/providers/claude/conversations/$id/desktop", control.url.encodedPath)
+        val picture = JSONObject().put("mimeType","image/png").put("data","AQID").put("filePath","private.png")
+        val req = ClaudeRequest(ClaudeAction.SEND, payload.put("text","图片").put("images", JSONArray().put(picture))).request(session)
+        val buffer = Buffer()
+        req.body!!.writeTo(buffer)
+        val json = JSONObject(buffer.readUtf8())
+        assertEquals(binding, json.getString("desktopBinding"))
+        assertEquals("AQID", json.getJSONArray("images").getJSONObject(0).getString("data"))
+        assertFalse(json.toString().contains("private.png"))
+        val stop = ClaudeRequest(ClaudeAction.STOP, options().put("desktopBinding",binding).put("desktopTurn",op)).request(session)
+        stop.body!!.writeTo(buffer)
+        assertEquals(op, JSONObject(buffer.readUtf8()).getString("desktopTurn"))
+        assertTrue(runCatching { ClaudeRequest(ClaudeAction.STOP, options().put("desktopBinding",binding)) }.isFailure)
+    }
+
+    @Test fun appendsRequireDesktopRuntimeAndPreserveTargetWithoutInterrupting() {
+        val input = options().put("appendTo", id).put("text", "继续").put("priority", "now")
+        assertTrue(runCatching { ClaudeRequest(ClaudeAction.SEND, input) }.isFailure)
+        input.put("desktopBinding", "b".repeat(64))
+        assertTrue(runCatching { ClaudeRequest(ClaudeAction.SEND, input) }.isFailure)
+        input.put("runtimeKey", "c".repeat(64))
+        val buffer = Buffer()
+        ClaudeRequest(ClaudeAction.SEND, input).request(session).body!!.writeTo(buffer)
+        val json = JSONObject(buffer.readUtf8())
+        assertEquals(id, json.getString("appendTo"))
+        assertFalse(json.has("priority") || json.has("desktopTurn") || json.has("cliTurn"))
+        assertTrue(runCatching { ClaudeRequest(ClaudeAction.STOP, input.put("desktopTurn", op)) }.isFailure)
+        assertTrue(runCatching { ClaudeRequest(ClaudeAction.SEND, input.put("appendTo", "bad")) }.isFailure)
+    }
+
+    @Test fun controlsPreserveCliTurnWithNoCrossRouteFallback() {
+        val target = "70000000-0000-4000-8000-000000000001"
+        for (kind in listOf(ClaudeAction.RESPOND, ClaudeAction.STOP)) {
+            val input = options().put("cliTurn", target)
+            if (kind == ClaudeAction.RESPOND) input.put("requestId","request-1").put("allow",false)
+            val request = ClaudeRequest(kind, input).request(session)
+            val buffer = Buffer()
+            request.body!!.writeTo(buffer)
+            val json = JSONObject(buffer.readUtf8())
+            assertEquals(target, json.getString("cliTurn"))
+            assertFalse(json.has("desktopBinding"))
+            assertTrue(runCatching { ClaudeRequest(kind, input.put("desktopBinding","c".repeat(64))) }.isFailure)
+        }
+        assertTrue(runCatching { ClaudeRequest(ClaudeAction.STOP, options().put("cliTurn","x")) }.isFailure)
+    }
+
     @Test fun fixedRoutesIgnoreArbitraryUrlsAndCredentials() {
         val action = ClaudeRequest(ClaudeAction.HISTORY, options().put("before", "../?x=1").put("limit", 20).put("url", "https://other.invalid"))
         val request = action.request(session)

@@ -134,7 +134,7 @@ test('falls back safely to the existing host-configured model enum only when no 
   const before = structuredClone(previous);
   const payload = buildNativeCurrentModelSend({ conversationId, opId, text: '继续对话', mode: 'idle' }, previous);
   assert.deepEqual(payload, {
-    cascadeId: conversationId, items: [{ text: '继续对话' }], deliveryStrategy: 2, clientMessageId: opId,
+    cascadeId: conversationId, items: [{ text: '继续对话' }], deliveryStrategy: 1, clientMessageId: opId,
     cascadeConfig: {
       executorConfig: { fast: true },
       checkpointConfig: { maxTokenLimit: 180000, tokenThreshold: 150000, isSync: true },
@@ -271,4 +271,34 @@ test('builds text+image and image-only payloads in buildNativeModelSend and buil
   assert.equal(buildNativeCurrentModelSend({ conversationId, opId, text: 'ok', images: spoofed, mode: 'idle' }, config), undefined);
   assert.equal(buildNativeModelSend({ conversationId, opId, text: '', model: medium, mode: 'idle' }, nativeById, config), undefined);
   assert.equal(buildNativeCurrentModelSend({ conversationId, opId, text: '', mode: 'idle' }, config), undefined);
+});
+
+test('Desktop 2.42: available picker with missing role and settings RPC still resolves the published pair', () => {
+  const id = 'gemini-pro-orchestrator';
+  const models = {
+    'gemini-pro-orchestrator-neon': { displayName: 'Orchestrator Neon', model: 'MODEL_OTHER' },
+    [id]: { displayName: 'Orchestrator', model: 'MODEL_COORD' },
+    'gemini-4-hydrogen-high': { displayName: 'Hydrogen (High)', model: 'MODEL_EXEC' },
+    'gemini-4-neon-high': { displayName: 'Neon (High)', model: 'MODEL_PLAN' },
+  };
+  const host = { response: { models, agentModelSorts: [{ groups: [{ modelIds: Object.keys(models) }] }] } };
+  const view = projectNativeModels(host);
+  assert.equal(view.models[0].id, id);
+  assert.equal(view.nativeById.get(id).model, 'MODEL_PLAN');
+  assert.equal(view.nativeById.get(id).executionModel, 'MODEL_EXEC');
+  models['gemini-4-hydrogen-high'].disabled = true;
+  assert.equal(projectNativeModels(host).nativeById.has(id), false);
+  assert.equal(projectNativeModels(host, { roles: { orchestrators: ['other'], executors: ['other'] } })
+    .nativeById.has(id), false);
+});
+
+test('only intentional queuing waits for idle, including the current-model fallback', () => {
+  const { nativeById } = projectNativeModels(hostModels());
+  const config = { plannerConfig: { planModel: current, modelName: flash } };
+  for (const mode of ['idle', 'native', 'native_model_send', 'queue']) {
+    const req = { mode, text: 'test', conversationId, opId };
+    const expected = mode === 'queue' ? 2 : 1;
+    assert.equal(buildNativeModelSend({ ...req, model: medium }, nativeById, config).deliveryStrategy, expected);
+    if (mode !== 'native_model_send') assert.equal(buildNativeCurrentModelSend(req, config).deliveryStrategy, expected);
+  }
 });

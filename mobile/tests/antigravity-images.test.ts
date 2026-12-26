@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { parsePendingControl } from '../src/antigravity-control';
 import { ANTIGRAVITY_STEER_IMAGES_ERROR, projectAntigravityHistoryItems, selectAntigravitySendMode } from '../src/antigravity';
 import { createCodexDrafts } from '../src/codex-drafts';
-import { antigravityImageAttachments, importDraftImages, maxAntigravityImages, type AntigravityImageAttachment, type DraftImage } from '../src/codex-images';
+import { antigravityImageAttachments, claudeImageAttachments, importDraftImages, maxAntigravityImages, type AntigravityImageAttachment, type DraftImage } from '../src/codex-images';
 import { executeAntigravityOutbox, OutboxRetry, prepareAntigravity, type OutboxItem } from '../src/outbox';
 
 const origin = 'https://pc.local:4546';
@@ -176,6 +176,15 @@ test('antigravityImageAttachments extracts raw base64, enforces 8-image & provid
     assert.equal(single[0].name, 'shot1.png');
     assert.equal(fitCalls, 0);
 
+    const picture = { id: 'claude-1', name: 'private.png', size: smallPng.byteLength };
+    records.set(picture.id, { ...picture, origin, threadId: convId, provider: 'claude', mime: 'image/png',
+      bytes: smallPng.buffer.slice(0), savedAt: Date.now() });
+    assert.deepEqual(await claudeImageAttachments(origin, convId, [picture]), [
+      { mimeType: 'image/png', data: Buffer.from(smallPng).toString('base64') },
+    ]);
+    await assert.rejects(claudeImageAttachments(origin, convId, [{ ...picture, id: 'ag-1' }]));
+    await assert.rejects(antigravityImageAttachments(origin, convId, [picture]));
+
     // Two 400 KiB images exceed 600 KiB budget -> fitImage is invoked and total fits within budget.
     const resized = await antigravityImageAttachments(origin, convId, [
       { id: 'ag-2', name: 'big.png', size: bigPng.byteLength },
@@ -222,7 +231,7 @@ test('projectAntigravityHistoryItems projects valid desktop image paths and keep
       id: 'u-img-only',
       kind: 'user',
       text: '',
-      images: ['C:/Users/ql/pic.webp'],
+      images: ['C:/Users/example/pic.webp'],
       createdAt: '2026-12-05T10:01:00.000Z',
     },
     {
@@ -256,7 +265,7 @@ test('projectAntigravityHistoryItems projects valid desktop image paths and keep
     projected.map(m => ({ key: m.key, kind: m.kind, text: m.text, images: m.images })),
     [
       { key: 'u-text-img', kind: 'user', text: '看看这张截图', images: [{ path: 'E:/Projects/shots/a.png' }] },
-      { key: 'u-img-only', kind: 'user', text: '', images: [{ path: 'C:/Users/ql/pic.webp' }] },
+      { key: 'u-img-only', kind: 'user', text: '', images: [{ path: 'C:/Users/example/pic.webp' }] },
       { key: 'u-envelope-img-only:model-change', kind: 'system', text: '模型切换为 Claude Sonnet 5.5', images: undefined },
       { key: 'u-envelope-img-only', kind: 'user', text: '', images: [{ path: 'D:/screens/diagram.jpg' }] },
       { key: 'a-reply', kind: 'assistant', text: '已收到图片。', images: undefined },
@@ -354,7 +363,7 @@ test('parsePendingControl preserves validated draft images and rejects oversized
   assert.equal(parsePendingControl(tooMany), null);
 });
 
-test('outbox prepareAntigravity never selects steer for image messages and prefers queue or retries for idle', async () => {
+test('outbox prepareAntigravity queues images only by explicit choice and retries for idle otherwise', async () => {
   const imageItem = (mode: 'idle' | 'queue' | 'steer', model?: string): OutboxItem => ({
     id: opId,
     ref: { gateway: origin, provider: 'antigravity', conversationId: convId },
@@ -374,8 +383,15 @@ test('outbox prepareAntigravity never selects steer for image messages and prefe
     OutboxRetry,
   );
 
-  // Running + canQueue=true (even when intent.mode === 'steer') -> selects queue!
-  const queuedPlan = await prepareAntigravity(imageItem('steer'), {
+  // Reconnection must not convert a normal image message to a queued turn.
+  await assert.rejects(prepareAntigravity(imageItem('idle'), {
+    readAntigravityMessages: async () => ({
+      provider: 'antigravity', conversationId: convId, status: 'running', revision: 'rev-1',
+      canSteer: true, canQueue: true, items: [], nextCursor: null,
+    }),
+    getAntigravityControl: async () => { throw new Error('unexpected'); },
+  }));
+  const queuedPlan = await prepareAntigravity(imageItem('queue'), {
     readAntigravityMessages: async () => ({
       provider: 'antigravity', conversationId: convId, status: 'running', revision: 'rev-1',
       canSteer: true, canQueue: true, items: [], nextCursor: null,
@@ -468,4 +484,14 @@ test('outbox executeAntigravityOutbox sends encoded images on ag and ag-control,
   assert.equal(pollCalls, 1);
   assert.equal(encodeCalls, beforeEncode);
   assert.equal(sentCalls.length, 1);
+});
+
+test('a normal send during a run steers the next step and never opts into an idle wait', () => {
+  const active = { status: 'running' as const, revision: 'r', canQueue: true, canSteer: true };
+  const caps = { queue: true, steer: true, nativeSend: true };
+  assert.deepEqual(selectAntigravitySendMode(active, convId, caps, 'idle', false), { mode: 'steer', revision: 'r' });
+  assert.deepEqual(selectAntigravitySendMode(active, convId, caps, 'queue', false), { mode: 'queue', revision: 'r' });
+  assert.equal(selectAntigravitySendMode({ ...active, canSteer: false }, convId, caps, 'idle', false), undefined);
+  assert.deepEqual(selectAntigravitySendMode({ ...active, backgroundRunning: true }, convId, caps, 'idle', false),
+    { mode: 'idle', revision: 'r' });
 });

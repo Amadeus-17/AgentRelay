@@ -26,7 +26,7 @@ export function QuotaUpdatedAt({ observedAt, readFailed = false }: { observedAt?
   }, [observedAt, readFailed, tick, valid]);
   if (!valid) return null;
   const label = quotaUpdateLabel(observedAt, readFailed);
-  return label ? <small className="dd-claude-quota-time" style={{ color: 'var(--dim)' }}>
+  return label ? <small className="dd-claude-quota-time" data-stale={readFailed ? 'true' : undefined}>
     <time dateTime={new Date(observedAt).toISOString()} title={stamp(observedAt)}>{label}</time>
   </small> : null;
 }

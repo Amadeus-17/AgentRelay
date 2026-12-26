@@ -65,10 +65,11 @@ function ApprovalCard({
           title="允许运行命令？"
           description={String(request.params.reason ?? `${agentName} 请求在这台电脑上执行命令。`)}
         />
-        <pre className="approval-command">{String(request.params.command ?? '')}</pre>
+        <pre className="approval-command" data-kind="command">{String(request.params.command ?? '')}</pre>
         <div className="approval-actions">
           {commandApprovalOptions(available).map((option, index) => (
             <button type="button" key={index}
+              data-decision={typeof option.decision === 'string' ? option.decision : 'amendment'}
               className={option.decision === 'accept' ? 'primary-button' : 'secondary-button'}
               disabled={working} onClick={() => void respond({ decision: option.decision })}>
               <span>{option.label}</span>
@@ -187,7 +188,7 @@ function UserInputApproval({
   };
 
   return (
-    <div className="approval-card">
+    <div className="approval-card" data-kind="question">
       <ApprovalHeading
         icon={<MessageSquareText size={17} />}
         title={`${agentName} 需要你的选择`}
@@ -267,7 +268,7 @@ function ApprovalButtons({
   return (
     <div className="approval-actions">
       {approvalDecisions(availableDecisions).map((decision) => (
-        <button type="button" key={decision} className={decision === 'accept' ? 'primary-button' : 'secondary-button'}
+        <button type="button" key={decision} data-decision={decision} className={decision === 'accept' ? 'primary-button' : 'secondary-button'}
           disabled={working} onClick={() => onDecision(decision)}>
           {working && decision === 'accept' ? <LoaderCircle size={15} className="spin" aria-hidden="true" /> : null}
           {decision === 'accept' ? '允许一次' : decision === 'acceptForSession' ? '本次会话允许' : decision === 'cancel' ? '取消' : '拒绝'}

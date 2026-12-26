@@ -14,16 +14,17 @@ import { useCodexModels } from '../codex-models';
 import { useCodexChannel, type CodexChannel } from '../codex-channel';
 import { useCodexConversation, type CodexMessage } from '../codex-conversation';
 import { useChatHistoryCacheWriter } from '../history-cache';
+import { useButler } from './butler/Butler';
 import { DeskDuoUI, type BackEventDetail } from './DeskDuoUI';
 import { NewConversation, newChatId } from './NewConversation';
 import { NewClaudeConversation } from './NewClaudeConversation';
 import { claudeRow, useClaudeConversation, useClaudeList } from '../claude';
 import { NewAntigravityConversation } from './NewAntigravityConversation';
-import { antigravityRow, useAntigravityConversation, useAntigravityList } from '../antigravity';
+import { antigravityRow, downgradeAntigravityOfflineRow, useAntigravityConversation, useAntigravityList } from '../antigravity';
 import { useAntigravityAccountQuota } from '../antigravity-quota';
 import { useLocalUsage, usageDays } from '../local-usage';
 import { useLinkDisplay, useSticky } from './sticky-status';
-import { claudeOfflineLink, computeAgentAvailability, countAgentActivity, linkFrom } from './agent-lights';
+import { claudeOfflineLink, computeAgentAvailability, countAgentActivity, linkFrom, reconcileAgentActivity } from './agent-lights';
 export { computeAgentAvailability, linkFrom } from './agent-lights';
 import { conversationKey, sameConversation, type ConversationRef, type ProviderId } from '../conversation-ref';
 import { parseConversationLink, resolveConversationLink, type ConversationDestination } from '../conversation-link';
@@ -227,6 +228,7 @@ export function RealApp() {
   const connection = useGateway(foregroundSync);
   const { state } = connection;
   const connected = state.phase === 'connected';
+  const butler = useButler(state.origin);
   const writesReady = connected && connection.writesReady;
   const [selection, setSelection] = useState<ConversationRef | null>(null);
   const [codexFallback, setCodexFallback] = useState<{ ref: ConversationRef; thread: CodexThread }>();
@@ -248,7 +250,8 @@ export function RealApp() {
   const restarting = useGatewayRestart(channel, state.origin, connected);
   const outbox = useOutbox(state.origin, writesReady && !restarting, channel, state.connectionVersion);
   const ag = useAntigravityList(channel, state.origin, connected, inChat);
-  const claude = useClaudeList(channel, state.origin, connected, inChat);
+  const claude = useClaudeList(channel, state.origin, connected, inChat,
+    selected?.provider === 'claude' || newChat?.provider === 'claude');
   const canCreateClaude = claude.status?.status === 'ready' && claude.status.capabilities.createConversation === true;
   const agQuota = useAntigravityAccountQuota(state.origin, connected && ag.status?.capabilities.history === true, ag.rows[0]?.id, inChat);
   const canCreateAntigravity = ag.status?.status === 'ready' && ag.status.capabilities.createConversation === true;
@@ -272,12 +275,15 @@ export function RealApp() {
   const codexRows = useSticky(list.rows, rows => rows.length > 0, connected, cacheKey('codex-rows'));
   const agStatus = useSticky(ag.status, status => Boolean(status?.capabilities.list), connected, cacheKey('ag-status'));
   const cachedAgRows = useSticky(ag.rows, rows => rows.length > 0, connected, cacheKey('ag-rows'));
-  const agRows = useMemo(() => ag.incompatible ? [] : cachedAgRows, [ag.incompatible, cachedAgRows]);
+  const agOffline = !connected || ag.phase === 'offline';
+  const agRows = useMemo(
+    () => ag.incompatible ? [] : agOffline ? cachedAgRows.map(downgradeAntigravityOfflineRow) : cachedAgRows,
+    [ag.incompatible, agOffline, cachedAgRows],
+  );
   const claudeRows = useSticky(claude.rows, rows => rows.length > 0, connected, cacheKey('claude-rows:' + claude.runtimeKey));
-  const claudeQuotaCache = useSticky(claude.status?.quota && { quota: claude.status.quota, runtimeKey: claude.runtimeKey },
-    value => Array.isArray(value?.quota?.windows) && value.quota.windows.length > 0, false, cacheKey('claude-quota'));
-  const claudeQuota = claudeQuotaCache && (claude.runtimeKey === undefined || claudeQuotaCache.runtimeKey === claude.runtimeKey)
-    ? claudeQuotaCache.quota : undefined;
+  // The same WSL runtime can sign into a different subscription. Only trust
+  // its current status, never a previous account's workbench snapshot.
+  const claudeQuota = claude.status?.quota;
   const codexQuotaKey = cacheKey('codex-quota');
   // A confirmed API account is an explicit empty value. Missing responses are only misses.
   const codexQuota = useSticky(codexApi ? null : quota,
@@ -300,6 +306,12 @@ export function RealApp() {
   ].sort((a,b) => b.updatedAt - a.updatedAt), [codexRows, agRows, claudeRows, state.origin]);
   const link = { ...linkFrom(state), display, restarting, syncing: connected && connection.awaitingForegroundSync };
   const activity = countAgentActivity(threads);
+  const antigravityActivity = reconcileAgentActivity(activity.antigravity, ag.overview, {
+    incomplete: ag.more || ag.indexing,
+    baseline: ag.overviewBaseline,
+    loadedCount: agRows.length,
+    preferLoaded: ag.overviewPreferLoaded,
+  });
   const codexPhase = channel.bridgeStatus() ?? (list.loaded ? 'ready' : 'checking');
   const availability = computeAgentAvailability(display, {
     codexRows,
@@ -316,16 +328,18 @@ export function RealApp() {
       note: codexQuota?.bars.length ? undefined : codexApiBilling ? '按 API 计费' : '额度暂不可用' },
     { id: 'antigravity', name: 'Antigravity',
       available: availability.antigravity,
-      link: ag.phase === 'old-gateway' ? { state: 'incompatible' }
+      link: ag.phase === 'error' ? { state: 'checking', label: '正在重试读取' }
+        : ag.phase === 'old-gateway' ? { state: 'incompatible' }
         : ag.phase === 'unconfigured' ? { state: 'disabled', label: '项目未启用' }
         : { state: ag.indexing ? 'discovering' : ag.phase === 'disconnected' ? 'checking' : ag.phase },
-      activity: activity.antigravity,
+      activity: antigravityActivity,
       quota: agAccountQuota?.bars, quotaObservedAt: agAccountQuota ? Date.parse(agAccountQuota.observedAt) : undefined,
       quotaReadFailed: agQuota.readFailed,
       note: agQuota.loading ? '正在读取额度…' : '额度暂不可用' },
-    { id: 'claude', name: 'Claude Code CLI',
+    { id: 'claude', name: 'Claude Code',
       available: availability.claude,
-      link: claude.phase === 'offline' ? claudeOfflineLink(claude.status?.message)
+      link: claude.phase === 'error' ? { state: 'checking', label: '正在重试读取' }
+        : claude.phase === 'offline' ? claudeOfflineLink(claude.status?.message)
         : claude.phase === 'old-gateway' ? { state: 'incompatible' }
         : claude.phase === 'unconfigured' ? { state: 'disabled', label: '请在电脑启用' }
         : { state: claude.phase, label: claude.phase === 'ready' ? claude.status?.runtime?.kind === 'wsl' ? 'WSL 已就绪' : '已就绪' : undefined },
@@ -397,7 +411,7 @@ export function RealApp() {
     if (chat && chatActions && !chatIntro && chat.thread.ref.provider !== 'claude' && state.origin === chat.thread.ref.gateway) {
       ({ chat, actions: chatActions } = withChatDelivery(chat, chatActions, outbox, writesReady && !restarting));
     }
-    return <DeskDuoUI
+    return <DeskDuoUI butler={butler} butlerReady={writesReady && !restarting && !newChat}
     link={link} agents={agents} threads={threads} usage={shownUsage} usageOrigin={connected ? state.origin : undefined}
     threadsLoading={list.loading || ag.loading || claude.loading}
     antigravityIndexing={ag.indexing}

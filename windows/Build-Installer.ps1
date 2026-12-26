@@ -6,7 +6,7 @@ param(
     [string]$GatewayPayload,
     [switch]$KeepStaging,
     [switch]$StageOnly,
-    [ValidatePattern('^\d+\.\d+\.\d+$')] [string]$Version = '0.6.64'
+    [ValidatePattern('^\d+\.\d+\.\d+$')] [string]$Version = '0.7.1'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -94,13 +94,14 @@ $windowsPayload = Join-Path $stage 'tools\windows'
 $claudePayload = Join-Path $stage 'tools\claude'
 New-Item -ItemType Directory -Path $bridgePayload,$windowsPayload,$claudePayload -Force | Out-Null
 foreach ($entry in @('bridge.mjs','catalog.mjs','native-metadata.mjs','conversation-service.mjs','desktop-controls.mjs','native-interactions.mjs',
-    'native-models.mjs','loopback-fetch.mjs','bridge-lock.mjs','MULTIGRAVITY-LICENSE.txt','windows-setup.ps1','README.md')) {
+    'native-models.mjs','native-queue.mjs','loopback-fetch.mjs','bridge-lock.mjs','MULTIGRAVITY-LICENSE.txt','windows-setup.ps1','README.md')) {
     Copy-Item -LiteralPath (Join-Path $workspace ("tools\antigravity\" + $entry)) -Destination $bridgePayload
 }
 foreach ($entry in @('AgentRelayUpdate.ps1','CodexDesktop.ps1','CodexDesktopTasks.mjs','Protect-GatewayData.ps1')) {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot $entry) -Destination $windowsPayload
 }
-foreach ($entry in @('configure.mjs','check-wsl.mjs','README.md')) {
+foreach ($entry in @('configure.mjs','check-wsl.mjs','README.md','desktop-presence.mjs',
+    'desktop-control.mjs','desktop-control-hook.py','desktop-loopback-peer.py')) {
     Copy-Item -LiteralPath (Join-Path $workspace ("tools\claude\" + $entry)) -Destination $claudePayload
 }
 

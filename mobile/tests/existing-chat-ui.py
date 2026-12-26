@@ -3,6 +3,7 @@ import argparse
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+import re
 from threading import Thread
 
 from playwright.sync_api import expect, sync_playwright
@@ -15,7 +16,7 @@ class StaticFiles(SimpleHTTPRequestHandler):
 
 
 def pick_setting(page, control, option):
-    page.get_by_role('button', name=control, exact=True).click()
+    page.get_by_role('button', name='模型与推理', exact=True).click()
     sheet = page.get_by_role('dialog', name='模型与推理')
     expect(sheet).to_be_visible()
     section = sheet.get_by_role('region', name=control, exact=True)
@@ -23,6 +24,48 @@ def pick_setting(page, control, option):
     button.click()
     expect(button).to_have_attribute('aria-pressed', 'true')
     sheet.get_by_role('button', name='完成', exact=True).click()
+
+
+def go_home(page):
+    page.get_by_role('button', name='全部对话', exact=True).click()
+    page.get_by_role('complementary', name='全部对话').get_by_role('button', name='回到工作台', exact=True).click()
+
+
+def open_plus_sheet(page):
+    page.get_by_role('button', name='添加与本对话设置', exact=True).click()
+    sheet = page.get_by_role('dialog', name='添加与本对话设置')
+    expect(sheet).to_be_visible()
+    return sheet
+
+
+def test_large_history_send(page):
+    # The Windows gateway separates large user images from the history JSON.
+    # An unavailable preview must not stop the next user message.
+    page.evaluate("""() => {
+        const paths = Array.from({length:12}, (_,i) =>
+            'C:/__AgentRelayHistory__/' + (i+1).toString(16).padStart(64, '0') + '.png');
+        fixture.historyImageFixture = {paths, reads:[], retry:paths.at(-1),
+            png:'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII='};
+        const rows = paths.flatMap((path, i) => [
+            {turnId:'past'+i,item:{id:'photo'+i,type:'userMessage',content:[{type:'localImage',path}]}},
+            {turnId:'past'+i,item:{id:'reply'+i,type:'agentMessage',text:'图片回复 '+i}},
+        ]);
+        fixture.historyPage = ({limit}) => ({
+            items:limit === 1 ? rows.slice(-1) : rows, activeTurnId:null, nextCursor:null,turns:[]
+        });
+    }""")
+    page.get_by_role('button', name='项目评审记录', exact=False).first.click()
+    expect(page.get_by_text('图片回复 11', exact=True)).to_be_visible()
+    page.wait_for_function('fixture.historyImageFixture.retried === true')
+    draft = page.locator('.dd-composer textarea')
+    draft.fill('图片加载失败后仍可发送')
+    send = page.get_by_role('button', name='发送', exact=True)
+    expect(send).to_be_enabled()
+    send.click()
+    page.wait_for_function("fixture.calls.some(c => c.method === 'turn/start')")
+    assert page.evaluate("fixture.calls.filter(c => c.method === 'turn/start').length") == 1
+    expect(draft).to_have_value('')
+    print('PASS photo-heavy history, failed preview and one subsequent send')
 
 
 def test_existing_chat(page):
@@ -40,9 +83,9 @@ def test_existing_chat(page):
         page.wait_for_function("([m, n]) => fixture.calls.filter(r => r.method === m).length === n",
                                arg=[method, count])
 
-    effort = page.get_by_role('button', name='推理强度', exact=True)
-    expect(effort).to_be_enabled()
-    effort.click()
+    model_pill = page.get_by_role('button', name='模型与推理', exact=True)
+    expect(model_pill).to_be_enabled()
+    model_pill.click()
     sheet = page.get_by_role('dialog', name='模型与推理')
     assert sheet.get_by_role('region', name='推理强度').get_by_role('button').all_text_contents() == ['跟随桌面', '高']
     page.keyboard.press('Escape')
@@ -65,7 +108,7 @@ def test_existing_chat(page):
     assert sent['params']['input'][0]['text'] == '第一条跟进' and sent['actionId']
     assert (sent['params']['model'], sent['params']['effort']) == ('small', 'low')
     pick_setting(page, '模型', 'large')
-    expect(effort).to_have_attribute('title', '推理·跟随桌面')
+    expect(model_pill).to_have_attribute('title', re.compile(r'推理·跟随桌面$'))
     pick_setting(page, '推理强度', '高')
     expect(page.get_by_text('所选设置将在下一次直接发送时生效。')).to_be_visible()
     assert len(calls('turn/start')) == 1 and not calls('thread/settings/update')
@@ -193,7 +236,8 @@ def test_instant_jump_to_older_history(page):
 
 def test_context_meter(page):
     page.get_by_role('button', name='项目评审记录', exact=False).first.click()
-    meter = page.get_by_role('button', name='查看上下文与额度', exact=False)
+    plus = open_plus_sheet(page)
+    meter = plus.get_by_role('button', name='查看上下文与额度', exact=False)
     expect(meter).to_have_attribute('aria-label', '上下文占用未知，查看上下文与额度')
     page.evaluate("fixture.context('another-thread', 72, 100)")
     expect(meter).to_have_attribute('aria-label', '上下文占用未知，查看上下文与额度')
@@ -265,7 +309,7 @@ def test_async_questions(page):
       fixture.questionEntries.push({turnId:'turn-Q',item:{id:'answer-Q',type:'userMessage',content:[{type:'text',text}]}});
       fixture.serverFrame({type:'questions.snapshot',counts:{}});
     }""", wire)
-    page.get_by_role('button', name='回到工作台').click()
+    go_home(page)
     thread.click()
     expect(page.locator('.dd-question-record')).to_contain_text('已回答 · 三份')
     expect(page.get_by_role('button', name='提交回答')).to_have_count(0)
@@ -391,12 +435,11 @@ def test_compact_model_labels(page):
     page.get_by_role('button', name='项目评审记录', exact=False).first.click()
     pick_setting(page, '模型', 'GPT-6.2 Astra')
     pick_setting(page, '推理强度', 'Ultra')
-    labels = page.locator('.dd-composer-row .dd-model-control > span')
-    expect(labels.first).to_have_text('6.2-astra')
-    assert labels.last.inner_text() in ('Ultra', 'ultra', '超高')
+    label = page.locator('.dd-chrome-model > span')
+    expect(label).to_have_text(re.compile(r'^6\.2-astra · (?:Ultra|ultra|超高)$'))
     for width in [320, 360, 393]:
-        page.set_viewport_size({'width':width,'height':852})
-        assert labels.evaluate_all('nodes => nodes.every(n => n.clientWidth >= n.scrollWidth)'), width
+        page.set_viewport_size({'width': width, 'height': 852})
+        assert label.evaluate('n => n.clientWidth >= n.scrollWidth'), width
 
 
 def test_native_notification_visibility(page):
@@ -419,7 +462,7 @@ def test_native_notification_visibility(page):
         document.dispatchEvent(new Event('visibilitychange'));
     }""")
     page.wait_for_function("() => fixture.visibleThread === fixture.id")
-    page.get_by_role('button', name='回到工作台').click()
+    go_home(page)
     page.wait_for_function("() => fixture.visibleThread === null")
 
 
@@ -459,7 +502,7 @@ def test_gateway_restart_notice(page):
     queued.click()
     expect(field).to_have_value('重启期间保留的草稿')
 
-    page.get_by_role('button', name='回到工作台').click()
+    go_home(page)
     page.evaluate("""() => {
         fixture.connect('connected');
         fixture.serverFrame({type:'bridge.status',status:'restarting',epoch:'new-epoch',sequence:2});
@@ -510,6 +553,8 @@ def main():
                 assert page.evaluate("localStorage.getItem('deskduo-test-ui')") is None
                 page.evaluate("history.replaceState(null, '', location.pathname)")
                 test_existing_chat(page)
+                page.goto(f'http://127.0.0.1:{server.server_port}')
+                test_large_history_send(page)
                 page.goto(f'http://127.0.0.1:{server.server_port}')
                 test_native_notification_visibility(page)
                 page.goto(f'http://127.0.0.1:{server.server_port}')

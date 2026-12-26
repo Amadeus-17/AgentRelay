@@ -1,7 +1,7 @@
 import { loopbackFetch } from './loopback-fetch.mjs';
 import { createHash } from 'node:crypto';
 import { collectPendingInteractions, buildInteractionReply } from './native-interactions.mjs';
-import { projectNativeModels, buildNativeModelSend, buildNativeCurrentModelSend, configuredNativeModel, validateAntigravityImages } from './native-models.mjs';
+import { desktopSelection, isOrchestratorId, projectNativeModels, buildNativeModelSend, buildNativeCurrentModelSend, configuredNativeModel, validateAntigravityImages } from './native-models.mjs';
 
 const uuid = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
 const executionKey = /^[a-z0-9][a-z0-9_.:-]{0,127}$/i;
@@ -9,14 +9,17 @@ const tokenShape = /^[\da-f]{64}$/;
 const methods = Object.freeze({
   conversation: 'product.v1.ConversationService/GetConversation',
   models: 'exa.language_server_pb.LanguageServerService/GetAvailableModels',
+  userStatus: 'exa.language_server_pb.LanguageServerService/GetUserStatus',
+  userSettings: 'exa.language_server_pb.LanguageServerService/GetUserSettings',
   trajectory: 'exa.language_server_pb.LanguageServerService/GetCascadeTrajectory',
   generatorMetadata: 'exa.language_server_pb.LanguageServerService/GetCascadeTrajectoryGeneratorMetadata',
   steps: 'exa.language_server_pb.LanguageServerService/GetCascadeTrajectorySteps',
+  removeQueued: 'exa.language_server_pb.LanguageServerService/DeleteAgentMessage',
   send: 'exa.language_server_pb.LanguageServerService/SendUserCascadeMessage',
   interact: 'exa.language_server_pb.LanguageServerService/HandleCascadeUserInteraction',
   cancel: 'exa.language_server_pb.LanguageServerService/CancelCascadeInvocation',
 });
-const modes = new Set(['native_models', 'native_pending', 'native_context', 'native_model_send', 'native_interact', 'native_cancel']);
+const modes = new Set(['native_models', 'native_pending', 'native_context', 'native_model_send', 'native_interact', 'native_cancel', 'native_queue_update']);
 const definitiveErrors = new Set([400, 401, 403, 404, 405, 409, 422, 429, 501]);
 const resolvedStepStatuses = new Set(['CORTEX_STEP_STATUS_DONE', 'CORTEX_STEP_STATUS_RUNNING']);
 const maxBody = 64 * 1024 * 1024;
@@ -32,6 +35,9 @@ export function validDesktopControlRequest(request) {
     return (Boolean(text.trim()) || Boolean(validImages)) && typeof request.model === 'string' && tokenShape.test(stateToken ?? '');
   }
   if (text || images !== undefined) return false;
+  if (mode === 'native_queue_update') return typeof request.targetOpId === 'string' && uuid.test(request.targetOpId) &&
+    request.targetOpId.toLowerCase() !== request.opId.toLowerCase() && request.model === undefined &&
+    ['cancel', 'send_now'].includes(request.action);
   if (mode === 'native_cancel') return tokenShape.test(stateToken ?? '');
   if (mode === 'native_interact') {
     return tokenShape.test(interactionId ?? '') && Boolean(decision) && typeof decision === 'object' &&
@@ -227,32 +233,119 @@ export function createDesktopControls({ env = process.env, fetch = loopbackFetch
     return { ...fail('native_unconfirmed', 'unknown'), dispatchedAt };
   }
 
-  async function sendUserTurn(request, state, isAllowed) {
-    if (state.runState !== 'idle') {
+  let modelsInFlight;
+  async function loadModels() {
+    const reply = await call('models', {});
+    const available = reply.value?.response;
+    if (!available?.models || !Object.keys(available.models).some(isOrchestratorId)) {
+      return projectNativeModels(reply.value);
+    }
+    const [status, preferences] = await Promise.all([call('userStatus', {}, 2500), call('userSettings', {}, 2500)]);
+    // Project only model roles. No account details are returned to the gateway.
+    return projectNativeModels(reply.value, {
+      roles: status.value?.userStatus?.cascadeModelConfigData?.orchestratorModelRoles,
+      settings: preferences.value?.userSettings,
+    });
+  }
+
+  function readModels() {
+    return modelsInFlight ??= loadModels().then(value => {
+      if (value.models.length) { catalogue = value; catalogueAt = Date.now(); }
+      return value;
+    }).finally(() => { modelsInFlight = undefined; });
+  }
+
+  async function modelMenu(selectedEnum, fresh = false) {
+    const view = !fresh && catalogue && Date.now() - catalogueAt < 90_000 ? catalogue : await readModels();
+    const models = view.models.map(({ id, label }) => ({ id, label }));
+    const desktopId = desktopSelection(view.nativeById, selectedEnum) ?? (!selectedEnum ? view.defaultModelId : undefined);
+    return { models, ...(desktopId ? { desktopId } : {}) };
+  }
+
+  function canSubmit(request, state, queueAction) {
+    if (!state.stateToken) return false;
+    if (state.runState === 'idle') return true;
+    if (state.runState !== 'running') return false;
+    return queueAction || Boolean(state.backgroundRevision && (request.mode === 'native_model_send' ||
+      ['idle', 'queue'].includes(request.mode) && request.revision === state.backgroundRevision));
+  }
+
+  async function sendUserTurn(request, state, isAllowed, queueAction) {
+    if (!canSubmit(request, state, queueAction)) {
       return fail('native_state_changed', 'state_changed');
     }
     const outstanding = await pending(state);
     if (!outstanding) return fail('native_state_unavailable');
     if (outstanding.entries.length) return fail('native_state_changed', 'state_changed');
-    const modelReply = await call('models', {});
-    const { nativeById } = projectNativeModels(modelReply.value);
+    const { nativeById } = await readModels();
     const model = request.model ?? configuredNativeModel(state.config, nativeById);
+    const activePair = state.config?.plannerConfig?.planExecuteConfig?.executionModel;
+    if (!request.model && activePair && isOrchestratorId(model)) {
+      // Respect an existing conversation's own planner/executor override.
+      const planner = state.config.plannerConfig.planModel;
+      const allowed = [...nativeById.values()].filter(binding => !binding.orchestrator);
+      const planning = allowed.find(binding => binding.model === planner);
+      if (!planning || !allowed.some(binding => binding.model === activePair)) return fail('native_model_or_config_unavailable');
+      const paired = new Map(nativeById);
+      paired.set(model, { ...planning, orchestrator: true, executionModel: activePair });
+      return sendWithBinding(request, state, isAllowed, model, paired, queueAction);
+    }
+    return sendWithBinding(request, state, isAllowed, model, nativeById, queueAction);
+  }
+
+  async function sendWithBinding(request, state, isAllowed, model, nativeById, queueAction) {
     const body = buildNativeModelSend({ ...request, model }, nativeById, state.config) ??
       (request.model === undefined ? buildNativeCurrentModelSend(request, state.config) : undefined);
     if (!body) return fail('native_model_or_config_unavailable');
     // Recheck again after reading the account's model catalogue.
     const latest = await getState(state.id);
     if (!latest) return fail('native_state_unavailable');
-    if (latest.runState !== 'idle' || latest.stateToken !== state.stateToken) {
+    if (latest.runState !== state.runState || latest.stateToken !== state.stateToken || latest.count !== state.count) {
       return fail('native_state_changed', 'state_changed');
     }
     const latestPending = await pending(latest);
     if (!latestPending) return fail('native_state_unavailable');
     if (latestPending.entries.length !== 0) return fail('native_state_changed', 'state_changed');
+    // Do not remove a queued message until its replacement (including
+    // model and media) has passed the normal preflight. Never retry a write.
+    if (queueAction?.remove) {
+      const withdrawal = await queueAction.remove();
+      if (withdrawal.status !== 'applied') return withdrawal;
+      const after = await getState(state.id);
+      if (!after || after.root.trajectoryId !== state.root.trajectoryId ||
+          after.count !== state.count || after.runState !== state.runState ||
+          after.executionId !== state.executionId || !after.stateToken ||
+          (await pending(after))?.entries.length !== 0) {
+        return fail('queue_removed_unconfirmed', 'unknown');
+      }
+    }
     return write('send', body, isAllowed);
   }
 
   return {
+    modelMenu,
+    async updateQueue(action, original, isAllowed, native) {
+      const id = original.conversationId;
+      const changed = () => fail('native_state_changed', 'state_changed');
+      if (!uuid.test(id) || !['cancel', 'send_now'].includes(action) || !await isAllowed()) return changed();
+      const state = await getState(id);
+      if (!state) return fail('native_state_unavailable');
+      let removed = false;
+      const remove = native && (async () => {
+        if (!uuid.test(native.id)) return changed();
+        const result = await write('removeQueued', { recipient: id, messageId: native.id },
+          async () => await isAllowed() && await native.claimWaiting());
+        if (result.status !== 'accepted') return result;
+        if (!await native.confirmRemoved()) return fail('queue_removed_unconfirmed', 'unknown');
+        removed = true;
+        return { status: 'applied', dispatchedAt: result.dispatchedAt };
+      });
+      if (action === 'cancel') return remove ? remove() : changed();
+      const result = await sendUserTurn({ ...original, mode: original.mode === 'native_model_send'
+        ? 'native_model_send' : 'idle' }, state, isAllowed, { remove });
+      if (result.status === 'accepted') result.result = { userInputStep: state.count };
+      return { ...result, removed };
+    },
     async sendCurrentModel(request, isAllowed) {
       if (!['idle', 'native', 'queue'].includes(request.mode) || !uuid.test(request.conversationId) ||
           (request.images !== undefined && !validateAntigravityImages(request.images)) || !await isAllowed()) {
@@ -261,21 +354,17 @@ export function createDesktopControls({ env = process.env, fetch = loopbackFetch
       const id = request.conversationId.toLowerCase();
       const state = await getState(id);
       if (!state) return fail('native_state_unavailable');
-      if (state.runState !== 'idle' || !state.stateToken) return fail('native_state_changed', 'state_changed');
       const result = await sendUserTurn({ ...request, conversationId: id, model: undefined }, state, isAllowed);
       if (result.status === 'accepted') result.result = { userInputStep: state.count };
       return result;
     },
     async handle(request, isAllowed) {
-      if (!validDesktopControlRequest(request) || !await isAllowed() || !uuid.test(request.conversationId)) {
+      if (request.mode === 'native_queue_update' || !validDesktopControlRequest(request) || !await isAllowed() || !uuid.test(request.conversationId)) {
         return fail('native_state_changed', 'state_changed');
       }
       const id = request.conversationId.toLowerCase();
       if (request.mode === 'native_models') {
-        const modelReply = await call('models', {});
-        catalogue = projectNativeModels(modelReply.value);
-        catalogueAt = Date.now();
-        const { models, defaultModelId } = catalogue;
+        const { models, defaultModelId } = await readModels();
         return models.length ? { status: 'applied', result: { models, ...(defaultModelId ? { defaultModelId } : {}) } }
           : fail('native_models_unavailable');
       }

@@ -145,7 +145,7 @@ function peerFixture(scope: 'web' | 'mobile', authorizeMobileDirectory?: (direct
   const sessionConnections = new SessionConnections(); sessions.push(sessionConnections);
   const received: Array<Record<string, unknown>> = [];
   const peer: RemotePeer = { readyState: 1, bufferedAmount: 0, send: raw => received.push(JSON.parse(raw)), close: vi.fn() };
-  const hub = createPeerHub({ codexBridge: { getBinary: () => 'synthetic', getStatus: () => 'ready', getPendingServerRequests: () => [], respondToServerRequest: vi.fn() },
+  const hub = createPeerHub({ codexBridge: { getBinary: () => 'synthetic', getStatus: () => 'ready', ensureStarted: async () => {}, getPendingServerRequests: () => [], respondToServerRequest: vi.fn() },
     eventJournal: new EventJournal(), questionTracker: new QuestionTracker(), metadataReader: new MetadataReader(native),
     workspaceSnapshots: { action: vi.fn() }, ephemeralChats: new EphemeralChats<RemotePeer>(vi.fn()),
     pushNotifications: { watch: vi.fn() }, queueDispatcher: { track: vi.fn() }, sessionConnections,

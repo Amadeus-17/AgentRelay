@@ -144,6 +144,31 @@ class PhoneRouteRaceTest {
         assertTrue("The expected probe did not run", latch.await(4, TimeUnit.SECONDS))
     }
 
+    @Test fun slowDiscoveryNeverBlocksTailnetOrTreatsAnEmptyResultAsAnExpiredLogin() = withPool { pool ->
+        val ts = GatewaySession("synthetic", "https://test.example.ts.net:4546/", "test", 0)
+        val entered = CountDownLatch(1)
+        val blocked = CountDownLatch(1)
+        val result = selectPairedRoute(listOf(ts), pool, { false }, discover = {
+            entered.countDown()
+            blocked.await(3, TimeUnit.SECONDS)
+            emptyList()
+        }, check = { _, _ -> entered.await(1, TimeUnit.SECONDS) && blocked.count == 1L })
+        assertEquals(ts, result)
+        assertThrows(IOException::class.java) {
+            selectPairedRoute(emptyList(), pool, { false }, { emptyList() }, { _, _ -> false })
+        }
+    }
+
+    @Test fun renewedDhcpLeaseCanWinWhileOldAddressIsStillOnTheSameSubnet() = withPool { pool ->
+        val old = GatewaySession("fixture", "https://192.168.1.8:4547/", "test", 0, lanRoute = "https://192.168.1.8:4547/")
+        val current = old.copy(lanRoute = "https://192.168.1.12:4547/")
+        val result = selectPairedRoute(listOf(old), pool, { true }, { listOf(current) }, { route, _ ->
+            if (route == old) throw IOException("Old DHCP lease")
+            true
+        })
+        assertEquals(current, result)
+    }
+
     private fun withPool(test: (ExecutorService) -> Unit) {
         val pool = Executors.newFixedThreadPool(3)
         try { test(pool) } finally { pool.shutdownNow() }

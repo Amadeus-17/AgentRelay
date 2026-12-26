@@ -80,7 +80,11 @@ async function desktop(pendingRequests: unknown[] = [],
     for (const socket of sockets.clients) socket.terminate();
     await new Promise<void>((resolve) => sockets.close(() => server.close(() => resolve())));
   });
-  return { bridge, relay, commands, port, raw: (data: string) => client.send(data) };
+  return { bridge, relay, commands, port, raw: (data: string) => client.send(data),
+    exit: () => {
+      server.close();
+      for (const socket of sockets.clients) socket.terminate();
+    } };
 }
 
 describe('desktop RPC transport', () => {
@@ -143,6 +147,92 @@ describe('desktop RPC transport', () => {
     const bridge = new DesktopBridge([1], 5000, 30_000, async () => [fixture.port]);
     cleanup.push(async () => bridge.shutdown());
     expect(await bridge.connect()).toBe(true);
+  });
+
+  it('rediscovers a replacement desktop after a launcher changes ports, even when the old page still answers', async () => {
+    const old = await desktop([], undefined, { appServer: true });
+    const next = await desktop([], undefined, { appServer: true });
+    let current = old.port;
+    const discover = vi.fn(async () => [current]);
+    const bridge = new DesktopBridge([], 5000, 30_000, discover);
+    cleanup.push(async () => bridge.shutdown());
+    expect(await bridge.connect()).toBe(true);
+    current = next.port;
+    old.relay({ type: 'app-server-disconnected' });
+    await vi.waitFor(() => expect(bridge.isConnected()).toBe(false));
+    expect(await bridge.connect()).toBe(true);
+    expect(discover).toHaveBeenCalledTimes(2);
+    await bridge.request('thread/read', { threadId: 'new-desktop' });
+    expect(next.commands.some(c => c.params?.expression?.includes('new-desktop'))).toBe(true);
+    expect(old.commands.some(c => c.params?.expression?.includes('new-desktop'))).toBe(false);
+  });
+
+  it('does not retain a missing port across the next retry; concurrent requests share one discovery', async () => {
+    const next = await desktop([], undefined, { appServer: true });
+    let available = false;
+    const discover = vi.fn(async () => available ? [next.port] : []);
+    const bridge = new DesktopBridge([], 5000, 30_000, discover);
+    cleanup.push(async () => bridge.shutdown());
+    const now = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+    try {
+      expect(await bridge.connect()).toBe(false);
+      expect(await bridge.connect()).toBe(false);
+      expect(discover).toHaveBeenCalledOnce();
+      available = true;
+      clock.mockReturnValue(now + 3000);
+      expect(await Promise.all([bridge.connect(), bridge.connect(), bridge.connect()])).toEqual([true, true, true]);
+      expect(discover).toHaveBeenCalledTimes(2);
+      expect(await bridge.connect()).toBe(true);
+      expect(discover).toHaveBeenCalledTimes(2);
+      expect(next.commands.filter(c => c.params?.expression?.includes('"method":"thread/loaded/list"'))).toHaveLength(1);
+    } finally { clock.mockRestore(); }
+  });
+
+  it('recovers automatically across a launcher stop, a missing port, and a new loopback server', async () => {
+    const first = await desktop([], undefined, { appServer: true });
+    let ports = [first.port];
+    const discover = vi.fn(async () => ports);
+    const transport = new DesktopBridge([], 5000, 30_000, discover);
+    // Exercise the actual retry timers and transport with synthetic Desktop
+    // peers. Nothing in this test discovers or controls a real application.
+    vi.doMock('./desktop-bridge.js', () => ({ desktopBridge: transport }));
+    vi.doMock('./config.js', () => ({ config: { codexBinary: 'synthetic', codexWorkdir: '/synthetic' } }));
+    const { codexBridge: client } = await import('./codex-bridge.js');
+    try {
+      await client.ensureStarted();
+      expect(client.getStatus()).toBe('ready');
+      ports = [];
+      first.exit();
+      await vi.waitFor(() => expect(discover.mock.calls.length).toBeGreaterThan(1), { timeout: 2000 });
+      const replacement = await desktop([], undefined, { appServer: true });
+      expect(replacement.port).not.toBe(first.port);
+      ports = [replacement.port];
+      await vi.waitFor(() => expect(client.getStatus()).toBe('offline'), { timeout: 3000 });
+      await vi.waitFor(() => expect(client.getStatus()).toBe('ready'), { timeout: 6000 });
+      expect(discover).toHaveBeenCalledTimes(3);
+      const messages = replacement.commands.filter(c => c.params?.expression?.includes('"method":"thread/loaded/list"'));
+      expect(messages).toHaveLength(1);
+      expect(replacement.commands.some(c => c.params?.expression?.includes('"method":"turn/start"'))).toBe(false);
+      expect(await client.request('thread/read', { threadId: 'recovered' })).toEqual({ threadId: 'recovered' });
+    } finally {
+      client.shutdown();
+      vi.doUnmock('./desktop-bridge.js');
+      vi.doUnmock('./config.js');
+      vi.resetModules();
+    }
+  }, 15_000);
+
+  it('does not attach a new socket if shutdown occurs during discovery', async () => {
+    const next = await desktop();
+    let resolveDiscovery!: (ports: number[]) => void;
+    const discovery = new Promise<number[]>(resolve => { resolveDiscovery = resolve; });
+    const bridge = new DesktopBridge([], 5000, 30_000, async () => discovery);
+    const pending = bridge.connect();
+    bridge.shutdown();
+    resolveDiscovery([next.port]);
+    expect(await pending).toBe(false);
+    expect(next.commands).toHaveLength(0);
   });
 
   it('reconnects after an OPEN DevTools socket stops answering commands', async () => {

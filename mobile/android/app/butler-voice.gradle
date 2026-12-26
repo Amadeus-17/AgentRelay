@@ -1,0 +1,49 @@
+// External assets stay in the Gradle cache. Verify bytes even on an offline build.
+import java.security.MessageDigest
+import java.nio.file.Files
+
+def voiceCache = new File(gradle.gradleUserHomeDir, "caches/agentrelay-voice/v1")
+def artifact = { String url, String expected ->
+    def target = new File(voiceCache, url.tokenize('/').last())
+    def verify = { File file ->
+        def digest = MessageDigest.getInstance("SHA-256")
+        file.withInputStream { input ->
+            byte[] buffer = new byte[65536]
+            int n
+            while ((n=input.read(buffer))>0) digest.update(buffer,0,n)
+        }
+        if (digest.digest().encodeHex().toString()!=expected)
+            throw new GradleException("Invalid checksum for " + file.name)
+    }
+    if (!target.exists()) {
+        if (gradle.startParameter.offline) throw new GradleException("Offline voice asset missing: "+target.name)
+        voiceCache.mkdirs()
+        def temp = File.createTempFile('voice-', '.part', voiceCache)
+        try {
+            new URI(url).toURL().withInputStream { input -> temp.withOutputStream { it << input } }
+            verify(temp)
+            Files.move(temp.toPath(),target.toPath(),java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        } finally { temp.delete() }
+    } else verify(target)
+    target
+}
+def mavenRoot = 'https://repo.maven.apache.org/maven2/'
+def jna = artifact(mavenRoot+'net/java/dev/jna/jna/5.18.1/jna-5.18.1.aar',
+    '7f053e3ec99e14dd71259c82c1c8a02738d64a13c31226b2acc170f3060951e0')
+def vosk = artifact(mavenRoot+'com/alphacephei/vosk-android/0.3.75/vosk-android-0.3.75.aar',
+    'ab2f8b91ac8051561aa325546b35fed9a68b36b8121bac5c6fb927525c4adfad')
+def model = artifact('https://alphacephei.com/vosk/models/vosk-model-small-cn-0.22.zip',
+    '3af8b0e7e0f835ae9d414ce5df580237a3cfb08d586c9fbbb0f7ff29ad5b14ba')
+dependencies { implementation files(jna,vosk) }
+
+def generated = layout.buildDirectory.dir('generated/voiceAssets')
+def extract = tasks.register('unpackVoiceModel', Sync) {
+    from(zipTree(model)) {
+        include 'vosk-model-small-cn-0.22/**'
+        eachFile { f -> f.path = f.path.replaceFirst('^vosk-model-small-cn-0.22/','voicecn/') }
+        includeEmptyDirs = false
+    }
+    into generated
+}
+android.sourceSets.main.assets.srcDir(generated)
+tasks.named('preBuild').configure { dependsOn extract }

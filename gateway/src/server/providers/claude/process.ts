@@ -6,7 +6,7 @@ import { createWindowsTerminalJob, type TerminalJobBoundary } from '../../termin
 import { checkClaudeNetwork, claudeProxyEnvironment, ClaudeLaunchError, type ClaudeNetwork } from './launch-safety.js';
 import { assertClaudeSessionAvailable } from './session-occupancy.js';
 import type { readSessionProcesses } from './session-processes.js';
-import { ClaudeError } from './state.js';
+import { ClaudeError, modelName } from './state.js';
 
 const FRAME_BYTES = 8 * 1024 * 1024;
 const STDERR_BYTES = 16 * 1024;
@@ -27,12 +27,13 @@ export interface ClaudeProcessOptions {
   /** Test seams; production keeps the bounded defaults. */
   spawnForTest?: typeof spawn;
   sessionProcessesForTest?: typeof readSessionProcesses;
+  catalogueOnly?: boolean;
   initializeTimeoutMs?: number;
   controlTimeoutMs?: number;
 }
 
 type Pending = {
-  resolve: () => void;
+  resolve: (value: unknown) => void;
   reject: (error: Error) => void;
   timer: ReturnType<typeof setTimeout>;
 };
@@ -55,6 +56,7 @@ export class ClaudeProcess {
   private stderr = Buffer.alloc(0);
   private queuedBytes = 0;
   private ready = false;
+  private catalogueInit: unknown;
   private closing = false;
   private ended = false;
   private failure: Error | undefined;
@@ -88,17 +90,23 @@ export class ClaudeProcess {
     if (process.platform === 'win32' && /\.(?:cmd|bat)(?:[ .]|$)/i.test(o.command)) {
       throw new Error('Use the native claude.exe or a Node.js CLI entry, not a Windows batch shim.');
     }
-    const args = [...(o.args ?? []), '-p', '--input-format', 'stream-json',
-      '--output-format', 'stream-json', '--verbose', '--include-partial-messages', '--replay-user-messages',
-      '--permission-prompt-tool', 'stdio', `--permission-mode=${o.permissionMode}`,
-      `${o.resume ? '--resume' : '--session-id'}=${o.sessionId}`];
-    if (o.model) args.push(`--model=${o.model}`);
-    if (o.effort) args.push(`--effort=${o.effort}`);
+    const args = [...(o.args ?? []), '-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose'];
+    if (o.catalogueOnly) {
+      // The read-only probe never opens or resumes a conversation or sends user input.
+      args.push('--no-session-persistence', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
+        '--setting-sources', 'user', '--disable-slash-commands');
+    } else {
+      args.push('--include-partial-messages', '--replay-user-messages', '--permission-prompt-tool', 'stdio',
+        `--permission-mode=${o.permissionMode}`, `${o.resume ? '--resume' : '--session-id'}=${o.sessionId}`);
+      if (o.model) args.push(`--model=${o.model}`);
+      if (o.effort) args.push(`--effort=${o.effort}`);
+    }
     const env = await checkClaudeNetwork(o.network, o.command).catch(error => {
       if (error instanceof ClaudeLaunchError) throw new ClaudeError(409, error.code, error.message);
       throw error;
     });
-    await this.checkSessionAvailable();
+    if (o.catalogueOnly) env.DISABLE_AUTOUPDATER = '1';
+    else await this.checkSessionAvailable();
     if (this.closing || this.ended) throw new Error('Claude CLI is closed.');
     if (!o.network.wslHome) {
       args.push('--settings', JSON.stringify({ env: claudeProxyEnvironment(env.HTTPS_PROXY!) }));
@@ -146,7 +154,10 @@ export class ClaudeProcess {
           throw this.failure ?? new Error('Claude CLI exited before process isolation was ready.');
         })]);
       }
-      await this.control({ subtype: 'initialize', hooks: null }, o.initializeTimeoutMs ?? 30_000);
+      const init = await this.control({ subtype: 'initialize', hooks: null }, o.initializeTimeoutMs ?? 30_000);
+      if (o.catalogueOnly && record(init)) {
+        this.catalogueInit = { models: init.models, claude_code_version: init.claude_code_version };
+      }
       if (this.closing || this.ended) throw this.failure ?? new Error('Claude CLI exited during initialization.');
       this.ready = true;
     } catch (error) {
@@ -155,11 +166,31 @@ export class ClaudeProcess {
     }
   }
 
-  async send(text: string): Promise<void> {
+  async readCatalogue() {
+    if (!this.options.catalogueOnly) throw new Error('Model discovery requires a separate probe.');
+    await this.start();
+    const settings = await this.control({ subtype: 'get_settings' }, 1800).catch(() => null);
+    const applied = record(settings) && record(settings.applied) ? settings.applied : {};
+    return { init: this.catalogueInit, model: applied.model, effort: applied.effort };
+  }
+
+  async send(text: string, images: readonly { mimeType: 'image/png' | 'image/jpeg' | 'image/webp'; data: string }[] = []): Promise<void> {
+    if (this.options.catalogueOnly) throw new Error('A model probe cannot send a prompt.');
+    const content = [
+      ...(text ? [{ type: 'text', text }] : []),
+      ...images.map(image => ({ type: 'image', source: { type: 'base64', media_type: image.mimeType, data: image.data } })),
+    ];
+    if (!content.length) throw new Error('Empty Claude message');
     await this.start();
     if (!this.ready || !this.isAlive) throw new Error('Claude CLI is not ready.');
     await this.write({ type: 'user', uuid: randomUUID(), session_id: this.options.sessionId,
-      parent_tool_use_id: null, message: { role: 'user', content: [{ type: 'text', text }] } });
+      parent_tool_use_id: null, message: { role: 'user', content } });
+  }
+
+  /** Only an owned process has a control channel. Never route control to a peer inbox. */
+  async selectModel(model: string): Promise<void> {
+    if (this.options.catalogueOnly || !this.ready || !this.isAlive || !modelName(model)) throw new Error('No active model control');
+    await this.control({ subtype: 'set_model', model });
   }
 
   async respond(requestId: string, responseObject: Record<string, unknown>): Promise<void> {
@@ -174,10 +205,10 @@ export class ClaudeProcess {
     await this.control({ subtype: 'interrupt' });
   }
 
-  private control(request: Record<string, unknown>, timeout = this.options.controlTimeoutMs ?? 15_000): Promise<void> {
+  private control(request: Record<string, unknown>, timeout = this.options.controlTimeoutMs ?? 15_000): Promise<unknown> {
     if (this.pending.size >= 32) return Promise.reject(new Error('Claude CLI control channel is busy.'));
     const id = randomUUID();
-    return new Promise<void>((resolve, reject) => {
+    return new Promise<unknown>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         reject(new Error(`Claude CLI ${String(request.subtype)} timed out; the action was not retried.`));
@@ -248,7 +279,7 @@ export class ClaudeProcess {
         if (item) {
           this.pending.delete(id);
           clearTimeout(item.timer);
-          if (response.subtype === 'success') item.resolve();
+          if (response.subtype === 'success') item.resolve(response.response);
           else item.reject(new Error('Claude CLI rejected the control request.'));
         }
       }

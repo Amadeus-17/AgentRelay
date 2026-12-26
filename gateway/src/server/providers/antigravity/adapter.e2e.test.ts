@@ -589,18 +589,24 @@ it('routes native model changes and scoped interactions through the installed Si
     opId: stop.opId, status: 'applied', result: { executionId, runState: 'cancelling' },
   });
 
-  // Background-running conversation: canSendModel is false while LS is RUN_STATE_RUNNING, and true once LS is RUN_STATE_IDLE.
+  // Background execution permits additional input but is never a foreground stop target.
   const bgBoundary = await host.event(mockChatId, { kind: 'stopped', fullyIdle: false });
   const bgRunningRead = get(control());
-  await state({ runState: 'running', stateToken: '1'.repeat(64), backgroundRevision: bgBoundary, interactions: [] });
+  const queuedId = randomUUID();
+  await state({ runState: 'running', stateToken: '1'.repeat(64), backgroundRevision: bgBoundary, interactions: [],
+    waitingDelivery: [{ opId: queuedId, preview: '测试', hasImages: false, messageId: 'PRIVATE_HOST_MARKER' }, { opId: 'invalid' }] });
   const bgRunningView = await result(await bgRunningRead, 200);
   expect(bgRunningView).toMatchObject({
-    revision: bgBoundary, runState: 'running', canStop: false, stopUnavailable: 'background_only', canSendModel: false,
+    revision: bgBoundary, runState: 'running', canStop: false, stopUnavailable: 'background_only', canSendModel: true,
   });
+  expect(bgRunningView.waitingDelivery).toEqual([{ opId: queuedId, preview: '测试', hasImages: false }]);
+  const bgOpId = randomUUID();
   await result(await post(control(), {
-    opId: randomUUID(), revision: bgBoundary, stateVersion: bgRunningView.stateVersion,
-    action: 'send_model', model: 'claude-test-medium', text: '后台仍在运行时拒绝切换发送',
-  }), 409);
+    opId: bgOpId, revision: bgBoundary, stateVersion: bgRunningView.stateVersion,
+    action: 'send_model', model: 'claude-test-medium', text: '在后台任务运行时补充指令',
+  }), 202);
+  expect(await waitRequest('native_model_send', bgOpId)).toMatchObject({ stateToken: '1'.repeat(64) });
+  await resultFile(bgOpId, { status: 'failed' });
 
   const bgIdleRead = get(control());
   await state({ runState: 'idle', stateToken: '2'.repeat(64), interactions: [] });
@@ -644,6 +650,8 @@ it('requires a real gateway session, projects the observed project and paginates
 
   expect(await result(await get('/status'), 200)).toEqual({
     provider: 'antigravity', status: 'ready',
+    conversationCount: 2, runningCount: 0, waitingCount: 0, backgroundCount: 0, staleBackgroundCount: 0,
+    activityVersion: '0000000000000000',
     capabilities: { list: true, history: true, send: true, steer: true, stop: false,
       createConversation: false, setModel: false, approve: false },
   });
@@ -651,6 +659,7 @@ it('requires a real gateway session, projects the observed project and paginates
   expect(newest.data).toEqual([{
     id: mockChatId, title: '测试项目验收', project: { id: mockProjectId, name: '示例桌面项目' },
     status: 'idle', revision: host.revision(), canSteer: false, updatedAt: expect.any(String),
+    backgroundRunning: false, backgroundState: null, backgroundUpdatedAt: null,
     runtime: { startedAt: null, lastEvent: { kind: 'stopped', at: new Date(host.now).toISOString() } },
     queuedOperation: null,
   }]);
@@ -1030,6 +1039,8 @@ it('exposes offline and unconfigured states without dispatching unknown operatio
   const { get } = await launch(t, false);
   expect(await result(await get('/status'), 200)).toEqual({
     provider: 'antigravity', status: 'unconfigured',
+    conversationCount: 0, runningCount: 0, waitingCount: 0, backgroundCount: 0, staleBackgroundCount: 0,
+    activityVersion: '0000000000000000',
     capabilities: { list: false, history: false, send: false, steer: false, stop: false,
       createConversation: false, setModel: false, approve: false },
   });

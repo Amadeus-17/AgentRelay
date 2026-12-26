@@ -31,6 +31,7 @@ type ClaudeHttpApi = Pick<
   | 'createClaudeConversation'
   | 'sendClaudeMessage'
   | 'stopClaudeConversation'
+  | 'configureClaudeDesktop'
   | 'releaseClaudeConversation'
   | 'respondClaudeRequest'
   | 'getClaudeOperation'
@@ -124,6 +125,19 @@ export function createAntigravityTransport(
   }
 
   return {
+    async updateAntigravityQueue(input: {
+      conversationId: string; targetOpId: string; opId: string; action: 'cancel' | 'send_now';
+    }) {
+      if (!channel?.supportsProviderRpc()) throw new Error('连接状态已变化。');
+      const response = await channel.providerRpc<typeof input & {
+        status: 'applied' | 'failed' | 'unknown' | 'state_changed'; code?: string;
+      }>('antigravity', 'provider/antigravity/queue/update', input, true);
+      if (response?.opId !== input.opId || response.targetOpId !== input.targetOpId ||
+          response.conversationId !== input.conversationId || response.action !== input.action || response.status === 'unknown') {
+        throw new Error('排队操作结果未确认。');
+      }
+      return response;
+    },
     sendAntigravityMessage(input: {
       gateway: string;
       conversationId: string;
@@ -268,12 +282,20 @@ export function createClaudeTransport(
     },
 
     sendClaudeMessage(input: ClaudeSendInput & { gateway: string; conversationId: string }): Promise<ClaudeOperation> {
-      if (!channel?.supportsProviderRpc()) return httpApi.sendClaudeMessage(input);
+      if (input.images?.length || !channel?.supportsProviderRpc()) return httpApi.sendClaudeMessage(input);
       const { gateway: _origin, ...params } = input;
       return channel.providerRpc<ClaudeOperation>('claude', 'provider/claude/send', params, true);
     },
 
+    configureClaudeDesktop(input: Parameters<ClaudeHttpApi['configureClaudeDesktop']>[0]): Promise<ClaudeOperation> {
+      if (!channel?.supportsProviderRpc()) return httpApi.configureClaudeDesktop(input);
+      const { gateway: _origin, ...params } = input;
+      return channel.providerRpc<ClaudeOperation>('claude', 'provider/claude/desktop', params, true);
+    },
     stopClaudeConversation(input: {
+      desktopBinding?: string;
+      desktopTurn?: string;
+      cliTurn?: string;
       gateway: string;
       conversationId: string;
       opId: string;

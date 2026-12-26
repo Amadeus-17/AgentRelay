@@ -9,6 +9,7 @@ import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { ClaudeManager, type ProcessHandle } from './manager.js';
+import { ClaudeModelCatalogue, unavailableModels } from './models.js';
 import { ClaudeProcess } from './process.js';
 import { ClaudeOperations } from './operations.js';
 import { claudeProvider } from './index.js';
@@ -52,7 +53,8 @@ class MockCli implements ProcessHandle {
   async close() { this.closeCalls++; await this.closeHook?.(); this.closed = true; this.isAlive = false; this.options.onExit(); }
   emit(raw: Record<string, unknown>) { this.options.onMessage(raw); }
 }
-async function fixture(poll = false, configureCli?: (cli: MockCli, index: number) => void) {
+async function fixture(poll = false, configureCli?: (cli: MockCli, index: number) => void,
+    modelCatalogue = new ClaudeModelCatalogue(async () => unavailableModels())) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'agentrelay-claude-manager-'));
   const data = path.join(root, 'data'), project = path.join(root, 'project'), claudeHome = path.join(root, 'claude-home');
   await mkdir(path.join(data, 'claude'), { recursive: true });
@@ -65,7 +67,7 @@ async function fixture(poll = false, configureCli?: (cli: MockCli, index: number
   const configFile = path.join(data, 'claude', 'config.json');
   await writeFile(configFile, JSON.stringify(config));
   const processes: MockCli[] = [];
-  const manager = new ClaudeManager(data, { poll, processFactory: options => {
+  const manager = new ClaudeManager(data, { poll, modelCatalogue, processFactory: options => {
     const cli = new MockCli(options);
     configureCli?.(cli, processes.length);
     processes.push(cli);
@@ -85,6 +87,50 @@ function deferred() {
   return { promise, resolve };
 }
 describe('Claude gateway execution and approvals', () => {
+  it('never stops or approves a newer turn when stale buttons arrive late', async () => {
+    const f = await fixture();
+    const { id, cli } = await f.create();
+    const prior = (await f.manager.history(id, 10)).conversation.cliTurn;
+    expect(prior).toBeTruthy();
+    cli.emit({ type: 'result', is_error: false, usage: {} });
+    expect((await f.manager.history(id, 10)).conversation.cliTurn).toBeUndefined();
+    expect((await f.manager.send(id, { opId: randomUUID(), text: 'new turn' })).status).toBe('accepted');
+    cli.emit({ type: 'control_request', request_id: 'request', request: {
+      subtype: 'can_use_tool', tool_name: 'Bash', input: { command: 'echo test' },
+    } });
+    const current = (await f.manager.history(id, 10)).conversation.cliTurn;
+    expect(current).toBeTruthy();
+    expect(prior).not.toBe(current);
+    await expect(f.manager.stop(id, { opId: randomUUID(), cliTurn: prior }))
+      .resolves.toMatchObject({ status: 'failed', error: { code: 'stale_turn' } });
+    await expect(f.manager.respond(id, { opId: randomUUID(), requestId: 'request', allow: true, cliTurn: prior }))
+      .resolves.toMatchObject({ status: 'failed', error: { code: 'stale_turn' } });
+    expect(cli.interruptCalls).toBe(0);
+    expect(cli.responses).toHaveLength(0);
+    const approval = { opId: randomUUID(), requestId: 'request', allow: false, cliTurn: current };
+    const receipt = await f.manager.respond(id, approval);
+    expect(receipt.status).toBe('applied');
+    expect(await f.manager.respond(id, approval)).toEqual(receipt);
+    expect(cli.responses).toHaveLength(1);
+    expect((await f.manager.stop(id, { opId: randomUUID(), cliTurn: current })).status).toBe('applied');
+  });
+
+  it('does not tear down a successor if a previous interrupt fails after the turn ended', async () => {
+    const f = await fixture();
+    const { id, cli } = await f.create();
+    const entered = deferred(), done = deferred();
+    cli.interruptHook = async () => { entered.resolve(); await done.promise; throw new Error('delayed failure'); };
+    const stopping = f.manager.stop(id, { opId: randomUUID(), cliTurn: (await f.manager.history(id, 10)).conversation.cliTurn });
+    await entered.promise;
+    cli.emit({ type: 'result', is_error: false, usage: {} });
+    const next = await f.manager.send(id, { opId: randomUUID(), text: 'new turn' });
+    done.resolve();
+    expect((await stopping).status).toBe('unknown');
+    expect(next.status).toBe('accepted');
+    expect(cli.closeCalls).toBe(0);
+    expect((await f.manager.history(id, 10)).conversation.status).toBe('running');
+  });
+
   it('returns HTTP 409 for both occupied-session writes, with a durable definitive receipt', async () => {
     const message = '这条会话正在电脑上打开，手机发送会造成分叉。请先在电脑上关闭这个会话，或新建会话。草稿已保留。';
     const f = await fixture(false, (cli, position) => {
@@ -107,6 +153,9 @@ describe('Claude gateway execution and approvals', () => {
       expect(response.status).toBe(409);
       expect(await response.json()).toEqual({ error: { code: 'conversation_open_elsewhere', message } });
       expect(await f.manager.getOperation(opId)).toMatchObject({ status: 'failed', error: { code: 'conversation_open_elsewhere', message } });
+      const state = (await f.manager.history(existing.id, 10)).conversation;
+      expect(state.status).toBe('idle');
+      expect(state.error).toBeUndefined();
     }
     expect(f.processes.slice(1).every(cli => cli.sent.length === 0)).toBe(true);
   });
@@ -232,6 +281,42 @@ describe('Claude gateway execution and approvals', () => {
     await expect(f.manager.send(id, { ...input, text: '不同内容' })).rejects.toMatchObject({ code: 'operation_conflict' });
     expect(cli.sent).toHaveLength(1);
   });
+  it('re-resolves the desktop model on resume and preserves follow after CLI reports the serving version', async () => {
+    let resolvedModel = 'claude-opus-5-5';
+    const menu = new ClaudeModelCatalogue(async () => ({ provider: 'claude', source: 'cli', effortSupported: true,
+      data: [{ id: 'follow-desktop', label: '跟随桌面', resolvedModel, efforts: ['medium','high'] }] }));
+    const f = await fixture(false, undefined, menu);
+    const { id, cli } = await f.create({ model: 'claude-opus-5-6', effort: 'xhigh' });
+    expect(cli.options.model).toBe('claude-opus-5-6');
+    cli.emit({ type: 'result', is_error: false });
+    const follow = { opId: randomUUID(), text: 'switch', model: 'follow-desktop', effort: 'default' };
+    expect((await f.manager.send(id, follow)).status).toBe('accepted');
+    expect(cli.closeCalls).toBe(1);
+    const next = f.processes[1]!;
+    expect(next.options.model).toBe('claude-opus-5-5');
+    expect(next.options.effort).toBeUndefined();
+    expect(next.options.resume).toBe(true);
+    next.emit({ type: 'system', subtype: 'init', session_id: id, model: 'claude-opus-5-5' });
+    next.emit({ type: 'result', is_error: false });
+    expect((await f.manager.history(id, 20)).conversation).toMatchObject({ model: 'claude-opus-5-5', modelSelection: 'follow-desktop' });
+    await f.manager.send(id, follow);
+    expect(next.sent).toEqual(['switch']);
+    await f.manager.send(id, { opId: randomUUID(), text: 'pin same', model: 'claude-opus-5-5' });
+    expect(f.processes[2]!.options.model).toBe('claude-opus-5-5');
+    expect(f.processes[2]!.sent).toEqual(['pin same']);
+    f.processes[2]!.emit({ type: 'result', is_error: false });
+    await f.manager.send(id, { opId: randomUUID(), text: 'follow again', model: 'follow-desktop' });
+    f.processes[3]!.emit({ type: 'result', is_error: false });
+    resolvedModel = 'claude-opus-5-6';
+    menu.close();
+    await f.manager.send(id, { opId: randomUUID(), text: 'updated desktop' });
+    expect(f.processes[4]!.options.model).toBe('claude-opus-5-6');
+    expect((await f.manager.history(id, 20)).conversation.modelSelection).toBe('follow-desktop');
+    const fresh = await f.create({ model: 'follow-desktop', effort: 'medium' });
+    expect(fresh.cli.options.model).toBeUndefined();
+    expect(fresh.cli.options.effort).toBe('medium');
+  });
+
   it('keeps the selected effort, safely resumes an idle CLI when it changes, and clears the CLI override on default', async () => {
     const f = await fixture(), { id, cli } = await f.create({ model: 'claude-opus-5-5', effort: 'medium' });
     expect(cli.options.effort).toBe('medium');
@@ -297,6 +382,29 @@ describe('Claude gateway execution and approvals', () => {
     expect(await f.manager.respond(id, { opId: randomUUID(), requestId, allow: true, answers: { '选择项目？': ['A', 'B'] } })).toMatchObject({ status: 'applied' });
     expect(cli.responses[0]!.response.updatedInput).toMatchObject({ answers: { '选择项目？': 'A, B' } });
   });
+  it.each(['aborted_streaming', 'aborted_tools'])('reports a requested %s as stopped and preserves the next turn', async terminal_reason => {
+    const f = await fixture(), { id, cli } = await f.create();
+    const result = { type: 'result', is_error: true, subtype: 'error_during_execution', terminal_reason,
+      errors: ['[ede_diagnostic] synthetic interrupt'], session_id: id };
+    cli.interruptHook = async () => cli.emit(result);
+    await expect(f.manager.stop(id, { opId: randomUUID() })).resolves.toMatchObject({ status: 'applied' });
+    const after = await f.manager.history(id, 20);
+    expect(after.conversation).toMatchObject({ status: 'idle', canSend: true, canStop: false });
+    expect(after.conversation.error).toBeUndefined();
+    expect(after.items.some(item => item.text === '本轮已停止。')).toBe(true);
+    expect(JSON.stringify(after)).not.toContain('ede_diagnostic');
+    expect((await f.manager.send(id, { opId: randomUUID(), text: 'again' })).status).toBe('accepted');
+    cli.emit({ ...result, errors: ['network disconnected'] });
+    expect((await f.manager.history(id, 20)).conversation).toMatchObject({ status: 'error', error: 'network disconnected' });
+  });
+  it('keeps a real service failure even if a stop request races it', async () => {
+    const f = await fixture(), { id, cli } = await f.create();
+    cli.interruptHook = async () => cli.emit({ type: 'result', is_error: true, subtype: 'error_during_execution',
+      terminal_reason: 'api_error', errors: ['quota unavailable'] });
+    await f.manager.stop(id, { opId: randomUUID() });
+    expect((await f.manager.history(id, 20)).conversation).toMatchObject({ status: 'error', error: 'quota unavailable' });
+  });
+
   it('rejects cancelled permissions and handles interruption result before control acknowledgement', async () => {
     const f = await fixture(), { id, cli } = await f.create();
     cli.emit({ type: 'control_request', request_id: 'cancel-me', request: { subtype: 'can_use_tool', tool_name: 'Write', input: { file_path: 'a.ts', content: 'x' } } });
@@ -605,6 +713,21 @@ describe('Claude gateway execution and approvals', () => {
     expect(await readFile(file, 'utf8')).toBe(original);
     expect((await f.manager.history(id, 20)).conversation).toMatchObject({ managed: true, requiresHandoff: false, status: 'running' });
   });
+  it('does not present a previous CLI worker error as an active error after restoring an idle conversation', async () => {
+    const f = await fixture();
+    const { id, cli } = await f.create();
+    cli.emit({ type: 'result', subtype: 'error_during_execution', is_error: true, errors: ['previous worker failure'] });
+    expect((await f.manager.history(id, 10)).conversation.error).toBe('previous worker failure');
+    await f.manager.close();
+    const restored = new ClaudeManager(f.data, { poll: false });
+    try {
+      const page = await restored.history(id, 10);
+      expect(page.conversation).toMatchObject({ status: 'idle', canStop: false, requiresHandoff: true });
+      expect(page.conversation.error).toBeUndefined();
+      expect(page.items.some(i => i.kind === 'systemNote' && i.text === 'previous worker failure')).toBe(true);
+    } finally { await restored.close(); }
+  });
+
   it('hides the previous Claude home in memory and after restoring its private snapshot', async () => {
     const f = await fixture(), { id, cli } = await f.create();
     cli.emit({ type: 'assistant', uuid: randomUUID(), message: { role: 'assistant',
@@ -804,8 +927,7 @@ describe('Claude durable write receipts and HTTP boundary', () => {
     expect(status.headers.get('cache-control')).toBe('no-store');
     expect(await status.json()).toMatchObject({ provider: 'claude', status: 'ready' });
     const models = await fetch(origin + '/api/providers/claude/models', { headers: { 'x-fixture-auth': 'yes' } });
-    expect(await models.json()).toEqual({ provider: 'claude', effortSupported: true,
-      data: [{ id: '', label: 'CLI 默认模型' }, { id: 'sonnet', label: 'Sonnet' },
-        { id: 'opus', label: 'Opus' }, { id: 'haiku', label: 'Haiku' }] });
+    expect(await models.json()).toEqual({ provider: 'claude', effortSupported: false, source: 'fallback',
+      data: [{ id: 'follow-desktop', label: '跟随桌面' }] });
   });
 });

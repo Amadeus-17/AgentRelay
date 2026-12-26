@@ -1,14 +1,11 @@
+import { HistoryCache, historyLimit, jsonBytes, MiB, PageBudget, type HistoryPage } from '../../history-page.js';
+import { completeEnd, parseLine, transcriptAnchor, transcriptBlock } from '../../transcript-reader.js';
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, open, realpath, type FileHandle } from 'node:fs/promises';
 import path from 'node:path';
 
 const UUID = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
-const SCAN_BYTES = 1024 * 1024;
-const RECORD_BYTES = 512 * 1024;
-const PAGE_BYTES = 1024 * 1024;
-const ANCHOR_BYTES = 64;
-const LF = 10;
 
 export type AntigravityMessage = {
   id: string;
@@ -28,9 +25,7 @@ export type AntigravitySentMessage = {
   expiresAt: string;
   opId: string;
 };
-export type AntigravityHistoryPage = {
-  items: AntigravityMessage[];
-  nextCursor: string | null;
+export type AntigravityHistoryPage = HistoryPage<AntigravityMessage> & {
   firstUserText?: string;
   // Internal correlation for gateway receipts, never include in the HTTP history response.
   matchedOpIds?: string[];
@@ -110,18 +105,6 @@ export async function openTranscript(root: string, id: string): Promise<FileHand
     if (missing(error)) return;
     throw new AntigravityHistoryError('history_unavailable');
   }
-}
-
-async function readBytes(handle: FileHandle, start: number, end: number): Promise<Buffer> {
-  const data = Buffer.alloc(end - start);
-  const { bytesRead } = await handle.read(data, 0, data.length, start);
-  if (bytesRead !== data.length) throw new AntigravityHistoryError('history_unavailable');
-  return data;
-}
-
-async function cursorAnchor(handle: FileHandle, end: number) {
-  const sample = await readBytes(handle, Math.max(0, end - ANCHOR_BYTES), end);
-  return createHash('sha256').update(sample).digest('hex').slice(0, 32);
 }
 
 function utcTime(value: unknown): number {
@@ -270,13 +253,8 @@ function extractMediaImages(media: unknown): string[] {
   return images;
 }
 
-function projectRecord(line: Buffer, confirmed: ReadonlyMap<number, string>, sent: SentIndex) {
-  if (!line.length || line.length > RECORD_BYTES) return;
-  let row: unknown;
-  try {
-    row = JSON.parse(line.toString('utf8').replace(/^\uFEFF/, ''));
-  } catch { return; }
-  if (!object(row) || !natural(row.step_index) || row.status !== 'DONE') return;
+function projectRecord(row: Record<string, unknown>, confirmed: ReadonlyMap<number, string>, sent: SentIndex) {
+  if (!natural(row.step_index) || row.status !== 'DONE') return;
   const step = row.step_index;
   const time = utcTime(row.created_at);
   const id = 'step:' + step;
@@ -331,39 +309,45 @@ function projectRecord(line: Buffer, confirmed: ReadonlyMap<number, string>, sen
   return { step, messages: [message], operationId };
 }
 
+const pages = new HistoryCache<string, AntigravityHistoryPage>(8 * MiB, 96);
+
 /** The caller must first establish that the project Hooks observed the UUID. */
 export async function readAntigravityHistory(
   transcriptRoot: string, conversationId: string, options: HistoryOptions = {},
 ): Promise<AntigravityHistoryPage> {
   if (!UUID.test(conversationId)) throw new AntigravityHistoryError('invalid_conversation');
   const cursor = options.before !== undefined ? parseCursor(options.before, conversationId) : undefined;
-  const limit = natural(options.limit) ? Math.min(Math.max(options.limit, 1), 100) : 40;
+  const limit = historyLimit(options.limit);
   const handle = await openTranscript(transcriptRoot, conversationId);
   if (!handle) {
     if (cursor) throw new AntigravityHistoryError('invalid_cursor');
     return { items: [], nextCursor: null };
   }
   try {
-    const size = (await handle.stat()).size;
+    const stat = await handle.stat({ bigint: true });
+    const size = Number(stat.size);
     const end = cursor?.end ?? size;
-    if (!natural(size) || end > size || (cursor && cursor.anchor !== await cursorAnchor(handle, end))) {
+    if (!natural(size) || end > size || (cursor && cursor.anchor !== await transcriptAnchor(handle, end, 64))) {
       throw new AntigravityHistoryError('invalid_cursor');
     }
+    // Receipts can change which forwarded inputs may be shown without changing the file.
+    const key = createHash('sha256').update(JSON.stringify([transcriptRoot, conversationId, limit,
+      options.before, options.confirmed, options.sent, ...[stat.dev, stat.ino, stat.mtimeNs, stat.ctimeNs, stat.size].map(String)]))
+      .digest('hex');
+    const cached = pages.get(key);
+    if (cached) return structuredClone(cached);
     const confirmed = new Map((options.confirmed ?? [])
       .filter(row => row.conversationId === conversationId && natural(row.stepIndex) && typeof row.text === 'string')
       .map(row => [row.stepIndex, row.text]));
     const sent = indexSent(options.sent ?? []);
-    const start = Math.max(0, end - SCAN_BYTES);
-    const data = await readBytes(handle, start, end);
+    const budget = new PageBudget(limit);
     const page: { messages: AntigravityMessage[]; operationId?: string | undefined }[] = [];
     let below = cursor?.below ?? null;
-    let bytes = 0;
-    let messageCount = 0;
     const projectedOperations = new Set<string>();
     const finish = async (boundary: number, discardTail = false): Promise<AntigravityHistoryPage> => {
       let nextCursor: string | null = null;
       if (boundary > 0) {
-        const anchor = await cursorAnchor(handle, boundary);
+        const anchor = await transcriptAnchor(handle, boundary, 64);
         nextCursor = 'ag1.' + Buffer.from(JSON.stringify({
           id: conversationId, end: boundary, below, discardTail, anchor,
         })).toString('base64url');
@@ -373,51 +357,39 @@ export async function readAntigravityHistory(
       const matchedOpIds = page.flatMap(row => row.operationId ? [row.operationId] : []);
       const firstUser = nextCursor === null && items.find(item => item.kind === 'user');
       const firstUserText = firstUser && conversationTitleText(firstUser.text);
-      return { items, nextCursor, ...(firstUserText ? { firstUserText } : {}),
+      const result = { items, nextCursor, ...(firstUserText ? { firstUserText } : {}),
         ...(matchedOpIds.length ? { matchedOpIds } : {}) };
+      pages.set(key, result, jsonBytes(result));
+      return structuredClone(result);
     };
 
-    let lineEnd = data.length;
-    if (cursor?.discardTail) {
-      lineEnd = data.lastIndexOf(LF);
-      if (lineEnd < 0) return await finish(start, true);
-    } else if (data.at(-1) === LF) lineEnd--;
-    // Read a bounded suffix. Native step indexes grow monotonically, so the newest
-    // record for an index wins even if a duplicate is repeated in an older page.
-    while (lineEnd > 0) {
-      const separator = data.lastIndexOf(LF, lineEnd - 1);
-      if (separator < 0 && start > 0) {
-        // A record crossing this window is read on the next page, unless it is
-        // longer than the whole window. In that case skip its remaining bytes.
-        const boundary = start + (lineEnd < data.length ? lineEnd + 1 : lineEnd);
-        return await (boundary < end ? finish(boundary) : finish(start, true));
-      }
-      const row = projectRecord(data.subarray(separator + 1, lineEnd), confirmed, sent);
-      if (row && (below === null || row.step < below)) {
-        const duplicateOp = row.operationId !== undefined && projectedOperations.has(row.operationId);
-        if (duplicateOp && !row.alwaysVisible) {
-          lineEnd = separator;
-          continue;
+    // Resume old ag1 cursors that pointed inside a discarded row.
+    let position = cursor?.discardTail ? await completeEnd(handle, end) : end;
+    while (position > 0) {
+      const block = await transcriptBlock(handle, position);
+      for (const line of block.rows) {
+        const raw = parseLine(line);
+        const row = raw && projectRecord(raw, confirmed, sent);
+        if (!row || (below !== null && row.step >= below)) continue;
+        const duplicate = row.operationId !== undefined && projectedOperations.has(row.operationId);
+        if (duplicate && !row.alwaysVisible) continue;
+        const operationId = duplicate ? undefined : row.operationId;
+        // Large native rows often contain metadata. Test only the visible payload.
+        // If a single message cannot fit, retain its step and a readable preview.
+        if (jsonBytes(row.messages) > MiB - 2) {
+          for (const message of row.messages) {
+            message.text = message.text.slice(0, 128 * 1024) + '\n…（单条内容过长，可在电脑查看全文）';
+          }
         }
-        const operationId = duplicateOp ? undefined : row.operationId;
-        const rowBytes = Buffer.byteLength(JSON.stringify(row.messages));
-        if (rowBytes > PAGE_BYTES) {
-          lineEnd = separator;
-          continue;
-        }
-        // Keep a request and its setting note on the same side of the cursor.
-        if ((messageCount && messageCount + row.messages.length > limit) || bytes + rowBytes > PAGE_BYTES) {
-          return await finish(start + lineEnd + (lineEnd < data.length ? 1 : 0));
-        }
-        page.push({ messages: row.messages, operationId });
-        if (operationId !== undefined) projectedOperations.add(operationId);
-        bytes += rowBytes;
-        messageCount += row.messages.length;
+        if (!budget.add(row.messages)) return await finish(line.end);
+        page.push({ messages: row.messages, ...(operationId ? { operationId } : {}) });
+        if (operationId) projectedOperations.add(operationId);
         below = row.step;
       }
-      lineEnd = separator;
+      position = block.start;
+      if (position && page.length && end - position >= MiB) return await finish(position);
     }
-    return await finish(start);
+    return await finish(0);
   } catch (error) {
     if (error instanceof AntigravityHistoryError) throw error;
     throw new AntigravityHistoryError('history_unavailable');

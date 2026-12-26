@@ -205,12 +205,17 @@
         ...(parity ? { queue: true, stopNext: true, setModel: false, approve: false } : {}),
         ...(parity || canCreate ? { createConversation: canCreate } : {}),
         ...(controlMode ? { setModel: true, approve: true, stop: true } : {}),
+        ...(sessionStorage.getItem('synthetic-queue-actions') ? { queueActions:true } : {}),
         ...(controlEnabled ? { conversationControl: true, queue: true } : {}) },
       ...(global ? { scope: 'global', indexing } : {}),
     };
     if (method === 'listAntigravityProjects') {
       if (!canCreate) throw new Error('creation unsupported');
-      return { provider: 'antigravity', data: [project, emptyProject] };
+      const modelMenu = sessionStorage.getItem('synthetic-model-menu') ? {
+        desktopId: 'gemini-4-neon-high',
+        models:[{id:'gemini-pro-orchestrator',label:'编排器模式'}, {id:'gemini-4-neon-high',label:'Gemini Neon (High)'}]
+      } : undefined;
+      return { provider: 'antigravity', data: [project, emptyProject], modelMenu };
     }
     if (method === 'createAntigravityConversation') {
       if (!canCreate || ![project.id, emptyProject.id].includes(params.projectId)) throw new Error('unexpected create target');

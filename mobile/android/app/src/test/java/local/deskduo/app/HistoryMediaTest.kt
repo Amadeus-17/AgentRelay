@@ -53,6 +53,84 @@ class HistoryMediaTest {
         assertThrows(HistoryMediaFailure::class.java) { request.document(JSONObject(data.toString()).put("truncated", "false")) }
     }
 
+    @Test fun rejectsBareNullBytesAndValidatesSanitizedNullsMetadata() {
+        val request = HistoryMediaRequest(session.origin, "E:/样本/summary.md", HistoryMedia.DOCUMENT)
+        val bareNull = JSONObject().put("path", "E:\\样本\\summary.md").put("name", "summary.md")
+            .put("kind", "markdown").put("text", "# 标题\u0000正文").put("truncated", false)
+        val bareError = assertThrows(HistoryMediaFailure::class.java) { request.document(bareNull) }
+        assertEquals("DOCUMENT_FORMAT", bareError.code)
+        assertEquals("format", bareError.reason)
+
+        val sanitized = JSONObject().put("path", "E:\\样本\\summary.md").put("name", "summary.md")
+            .put("kind", "markdown").put("text", "# 标题\uFFFD正文").put("truncated", false)
+            .put("sanitizedNulls", JSONObject().put("count", 1).put("firstOffset", 197).put("firstLine", 3).put("firstColumn", 73))
+        assertEquals(
+            HistoryDocument("summary.md", "# 标题\uFFFD正文", false, HistorySanitizedNulls(1, 197, 3, 73)),
+            request.document(sanitized),
+        )
+
+        val invalidMetadata = listOf(
+            "bad-string",
+            JSONObject().put("count", 0).put("firstOffset", 0).put("firstLine", 1).put("firstColumn", 1),
+            JSONObject().put("count", 1).put("firstOffset", -1).put("firstLine", 1).put("firstColumn", 1),
+            JSONObject().put("count", 1).put("firstOffset", 0).put("firstLine", 0).put("firstColumn", 1),
+            JSONObject().put("count", 1).put("firstOffset", 0).put("firstLine", 1).put("firstColumn", 0),
+            JSONObject().put("count", 1.5).put("firstOffset", 0).put("firstLine", 1).put("firstColumn", 1),
+            JSONObject().put("count", "1").put("firstOffset", 0).put("firstLine", 1).put("firstColumn", 1),
+        )
+        for (bad in invalidMetadata) {
+            val payload = JSONObject(sanitized.toString()).put("sanitizedNulls", bad)
+            val err = assertThrows(HistoryMediaFailure::class.java) { request.document(payload) }
+            assertEquals("DOCUMENT_FORMAT", err.code)
+            assertEquals("format", err.reason)
+        }
+
+        val oversized = JSONObject().put("path", "E:\\样本\\summary.md").put("name", "summary.md")
+            .put("kind", "markdown").put("text", "a".repeat(1024 * 1024 + 1)).put("truncated", true)
+        val sizeError = assertThrows(HistoryMediaFailure::class.java) { request.document(oversized) }
+        assertEquals("DOCUMENT_TOO_LARGE", sizeError.code)
+        assertEquals("too_large", sizeError.reason)
+
+        val badJson = assertThrows(HistoryMediaFailure::class.java) { request.parseDocument("{broken") }
+        assertEquals("DOCUMENT_FORMAT", badJson.code)
+        assertEquals("format", badJson.reason)
+    }
+
+    @Test fun propagatesDistinctMachineReadableErrorReasonsForBinaryAndHttpErrors() {
+        val request = HistoryMediaRequest(session.origin, "E:/样本/summary.md", HistoryMedia.DOCUMENT)
+        val binary = JSONObject().put("path", "E:\\样本\\summary.md").put("name", "summary.md")
+            .put("kind", "binary").put("reason", "binary").put("truncated", false)
+        val binErr = assertThrows(HistoryMediaFailure::class.java) { request.document(binary) }
+        assertEquals("DOCUMENT_BINARY", binErr.code)
+        assertEquals("binary", binErr.reason)
+
+        val legacyBinary = JSONObject().put("path", "E:\\样本\\summary.md").put("name", "summary.md")
+            .put("kind", "binary").put("truncated", false)
+        val legacyErr = assertThrows(HistoryMediaFailure::class.java) { request.document(legacyBinary) }
+        assertEquals("DOCUMENT_BINARY", legacyErr.code)
+        assertEquals("binary", legacyErr.reason)
+
+        val badUtf8 = JSONObject().put("path", "E:\\样本\\summary.md").put("name", "summary.md")
+            .put("kind", "binary").put("reason", "invalid_utf8").put("truncated", false)
+        val utf8Err = assertThrows(HistoryMediaFailure::class.java) { request.document(badUtf8) }
+        assertEquals("DOCUMENT_INVALID_UTF8", utf8Err.code)
+        assertEquals("format", utf8Err.reason)
+
+        assertEquals("forbidden", historyHttpFailure(403, JSONObject().put("reason", "forbidden")).reason)
+        assertEquals("DOCUMENT_FORBIDDEN", historyHttpFailure(403).code)
+        assertEquals("not_found", historyHttpFailure(404, JSONObject().put("reason", "not_found")).reason)
+        assertEquals("DOCUMENT_NOT_FOUND", historyHttpFailure(404).code)
+        assertEquals("too_large", historyHttpFailure(413, JSONObject().put("reason", "too_large")).reason)
+        assertEquals("DOCUMENT_TOO_LARGE", historyHttpFailure(413).code)
+        assertEquals("binary", historyHttpFailure(422, JSONObject().put("reason", "binary")).reason)
+        assertEquals("format", historyHttpFailure(422, JSONObject().put("reason", "invalid_utf8")).reason)
+        assertEquals("format", historyHttpFailure(422).reason)
+        assertEquals("network", historyHttpFailure(503).reason)
+        assertEquals("NETWORK_TRANSIENT", historyHttpFailure(503).code)
+        assertEquals("network", historyHttpFailure(429).reason)
+        assertEquals("SESSION_EXPIRED", historyHttpFailure(401).code)
+    }
+
     @Test fun acceptsRasterTypesAndCapsDimensionsBeforeDecoding() {
         assertEquals("image/png", historyImageMime("Image/PNG ; encoding=binary"))
         assertEquals("image/bmp", historyImageMime("image/x-ms-bmp"))

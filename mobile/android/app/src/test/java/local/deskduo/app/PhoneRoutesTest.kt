@@ -16,6 +16,22 @@ import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.SSLHandshakeException
 
 class PhoneRoutesTest {
+    @Test fun magicDnsFailureDoesNotStrandHttpWhileTheWebSocketIsAlive() {
+        val host = "qa.example.ts.net"
+        val missing = object : Dns {
+            override fun lookup(hostname: String): List<InetAddress> = throw java.net.UnknownHostException(hostname)
+        }
+        val dns = TailnetDns(host, "100.64.0.42", false, missing)
+        assertEquals("100.64.0.42", dns.lookup(host).single().hostAddress)
+        assertThrows(java.net.UnknownHostException::class.java) { dns.lookup("other.ts.net") }
+        assertThrows(java.net.UnknownHostException::class.java) { dns.copy(fallback = null).lookup(host) }
+        assertThrows(java.net.UnknownHostException::class.java) { dns.copy(fallback = "192.168.1.1").lookup(host) }
+        val changed = object : Dns {
+            override fun lookup(hostname: String) = listOf(InetAddress.getByName("100.65.1.7"), InetAddress.getByName("127.0.0.1"))
+        }
+        assertEquals("100.65.1.7", dns.copy(resolver = changed).lookup(host).single().hostAddress)
+    }
+
     private val pin = "a".repeat(64)
 
     @Test fun secureRepairKeepsOnlyTheProofMatchedLegacyNamespace() {

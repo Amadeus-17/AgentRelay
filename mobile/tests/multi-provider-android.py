@@ -286,7 +286,7 @@ def test(emulator, fixture, apk):
     # The open drawer duplicates the workbench's latest row in the accessibility tree.
     emulator.tap(emulator.find('Antigravity synthetic', exact=False, last=fixture.global_scope))
     emulator.find('Antigravity own history')
-    assert not any(emulator.label(n) in ('模型', '停止', '推理强度') for n in emulator.nodes())
+    assert not any(emulator.label(n) in ('模型', '停止', '推理强度', '模型与推理') for n in emulator.nodes())
     count = 0
     if fixture.global_scope:
         emulator.enter('Synthetic native reply')
@@ -314,6 +314,7 @@ def test(emulator, fixture, apk):
     emulator.wait(lambda: True if len(fixture.posts) == count + 2 else None)
     assert fixture.posts[count + 1]['text'] == 'Synthetic same-run steering'
     fixture.background(fixture.receipt(count + 1, 'applied'))
+    emulator.tap(emulator.find('全部对话'))
     emulator.tap(emulator.find('回到工作台'))
     emulator.tap(emulator.find('Codex 待命', exact=False))
     emulator.tap(emulator.find('Codex synthetic', exact=False))

@@ -33,8 +33,13 @@ def button(page, name):
     return page.get_by_role('button', name=name, exact=True)
 
 
+def go_home(page):
+    button(page, '全部对话').click()
+    button(page.get_by_role('complementary', name='全部对话'), '回到工作台').click()
+
+
 def select_mode(page):
-    button(page, '模型').click()
+    button(page, '模型与推理').click()
     dialog = page.get_by_role('dialog', name='模型与推理')
     button(dialog, 'GPT-6.3 Astra').click()
     button(dialog, '高').click()
@@ -50,7 +55,9 @@ def select_mode(page):
     button(dialog, 'GPT-6.3 Astra').click()
     toggle.click()
     button(dialog, '完成').click()
-    expect(button(page, '推理强度')).to_have_text('持续模式')
+    pill = button(page, '模型与推理')
+    expect(pill).to_contain_text('持续模式')
+    expect(pill).to_have_attribute('data-persistent', 'true')
     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth + 1')
 
 
@@ -80,15 +87,17 @@ def test_mode(page, new=False, offline=False):
     assert len(turns) == 1 and turns[0]['params']['effort'] == 'persistent'
     assert turns[0]['params']['model'] == 'gpt-6.3-astra'
     if new:
-        button(page, '回到工作台').click()
+        go_home(page)
         button(page, '新对话').click()
         button(page.get_by_role('dialog', name='新建对话'), 'Codex').click()
-        expect(button(page, '推理强度')).not_to_have_text('持续模式')
+        expect(button(page, '模型与推理')).not_to_contain_text('持续模式')
+        expect(button(page, '模型与推理')).not_to_have_attribute('data-persistent', 'true')
         return
     expect(page.get_by_text('持续模式运行中', exact=False)).to_be_visible()
-    button(page, '推理强度').click()
-    button(page, '高').click()
-    button(page, '完成').click()
+    button(page, '模型与推理').click()
+    dialog = page.get_by_role('dialog', name='模型与推理')
+    button(dialog, '高').click()
+    button(dialog, '完成').click()
     editor.fill('follow-up')
     expect(button(page, '排队')).to_have_count(0)
     expect(page.locator('.dd-send')).to_have_attribute('aria-label', '补充指令')
@@ -110,10 +119,13 @@ def test_mode(page, new=False, offline=False):
 
 def desktop_update(page):
     open_chat(page)
+    pill = button(page, '模型与推理')
     page.evaluate("fixture.desktop('persistent')")
-    expect(button(page, '推理强度')).to_have_text('持续模式')
+    expect(pill).to_contain_text('持续模式')
+    expect(pill).to_have_attribute('data-persistent', 'true')
     page.evaluate("fixture.desktop('high')")
-    expect(button(page, '推理强度')).to_have_text('高')
+    expect(pill).to_contain_text('高')
+    expect(pill).not_to_have_attribute('data-persistent', 'true')
 
 
 with ThreadingHTTPServer(('127.0.0.1', 0), partial(Quiet, directory=assets)) as server:

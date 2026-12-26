@@ -58,6 +58,7 @@ export interface AgentCardModel {
 }
 
 export type ThreadState = 'running' | 'idle' | 'waiting' | 'error' | 'unknown';
+export type ThreadBackgroundState = 'active' | 'stale';
 
 export interface ThreadSummaryModel {
   cwd?: string;
@@ -69,6 +70,12 @@ export interface ThreadSummaryModel {
   /** Milliseconds since epoch; 0 when unknown. */
   updatedAt: number;
   state: ThreadState;
+  /** Confirmed fresh background activity, kept separate from foreground `state`. */
+  backgroundRunning?: boolean;
+  /** Distinguishes confirmed live background activity ('active') vs aged/offline/unverified ('stale'). */
+  backgroundState?: ThreadBackgroundState;
+  /** Milliseconds since epoch for the background-activity evidence timestamp. */
+  backgroundUpdatedAt?: number;
 }
 
 export interface ChatMessageModel {
@@ -84,6 +91,8 @@ export interface ChatMessageModel {
   streaming?: boolean;
   liveBody?: boolean;
   deferred?: boolean;
+  detailCursor?: string;
+  detailVersion?: string;
   detailText?: string;
   turnId?: string;
   status?: string;
@@ -111,7 +120,7 @@ export interface ChatCapabilities {
 
 export interface QueuedMessageModel {
   id: string;
-  status: 'submitting' | 'queued' | 'accepted' | 'unknown';
+  status: 'submitting' | 'queued' | 'accepted' | 'appended' | 'unknown';
   text?: string;
 }
 
@@ -124,6 +133,12 @@ export interface ChatModel {
   selectedNextModel?: string;
   claude?: { requests: ClaudePermissionRequest[]; permissionMode: ClaudePermissionMode; settingsEnabled: boolean;
     effort?: ClaudeEffort; effortOptions?: readonly ClaudeEffort[];
+    connection?: 'desktop' | 'managed';
+    routeChoices?: boolean;
+    route?: 'desktop' | 'cli';
+    desktopControls?: 'off' | 'loading' | 'ready';
+    desktopControlPolicy?: 'auto' | 'disabled' | 'unavailable';
+    desktopAvailable?: boolean;
     requiresHandoff: boolean; handoffConfirmed: boolean; handoffSnapshot?: string; usage?: ClaudeUsage; runtime?: ClaudeStatus['runtime'];
     canRelease?: boolean; releasing?: boolean; released?: boolean };
   showUsage?: boolean;
@@ -150,12 +165,15 @@ export interface ChatModel {
   runningSince?: number;
   runningStep?: { label: string; detail?: string };
   pendingQueue?: QueuedMessageModel;
+  waitingDelivery?: QueuedMessageModel[];
+  updatingQueue?: string;
   hasOlder: boolean;
   loadingOlder: boolean;
   loading: boolean;
   requests: PendingRequestModel[];
   modelSettings?: ReturnType<typeof useCodexModels>;
-  nextModel?: { label: string; selected?: string; options: Array<{ id: string; label: string }> };
+  nextModel?: { label: string; selected?: string; following?: boolean; desktopLabel?: string;
+    desktopEffort?: ClaudeEffort; modelHint?: string; observedLabel?: string; options: Array<{ id: string; label: string }> };
   nativeRequests?: ServerRequest[];
   uncertain?: boolean;
   working?: boolean;
@@ -176,6 +194,8 @@ export interface ChatModel {
 }
 
 export interface ChatActions {
+  chooseClaudeRoute?(route: 'desktop' | 'cli'): void;
+  configureDesktop?(enabled: boolean): Promise<void>;
   cancelOutbox?(id: string): void;
   respondClaude?(id: string, allow: boolean, answers?: Record<string, string | string[]>): Promise<void>;
   selectClaudePermission?(mode: ClaudePermissionMode): void;
@@ -195,6 +215,7 @@ export interface ChatActions {
   addImages?(files: File[]): Promise<void>;
   removeImage?(id: string): void;
   acknowledgeDraft?(): void;
+  updateQueue?(opId: string, action: 'cancel' | 'send_now'): Promise<void>;
   respond?(id: string | number, result: unknown): Promise<void>;
   reportError?(error: unknown): void;
   loadDetails?(key: string): Promise<void> | void;

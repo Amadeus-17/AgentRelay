@@ -27,11 +27,16 @@ input.on('line',line=>{
   if(raw.type==='control_request') {
     if(mode==='no-init' && raw.request.subtype==='initialize') return;
     if(mode==='no-interrupt' && raw.request.subtype==='interrupt') return;
-    emit({type:'control_response',response:{subtype:'success',request_id:raw.request_id,response:{}}});
+    const response = mode !== 'models' ? {} : raw.request.subtype === 'initialize'
+      ? {models:[{value:'opus',resolvedModel:'claude-opus-5-6',displayName:'Opus 5.6'}],account:{email:'private'}}
+      : {applied:{model:'claude-opus-5-5',effort:'high'},effective:{secret:'test-only'}};
+    emit({type:'control_response',response:{subtype:'success',request_id:raw.request_id,response}});
     if(raw.request.subtype==='initialize') emit({type:'system',subtype:'init',args:process.argv.slice(3),pid:process.pid,
       proxy:process.env.HTTPS_PROXY, proxyHttp:process.env.http_proxy, noProxy:process.env.NO_PROXY});
-    else emit({type:'result',subtype:'success',result:'interrupted'});
+    else if(raw.request.subtype==='interrupt') emit({type:'result',subtype:'success',result:'interrupted'});
+    else if(raw.request.subtype==='set_model') emit({type:'system',subtype:'selected',model:raw.request.model});
   } else if(raw.type==='user') {
+    if(mode==='vision') { emit({type:'user',message:raw.message});return; }
     if(mode==='malformed') {process.stdout.write('not json containing private-token\\n');return;}
     if(mode==='overflow') {process.stdout.write('x'.repeat(8*1024*1024+1));return;}
     if(mode==='stderr') {process.stderr.write('private-token '.repeat(4000));process.exit(2);return;}
@@ -96,6 +101,35 @@ test.each(['linux', 'win32'] as const)('does not spawn when a %s process owns th
   await writeFile(path.join(dir, `${pid}.json`), JSON.stringify({ pid, sessionId, procStart: start, entrypoint: 'claude-desktop', status: 'busy' }));
   await expect(f.cli.start()).rejects.toMatchObject({ status: 409, code: 'conversation_open_elsewhere' });
   expect(spawnForTest).not.toHaveBeenCalled();
+});
+
+test('discovers the CLI menu and applied selection with no prompt, persisted session, or resume', async () => {
+  const { cli, messages } = await fixture('models', { catalogueOnly: true });
+  const menu = await cli.readCatalogue();
+  expect(menu).toMatchObject({ model: 'claude-opus-5-5', effort: 'high',
+    init: { models: [{ value: 'opus', resolvedModel: 'claude-opus-5-6' }] } });
+  expect(JSON.stringify(menu)).not.toMatch(/private|secret/);
+  const args = messages.find(raw => raw.subtype === 'init')!.args as string[];
+  expect(args).toContain('--no-session-persistence');
+  expect(args).toContain('--strict-mcp-config');
+  expect(args.join(' ')).not.toMatch(/--resume|--session-id|--model=|--effort=/);
+  await expect(cli.send('forbidden')).rejects.toThrow('cannot send');
+  expect(messages.some(event => event.type === 'user' || event.type === 'result')).toBe(false);
+  await cli.close();
+});
+
+test('sends an image turn and model control only to an owned initialized process', async () => {
+  const { cli, messages } = await fixture('vision');
+  await expect(cli.selectModel('opus')).rejects.toThrow();
+  await cli.start();
+  await cli.selectModel('sonnet');
+  await cli.send('', [{ mimeType: 'image/png', data: 'AQID' }]);
+  await vi.waitFor(() => expect(messages).toContainEqual({ type: 'user', message: { role: 'user', content: [
+    { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AQID' } },
+  ] } }));
+  expect(messages).toContainEqual({ type: 'system', subtype: 'selected', model: 'sonnet' });
+  await expect(cli.send('')).rejects.toThrow();
+  await expect(cli.selectModel('bad model')).rejects.toThrow();
 });
 
 test('uses a persistent JSONL process, preserves UTF-8 framing and does not shell-expand user text', async () => {

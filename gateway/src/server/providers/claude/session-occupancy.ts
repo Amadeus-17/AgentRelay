@@ -83,9 +83,13 @@ function candidates(marker: NativeSession, processes: SessionProcesses): { rows:
   if (!marker.pidDomain) return { rows: host.filter(row => row.pid === marker.pid || row.namespacePid === marker.pid), uncertain: false };
   const domain = /^linux:([a-f\d-]{32,36}):(pid:\[\d+\])$/i.exec(marker.pidDomain);
   if (!domain) return { rows: host.filter(row => row.pid === marker.pid || row.namespacePid === marker.pid), uncertain: true };
-  if (domain[1]!.replaceAll('-', '').toLowerCase() !== processes.boot) return { rows: [], uncertain: false };
   const namespace = domain[2];
-  if (namespace === processes.namespace) return { rows: host.filter(row => row.pid === marker.pid), uncertain: false };
+  if (namespace === processes.namespace) {
+    if (domain[1]!.replaceAll('-', '').toLowerCase() !== processes.boot) return { rows: [], uncertain: false };
+    return { rows: host.filter(row => row.pid === marker.pid), uncertain: false };
+  }
+  // Desktop's sandbox can expose a different boot ID. Compare its namespace,
+  // inner PID and (in the caller) start time before treating a writer as gone.
   return { rows: host.filter(row => row.namespacePid === marker.pid && row.namespace === namespace),
     uncertain: host.some(row => row.namespacePid === marker.pid && row.namespace === '') };
 }

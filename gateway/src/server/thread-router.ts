@@ -3,6 +3,7 @@ import type { CodexBridge } from './codex-bridge.js';
 import type { WorkspaceSnapshots } from './workspace-snapshots.js';
 import type { PushNotifications } from './push-notifications.js';
 import type { LocalImages } from './local-images.js';
+import { MobileHistoryImages, mobileHistoryPage } from './mobile-history.js';
 import { permissionProfileId, type PermissionProfile, type PermissionSettings } from '../shared/permissions.js';
 import { isTaskThread } from '../shared/thread-source.js';
 import { readConversationHistoryPage, readThreadHistoryAround, readThreadHistoryPage, readThreadOutline,
@@ -18,6 +19,7 @@ import { assertLocalPath, FileAccessError } from './file-access.js';
 interface ThreadServices {
   latestContextUsage?: ReadonlyMap<string, ContextWindowUsage>;
   requireAuth: RequestHandler;
+  isMobile?: (req: import('express').Request) => boolean;
   codexBridge: Pick<CodexBridge, 'request'>;
   workspaceSnapshots: Pick<WorkspaceSnapshots, 'open' | 'readTimings'>;
   pushNotifications: Pick<PushNotifications, 'watch'>;
@@ -29,13 +31,23 @@ interface ThreadServices {
   historyCache?: Pick<ThreadHistoryCache, 'historyPage' | 'headPage' | 'timingsPage' | 'prewarm' | 'trackForeground'>;
 }
 
-export function threadRouter({ requireAuth, codexBridge, workspaceSnapshots,
+export function threadRouter({ requireAuth, isMobile, codexBridge, workspaceSnapshots,
   pushNotifications, localImages, recordQuestions, reportImageFailure, config, historyCache, latestContextUsage, authorizeDirectory }: ThreadServices) {
   const bridgeRequest = (method: import('../shared/protocol.js').ClientRpcMethod, params: unknown) =>
     codexBridge.request(method, params);
   const foreground = <T>(work: () => Promise<T>): Promise<T> =>
     historyCache ? historyCache.trackForeground(work) : work();
   const app = Router();
+  const media = new MobileHistoryImages();
+  app.get('/api/local-image', (req, _res, next) => {
+    if (typeof req.query.path !== 'string' || !media.handles(req.query.path)) return next('route');
+    next();
+  }, requireAuth, (req, res) => {
+    const image = isMobile?.(req) && media.get(req.query.path as string);
+    res.set({ 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
+    if (!image) { res.sendStatus(404); return; }
+    res.type(image.mime).send(image.bytes);
+  });
   app.get(
     '/api/thread/open',
     requireAuth,
@@ -104,20 +116,24 @@ export function threadRouter({ requireAuth, codexBridge, workspaceSnapshots,
       }
       const conversation = cursor !== null && direction === 'desc' && req.query.conversation === '1';
       const isHeadPage = typeof item !== 'string' && !cursor && direction === 'desc';
-      const result = await withReadDeadline(typeof item === 'string'
-        ? readThreadHistoryFromItem(request, threadId, req.query.turnId as string, item, limit, direction)
-        : historyCache && cursor && direction === 'desc'
-        ? foreground(() => historyCache.historyPage(request, threadId, cursor,
-            conversation ? Math.min(limit, 100) : limit, conversation))
-        : historyCache && isHeadPage && limit > 1
-        ? foreground(() => historyCache.headPage(request, threadId, limit))
-        : conversation
-        ? readConversationHistoryPage(request, threadId, cursor, Math.min(limit, 100))
-        : readThreadHistoryPage(request, threadId, cursor, limit, direction));
+      const readPage = (size: number) => {
+        const coalesce = conversation && size === limit;
+        if (typeof item === 'string') return readThreadHistoryFromItem(request, threadId, req.query.turnId as string, item, size, direction);
+        if (historyCache && cursor && direction === 'desc') {
+          return foreground(() => historyCache.historyPage(request, threadId, cursor, coalesce ? Math.min(size, 100) : size, coalesce));
+        }
+        if (historyCache && isHeadPage && size > 1) return foreground(() => historyCache.headPage(request, threadId, size));
+        return coalesce ? readConversationHistoryPage(request, threadId, cursor, Math.min(size, 100))
+          : readThreadHistoryPage(request, threadId, cursor, size, direction);
+      };
+      const mobile = isMobile?.(req);
+      const usage = latestContextUsage?.get(threadId);
+      const packed = mobile ? await withReadDeadline(mobileHistoryPage(readPage, limit, media, usage)) : null;
+      const result = packed ? packed.source : await withReadDeadline(readPage(limit));
       if (historyCache && isHeadPage && limit >= 10) historyCache.prewarm(bridgeRequest, threadId, result.nextCursor);
       recordQuestions(threadId, result.items.map(entry => entry.item));
       for (const entry of result.items) void localImages.remember(entry.item).catch(reportImageFailure);
-      const usage = latestContextUsage?.get(threadId);
+      if (packed) { res.type('application/json').send(packed.json); return; }
       res.json(usage ? { ...result, contextUsage: usage } : result);
     })
   );

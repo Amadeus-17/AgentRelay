@@ -60,7 +60,7 @@ export interface PeerConnectionSummary {
 }
 
 interface PeerServices {
-  codexBridge: Pick<CodexBridge, 'getBinary' | 'getStatus' | 'getPendingServerRequests' | 'respondToServerRequest'>;
+  codexBridge: Pick<CodexBridge, 'getBinary' | 'getStatus' | 'ensureStarted' | 'getPendingServerRequests' | 'respondToServerRequest'>;
   eventJournal: EventJournal;
   questionTracker: QuestionTracker;
   metadataReader: MetadataReader;
@@ -172,6 +172,9 @@ export function createPeerHub({ codexBridge, eventJournal, questionTracker, meta
           if (!sessionConnections.allowed(socket, false) || !safeSend(socket, entry.payload)) return;
         }
       }
+      // A backgrounded WebView may have missed the recovery event or lost its cursor.
+      // Send current truth after replay, without advancing the journal.
+      if (mobile && !background) send(socket, { type: 'bridge.status', status: codexBridge.getStatus() });
       send(socket, { type: 'questions.snapshot', counts: questionTracker.snapshot() });
       send(socket, { type: 'server.request.snapshot', requests: codexBridge.getPendingServerRequests() });
       send(socket, {
@@ -183,6 +186,10 @@ export function createPeerHub({ codexBridge, eventJournal, questionTracker, meta
       });
       synchronizedClients.add(socket);
       if (mobile) logPhoneLink(overBudget ? 'history-refresh' : 'sync', replay.entries.length);
+      // Do not block the phone's sync handshake or resubmit user actions.
+      if (mobile && !background && codexBridge.getStatus() === 'offline') {
+        void codexBridge.ensureStarted().catch(() => { /* Offline retry is owned by CodexBridge. */ });
+      }
       return;
     }
 

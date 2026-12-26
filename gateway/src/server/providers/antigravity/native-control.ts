@@ -111,6 +111,7 @@ type NativeState = {
   executionId?: string;
   backgroundRevision?: string;
   currentModelId?: string;
+  waitingDelivery?: AntigravityControlSnapshot['waitingDelivery'];
   waiting: boolean;
   interactionIds: string[];
   requests: ControlRequest[];
@@ -168,7 +169,12 @@ function projectState(target: Target, value: unknown): NativeState | null {
       } });
     }
   }
-  return { runState, waiting: interactions.length > 0, requests, interactionIds: [...seen],
+  const waitingDelivery = Array.isArray(input.waitingDelivery) ? input.waitingDelivery.slice(0, 8).flatMap(row => {
+    const { opId, preview, hasImages } = record(row);
+    return typeof opId === 'string' && uuid.test(opId) && typeof preview === 'string' && preview.length <= 160
+      ? [{ opId, preview, hasImages: hasImages === true }] : [];
+  }) : [];
+  return { runState, ...(waitingDelivery.length ? { waitingDelivery } : {}), waiting: interactions.length > 0, requests, interactionIds: [...seen],
     ...(typeof stateToken === 'string' && nativeHash.test(stateToken) ? { stateToken } : {}),
     ...(typeof backgroundRevision === 'string' && uuid.test(backgroundRevision) ? { backgroundRevision } : {}),
     ...(typeof executionId === 'string' && executionKey.test(executionId) ? { executionId } : {}),
@@ -292,8 +298,23 @@ export function createNativeControls(clock: () => number) {
     return reading;
   }
 
-  function canSendModel(state: NativeState): boolean {
-    return Boolean(!state.waiting && state.stateToken && state.runState === 'idle');
+  function isBackgroundOnly(conversation: Target['conversation']): boolean {
+    return conversation.status !== 'running'
+      && conversation.status !== 'waiting'
+      && (conversation.backgroundRunning === true || conversation.backgroundState === 'stale');
+  }
+
+  function hasForegroundControlEvidence(conversation: Target['conversation']): boolean {
+    if (isBackgroundOnly(conversation)) return false;
+    return conversation.status === 'running'
+      || conversation.status === 'waiting'
+      || conversation.status === 'unobserved';
+  }
+
+  function canSendModel(state: NativeState, conversation: Target['conversation']): boolean {
+    return Boolean(!state.waiting && state.stateToken &&
+      (state.runState === 'idle' || state.runState === 'running' && isBackgroundOnly(conversation) &&
+        state.backgroundRevision && state.backgroundRevision === conversation.revision));
   }
 
   async function modelApplied(target: Target, saved: SavedIntent, dispatchedAt: string) {
@@ -403,23 +424,34 @@ export function createNativeControls(clock: () => number) {
       const revision = target.conversation.revision ?? target.conversation.id;
       const [models, state] = await Promise.all([modelReader(target.config, target.conversation.id), readState(target)]);
       if (!await installationEnabled(target.config)) throw unavailable();
-      const background = target.conversation.backgroundRunning === true;
+      const backgroundOnly = isBackgroundOnly(target.conversation);
+      const backgroundStale = target.conversation.status !== 'running'
+        && target.conversation.status !== 'waiting'
+        && target.conversation.backgroundState === 'stale';
+      const foregroundEvidence = hasForegroundControlEvidence(target.conversation);
       if (!state) return { revision, runState: 'unknown', models: models ?? [], requests: [], canStop: false,
-        ...(background ? { stopUnavailable: 'background_only' } as const
+        ...(backgroundOnly ? { stopUnavailable: 'background_only' } as const
           : target.conversation.status === 'running' ? { stopUnavailable: 'native_turn_unconfirmed' } as const : {}) };
       const key = keyFor(target);
       const current = versions.get(key);
       const version = current && isDeepStrictEqual(current.state, state) ? current.version : randomUUID();
       versions.set(key, { version, state, expires: clock() + 20_000 });
       sweep(versions, 128);
-      const runState = state.waiting ? 'waiting' : state.runState === 'cancelling' ? 'running' : state.runState;
+      const allowRequests = foregroundEvidence;
+      const exposedRequests = allowRequests ? state.requests : [];
+      const runState = backgroundStale
+        ? (state.runState === 'unknown' ? 'unknown' : 'idle')
+        : state.waiting && allowRequests ? 'waiting'
+          : state.runState === 'cancelling' ? 'running'
+            : !backgroundOnly && !foregroundEvidence && state.runState === 'running' ? 'idle' : state.runState;
       const currentModel = models?.find(model => model.id === state.currentModelId);
-      const stopUnavailable = background ? 'background_only'
+      const stopUnavailable = backgroundOnly ? 'background_only'
         : state.runState === 'cancelling' ? 'cancelling'
-          : state.runState === 'running' && !state.stateToken ? 'native_turn_unconfirmed' : undefined;
-      const canStop = !background && state.runState === 'running' && !!state.stateToken;
-      return { revision, stateVersion: version, runState, models: models ?? [], requests: state.requests,
-        canStop, canSendModel: canSendModel(state),
+          : state.runState === 'running' && (!foregroundEvidence || !state.stateToken) ? 'native_turn_unconfirmed' : undefined;
+      const canStop = foregroundEvidence && state.runState === 'running' && !!state.stateToken;
+      return { revision, stateVersion: version, runState, models: models ?? [], requests: exposedRequests,
+        canStop, canSendModel: canSendModel(state, target.conversation),
+        ...(state.waitingDelivery ? { waitingDelivery: state.waitingDelivery } : {}),
         ...(stopUnavailable ? { stopUnavailable } : {}),
         ...(currentModel ? { currentModel } : {}) };
     },
@@ -451,7 +483,7 @@ export function createNativeControls(clock: () => number) {
           createdAt: new Date(now).toISOString(), expiresAt: new Date(now + 45_000).toISOString() };
         let native: NativeControlWriteRequest;
         if (intent.action === 'send_model') {
-          if (!state.stateToken || !canSendModel(state)) return controlChanged();
+          if (!state.stateToken || !canSendModel(state, conversation)) return controlChanged();
           const models = await modelReader(config, conversation.id);
           if (!models?.some(model => model.id === intent.model)) return invalidControl();
           const history = await readAntigravityHistory(config.transcriptRoot, conversation.id, { limit: 1 }).catch(() => undefined);
@@ -460,13 +492,14 @@ export function createNativeControls(clock: () => number) {
             ...(intent.images ? { images: intent.images } : {}),
             ...(beforeStep === undefined ? {} : { beforeStep }) };
         } else if (intent.action === 'stop') {
-          if (conversation.backgroundRunning) {
+          if (isBackgroundOnly(conversation)) {
             throw new AntigravityControlError(501, 'unsupported', '后台任务请在 Antigravity 桌面上停止。');
           }
-          if (state.runState !== 'running' || !state.stateToken) return controlChanged();
+          if (!hasForegroundControlEvidence(conversation) || state.runState !== 'running' || !state.stateToken) return controlChanged();
           native = { ...request, mode: 'native_cancel', text: '', stateToken: state.stateToken,
             ...(state.executionId ? { executionId: state.executionId } : {}) };
         } else {
+          if (!hasForegroundControlEvidence(conversation)) return controlChanged();
           const pending = state.requests.find(request => request.requestId === intent.requestId);
           if (!pending || typeof pending.requestId !== 'string') return controlChanged();
           native = { ...request, mode: 'native_interact', text: '', interactionId: pending.requestId,

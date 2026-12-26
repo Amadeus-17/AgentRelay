@@ -1,6 +1,10 @@
 const modelId = /^[a-z0-9][a-z0-9._-]{0,95}$/;
 const nativeModel = /^MODEL_[A-Z0-9_]{1,126}$/;
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+// Native MessageDeliveryStrategy. Only an explicitly queued turn waits
+// for background jobs to finish. NEXT_INVOCATION does not cancel those jobs.
+export const NEXT_INVOCATION = 1;
+export const WHEN_IDLE = 2;
 const nextRoundModes = new Set(['idle', 'native', 'queue', 'native_model_send']);
 const currentModelModes = new Set(['idle', 'native', 'queue']);
 const maxChoices = 128;
@@ -86,6 +90,51 @@ function quotaInfo(raw) {
   return { ...(hasFraction ? { remainingFraction } : {}), ...(resetTime ? { resetTime } : {}) };
 }
 
+// These IDs are selector entries, not standalone planner model enums.
+export function isOrchestratorId(id) {
+  return typeof id === 'string' && /^gemini-pro-(?:coordinator|orchestrator(?:-[a-z0-9._-]+)?)$/.test(id);
+}
+
+const effortSuffix = /-(none|low|medium|high|xhigh|max)(?:-effort)?$/;
+function resolveRole(bindings, requested, families) {
+  const eligible = [...bindings].filter(([id, value]) => !isOrchestratorId(id) && validNativeModelEnum(value.model));
+  const roles = Array.isArray(families) ? families.filter(value => typeof value === 'string') : [];
+  const family = id => id.replace(effortSuffix, '');
+  const selected = eligible.find(([id, entry]) => entry.model === requested &&
+    (!roles.length || roles.includes(family(id))));
+  if (selected) return selected[1];
+  // Desktop prefers High in the first available family, otherwise its highest effort.
+  const order = ['none', 'low', 'medium', 'high', 'xhigh', 'max'];
+  for (const name of roles) {
+    const matches = eligible.filter(([id]) => family(id) === name);
+    if (!matches.length) continue;
+    const rank = ([id]) => order.indexOf(effortSuffix.exec(id)?.[1]);
+    return (matches.find(entry => rank(entry) === order.indexOf('high')) ??
+      matches.sort((a, b) => rank(b) - rank(a))[0])[1];
+  }
+}
+
+function bindOrchestrator(id, anchor, bindings, roles, settings) {
+  // Some Desktop builds expose the Orchestrator row but no role catalog
+  // or settings RPC. Match the published default families only when both
+  // are available in this account's live picker. Never pin native enum IDs.
+  const defaults = !roles?.orchestrators?.length && !roles?.executors?.length;
+  const planner = resolveRole(bindings, settings?.orchestratorModel,
+    defaults ? ['gemini-4-neon', 'gemini-neon'] : roles?.orchestrators);
+  const executor = resolveRole(bindings, settings?.orchestratorExecutorModel,
+    defaults ? ['gemini-4-hydrogen', 'gemini-hydrogen'] : roles?.executors);
+  if (id === 'gemini-pro-coordinator' && !settings?.orchestratorModel && !settings?.orchestratorExecutorModel &&
+      validNativeModelEnum(anchor.model)) return { ...anchor, orchestrator: true };
+  if (!planner || !executor || planner.model === executor.model) return;
+  return { ...planner, orchestrator: true, anchor: anchor.model, executionModel: executor.model };
+}
+
+export function desktopSelection(nativeById, selected) {
+  if (!selected) return;
+  const matches = [...nativeById].filter(([, value]) => (value.anchor ?? value.model) === selected);
+  return matches.length === 1 ? matches[0][0] : undefined;
+}
+
 function projectModel(id, raw, deprecated) {
   const model = record(raw[id]);
   if (!modelId.test(id) || id.startsWith('chat_') || Object.hasOwn(deprecated, id) || !model ||
@@ -95,9 +144,8 @@ function projectModel(id, raw, deprecated) {
   const label = typeof model.displayName === 'string' ? model.displayName.trim() : '';
   if (!label || label.length > 160 || /[\x00-\x1f\x7f]/.test(label)) return;
 
-  // The multi-model Orchestrator also needs execution-model and agent settings.
-  // A bare anchor enum is not a usable single-model selection.
-  if (/orchestrator/i.test(id) || /^orchestrator\b/i.test(label)) return;
+  if (!isOrchestratorId(id) && (/orchestrator/i.test(id) || /^orchestrator\b/i.test(label) ||
+      !validNativeModelEnum(model.model))) return;
   const quota = quotaInfo(model.quotaInfo);
   const maxTokens = positiveInteger(model.maxTokens);
   const binding = {
@@ -111,7 +159,7 @@ function projectModel(id, raw, deprecated) {
 }
 
 /** Project the installed Desktop's official picker without exposing native enums. */
-export function projectNativeModels(hostValue) {
+export function projectNativeModels(hostValue, { roles, settings } = {}) {
   const response = record(record(hostValue)?.response);
   const raw = record(response?.models);
   const models = [];
@@ -123,14 +171,27 @@ export function projectNativeModels(hostValue) {
     Array.isArray(group?.modelIds) ? group.modelIds.filter(id => typeof id === 'string') : []) : [];
   const choices = curated.length ? curated : Object.keys(raw).sort().filter(id => raw[id]?.recommended === true);
   const labels = new Set();
+  let orchestrator;
   for (const id of choices) {
     if (models.length >= maxChoices) break;
     if (!Object.hasOwn(raw, id) || nativeById.has(id)) continue;
     const match = projectModel(id, raw, deprecated);
     if (!match || labels.has(match.row.label.toLowerCase())) continue;
+    if (isOrchestratorId(id)) {
+      if (!orchestrator || id === 'gemini-pro-orchestrator') orchestrator = match;
+      continue;
+    }
     labels.add(match.row.label.toLowerCase());
     models.push(match.row);
     nativeById.set(id, match.binding);
+  }
+  if (orchestrator && models.length < maxChoices) {
+    const { id } = orchestrator.row;
+    const binding = bindOrchestrator(id, orchestrator.binding, nativeById, roles ?? response.orchestratorModelRoles, settings);
+    if (binding) {
+      nativeById.set(id, binding);
+      models.unshift({ ...orchestrator.row, label: '编排器模式' });
+    }
   }
   const defaultModelId = nativeById.has(response.defaultAgentModelId) ? response.defaultAgentModelId : undefined;
   return { models, nativeById, ...(defaultModelId ? { defaultModelId } : {}) };
@@ -139,12 +200,15 @@ export function projectNativeModels(hostValue) {
 export function configuredNativeModel(config, nativeById) {
   const planner = record(record(config)?.plannerConfig);
   if (!planner) return;
+  if (planner.planExecuteConfig?.executionModel && nativeById) {
+    const orchestrator = [...nativeById].find(([, entry]) => entry.orchestrator);
+    if (orchestrator) return orchestrator[0];
+  }
   const name = planner.modelName;
   if (typeof name === 'string' && modelId.test(name)) return name;
   const actual = record(planner.requestedModel)?.model ?? planner.planModel;
   if (typeof actual !== 'string' || !nativeModel.test(actual) || !nativeById) return;
-  const ids = [...nativeById].filter(([, binding]) => binding.model === actual);
-  if (ids.length === 1) return ids[0][0];
+  return desktopSelection(nativeById, actual);
 }
 
 function sanitizePlannerConfig(plannerConfig) {
@@ -184,6 +248,13 @@ export function buildNativeModelSend(request, nativeById, currentConfig) {
 
   const plannerConfig = { ...planner, planModel: binding.model, requestedModel: { model: binding.model }, modelName: model };
   sanitizePlannerConfig(plannerConfig);
+  if (binding.executionModel) {
+    // The desktop writes an actual planner/executor pair. Never send the
+    // menu anchor as a single model or replay stale permission overrides.
+    delete plannerConfig.modelName;
+    delete plannerConfig.requestedModel;
+    plannerConfig.planExecuteConfig = { executionModel: binding.executionModel };
+  }
   const cascadeConfig = { ...currentConfig, plannerConfig };
   const checkpoint = record(currentConfig.checkpointConfig);
   const maxTokens = binding.maxTokens - (binding.maxOutputTokens ?? 0);
@@ -196,10 +267,15 @@ export function buildNativeModelSend(request, nativeById, currentConfig) {
     cascadeId: conversationId,
     items: text.trim() ? [{ text }] : [],
     ...(media.length ? { media } : {}),
-    deliveryStrategy: 2,
+    deliveryStrategy: mode === 'queue' ? WHEN_IDLE : NEXT_INVOCATION,
     clientMessageId: opId,
+    ...(binding.executionModel ? { customAgentSpec: orchestratorAgent() } : {}),
     cascadeConfig,
   };
+}
+
+function orchestratorAgent() {
+  return { builtinAgent: { defaultAgent: { planExecute: true, isInteractive: true, surface: 'AGENT_SURFACE_HUB' } } };
 }
 
 /** Fallback for ordinary sends when the conversation's existing host model is not in the curated picker. */
@@ -213,7 +289,7 @@ export function buildNativeCurrentModelSend(request, currentConfig) {
       typeof text !== 'string' || text.length > maxRequestChars || text.includes('\0') ||
       !media || (!text.trim() && !media.length) || !planner) return;
   const hasModelName = typeof planner.modelName === 'string' && modelId.test(planner.modelName);
-  if (typeof planner.modelName === 'string' && (/orchestrator/i.test(planner.modelName) || planner.modelName.startsWith('chat_'))) return;
+  if (typeof planner.modelName === 'string' && (/orchestrator/i.test(planner.modelName) || isOrchestratorId(planner.modelName) || planner.modelName.startsWith('chat_'))) return;
   if (!hasModelName && record(planner.planExecuteConfig)) return;
   const requested = record(planner.requestedModel)?.model;
   if (requested !== undefined && !validNativeModelEnum(requested)) return;
@@ -234,7 +310,7 @@ export function buildNativeCurrentModelSend(request, currentConfig) {
     cascadeId: conversationId,
     items: text.trim() ? [{ text }] : [],
     ...(media.length ? { media } : {}),
-    deliveryStrategy: 2,
+    deliveryStrategy: mode === 'queue' ? WHEN_IDLE : NEXT_INVOCATION,
     clientMessageId: opId,
     cascadeConfig,
   };

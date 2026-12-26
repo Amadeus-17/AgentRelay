@@ -102,6 +102,10 @@ export type NativeControlReadRequest = Omit<HostRequest, 'mode' | 'model' | 'ima
   mode: 'native_models' | 'native_pending' | 'native_context';
 };
 
+export type NativeQueueUpdate = Omit<NativeControlReadRequest, 'mode'> & {
+  mode: 'native_queue_update'; action: 'cancel' | 'send_now'; targetOpId: string;
+};
+
 export type NativeControlWriteRequest = Omit<NativeControlReadRequest, 'mode'> & { intent: Intent } & (
   { mode: 'native_model_send'; model: string; stateToken: string; beforeStep?: number; images?: AntigravityImageAttachment[] }
   | { mode: 'native_interact'; interactionId: string; decision: object }
@@ -150,7 +154,7 @@ export async function readRequest(directory: string, opId: string): Promise<Host
   }
 }
 
-export async function createRequest(directory: string, request: HostRequest | NativeControlReadRequest | NativeControlWriteRequest): Promise<boolean> {
+export async function createRequest(directory: string, request: HostRequest | NativeControlReadRequest | NativeControlWriteRequest | NativeQueueUpdate): Promise<boolean> {
   const where = path.join(await realpath(directory), 'requests');
   await mkdir(where, { recursive: true, mode: 0o700 });
   if (path.relative(where, await realpath(where)) !== '') throw new Error('Invalid request directory');

@@ -39,15 +39,27 @@ internal fun isTailnetIp(host: String): Boolean {
 }
 
 // OkHttp's pool compares DNS policies when deciding whether to reuse a TLS connection.
-private data class TailnetDns(val host: String, val fallback: String?, val useFallback: Boolean) : Dns {
+internal data class TailnetDns(
+    val host: String, val fallback: String?, val useFallback: Boolean,
+    private val resolver: Dns = Dns.SYSTEM,
+) : Dns {
     override fun lookup(hostname: String): List<InetAddress> {
         if (hostname != host) throw UnknownHostException()
         if (isTailnetIp(host)) return listOf(InetAddress.getByName(host))
         if (!useFallback) {
-            val allowed = Dns.SYSTEM.lookup(hostname).filter { isTailnetIp(it.hostAddress ?: "") }
+            // An established WSS session can outlive MagicDNS. Resolve each
+            // new HTTPS connection without tearing down that working socket.
+            val allowed = try {
+                resolver.lookup(hostname).filter { isTailnetIp(it.hostAddress ?: "") }
+            } catch (failure: UnknownHostException) {
+                if (fallback == null) throw failure
+                emptyList()
+            }
             if (allowed.isNotEmpty()) return allowed
         }
-        if (fallback == null || !useFallback) throw UnknownHostException()
+        // This changes only the transport address. URL, SNI, certificate
+        // pin and cookie scope are unchanged and nothing has been sent yet.
+        if (fallback == null || !isTailnetIp(fallback)) throw UnknownHostException(hostname)
         return listOf(InetAddress.getByName(fallback))
     }
 }

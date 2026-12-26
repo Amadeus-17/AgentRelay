@@ -12,6 +12,7 @@ import com.getcapacitor.annotation.CapacitorPlugin
  */
 @CapacitorPlugin(name = "GatewayClient")
 class GatewayClientPlugin : Plugin() {
+    private var pdf: PdfViewerDialog? = null
     private val engine by lazy { GatewayConnectionEngine.get(context.applicationContext) }
     private val foregroundBridge = object : GatewayConnectionEngine.ForegroundBridge {
         override fun onConnectionState(state: JSObject) {
@@ -24,6 +25,10 @@ class GatewayClientPlugin : Plugin() {
 
         override fun onChatFrame(frame: String) {
             notifyListeners("chatFrame", JSObject().put("frame", frame))
+        }
+
+        override fun onMediaProgress(payload: JSObject) {
+            notifyListeners("mediaProgress", payload)
         }
     }
 
@@ -40,6 +45,8 @@ class GatewayClientPlugin : Plugin() {
     }
 
     override fun handleOnDestroy() {
+        pdf?.dismiss()
+        pdf = null
         engine.detachForeground(foregroundBridge)
     }
 
@@ -137,6 +144,9 @@ class GatewayClientPlugin : Plugin() {
     fun stopClaudeConversation(call: PluginCall) = engine.claudeCall(call, ClaudeAction.STOP)
 
     @PluginMethod
+    fun configureClaudeDesktop(call: PluginCall) = engine.claudeCall(call, ClaudeAction.DESKTOP)
+
+    @PluginMethod
     fun releaseClaudeConversation(call: PluginCall) = engine.claudeCall(call, ClaudeAction.RELEASE)
 
     @PluginMethod
@@ -156,6 +166,40 @@ class GatewayClientPlugin : Plugin() {
 
     @PluginMethod
     fun readHistoryItem(call: PluginCall) = engine.readHistoryItem(call)
+
+    @PluginMethod
+    fun openHistoryPdf(call: PluginCall) {
+        val host = activity ?: return call.reject("请回到对话后重试。")
+        val gateway = call.getString("gateway").orEmpty()
+        val path = call.getString("path").orEmpty()
+        val page = call.getInt("page") ?: 1
+        host.runOnUiThread {
+            if (host.isDestroyed || host.isFinishing) {
+                call.reject("请重新打开对话。")
+                return@runOnUiThread
+            }
+            try {
+                if (pdf?.isShowing != true) {
+                    val reader = PdfViewerDialog(
+                        host,
+                        gateway,
+                        path,
+                        page,
+                        engine::downloadPdf,
+                        downloadRich = engine::downloadPdfRich,
+                        diagnosticsRecorder = engine.mediaTransferRecorder,
+                    )
+                    reader.setOnDismissListener { if (pdf === reader) pdf = null }
+                    pdf = reader
+                    reader.show()
+                }
+                call.resolve()
+            } catch (_: Exception) {
+                pdf?.dismiss()
+                call.reject("PDF 阅读器未能打开。")
+            }
+        }
+    }
 
     @PluginMethod
     fun readHistoryImage(call: PluginCall) = engine.readHistoryMedia(call, HistoryMedia.IMAGE)

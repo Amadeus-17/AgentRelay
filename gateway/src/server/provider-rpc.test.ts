@@ -49,7 +49,7 @@ function makePeerHub(providerRpc: (method: string, params: unknown) => Promise<u
   const hub = createPeerHub({
     codexBridge: {
       getBinary: () => 'synthetic',
-      getStatus: () => codexStatus,
+      getStatus: () => codexStatus, ensureStarted: async () => {},
       getPendingServerRequests: () => [],
       respondToServerRequest: vi.fn(async () => {}),
     },
@@ -106,6 +106,7 @@ async function setupAntigravityFixture(nowMs: number) {
     queue: true,
     stopNext: true,
     nativeControls: 1,
+    queueActions: 1,
     createProjects: [{ id: PROJ_ID, name: 'Demo' }],
   }));
   await fs.writeFile(path.join(bridgeDir, 'events.jsonl'), JSON.stringify({
@@ -218,6 +219,27 @@ describe('unified provider WS RPC & Antigravity image upload', () => {
     expect(calls).toHaveLength(2);
   });
 
+  it('binds a queue action to its original operation, rejects extra content and never recreates a duplicate', async () => {
+    const { ag, bridgeDir } = await setupAntigravityFixture(Date.now());
+    await ag.rpc('provider/antigravity/send', {
+      conversationId: CONV_ID, opId: OP_ID, mode: 'idle', revision: REV_ID, text: 'first',
+    });
+    const method = 'provider/antigravity/queue/update';
+    const params = { conversationId: CONV_ID, opId: OP_ID_2, targetOpId: OP_ID, action: 'send_now' };
+    await expect(ag.rpc(method, { ...params, text: 'edited' })).rejects.toThrow();
+    await expect(ag.rpc(method, { ...params, targetOpId: REV_ID })).rejects.toThrow();
+    const pending = ag.rpc(method, params);
+    const request = path.join(bridgeDir, 'requests', OP_ID_2 + '.json');
+    await expect.poll(() => fs.readFile(request, 'utf8').catch(() => '')).toContain('native_queue_update');
+    expect(JSON.parse(await fs.readFile(request, 'utf8'))).toMatchObject({
+      ...params, dispatchJournal: 1, revision: OP_ID_2, mode: 'native_queue_update', text: '',
+    });
+    await fs.writeFile(path.join(bridgeDir, 'receipts', OP_ID_2 + '.json'), JSON.stringify({ opId: OP_ID_2, status: 'applied' }));
+    expect(await pending).toEqual({ ...params, status: 'applied' });
+    expect(await ag.rpc(method, params)).toEqual({ ...params, status: 'applied' });
+    await expect(ag.rpc(method, { ...params, action: 'cancel' })).rejects.toThrow();
+  });
+
   it('supports idempotent HTTPS image upload and resolves imageIds on WS send and control/submit', async () => {
     const nowMs = Date.parse('2026-12-06T05:00:00.000Z');
     const { ag, bridgeDir } = await setupAntigravityFixture(nowMs);
@@ -299,6 +321,7 @@ describe('unified provider WS RPC & Antigravity image upload', () => {
   it('claudeProvider emits provider/claude/operation/changed and maps handoff conflict to 409 ProviderRpcError', async () => {
     const published: ServerMessage[] = [];
     const stubManager: ClaudeBackend = {
+      models: vi.fn(),
       status: vi.fn(),
       projects: vi.fn(),
       list: vi.fn(),

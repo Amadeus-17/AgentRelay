@@ -4,7 +4,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { pipeline } from 'node:stream/promises';
 import { Router, type Request, type RequestHandler, type Response } from 'express';
-import type { PreviewFile } from '../shared/file-preview.js';
+import type { PreviewFile, PreviewSanitizedNulls } from '../shared/file-preview.js';
 import { normalizePreviewPath, previewContentUrl } from '../shared/file-preview.js';
 import { OfficePreviews, OfficePreviewError, officeExtensions } from './office-preview.js';
 import { previewRevision, previewWatchRouter } from './preview-watch.js';
@@ -13,7 +13,172 @@ import { FileAccessError, openLocalFile, type FileAccessPolicy, type OpenedLocal
 
 const MAX_TEXT_BYTES = 1024 * 1024;
 const MAX_OFFICE_BYTES = 32 * 1024 * 1024;
+const MAX_ISOLATED_NUL_COUNT = 8;
+const MAX_ISOLATED_CONTROL_COUNT = 8;
+const ISOLATED_NUL_DENOMINATOR = 200; // 1 / 200 = 0.005 (0.5%)
+const MIN_SANITIZED_NON_NUL_BYTES = 4;
 const images = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.avif', '.svg']);
+const knownTextExtensions = new Set([
+  '.md', '.markdown', '.mdx', '.txt', '.csv', '.tsv', '.json', '.jsonl', '.log',
+  '.yaml', '.yml', '.toml', '.ini', '.cfg', '.conf', '.xml', '.html', '.htm',
+  '.css', '.scss', '.less', '.js', '.jsx', '.mjs', '.cjs', '.ts', '.tsx', '.mts', '.cts',
+  '.py', '.kt', '.kts', '.java', '.c', '.cc', '.cpp', '.cxx', '.h', '.hpp', '.cs',
+  '.go', '.rs', '.rb', '.php', '.sh', '.bash', '.zsh', '.ps1', '.bat', '.cmd',
+  '.sql', '.r', '.m', '.tex', '.bib', '.rst', '.org', '.diff', '.patch',
+  '.v', '.sv', '.sp', '.cir', '.gradle', '.cmake',
+]);
+
+function startsWithBytes(buffer: Buffer, signature: readonly number[]): boolean {
+  if (buffer.length < signature.length) return false;
+  for (let i = 0; i < signature.length; i++) {
+    if (buffer[i] !== signature[i]) return false;
+  }
+  return true;
+}
+
+function hasBinaryMagic(buffer: Buffer): boolean {
+  if (buffer.length === 0) return false;
+  if (startsWithBytes(buffer, [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])) return true; // PNG
+  if (startsWithBytes(buffer, [0x25, 0x50, 0x44, 0x46, 0x2D])) return true; // %PDF-
+  if (startsWithBytes(buffer, [0x7F, 0x45, 0x4C, 0x46])) return true; // ELF
+  if (startsWithBytes(buffer, [0x50, 0x4B, 0x03, 0x04])
+    || startsWithBytes(buffer, [0x50, 0x4B, 0x05, 0x06])
+    || startsWithBytes(buffer, [0x50, 0x4B, 0x07, 0x08])) return true; // ZIP / OOXML / JAR
+  if (startsWithBytes(buffer, [0x1F, 0x8B, 0x08])) return true; // GZIP
+  if (startsWithBytes(buffer, [0xFF, 0xD8, 0xFF])) return true; // JPEG
+  if (startsWithBytes(buffer, [0x47, 0x49, 0x46, 0x38, 0x37, 0x61])
+    || startsWithBytes(buffer, [0x47, 0x49, 0x46, 0x38, 0x39, 0x61])) return true; // GIF87a / GIF89a
+  if (buffer.length >= 12 && startsWithBytes(buffer, [0x52, 0x49, 0x46, 0x46])
+    && buffer[8] === 0x57 && buffer[9] === 0x45 && buffer[10] === 0x42 && buffer[11] === 0x50) return true; // WEBP
+  if (startsWithBytes(buffer, [0x00, 0x61, 0x73, 0x6D])) return true; // WASM
+  if (startsWithBytes(buffer, [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C])) return true; // 7z
+  if (startsWithBytes(buffer, [0x52, 0x61, 0x72, 0x21, 0x1A, 0x07])) return true; // RAR
+  if (startsWithBytes(buffer, [0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00])) return true; // XZ
+  if (startsWithBytes(buffer, [0x28, 0xB5, 0x2F, 0xFD])) return true; // ZSTD
+  if (startsWithBytes(buffer, [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1])) return true; // OLE2
+  if (startsWithBytes(buffer, [0xFE, 0xED, 0xFA, 0xCE])
+    || startsWithBytes(buffer, [0xFE, 0xED, 0xFA, 0xCF])
+    || startsWithBytes(buffer, [0xCE, 0xFA, 0xED, 0xFE])
+    || startsWithBytes(buffer, [0xCF, 0xFA, 0xED, 0xFE])
+    || startsWithBytes(buffer, [0xCA, 0xFE, 0xBA, 0xBE])) return true; // Mach-O / Java class
+  if (startsWithBytes(buffer, [0x53, 0x51, 0x4C, 0x69, 0x74, 0x65, 0x20, 0x66, 0x6F, 0x72, 0x6D, 0x61, 0x74, 0x20, 0x33, 0x00])) return true; // SQLite3
+  return false;
+}
+
+function looksLikeUtf16OrUtf32(buffer: Buffer): boolean {
+  if (buffer.length >= 2 && ((buffer[0] === 0xFF && buffer[1] === 0xFE) || (buffer[0] === 0xFE && buffer[1] === 0xFF))) return true;
+  if (buffer.length >= 4 && buffer[0] === 0x00 && buffer[1] === 0x00 && buffer[2] === 0xFE && buffer[3] === 0xFF) return true;
+  const sampleLength = Math.min(buffer.length, 4096);
+  if (sampleLength < 4) return false;
+  let evenNuls = 0, oddNuls = 0;
+  for (let i = 0; i < sampleLength; i++) {
+    if (buffer[i] === 0x00) {
+      if ((i & 1) === 0) evenNuls++;
+      else oddNuls++;
+    }
+  }
+  const pairs = Math.floor(sampleLength / 2);
+  return (evenNuls >= 2 && evenNuls * 4 >= pairs && oddNuls * 20 <= pairs)
+    || (oddNuls >= 2 && oddNuls * 4 >= pairs && evenNuls * 20 <= pairs);
+}
+
+/** Drop a split trailing multi-byte UTF-8 sequence ONLY when truncated at MAX_TEXT_BYTES. */
+function trimIncompleteTrailingUtf8(buffer: Buffer): Buffer {
+  if (buffer.length === 0) return buffer;
+  let pos = buffer.length - 1;
+  let continuations = 0;
+  while (pos >= 0 && continuations < 3 && (buffer[pos]! & 0xC0) === 0x80) {
+    pos--;
+    continuations++;
+  }
+  if (pos < 0) return buffer;
+  const lead = buffer[pos]!;
+  let expectedLength = 0;
+  if ((lead & 0x80) === 0x00) expectedLength = 1;
+  else if ((lead & 0xE0) === 0xC0) expectedLength = 2;
+  else if ((lead & 0xF0) === 0xE0) expectedLength = 3;
+  else if ((lead & 0xF8) === 0xF0) expectedLength = 4;
+  else return buffer;
+  const actualLength = buffer.length - pos;
+  return actualLength < expectedLength ? buffer.subarray(0, pos) : buffer;
+}
+
+type DecodedPreviewText =
+  | { ok: true; text: string; sanitizedNulls?: PreviewSanitizedNulls }
+  | { ok: false; reason: 'binary' | 'invalid_utf8' };
+
+function decodePreviewBuffer(buffer: Buffer, extension: string, truncated: boolean): DecodedPreviewText {
+  if (hasBinaryMagic(buffer) || looksLikeUtf16OrUtf32(buffer)) {
+    return { ok: false, reason: 'binary' };
+  }
+  const decodeBuffer = truncated ? trimIncompleteTrailingUtf8(buffer) : buffer;
+  const nulOffsets: number[] = [];
+  let controlCount = 0;
+  for (let i = 0; i < decodeBuffer.length; i++) {
+    const byte = decodeBuffer[i]!;
+    if (byte === 0x00) {
+      nulOffsets.push(i);
+    } else if (byte < 0x20 && byte !== 0x09 && byte !== 0x0A && byte !== 0x0D || byte === 0x7F) {
+      controlCount++;
+    }
+  }
+  const nulCount = nulOffsets.length;
+  const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+  if (nulCount === 0) {
+    const excessiveControls = controlCount > 0 && (
+      decodeBuffer.length < 64
+        ? controlCount * 10 > decodeBuffer.length
+        : controlCount >= 4 && controlCount * 20 > decodeBuffer.length
+    );
+    if (excessiveControls) return { ok: false, reason: 'binary' };
+    try {
+      const text = decoder.decode(decodeBuffer).replace(/^\uFEFF/, '');
+      return { ok: true, text };
+    } catch {
+      return { ok: false, reason: 'invalid_utf8' };
+    }
+  }
+
+  // Isolated NUL sanitization is strictly gated to known text/markdown extensions with tiny NUL & control density.
+  const denom = Math.max(decodeBuffer.length, ISOLATED_NUL_DENOMINATOR);
+  if (!knownTextExtensions.has(extension)
+    || decodeBuffer.length - nulCount < MIN_SANITIZED_NON_NUL_BYTES
+    || nulCount > MAX_ISOLATED_NUL_COUNT
+    || controlCount > MAX_ISOLATED_CONTROL_COUNT
+    || nulCount * ISOLATED_NUL_DENOMINATOR > denom
+    || (nulCount + controlCount) * ISOLATED_NUL_DENOMINATOR > denom) {
+    return { ok: false, reason: 'binary' };
+  }
+
+  const slices: string[] = [];
+  let start = 0;
+  try {
+    for (const offset of nulOffsets) {
+      slices.push(decoder.decode(decodeBuffer.subarray(start, offset)));
+      start = offset + 1;
+    }
+    slices.push(decoder.decode(decodeBuffer.subarray(start)));
+  } catch {
+    return { ok: false, reason: 'invalid_utf8' };
+  }
+
+  const prefix = slices[0]!.replace(/^\uFEFF/, '');
+  const lines = prefix.split('\n');
+  const firstLine = lines.length;
+  const firstColumn = [...lines[lines.length - 1]!].length + 1;
+  const text = slices.join('\uFFFD').replace(/^\uFEFF/, '');
+  return {
+    ok: true,
+    text,
+    sanitizedNulls: {
+      count: nulCount,
+      firstOffset: nulOffsets[0]!,
+      firstLine,
+      firstColumn,
+    },
+  };
+}
 
 /** A string is for trusted local callers/tests; HTTP always supplies a policy-opened handle. */
 export async function readPreviewFile(source: string | OpenedLocalFile): Promise<PreviewFile> {
@@ -28,11 +193,17 @@ export async function readPreviewFile(source: string | OpenedLocalFile): Promise
     if (officeExtensions.has(extension)) return { ...result, kind: 'office',
       previewUrl: `/api/file-preview/document?${new URLSearchParams({ path: filePath })}` };
     const buffer = await file.read(MAX_TEXT_BYTES);
-    if (buffer.subarray(0, Math.min(buffer.length, 8192)).includes(0)) return { ...result, kind: 'binary' };
-    const text = buffer.toString('utf8').replace(/^\uFEFF/, '');
-    return { ...result, text, truncated: info.size > buffer.length,
+    const truncated = info.size > buffer.length;
+    const decoded = decodePreviewBuffer(buffer, extension, truncated);
+    if (!decoded.ok) return { ...result, kind: 'binary', reason: decoded.reason };
+    return {
+      ...result,
+      text: decoded.text,
+      truncated,
+      ...(decoded.sanitizedNulls ? { sanitizedNulls: decoded.sanitizedNulls } : {}),
       kind: ['.md', '.markdown', '.mdx'].includes(extension) ? 'markdown'
-        : ['.html', '.htm'].includes(extension) ? 'html' : 'text' };
+        : ['.html', '.htm'].includes(extension) ? 'html' : 'text',
+    };
   } finally { if (typeof source === 'string') await file.close(); }
 }
 
@@ -117,9 +288,23 @@ export function filePreviewRouter(authenticate: RequestHandler, office = new Off
   const fail = (res: Response, error: unknown, fallback = 400) => {
     if (res.destroyed) return;
     if (res.headersSent) { res.destroy(); return; }
-    res.status(error instanceof FileAccessError ? 403 : error instanceof OfficePreviewError ? error.status
-      : (error as NodeJS.ErrnoException).code === 'ENOENT' ? 404 : fallback)
-      .json({ error: error instanceof FileAccessError || error instanceof OfficePreviewError ? error.message : '文件不可用，请刷新重试。' });
+    if (error instanceof FileAccessError) {
+      res.status(403).json({ error: error.message, reason: 'forbidden' });
+      return;
+    }
+    if (error instanceof OfficePreviewError) {
+      res.status(error.status).json(
+        error.status === 413
+          ? { error: error.message, reason: 'too_large' }
+          : { error: error.message },
+      );
+      return;
+    }
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      res.status(404).json({ error: '文件不存在，可能已移动或删除。', reason: 'not_found' });
+      return;
+    }
+    res.status(fallback).json({ error: '文件不可用，请刷新重试。' });
   };
   router.use((_req, res, next) => { res.setHeader('Cache-Control', 'no-store'); next(); });
   router.get('/render/:grant/*relativePath', async (req, res) => {

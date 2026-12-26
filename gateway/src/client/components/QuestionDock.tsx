@@ -53,7 +53,7 @@ export function QuestionCard({ group, disabled, onSubmit, onError, showPreparati
   };
   if (queuedAnswer) return <div className="approval-card" role="status">{queuedAnswer.error ? '请核对待发送回答' : '回答待发送'}</div>;
   if (submitted) return <div className="approval-card" role="status">回答已提交</div>;
-  return <div className="approval-card">
+  return <div className="approval-card" data-kind="question">
     <div className="approval-heading"><span className="approval-icon"><MessageSquareText size={17} /></span>
       <div><strong>Codex 需要你的选择</strong><p>选择选项或输入答案，点击提交后发送。</p></div>
     </div>

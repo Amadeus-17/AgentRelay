@@ -177,6 +177,9 @@ export function validateMobileRpc(method: string, value: unknown, reader?: Model
         revision: text(128), text: textAllowEmpty(4000), imageIds: optional(imageIdsRule),
       };
       break;
+    case 'provider/antigravity/queue/update':
+      fields = { conversationId: uuidRule, opId: uuidRule, targetOpId: uuidRule, action: choice('send_now', 'cancel') };
+      break;
     case 'provider/antigravity/stopNext':
       fields = { conversationId: uuidRule, opId: uuidRule, revision: uuidRule };
       break;
@@ -203,19 +206,34 @@ export function validateMobileRpc(method: string, value: unknown, reader?: Model
         model: optional(text(160)), effort: claudeEffort, runtimeKey: optional(text(160)),
       };
       break;
+    case 'provider/claude/desktop':
+      fields = { conversationId: uuidRule, opId: uuidRule, runtimeKey: text(160), desktopBinding: text(64), enabled: boolean };
+      break;
     case 'provider/claude/send':
+      if (params.appendTo !== undefined && (params.desktopBinding === undefined || params.runtimeKey === undefined))
+        throw new MobileRpcPolicyError();
       fields = {
         conversationId: uuidRule, opId: uuidRule, text: text(32_000), permissionMode: claudePermissionMode,
+        desktopBinding: optional(text(64)), appendTo: optional(uuidRule), images: optional(list(value => {
+          if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+          const row = value as Params;
+          return Object.keys(row).length === 2 && choice('image/png', 'image/jpeg', 'image/webp')(row.mimeType) &&
+            text(900_000)(row.data);
+        }, 8)),
         model: optional(text(160)), effort: claudeEffort, handoffConfirmed: optional(boolean), runtimeKey: optional(text(160)),
       };
       break;
     case 'provider/claude/stop':
+      fields = { conversationId: uuidRule, opId: uuidRule, runtimeKey: optional(text(160)),
+        desktopBinding: optional(text(64)), desktopTurn: optional(uuidRule), cliTurn: optional(uuidRule) };
+      break;
     case 'provider/claude/release':
       fields = { conversationId: uuidRule, opId: uuidRule, runtimeKey: optional(text(160)) };
       break;
     case 'provider/claude/respond':
       fields = {
         conversationId: uuidRule, opId: uuidRule, requestId: text(256), allow: boolean,
+        desktopBinding: optional(text(64)), desktopTurn: optional(uuidRule), cliTurn: optional(uuidRule),
         answers: optional(claudeAnswersRule), runtimeKey: optional(text(160)),
       };
       break;

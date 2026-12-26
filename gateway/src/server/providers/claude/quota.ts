@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import type { ClaudeQuota, ClaudeQuotaWindow } from '../../../shared/claude.js';
+import { currentClaudeQuota, type ClaudeQuota, type ClaudeQuotaWindow } from '../../../shared/claude.js';
+import { readDesktopQuota } from './desktop-quota.js';
 import { readJson, record, writeJson } from './state.js';
 
 const kinds = ['five_hour', 'seven_day'] as const;
@@ -21,7 +22,7 @@ export function claudeQuotaEvent(frame: unknown, observedAt = Date.now()): Claud
   return windows;
 }
 
-function validWindow(value: unknown): value is ClaudeQuotaWindow {
+function validWindow(value: unknown): value is ClaudeQuotaWindow & { resetsAt: number } {
   const row = record(value);
   return kinds.some(kind => kind === row.window) && typeof row.usedPercent === 'number' &&
     Number.isFinite(row.usedPercent) && row.usedPercent >= 0 && row.usedPercent <= 100 && typeof row.resetsAt === 'number' &&
@@ -33,6 +34,15 @@ export class ClaudeQuotaCache {
   private readonly cache = new Map<string, Promise<ClaudeQuota | undefined>>();
   private pending = Promise.resolve();
   constructor(private readonly directory: string) {}
+
+  async status(claudeHome: string, wslHome?: string, now = Date.now()): Promise<ClaudeQuota | undefined> {
+    if (wslHome && claudeHome === path.join(wslHome, '.claude')) {
+      const desktop = await readDesktopQuota(wslHome, now);
+      if (desktop !== undefined) return desktop ?? undefined;
+    }
+    const cli = await this.read(claudeHome);
+    return cli && currentClaudeQuota({ source: 'cli', windows: cli.windows }, now);
+  }
 
   private file(scope: string) {
     return path.join(this.directory, createHash('sha256').update(scope).digest('hex') + '.json');

@@ -6,7 +6,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 
-internal enum class ClaudeAction { STATUS, MODELS, PROJECTS, LIST, HISTORY, FILE, CREATE, SEND, STOP, RESPOND, RELEASE, OPERATION }
+internal enum class ClaudeAction { STATUS, MODELS, PROJECTS, LIST, HISTORY, FILE, CREATE, SEND, STOP, RESPOND, RELEASE, DESKTOP, OPERATION }
 internal class ClaudeFailure(val code: String, message: String, val definite: Boolean = true, val httpStatus: Int? = null) : Exception(message)
 internal val claudeId = Regex("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 
@@ -23,19 +23,56 @@ internal class ClaudeRequest(val action: ClaudeAction, options: JSONObject) {
     private val opId = if (writes || action == ClaudeAction.OPERATION) id(options, "opId") else null
     private val kind = when (action) {
         ClaudeAction.CREATE -> "create"; ClaudeAction.SEND -> "send"; ClaudeAction.STOP -> "stop"; ClaudeAction.RESPOND -> "respond"
-        ClaudeAction.RELEASE -> "release"; else -> null
+        ClaudeAction.RELEASE -> "release"; ClaudeAction.DESKTOP -> "desktop"; else -> null
     }
     private val list = action == ClaudeAction.LIST || action == ClaudeAction.HISTORY
     private val cursorName = if (action == ClaudeAction.LIST) "cursor" else "before"
     private val cursor = if (list && !options.isNull(cursorName)) string(options, cursorName, 4096) else null
+    private val toolView = if (action == ClaudeAction.HISTORY && options.has("toolView")) {
+        string(options, "toolView", 7).takeIf { it == "summary" || it == "detail" && cursor != null } ?: invalid()
+    } else null
     private val limit = if (list && options.has("limit")) {
         val value = options.opt("limit") as? Number ?: invalid()
         value.toInt().takeIf { it in 1..100 && it.toDouble() == value.toDouble() } ?: invalid()
     } else null
     private val body = if (writes) JSONObject().put("opId", opId).apply {
         if (options.has("runtimeKey")) put("runtimeKey", string(options, "runtimeKey", 160).takeIf(runtimeId::matches) ?: invalid())
+        if (options.has("cliTurn")) {
+            if (action !in setOf(ClaudeAction.STOP, ClaudeAction.RESPOND) || options.has("desktopBinding")) invalid()
+            put("cliTurn", id(options, "cliTurn"))
+        }
+        if (options.has("desktopBinding")) {
+            if (action !in setOf(ClaudeAction.DESKTOP, ClaudeAction.SEND, ClaudeAction.STOP, ClaudeAction.RESPOND)) invalid()
+            put("desktopBinding", string(options, "desktopBinding", 64).takeIf { Regex("^[0-9a-f]{64}$").matches(it) } ?: invalid())
+            if (action in setOf(ClaudeAction.STOP, ClaudeAction.RESPOND)) put("desktopTurn", id(options, "desktopTurn"))
+        }
+        if (options.has("appendTo")) {
+            if (action != ClaudeAction.SEND || !has("desktopBinding") || !has("runtimeKey")) invalid()
+            put("appendTo", id(options, "appendTo"))
+        }
         when (action) {
+            ClaudeAction.DESKTOP -> {
+                if (!has("desktopBinding") || !has("runtimeKey")) invalid()
+                put("enabled", options.opt("enabled") as? Boolean ?: invalid())
+            }
             ClaudeAction.CREATE, ClaudeAction.SEND -> {
+                if (options.has("images")) {
+                    if (action != ClaudeAction.SEND || !has("desktopBinding")) invalid()
+                    val files = options.optJSONArray("images") ?: invalid()
+                    if (files.length() !in 1..8) invalid()
+                    var total = 0
+                    val data = JSONArray()
+                    for (i in 0 until files.length()) {
+                        val file = files.optJSONObject(i) ?: invalid()
+                        val mime = string(file, "mimeType", 16)
+                        if (mime !in setOf("image/png", "image/jpeg", "image/webp")) invalid()
+                        val bytes = string(file, "data", 900000)
+                        total += bytes.length
+                        if (total > 900000) invalid()
+                        data.put(JSONObject().put("mimeType", mime).put("data", bytes))
+                    }
+                    put("images", data)
+                }
                 put("text", string(options, "text", 32_000))
                 if (action == ClaudeAction.CREATE) put("projectId", string(options, "projectId", 200))
                 if (options.has("model")) put("model", string(options, "model", 160).takeIf(modelId::matches) ?: invalid())
@@ -86,11 +123,13 @@ internal class ClaudeRequest(val action: ClaudeAction, options: JSONObject) {
                 .addQueryParameter("path", filePath)
             ClaudeAction.SEND -> url.addPathSegment("conversations").addPathSegment(conversationId!!).addPathSegment("send")
             ClaudeAction.STOP -> url.addPathSegment("conversations").addPathSegment(conversationId!!).addPathSegment("stop")
+            ClaudeAction.DESKTOP -> url.addPathSegment("conversations").addPathSegment(conversationId!!).addPathSegment("desktop")
             ClaudeAction.RELEASE -> url.addPathSegment("conversations").addPathSegment(conversationId!!).addPathSegment("release")
             ClaudeAction.RESPOND -> url.addPathSegment("conversations").addPathSegment(conversationId!!).addPathSegment("respond")
             ClaudeAction.OPERATION -> url.addPathSegment("operations").addPathSegment(opId!!)
         }
         if (cursor != null) url.addQueryParameter(cursorName, cursor)
+        if (toolView != null) url.addQueryParameter("toolView", toolView)
         if (limit != null) url.addQueryParameter("limit", limit.toString())
         return Request.Builder().url(url.build()).header("Cookie", session.cookie).header("Accept", "application/json")
             .apply { if (body != null) post(body.toString().toRequestBody(json)) }.build()
@@ -107,7 +146,7 @@ internal class ClaudeRequest(val action: ClaudeAction, options: JSONObject) {
                 payload.optJSONArray("items") != null && payload.optJSONArray("requests") != null
             ClaudeAction.FILE -> validFile(payload)
             else -> payload.opt("status") in setOf("accepted", "applied", "unknown", "failed") &&
-                payload.opt("kind") in setOf("create", "send", "stop", "respond", "release") &&
+                payload.opt("kind") in setOf("create", "send", "stop", "respond", "release", "desktop") &&
                 (payload.opt("conversationId") == JSONObject.NULL || (payload.opt("conversationId") as? String)?.matches(claudeId) == true)
         }
     }
@@ -146,11 +185,11 @@ internal class ClaudeRequest(val action: ClaudeAction, options: JSONObject) {
     private companion object {
         private val effortLevels = setOf("default", "low", "medium", "high", "xhigh", "max")
         val json = "application/json".toMediaType()
-        val writeActions = setOf(ClaudeAction.CREATE, ClaudeAction.SEND, ClaudeAction.STOP, ClaudeAction.RESPOND, ClaudeAction.RELEASE)
-        val conversationActions = setOf(ClaudeAction.HISTORY, ClaudeAction.FILE, ClaudeAction.SEND, ClaudeAction.STOP, ClaudeAction.RESPOND, ClaudeAction.RELEASE)
+        val writeActions = setOf(ClaudeAction.CREATE, ClaudeAction.SEND, ClaudeAction.STOP, ClaudeAction.RESPOND, ClaudeAction.RELEASE, ClaudeAction.DESKTOP)
+        val conversationActions = setOf(ClaudeAction.HISTORY, ClaudeAction.FILE, ClaudeAction.SEND, ClaudeAction.STOP, ClaudeAction.RESPOND, ClaudeAction.RELEASE, ClaudeAction.DESKTOP)
         val permissionModes = setOf("default", "acceptEdits", "plan")
         val runtimeId = Regex("[A-Za-z0-9._:-]{1,160}")
-        val modelId = Regex("[A-Za-z0-9][A-Za-z0-9._:/+@-]{0,159}")
+        val modelId = Regex("[A-Za-z0-9][A-Za-z0-9._:/+@-]{0,159}(?:\\[1[mM]\\])?")
         fun invalid(): Nothing = throw ClaudeFailure("INVALID_REQUEST", "Claude 请求参数无效，尚未发送。")
         fun string(options: JSONObject, key: String, maximum: Int): String =
             (options.opt(key) as? String)?.takeIf { it.isNotBlank() && it.length <= maximum && '\u0000' !in it } ?: invalid()

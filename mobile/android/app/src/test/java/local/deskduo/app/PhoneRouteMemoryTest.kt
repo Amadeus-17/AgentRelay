@@ -26,11 +26,11 @@ class PhoneRouteMemoryTest {
 
     @Test fun networkKeyIsStableAcrossWifiDhcpChangesAndLinkOrder() {
         val home = link("192.168.1.4", 24)
-        val other = link("10.181.12.90", 15)
-        val expected = "local:10.180.0.0/15,192.168.1.0/24"
+        val other = link("10.20.12.90", 15)
+        val expected = "local:10.20.0.0/15,192.168.1.0/24"
         assertEquals(expected, phoneRouteNetworkKey(listOf(home, other, home)))
-        assertEquals(expected, phoneRouteNetworkKey(listOf(link("10.180.17.44", 15), link("192.168.1.190", 24))))
-        assertEquals("local:192.168.3.0/24", phoneRouteNetworkKey(listOf(link("192.168.3.7", 24))))
+        assertEquals(expected, phoneRouteNetworkKey(listOf(link("10.21.17.44", 15), link("192.168.1.190", 24))))
+        assertEquals("local:192.168.10.0/24", phoneRouteNetworkKey(listOf(link("192.168.10.7", 24))))
     }
 
     @Test fun onlyCellularUsesOneKeyAndNeverUsesAnAddressLease() {
@@ -45,9 +45,15 @@ class PhoneRouteMemoryTest {
         assertFalse(original == phoneRouteNetworkKey(listOf(link("2001:db8:1:3::7", 64))))
     }
 
-    @Test fun rememberedTailnetDnsWinsEvenWithAnAvailableNumericFallback() {
+    @Test fun nearbyLanBeatsRememberedTailnetButDnsStillPrecedesNumericFallback() {
         val ordered = orderPhoneRoutes(candidates, "tailnet:false", null, null) { it == lan }
-        assertEquals(listOf("tailnet:false", lan, "tailnet:true", extraLan), ordered.map(::phoneRouteKey))
+        assertEquals(listOf(lan, "tailnet:false", "tailnet:true", extraLan), ordered.map(::phoneRouteKey))
+    }
+
+    @Test fun staleLanCannotDisplaceTheVirtualNetworkWhenNoAddressIsNearby() {
+        val ordered = orderPhoneRoutes(candidates, extraLan, extraLan, null) { false }
+        assertTrue(ordered.take(2).all { it.lanRoute == null })
+        assertEquals(lan, orderPhoneRoutes(candidates, extraLan, extraLan, null) { it == lan }.first().lanRoute)
     }
 
     @Test fun firstProbePrefersNearbyLanThenTailnetIpThenDns() {

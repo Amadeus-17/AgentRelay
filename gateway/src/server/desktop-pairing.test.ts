@@ -309,7 +309,7 @@ describe('AgentRelay pairing', () => {
     const hub = createPeerHub({
       codexBridge: {
         getBinary: () => 'synthetic',
-        getStatus: () => 'ready',
+        getStatus: () => 'ready', ensureStarted: async () => {},
         getPendingServerRequests: () => [],
         respondToServerRequest: async () => {},
       },

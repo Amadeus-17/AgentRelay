@@ -9,6 +9,17 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class KeepAliveStartStateTest {
+    @Test fun systemRestartRequiresTheExistingOptInAndPairingAndNeverDuplicatesAnOwner() {
+        val state = KeepAliveStartState()
+        check(state.requestSystemRestart(false, true, false) == null)
+        check(state.requestSystemRestart(true, false, false) == null)
+        check(state.requestSystemRestart(true, true, true) == null)
+        val request = checkNotNull(state.requestSystemRestart(true, true, false))
+        val owner = Any()
+        check(state.promoted(request, owner) == KeepAliveStartState.StartResult.CONTINUE)
+        check(state.requestSystemRestart(true, true, false) == null)
+    }
+
     @Test fun quickForegroundDefersStopUntilTheServicePromotes() {
         val state = KeepAliveStartState()
         val request = state.requestStart()!!

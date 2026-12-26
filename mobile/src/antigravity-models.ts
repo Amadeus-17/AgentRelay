@@ -18,6 +18,7 @@ function readModelSample(origin: string, conversationId: string) {
 }
 
 export function antigravityModelLabel(id: string): string {
+  if (/^gemini-pro-(?:coordinator|orchestrator(?:-[a-z0-9._-]+)?)$/.test(id)) return '编排器模式';
   const match = /^claude-(sonnet|opus|haiku)-(\d+)-(\d+)(?:-(low|medium|high))?$/i.exec(id);
   if (!match) return id;
   const titleCase = (value: string) => value[0].toUpperCase() + value.slice(1);
@@ -43,7 +44,7 @@ const effortLabel: Record<string, string> = {
 export function antigravityModelFamilies(options: ModelOption[]) {
   const families = new Map<string, { key: string; label: string; variants: Array<ModelOption & { effort?: string }> }>();
   for (const option of options) {
-    const suffix = /[-_](minimal|low|medium|high|x-?high|max|ultra)$/i.exec(option.id);
+    const suffix = option.label === '编排器模式' ? null : /[-_](minimal|low|medium|high|x-?high|max|ultra)$/i.exec(option.id);
     const effort = suffix && effortLabel[suffix[1].toLowerCase().replace('-', '')];
     const key = suffix ? option.id.slice(0, suffix.index) : option.id;
     const label = effort ? option.label.replace(/\s*[（(](?:minimal|low|medium|high|x-?high|max|ultra)[)）]\s*$/i, '').trim() : option.label;

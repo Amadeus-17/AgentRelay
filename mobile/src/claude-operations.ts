@@ -6,15 +6,16 @@ import { claudeOperationMatches, claudeOperationSucceeded, claudeUuid } from './
 import type { ClaudeOperation, ClaudeOperationKind } from '../../gateway/src/shared/claude';
 
 export interface ClaudeGatewayError extends Error { code?: string; data?: { definite?: boolean; httpStatus?: number } }
-interface Pending { opId: string; kind: ClaudeOperationKind; conversationId?: string; startedAt: number; text?: string }
+interface Pending { opId: string; kind: ClaudeOperationKind; conversationId?: string; startedAt: number; text?: string; controlKey?: string }
 const pendingKey = (origin: string, target: string, scope?: string) =>
   'agentrelay:claude-operation:' + JSON.stringify(scope ? [origin, target, scope] : [origin, target]);
 function restore(key: string): Pending | undefined {
   try {
     const value = JSON.parse(localStorage.getItem(key) ?? 'null') as Partial<Pending> | null;
     if (value && typeof value.opId === 'string' && claudeUuid.test(value.opId) &&
-      ['create', 'send', 'stop', 'respond', 'release'].includes(value.kind ?? '') && Number.isFinite(value.startedAt) &&
+      ['create', 'send', 'stop', 'respond', 'release', 'desktop'].includes(value.kind ?? '') && Number.isFinite(value.startedAt) &&
       (value.conversationId === undefined || typeof value.conversationId === 'string' && claudeUuid.test(value.conversationId)) &&
+      (value.controlKey === undefined || typeof value.controlKey === 'string' && value.controlKey.length < 4096) &&
       (value.text === undefined || typeof value.text === 'string' && value.text.length <= 32_000)) return value as Pending;
   } catch { /* An unavailable store is handled before a new write is dispatched. */ }
 }
@@ -37,6 +38,15 @@ export function useClaudeOperation(
   const [error, setError] = useState('');
   const mounted = useRef(false);
   const checking = useRef(false);
+  // The native receipt can beat a slow history refresh. Pin completed controls to
+  // their request (or turn) even when the receipt arrived over the reconnect path.
+  const settled = useRef(new Set<string>());
+  const retire = useCallback((operation: Pending) => {
+    if (!operation.controlKey) return;
+    const keys = settled.current;
+    keys.add(operation.controlKey);
+    if (keys.size > 256) keys.delete(keys.values().next().value!);
+  }, []);
   const callback = useRef(onConfirmed);
   callback.current = onConfirmed;
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
@@ -50,16 +60,20 @@ export function useClaudeOperation(
     if (!mounted.current || pendingRef.current?.opId !== operation.opId ||
       !claudeOperationMatches(receipt, operation.opId, operation.kind, operation.conversationId)) return false;
     if (receipt.status === 'failed') {
+      if (['request_expired', 'not_running', 'stale_turn', 'already_stopping'].includes(receipt.error?.code ?? '')) {
+        retire(operation);
+      }
       save();
       setError(receipt.error?.message || 'Claude CLI 未能完成这次操作，请核对会话。');
       return false;
     }
     if (claudeOperationSucceeded(receipt)) {
       if (operation.kind === 'create' && !receipt.conversationId) return false;
+      retire(operation);
       save(); setError(''); callback.current(receipt, operation.text); return true;
     }
     return false;
-  }, [save]);
+  }, [save, retire]);
   const check = useCallback(async () => {
     const operation = pendingRef.current;
     if (!connected || !operation || checking.current) return;
@@ -94,9 +108,9 @@ export function useClaudeOperation(
       window.clearInterval(timer);
     };
   }, [channel, check, connected, pending]);
-  const submit = useCallback(async (kind: ClaudeOperationKind, request: (opId: string) => Promise<ClaudeOperation>, conversationId?: string, text?: string) => {
-    if (!connected || pendingRef.current || legacyPending) return false;
-    const operation: Pending = { opId: crypto.randomUUID(), kind, conversationId, text, startedAt: Date.now() };
+  const submit = useCallback(async (kind: ClaudeOperationKind, request: (opId: string) => Promise<ClaudeOperation>, conversationId?: string, text?: string, controlKey?: string) => {
+    if (!connected || pendingRef.current || legacyPending || (controlKey && settled.current.has(controlKey))) return false;
+    const operation: Pending = { opId: crypto.randomUUID(), kind, conversationId, text, controlKey, startedAt: Date.now() };
     save(operation, true);
     setError(''); setWorking(true);
     try {
@@ -114,7 +128,7 @@ export function useClaudeOperation(
       return false;
     } finally { if (mounted.current) setWorking(false); }
   }, [connected, receive, save, legacyPending, check]);
-  return { pending, working, error, submit, check,
+  return { pending, working, error, submit, check, settled: (controlKey: string) => settled.current.has(controlKey),
     uncertain: !working && Boolean(pending || legacyPending),
     acknowledge() {
       if (working) return;
@@ -125,6 +139,7 @@ export function useClaudeOperation(
       }
       save(); setError('');
     },
+    clearRouteError() { if (!pendingRef.current && !legacyPending) setError(''); },
     report(error: unknown) { setError(error instanceof Error ? error.message : '暂时无法完成操作。'); },
   };
 }

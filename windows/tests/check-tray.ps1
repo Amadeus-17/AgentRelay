@@ -20,6 +20,29 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Full Windows tray compilation failed.' }
     & $program
     if ($LASTEXITCODE -ne 0) { throw 'Claude local configuration regression failed.' }
+    $recovery = Join-Path $temporary 'RecoveryRegression.exe'
+    $recoverySources = @($sources | Where-Object { $_ -notmatch 'claude-config\.test\.cs$' }) + (Join-Path $repo 'windows\tests\codex-recovery.test.cs')
+    $recoveryArgs = @('/nologo','/codepage:65001','/target:exe','/platform:x64','/main:CodexRecoveryRegression',"/out:$recovery",
+        "/reference:$(Join-Path $net 'System.Windows.Forms.dll')", "/reference:$(Join-Path $net 'System.Drawing.dll')",
+        "/reference:$(Join-Path $net 'System.Web.Extensions.dll')") + $recoverySources
+    & $compiler @recoveryArgs
+    if ($LASTEXITCODE -ne 0) { throw 'Recovery regression compilation failed.' }
+    & $recovery
+    if ($LASTEXITCODE -ne 0) { throw 'Recovery regression failed.' }
+
+    $first = Join-Path $temporary 'RecoveryFirstWindow.exe'
+    $detail = Join-Path $temporary 'recovery-error.txt'
+    $firstArgs = @('/nologo','/codepage:65001','/target:winexe','/platform:x64','/main:CodexRecoveryRegression',"/out:$first",
+        "/reference:$(Join-Path $net 'System.Windows.Forms.dll')", "/reference:$(Join-Path $net 'System.Drawing.dll')",
+        "/reference:$(Join-Path $net 'System.Web.Extensions.dll')") + $recoverySources
+    & $compiler @firstArgs
+    if ($LASTEXITCODE -ne 0) { throw 'First-window regression compilation failed.' }
+    $run = Start-Process -FilePath $first -WindowStyle Hidden -ArgumentList ('"' + $detail + '"') -PassThru -Wait
+    if ($run.ExitCode -ne 0) {
+        if (Test-Path -LiteralPath $detail) { Get-Content -LiteralPath $detail }
+        throw 'Codex recovery native window is not visible.'
+    }
+    Write-Output 'PASS: native visibility under hidden startup and reopening without a second task check.'
 } finally {
     if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary -Recurse -Force }
 }

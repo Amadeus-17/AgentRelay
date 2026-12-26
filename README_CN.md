@@ -6,14 +6,14 @@
 
 **把电脑端的 AI 编程智能体装进口袋——移动端多智能体指挥中心**
 
-*在安卓手机上无缝接力控制电脑里的 **Codex 桌面版**、**Antigravity 桌面版** 与 **Claude Code CLI**——实时流式看进度、运行中随时引导、`∞` 持续模式、一键审批命令、本机 Token 热力图，全程局域网 / Tailscale 点对点 HTTPS 加密直连。*
+*在安卓手机上无缝接力控制电脑里的 **Codex 桌面版**、**Antigravity 桌面版** 与 **Claude Desktop / Claude Code CLI**——实时流式看进度、运行中随时引导、`∞` 持续模式、一键审批命令、原生 PDF 与安全 Markdown 预览、可选 RelayButler 管家、本机 Token 热力图，全程局域网 / Tailscale 点对点 HTTPS 加密直连。*
 
-[![Release](https://img.shields.io/badge/Release-v0.6.64-6D5BD0?style=for-the-badge&logo=github)](https://github.com/QianLei31/AgentRelay/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v0.7.1-6D5BD0?style=for-the-badge&logo=github)](https://github.com/QianLei31/AgentRelay/releases/latest)
 [![Platform](https://img.shields.io/badge/Windows%20%E2%86%94%20Android-%E7%82%B9%E5%AF%B9%E7%82%B9%E5%8A%A0%E5%AF%86-2563EB?style=for-the-badge)](#系统架构与安全设计)
 [![Agents](https://img.shields.io/badge/Codex%20%7C%20Antigravity%20%7C%20Claude-%E7%BB%9F%E4%B8%80%E6%8E%A5%E5%8A%9B-10B981?style=for-the-badge)](#多智能体能力矩阵)
 [![License: MIT](https://img.shields.io/badge/License-MIT-F59E0B?style=for-the-badge)](LICENSE)
 
-[**English**](README.md) · [**简体中文**](README_CN.md) · [**下载 v0.6.64 安装包（Win + Android）**](https://github.com/QianLei31/AgentRelay/releases/latest) · [**Claude CLI 接入说明**](docs/CLAUDE-CLI.md)
+[**English**](README.md) · [**简体中文**](README_CN.md) · [**下载 v0.7.1 安装包（Win + Android）**](https://github.com/QianLei31/AgentRelay/releases/latest) · [**Claude CLI 接入说明**](docs/CLAUDE-CLI.md)
 
 </div>
 
@@ -26,8 +26,8 @@
 **AgentRelay · 接力** 将你的安卓手机变成 **零云端中转、端到端加密的口袋工作台**，把 Windows 电脑上运行的三大主流编程智能体统一收拢到指尖：
 
 - **零第三方云端中转** — 同 Wi-Fi 下优先直连局域网 HTTPS（`TCP 4547`），出门自动切换私有 [Tailscale](https://tailscale.com/) HTTPS/WSS（`TCP 4546`）；一次性二维码配对、**SHA-256 证书指纹强校验**，手机凭据安全存入 **Android Keystore**。
-- **一个工作台，统管三大智能体** — 同时接管 **OpenAI Codex 桌面版**、**Google Antigravity 桌面版** 和 **Anthropic Claude Code CLI**（支持 Windows 原生与 WSL），一屏掌握在线状态、剩余额度条与 17 周本机 Token 用量热力图。
-- **不回工位也能推进任务** — 手机端随时审批 Shell 命令与文件写入、回答单选/多选/自定义提问、运行中插话引导、开启 **Codex `∞` 持续模式**、发图提问、查看代码与项目文件，并支持后台前台服务保活与任务完成提醒。
+- **一个工作台，统管三大智能体** — 同时接管 **OpenAI Codex 桌面版**、**Google Antigravity 桌面版** 和 **Anthropic Claude Desktop / Claude Code CLI**（支持桌面直连与 Windows 原生 / WSL CLI），在全新液态玻璃工作台中一屏掌握在线状态、剩余额度条、17 周本机 Token 用量热力图与可选 **RelayButler** 口袋管家。
+- **不回工位也能推进任务** — 手机端随时审批 Shell 命令与文件写入、回答单选/多选/自定义提问、运行中插话引导、开启 **Codex `∞` 持续模式**、发图提问、断点续传查看图片 / Markdown / 原生 PDF 文档，并支持后台前台服务保活与任务完成提醒。
 
 ---
 
@@ -56,25 +56,35 @@
 
 ---
 
-## 最新版本亮点（v0.6.64 / v0.6.63）
+## 最新版本亮点（v0.7.1 · 涵盖 v0.6.65 – v0.7.1）
 
-- **Codex `∞` 持续模式（`v0.6.64`）**：在手机端「模型与推理」中选择支持该特性的模型（如 `GPT-6.3 Astra`），点选 **`∞ 持续模式`** 发送即可开启持续推进；运行中可直接补充指令引导，切回普通档位即在下次发送时恢复，不会自动污染新建对话。
-- **连接优先与防重放发件箱（`v0.6.63`）**：切回前台优先核对连接与对话进度；发件箱读完图片后再记入发送尝试，网络/VPN 切换时不盲目重放结果不明的 Codex / Claude 写入；「后台保持连接」默认开启（与「后台任务通知」独立开关），Claude 草稿按运行环境严格隔离。
+- **v0.7.1 / v0.7.0 — 旗舰液态玻璃界面、可靠媒体续传与 Antigravity 前后台精准分离**：
+  - **移动端旗舰 UI 焕新**：分离式顶栏、单行胶囊输入框、7 色主题色盘以及带呼吸光效的运行中任务卡片。
+  - **Android 15/16 全面屏软键盘（`ImeInsets`）适配**：修复 Edge-to-Edge 模式下键盘弹出时的顶起与遮挡问题。
+  - **安全 Markdown 预览与媒体断点续传**：隔离 NUL 字符的安全 Markdown 渲染与清晰错误分类；PDF 与图片支持 `HTTP Range 206` 断点续传、分阶段传输诊断与卡滞看门狗。
+  - **Antigravity 前后台会话精准区分**：基于 `activityVersion` 同步前后台状态，兼容旧版网关，并新增过期会话的停止/审批保护。
+- **v0.6.83 – v0.6.86 — RelayButler 口袋管家与原生 PDF 阅读器**：
+  - **可选 RelayButler 口袋管家**：复用原有配对与电脑网关，支持跨会话查询任务进度、离线语音转写、确认后转达指令及多款管家皮肤。
+  - **安卓原生 PDF 预览**：可在 Codex 与 Antigravity 对话中直接打开电脑上的 PDF，支持缩放、跳页与 `#page=N` 定位。
+- **v0.6.65 – v0.6.82 — Claude 桌面直连、统一分页历史与稳健重连**：
+  - **Claude 桌面直连与 WSL CLI 模式切换**：支持在桌面直连与 WSL/Windows CLI 间无缝切换，共享 5 小时与每周订阅额度统计，支持运行中引导、命令审批与选择题回答。
+  - **多智能体统一历史与编排体验**：统一多智能体历史分页加载、Antigravity 跟随桌面/编排模式与后台发送队列，以及跨局域网 / Tailscale 网络切换的稳健自动重连。
 
 ---
 
 ## 多智能体能力矩阵
 
-| 核心能力 | OpenAI Codex 桌面版 | Google Antigravity 桌面版 | Anthropic Claude Code CLI |
+| 核心能力 | OpenAI Codex 桌面版 | Google Antigravity 桌面版 | Anthropic Claude（桌面直连 & CLI） |
 | :--- | :---: | :---: | :---: |
-| **对话列表、完整历史与续聊** | ✓ | ✓ | ✓ *（与 WSL / 外部终端顺序交接）* |
+| **对话列表、统一历史与续聊** | ✓ | ✓ | ✓ *（桌面直连原会话 + WSL/Windows CLI 交接）* |
 | **新建对话（选择本机项目）** | ✓ | ✓ | ✓ *（仅本机明确放行的项目）* |
-| **运行中排队 / 引导 / 立即停止** | ✓ *（含 `∞` 持续模式）* | ✓ *（引导下一步生效 + 立即停止）* | 立即停止 *（忙时安全锁定不插话）* |
+| **运行中排队 / 引导 / 立即停止** | ✓ *（含 `∞` 持续模式）* | ✓ *（跟随桌面、后台队列、下一步引导与立即停止）* | ✓ *（桌面直连可引导/停止；CLI 停止且忙时安全锁定）* |
 | **模型与推理档位切换** | ✓ | ✓ *（新建对话与下一条消息）* | ✓ *（新建或空闲时下一轮）* |
-| **命令审批与交互式提问** | ✓ | ✓ | ✓ *（允许/拒绝、单选/多选/自定义）* |
-| **发图、历史图片与文件预览** | ✓ | ✓ *（按网关能力，引导时不附图）* | 文本发送 + 工具详情、代码与文件预览 |
-| **额度条与本机 Token 用量统计** | ✓ | ✓ | 最近一轮 CLI Token *（不展示推测额度）* |
-| **后台任务状态通知** | ✓ | — | ✓ *（网关管理的会话）* |
+| **命令审批与交互式提问** | ✓ | ✓ *（含过期会话保护）* | ✓ *（允许/拒绝、单选/多选/自定义）* |
+| **图片、Markdown 与原生 PDF 预览** | ✓ *（断点续传 PDF/图片 + 安全 Markdown）* | ✓ *（断点续传 PDF/图片 + 按网关能力发图）* | ✓ *（桌面直连发图、工具详情、Diff 与项目文件预览）* |
+| **额度条与本机 Token 用量统计** | ✓ | ✓ | ✓ *（共享桌面 5h/每周订阅额度 + CLI 轮次用量）* |
+| **后台任务追踪与通知** | ✓ | ✓ *（前后台运行状态分离）* | ✓ *（网关管理的会话）* |
+| **RelayButler 口袋管家** | ✓ *（可选跨会话状态查询与语音转写）* | ✓ *（可选跨会话状态查询与语音转写）* | ✓ *（可选跨会话状态查询与语音转写）* |
 
 ---
 
@@ -87,13 +97,13 @@ flowchart LR
 
     GW -->|"本机调试端口 :9229"| Codex["Codex Desktop Bridge"]
     GW -->|"官方 Sidecar / Hooks"| AG["Antigravity Sidecar Bridge"]
-    GW -->|"Windows / WSL 原生"| Claude["Claude Code CLI"]
+    GW -->|"桌面直连 / Windows 与 WSL 原生"| Claude["Claude Desktop & CLI"]
 ```
 
 - **严格入口隔离**：局域网（`TCP 4547`）与 Tailscale（`TCP 4546`）端口**仅**开放手机认证接口；配对二维码生成与设备管理页严格绑定在电脑本机 `127.0.0.1:4545`，并受本机管理密码保护。
 - **TLS 证书指纹锁定**：首次运行自动签发本机证书，通过 10 分钟有效的一次性二维码完成配对并钉死 SHA-256 指纹。后续自动发现新局域网 IP 仅更新已认证设备的路由，无法替换扫码指纹。
 - **纯本地用量统计**：17 周 Token 用量热力图与汇总指标仅读取电脑本地对话记录计算汇总，绝不额外调用大模型，也不上传任何隐私数据。
-- **完整安全核验记录**：详见 [0.6.40 安全检查记录](docs/security-review-checklist-0.6.40.md) 与 [`docs/validation/`](docs/validation/) 目录。
+- **完整安全核验记录**：各版本验证报告与安全核验记录详见 [`docs/validation/`](docs/validation/) 目录。
 
 ---
 
@@ -107,12 +117,12 @@ flowchart LR
   & (Join-Path $pkg.InstallLocation "app\ChatGPT.exe") --remote-debugging-port=9229 --remote-debugging-address=127.0.0.1
   ```
 - **Antigravity 桌面版**（可选）：在 Windows 托盘开启 **「让手机控制 Antigravity」**，自动写入用户级 Hook 与官方 Sidecar 配置，关闭时自动撤销还原。
-- **Claude Code CLI**（可选）：支持 Windows 原生或 WSL 模式（安装包已内置 Linux Node 运行时，沿用用户原有 CLI 登录态），详见 [Claude 接入说明](docs/CLAUDE-CLI.md)。
+- **Claude Desktop / Claude Code CLI**（可选）：支持 Claude 桌面直连与 Windows 原生 / WSL CLI 模式（安装包已内置 Linux Node 运行时，沿用用户原有 CLI 登录态），详见 [Claude 接入说明](docs/CLAUDE-CLI.md)。
 
 ### 2. 安装与配对
-1. 前往 [**GitHub Releases (v0.6.64)**](https://github.com/QianLei31/AgentRelay/releases/latest) 下载：
-   - Windows 网关与托盘安装包：`AgentRelay-Windows-0.6.64-x64.exe`
-   - Android 手机客户端：`AgentRelay-Android-0.6.64.apk`
+1. 前往 [**GitHub Releases (v0.7.1)**](https://github.com/QianLei31/AgentRelay/releases/latest) 下载：
+   - Windows 网关与托盘安装包：`AgentRelay-Windows-0.7.1-x64.exe`
+   - Android 手机客户端：`AgentRelay-Android-0.7.1.apk`
 2. 在电脑安装并启动后，浏览器打开 `http://127.0.0.1:4545/deskduo`，首次设置管理密码并点击生成配对二维码。
 3. 手机打开 **AgentRelay** → 点击 **「扫码配对」** → 配对完成！应用会自动记住局域网与 Tailscale 双路由并在切换网络时无缝重连。
 

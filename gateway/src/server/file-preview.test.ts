@@ -47,6 +47,7 @@ describe('authenticated local previews', () => {
       next();
     }, new OfficePreviews(async source => {
       if (source.endsWith('encrypted.docx')) throw new OfficePreviewError('Synthetic encrypted file', 422);
+      if (source.endsWith('oversized.docx')) throw new OfficePreviewError('文档超过 32 MiB，请下载原文件。', 413);
       convertedSource = source; convertedBytes = await fs.readFile(source, 'utf8');
       return Buffer.from('%PDF-synthetic');
     }), () => grantValid, { authorize: (file, missing) => policy.authorize(file, missing), open: async source => {
@@ -233,5 +234,197 @@ describe('authenticated local previews', () => {
       expect(convertedSource).toContain('codex-remote-preview-snapshot-');
       await vi.waitFor(async () => expect(await fs.stat(convertedSource).catch(() => null)).toBeNull());
     } finally { await f.restore(); }
+  });
+
+  describe('isolated NUL sanitization, binary rejection, and structured preview reasons', () => {
+    it('sanitizes an isolated NUL at offset 0 in-memory without touching disk bytes', async () => {
+      const target = path.join(directory, 'nul-offset-0.md');
+      const raw = Buffer.concat([Buffer.from([0x00]), Buffer.from('# 合成标题\n首字节异常空字符测试。\n', 'utf8')]);
+      await fs.writeFile(target, raw);
+
+      const preview = await readPreviewFile(target);
+      expect(preview).toMatchObject({
+        kind: 'markdown',
+        truncated: false,
+        text: '\uFFFD# 合成标题\n首字节异常空字符测试。\n',
+        sanitizedNulls: { count: 1, firstOffset: 0, firstLine: 1, firstColumn: 1 },
+      });
+      expect(preview.text).not.toContain('\u0000');
+      expect((await fs.readFile(target)).equals(raw)).toBe(true);
+    });
+
+    it('sanitizes an isolated NUL at byte offset 197 (line 3, col 73) over readPreviewFile and HTTP while keeping disk identical', async () => {
+      const target = path.join(directory, 'nul-offset-197.md');
+      // 100% synthetic Chinese + ASCII Markdown:
+      // Line 1: 21 bytes, Line 2: 46 bytes (67 bytes total).
+      // Line 3 prefix: 29 Chinese chars (87 bytes) + 43 ASCII chars (43 bytes) = 130 bytes, 72 chars -> NUL at offset 197, line 3, col 73.
+      const line1 = '# 合成测试文档\n';
+      const line2 = '第二行用于验证偏移与行列计算。\n';
+      const line3Prefix = '甲'.repeat(29) + 'a'.repeat(43);
+      const prefixBytes = Buffer.from(line1 + line2 + line3Prefix, 'utf8');
+      expect(prefixBytes.length).toBe(197);
+      const suffixBytes = Buffer.from('后续中文段落完整保留。\n', 'utf8');
+      const raw = Buffer.concat([prefixBytes, Buffer.from([0x00]), suffixBytes]);
+      await fs.writeFile(target, raw);
+
+      const preview = await readPreviewFile(target);
+      expect(preview).toMatchObject({
+        kind: 'markdown',
+        truncated: false,
+        sanitizedNulls: { count: 1, firstOffset: 197, firstLine: 3, firstColumn: 73 },
+      });
+      expect(preview.text).toBe(`${line1}${line2}${line3Prefix}\uFFFD后续中文段落完整保留。\n`);
+      expect(preview.text).not.toContain('\u0000');
+
+      const response = await request(`${origin}/api/file-preview?${new URLSearchParams({ path: target })}`,
+        { headers: { cookie: 'preview=test' } });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({
+        kind: 'markdown',
+        truncated: false,
+        sanitizedNulls: { count: 1, firstOffset: 197, firstLine: 3, firstColumn: 73 },
+      });
+      expect((await fs.readFile(target)).equals(raw)).toBe(true);
+    });
+
+    it('scans beyond the first 8 KiB so isolated NULs after 8192 bytes never leak raw NUL bytes', async () => {
+      const target = path.join(directory, 'nul-after-8k.md');
+      const before = Array.from({ length: 160 }, (_, index) => `Line ${String(index + 1).padStart(3, '0')}: synthetic markdown filler payload for offset > 8192.\n`).join('');
+      const prefixBytes = Buffer.from(before + 'tail-prefix-', 'utf8');
+      expect(prefixBytes.length).toBeGreaterThan(8192);
+      const raw = Buffer.concat([prefixBytes, Buffer.from([0x00]), Buffer.from('after-nul-suffix\n', 'utf8')]);
+      await fs.writeFile(target, raw);
+
+      const preview = await readPreviewFile(target);
+      expect(preview.kind).toBe('markdown');
+      expect(preview.truncated).toBe(false);
+      expect(preview.text).not.toContain('\u0000');
+      expect(preview.text).toContain('tail-prefix-\uFFFDafter-nul-suffix\n');
+      expect(preview.sanitizedNulls).toEqual({
+        count: 1,
+        firstOffset: prefixBytes.length,
+        firstLine: 161,
+        firstColumn: 'tail-prefix-'.length + 1,
+      });
+      expect((await fs.readFile(target)).equals(raw)).toBe(true);
+    });
+
+    it('keeps clean Chinese Markdown untouched without sanitizedNulls metadata', async () => {
+      const target = path.join(directory, 'clean-chinese.md');
+      const content = '# 中文合成样本\n\n- 段落一：正常中文与标点符号。\n- 段落二：包含 emoji ✅ 与代码块。\n\n```txt\nhello\n```\n';
+      await fs.writeFile(target, content, 'utf8');
+
+      const preview = await readPreviewFile(target);
+      expect(preview).toMatchObject({ kind: 'markdown', truncated: false, text: content });
+      expect(preview.sanitizedNulls).toBeUndefined();
+      expect(preview.reason).toBeUndefined();
+    });
+
+    it('rejects dense NULs, single-NUL binary extensions, and disguised binary headers even with .md extension', async () => {
+      const fixtures: Array<[string, Buffer]> = [
+        ['dense-count.md', Buffer.concat([
+          Buffer.from('# Title\n' + 'x'.repeat(4000)),
+          ...Array.from({ length: 10 }, () => Buffer.from('\x00' + 'y'.repeat(500))),
+        ])],
+        ['dense-ratio.md', Buffer.from('a'.repeat(50) + '\x00' + 'b'.repeat(50) + '\x00' + 'c'.repeat(50) + '\x00')],
+        ['only-nul.md', Buffer.from([0x00])],
+        ['isolated-unknown.bin', Buffer.concat([Buffer.from('plain text prefix ' + 'z'.repeat(400)), Buffer.from([0x00]), Buffer.from(' suffix')])],
+        ['fake-png.md', Buffer.concat([Buffer.from([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]), Buffer.from('IHDRsynthetic')])],
+        ['fake-pdf.md', Buffer.from('%PDF-1.7\n1 0 obj\n<<>>\nendobj\n')],
+        ['fake-elf.md', Buffer.concat([Buffer.from([0x7F, 0x45, 0x4C, 0x46, 0x02, 0x01, 0x01, 0x00]), Buffer.from('synthetic-elf')])],
+        ['fake-zip.md', Buffer.concat([Buffer.from([0x50, 0x4B, 0x03, 0x04]), Buffer.from('synthetic-zip-entry')])],
+        ['utf16le-bom.md', Buffer.concat([Buffer.from([0xFF, 0xFE]), Buffer.from('# Heading\nBody text', 'utf16le')])],
+        ['utf16be-bom.md', Buffer.from([0xFE, 0xFF, 0x00, 0x23, 0x00, 0x20, 0x00, 0x48, 0x00, 0x69])],
+        ['utf16le-alternating.md', Buffer.from('# Synthetic UTF-16 without BOM\nBody line.', 'utf16le')],
+        ['excessive-controls.md', Buffer.concat([Buffer.from('normal text '), Buffer.alloc(24, 0x07), Buffer.from(' end')])],
+      ];
+
+      for (const [name, content] of fixtures) {
+        const target = path.join(directory, name);
+        await fs.writeFile(target, content);
+        const preview = await readPreviewFile(target);
+        expect(preview, name).toMatchObject({ kind: 'binary', reason: 'binary' });
+        expect(preview.text, name).toBeUndefined();
+        expect(preview.sanitizedNulls, name).toBeUndefined();
+        expect((await fs.readFile(target)).equals(content), `${name} disk unchanged`).toBe(true);
+      }
+    });
+
+    it('rejects invalid UTF-8 sequences (with or without an isolated NUL) using reason invalid_utf8', async () => {
+      const invalidRaw = Buffer.concat([Buffer.from('# Bad UTF-8\n', 'utf8'), Buffer.from([0xC3, 0x28, 0xFF, 0x80]), Buffer.from('\nend', 'utf8')]);
+      const invalidPath = path.join(directory, 'invalid-utf8.md');
+      await fs.writeFile(invalidPath, invalidRaw);
+      const first = await readPreviewFile(invalidPath);
+      expect(first).toMatchObject({ kind: 'binary', reason: 'invalid_utf8' });
+      expect(first.text).toBeUndefined();
+
+      const splitCharRaw = Buffer.concat([
+        Buffer.from('# Prefix ' + 'x'.repeat(250), 'utf8'),
+        Buffer.from([0xE4, 0x00, 0xB8, 0xAD]), // NUL inside 3-byte UTF-8 sequence
+        Buffer.from(' suffix\n', 'utf8'),
+      ]);
+      const splitPath = path.join(directory, 'nul-inside-utf8.md');
+      await fs.writeFile(splitPath, splitCharRaw);
+      const second = await readPreviewFile(splitPath);
+      expect(second).toMatchObject({ kind: 'binary', reason: 'invalid_utf8' });
+      expect(second.text).toBeUndefined();
+    });
+
+    it('bounds oversized (> 1 MiB) Chinese Markdown safely at UTF-8 character boundaries and sanitizes isolated NULs in-memory', async () => {
+      const cleanOversized = path.join(directory, 'oversized-chinese.md');
+      // 3-byte Chinese char repeated so 1 MiB (1048576 % 3 === 1) splits a character cleanly!
+      const rawClean = Buffer.from('# ' + '汉'.repeat(350_000), 'utf8');
+      expect(rawClean.length).toBeGreaterThan(1024 * 1024);
+      await fs.writeFile(cleanOversized, rawClean);
+
+      const previewClean = await readPreviewFile(cleanOversized);
+      expect(previewClean.kind).toBe('markdown');
+      expect(previewClean.truncated).toBe(true);
+      expect(previewClean.text).toBeDefined();
+      expect(previewClean.text).not.toContain('\uFFFD');
+      expect(Buffer.byteLength(previewClean.text!, 'utf8')).toBeLessThanOrEqual(1024 * 1024);
+      expect((await fs.readFile(cleanOversized)).equals(rawClean)).toBe(true);
+
+      const nulOversized = path.join(directory, 'oversized-nul.md');
+      const head = Buffer.from('# Oversized\n' + 'a'.repeat(9000), 'utf8');
+      const tail = Buffer.from('b'.repeat(1024 * 1024), 'utf8');
+      const rawNul = Buffer.concat([head, Buffer.from([0x00]), tail]);
+      await fs.writeFile(nulOversized, rawNul);
+
+      const previewNul = await readPreviewFile(nulOversized);
+      expect(previewNul.kind).toBe('markdown');
+      expect(previewNul.truncated).toBe(true);
+      expect(previewNul.text).not.toContain('\u0000');
+      expect(previewNul.sanitizedNulls).toEqual({
+        count: 1,
+        firstOffset: head.length,
+        firstLine: 2,
+        firstColumn: 9001,
+      });
+      expect((await fs.readFile(nulOversized)).equals(rawNul)).toBe(true);
+    });
+
+    it('returns structured reason codes for forbidden, not_found, and too_large without leaking local paths', async () => {
+      const headers = { cookie: 'preview=test' };
+      const missingPath = path.join(directory, 'definitely-missing-synthetic.md');
+      const notFound = await request(`${origin}/api/file-preview?${new URLSearchParams({ path: missingPath })}`, { headers });
+      expect(notFound.status).toBe(404);
+      const notFoundJson = await notFound.json();
+      expect(notFoundJson).toMatchObject({ reason: 'not_found' });
+      expect(JSON.stringify(notFoundJson)).not.toContain(directory);
+
+      const forbiddenPath = path.join(directory, '.env');
+      const forbidden = await request(`${origin}/api/file-preview?${new URLSearchParams({ path: forbiddenPath })}`, { headers });
+      expect(forbidden.status).toBe(403);
+      const forbiddenJson = await forbidden.json();
+      expect(forbiddenJson).toMatchObject({ reason: 'forbidden' });
+      expect(JSON.stringify(forbiddenJson)).not.toContain(directory);
+
+      const oversizedDocx = path.join(directory, 'oversized.docx');
+      await fs.writeFile(oversizedDocx, 'synthetic oversized office fixture');
+      const tooLarge = await request(`${origin}/api/file-preview/document?${new URLSearchParams({ path: oversizedDocx })}`, { headers });
+      expect(tooLarge.status).toBe(413);
+      expect(await tooLarge.json()).toMatchObject({ reason: 'too_large' });
+    });
   });
 });

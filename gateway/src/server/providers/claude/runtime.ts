@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import path from 'node:path';
-import type { ClaudeConversation, ClaudeConversationPage, ClaudeHistory, ClaudeOperation, ClaudeOperationKind,
+import type { ClaudeConversation, ClaudeConversationPage, ClaudeHistory, ClaudeModels, ClaudeOperation, ClaudeOperationKind,
   ClaudeRuntimeIdentity, ClaudeStatus } from '../../../shared/claude.js';
 import { ClaudeManager } from './manager.js';
 import { ClaudeError, loadClaudeConfig, nativeClaudeRuntimeKey, parseId, readJson, record } from './state.js';
@@ -8,7 +8,6 @@ import { readRuntimeConfiguration, wslIdentity, wslRuntimeKey, wslViewKey, type 
 import { WslClient, type WslClientOptions } from './wsl-client.js';
 import { WslOperations } from './wsl-operations.js';
 import type { ClaudeBackend, WslMethod } from './wsl-protocol.js';
-import { ClaudeQuotaCache } from './quota.js';
 
 interface RuntimeOptions {
   publish?: (conversation: ClaudeConversation) => void;
@@ -31,10 +30,8 @@ export class ClaudeRuntimeManager implements ClaudeBackend {
   private pendingTransitions = 0;
   private polling = false;
   private readonly operations: WslOperations;
-  private readonly quota: ClaudeQuotaCache;
   constructor(private readonly dataDir: string, private readonly options: RuntimeOptions = {}) {
     this.operations = new WslOperations(path.join(dataDir, 'claude', 'wsl-operations'));
-    this.quota = new ClaudeQuotaCache(path.join(dataDir, 'claude', 'wsl-quota'));
     if (options.poll !== false) this.monitor = setInterval(() => {
       if ((this.native || this.wsl) && this.pendingTransitions === 0 && !this.polling) {
         void this.pollConfiguration().catch(() => {});
@@ -150,32 +147,33 @@ export class ClaudeRuntimeManager implements ClaudeBackend {
   }
   async status(): Promise<ClaudeStatus> {
     const selected = await this.selection(false);
-    const scope = selected.wsl ? selected.identity.key : undefined;
     if (selected.config.runtime === 'wsl' && !selected.wsl) return { provider: 'claude', status: 'unconfigured', runtime: selected.identity,
       message: '在 Windows 托盘选择 WSL 发行版、Linux 用户和项目目录后启用。', capabilities: { ...unavailableCapabilities },
       defaultPermissionMode: selected.config.defaultPermissionMode };
     try {
       const { value } = await this.read<ClaudeStatus>('status', [], selected);
-      if (scope) await this.quota.merge(scope, value.quota?.windows).catch(() => {});
-      const quota = value.quota ?? (scope ? await this.quota.read(scope) : undefined);
-      return { ...value, ...(quota ? { quota } : {}), runtime: selected.identity, ...(selected.wsl && value.status === 'ready' ? {
+      // Only the selected runtime can check the active Desktop organization.
+      // An empty result must not resurrect a previous account's Windows cache.
+      return { ...value, runtime: selected.identity, ...(selected.wsl && value.status === 'ready' ? {
         message: 'WSL CLI 与项目已找到。登录及模型可用性在首次发送时检查；接续前请退出桌面版中的这条会话。' + (value.message?.includes('不可用的项目') ? ' ' + value.message : '') } : {}) };
     } catch (error) {
       if (!selected.wsl) throw error;
-      const quota = scope ? await this.quota.read(scope) : undefined;
       return { provider: 'claude', status: 'offline', runtime: selected.identity, capabilities: { ...unavailableCapabilities },
-        ...(quota ? { quota } : {}),
         defaultPermissionMode: selected.config.runtime === 'wsl' ? selected.config.defaultPermissionMode : 'default',
         message: error instanceof ClaudeError ? error.message : 'WSL 连接不可用，请在 Windows 托盘检查发行版、用户、Node 与 Claude 路径。' };
     }
+  }
+  async models(): Promise<ClaudeModels> {
+    const { value, identity } = await this.read<ClaudeModels>('models', []);
+    return { ...value, ...(identity.key ? { runtimeKey: identity.key } : {}) };
   }
   async projects() { return (await this.read<Awaited<ReturnType<ClaudeManager['projects']>>>('projects', [])).value; }
   async list(limit: number, cursor?: string): Promise<ClaudeConversationPage> {
     const { value, identity } = await this.read<ClaudeConversationPage>('list', [limit, cursor]);
     return { ...value, data: value.data.map(item => this.decorate(item, identity)) };
   }
-  async history(id: unknown, limit: number, before?: string): Promise<ClaudeHistory> {
-    const { value, identity } = await this.read<ClaudeHistory>('history', [id, limit, before]);
+  async history(id: unknown, limit: number, before?: string, toolView?: 'summary' | 'detail'): Promise<ClaudeHistory> {
+    const { value, identity } = await this.read<ClaudeHistory>('history', [id, limit, before, toolView]);
     return { ...value, conversation: this.decorate(value.conversation, identity) };
   }
   async file(id: unknown, requested: unknown) {
@@ -207,6 +205,7 @@ export class ClaudeRuntimeManager implements ClaudeBackend {
   send(id: unknown, input: unknown) { return this.mutate('send', id, input); }
   respond(id: unknown, input: unknown) { return this.mutate('respond', id, input); }
   stop(id: unknown, input: unknown) { return this.mutate('stop', id, input); }
+  desktop(id: unknown, input: unknown) { return this.mutate('desktop', id, input); }
   release(id: unknown, input: unknown) { return this.mutate('release', id, input); }
   async getOperation(id: string): Promise<ClaudeOperation> {
     const opId = parseId(id), cached = await this.operations.get(opId);

@@ -21,7 +21,7 @@ SOURCES = [
     'windows/ClaudeTray.cs', 'tools/antigravity/AntigravityTray.cs', 'tools/antigravity/AutoUpdateTray.cs',
 ]
 ANTIGRAVITY = ['bridge.mjs', 'catalog.mjs', 'native-metadata.mjs', 'conversation-service.mjs',
-               'desktop-controls.mjs', 'native-interactions.mjs', 'native-models.mjs','loopback-fetch.mjs','bridge-lock.mjs',
+               'desktop-controls.mjs', 'native-interactions.mjs', 'native-models.mjs','native-queue.mjs','loopback-fetch.mjs','bridge-lock.mjs',
                'MULTIGRAVITY-LICENSE.txt', 'windows-setup.ps1', 'README.md']
 
 

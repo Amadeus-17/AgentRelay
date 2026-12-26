@@ -161,14 +161,17 @@ export function startWslWorker(options: WslWorkerOptions): { close: () => Promis
         if (missing > 0) status.message = `${missing} 个不可用的项目已忽略，请在电脑检查目录是否存在、可访问或重复。` + (status.message ?? '');
         return status;
       }
+      case 'models': return manager.models();
       case 'projects': return manager.projects();
       case 'list': return manager.list(params[0] as number, params[1] as string | undefined);
-      case 'history': return manager.history(params[0], params[1] as number, params[2] as string | undefined);
+      case 'history': return manager.history(params[0], params[1] as number, params[2] as string | undefined,
+        params[3] === 'summary' || params[3] === 'detail' ? params[3] : undefined);
       case 'file': return manager.file(params[0], params[1]);
       case 'create': return manager.create(params[0]);
       case 'send': return manager.send(params[0], params[1]);
       case 'respond': return manager.respond(params[0], params[1]);
       case 'stop': return manager.stop(params[0], params[1]);
+      case 'desktop': return manager.desktop(params[0], params[1]);
       case 'release': return manager.release(params[0], params[1]);
       case 'getOperation': return manager.getOperation(params[0] as string);
     }

@@ -43,7 +43,7 @@ test('projects bounded context estimates from the selected model, with read-only
   assert.deepEqual((await read()).result.contextUsage, { used: 70000, max: 200000, estimated: true });
 });
 
-test('rejects sends cleanly with state_changed while LS is RUN_STATE_RUNNING on a background boundary, and dispatches once LS reaches RUN_STATE_IDLE', async () => {
+test('allows a matched background boundary while retaining active execution and stale-state guards', async () => {
   const model = 'gemini-4-neon-high';
   const boundaryId = randomUUID();
   let lsRunState = 'RUN_STATE_RUNNING';
@@ -74,7 +74,10 @@ test('rejects sends cleanly with state_changed while LS is RUN_STATE_RUNNING on 
   assert.equal((await host.handle(request('native_cancel', runningState), permit)).status, 'state_changed');
 
   const send = state => host.handle(request('native_model_send', { stateToken: state.stateToken, text: 'Fixture', model }), permit);
-  assert.deepEqual(await send(runningState), { status: 'state_changed', code: 'native_state_changed' });
+  assert.equal((await send(runningState)).status, 'accepted');
+  assert.equal((await host.sendCurrentModel(request('idle', { revision: boundaryId, text: 'background' }), permit)).status, 'accepted');
+  assert.deepEqual(sends.map(body => body.deliveryStrategy), [1, 1]);
+  sends.length = 0;
   for (const mode of ['idle', 'queue', 'native']) {
     const rejected = await host.sendCurrentModel(request(mode, { text: 'phone text' }), permit);
     assert.deepEqual(rejected, { status: 'state_changed', code: 'native_state_changed' });
@@ -518,4 +521,50 @@ test('validDesktopControlRequest and desktop controls support image-only and tex
   const badCurrent = await host.sendCurrentModel(request('idle', { text: 'spoof', images: spoofedImages }), permit);
   assert.equal(badCurrent.status, 'state_changed');
   assert.equal(sends.length, 2);
+});
+
+test('Orchestrator uses the host-selected pair and switches back without retaining execution settings', async () => {
+  const anchor = 'gemini-pro-orchestrator';
+  const selected = 'MODEL_PLACEHOLDER_M820';
+  const runs = [];
+  const choices = {
+    [anchor]: { model: 'MODEL_PLACEHOLDER_M819', displayName: 'Orchestrator' },
+    'gemini-4-neon-high': { model: 'MODEL_PLACEHOLDER_M821', displayName: 'Neon (High)' },
+    'gemini-4-neon-medium': { model: selected, displayName: 'Neon (Medium)' },
+    'gemini-4-hydrogen-high': { model: 'MODEL_PLACEHOLDER_M822', displayName: 'Hydrogen (High)' },
+  };
+  let config = { plannerConfig: { planModel: selected, modelName: 'gemini-4-neon-medium',
+    toolConfig: { autoAllowAllInteractions: true, runCommand: { readOnlySandbox: true } } } };
+  const host = createDesktopControls({ env, async fetch(url, init) {
+    const method = url.split('/').at(-1);
+    if (method === 'GetConversation') return Response.json({ conversation: { id: conversationId,
+      state: { runState: 'RUN_STATE_IDLE', updateTime: '2026-12-20T12:00:00Z' } } });
+    if (method === 'GetCascadeTrajectory') return Response.json({ trajectory: {
+      cascadeId: conversationId, trajectoryId, executorMetadatas: [{ cascadeConfig: config }],
+    } });
+    if (method === 'GetAvailableModels') return Response.json({ response: { models: choices,
+      agentModelSorts: [{ groups: [{ modelIds: Object.keys(choices) }] }] } });
+    if (method === 'GetUserSettings') return Response.json({ userSettings: { orchestratorModel: selected } });
+    if (method === 'GetUserStatus') return Response.json({ userStatus: { cascadeModelConfigData: {
+      orchestratorModelRoles: { orchestrators: ['gemini-4-neon'], executors: ['gemini-4-hydrogen'] } } } });
+    if (method === 'SendUserCascadeMessage') runs.push(JSON.parse(init.body));
+    return Response.json({});
+  } });
+  const menu = await host.modelMenu(selected);
+  assert.equal(menu.desktopId, 'gemini-4-neon-medium');
+  assert.deepEqual(menu.models[0], { id: anchor, label:'编排器模式' });
+  assert.doesNotMatch(JSON.stringify(menu), /MODEL_|orchestratorModelRoles/);
+  const { stateToken } = (await host.handle(request('native_pending'), permit)).result;
+  assert.equal((await host.handle(request('native_model_send', { stateToken, text: 'sample', model: anchor }), permit)).status, 'accepted');
+  config = runs[0].cascadeConfig;
+  assert.equal(config.plannerConfig.planModel, selected);
+  assert.equal(config.plannerConfig.planExecuteConfig.executionModel, 'MODEL_PLACEHOLDER_M822');
+  assert.equal(runs[0].customAgentSpec.builtinAgent.defaultAgent.planExecute, true);
+  assert.deepEqual(config.plannerConfig.toolConfig, { runCommand: { readOnlySandbox: true } });
+  assert.equal((await host.sendCurrentModel(request('idle', { text: 'keep pair' }), permit)).status, 'accepted');
+  assert.equal(runs[1].cascadeConfig.plannerConfig.planExecuteConfig.executionModel, 'MODEL_PLACEHOLDER_M822');
+  assert.equal((await host.handle(request('native_model_send', { stateToken, text: 'normal', model: 'gemini-4-neon-high' }), permit)).status, 'accepted');
+  assert.equal(runs[2].cascadeConfig.plannerConfig.planExecuteConfig, undefined);
+  assert.equal(runs[2].customAgentSpec, undefined);
+  assert.equal(runs.length, 3);
 });

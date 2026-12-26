@@ -1,3 +1,4 @@
+import { insertHistoryPage } from './history-pagination';
 import type { ChatMessageModel } from './ui/types';
 
 function sameImages(a: ChatMessageModel['images'], b: ChatMessageModel['images']): boolean {
@@ -16,7 +17,8 @@ function sameImages(a: ChatMessageModel['images'], b: ChatMessageModel['images']
  * The refreshed page supplies the current window's order. Older loaded rows stay
  * ahead of it, with stable keys and object references for unchanged messages.
  */
-export function reconcileAntigravityHistory(previous: ChatMessageModel[], page: ChatMessageModel[], older: boolean): ChatMessageModel[] {
+export function reconcileAntigravityHistory(previous: ChatMessageModel[], page: ChatMessageModel[], older: boolean, anchor?: string): ChatMessageModel[] {
+  if (older) return insertHistoryPage(previous, page, anchor);
   if (!page.length) return previous;
   const byId = new Map(previous.map(message => [message.key, message]));
   const windowIds = new Set<string>();
@@ -30,6 +32,6 @@ export function reconcileAntigravityHistory(previous: ChatMessageModel[], page: 
   }
   const window = [...windowIds].map(id => byId.get(id)!);
   const otherPages = previous.filter(message => !windowIds.has(message.key));
-  const next = older ? [...window, ...otherPages] : [...otherPages, ...window];
+  const next = [...otherPages, ...window];
   return next.length === previous.length && next.every((message, index) => message === previous[index]) ? previous : next;
 }

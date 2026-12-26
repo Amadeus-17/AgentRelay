@@ -43,10 +43,10 @@ export function DuoMark({ size = 40 }: { size?: number }) {
     fill="none" strokeWidth="10" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
     <defs>
       <linearGradient id={back} x1="0" y1="0" x2="1" y2="1">
-        <stop offset="0" stopColor="#B4A9F5" /><stop offset="1" stopColor="#6D5BD0" />
+        <stop offset="0" stopColor="var(--dusk, #beb1e6)" /><stop offset="1" stopColor="var(--dusk-2, #aa9cd4)" />
       </linearGradient>
       <linearGradient id={front} x1="0" y1="0" x2="1" y2="1">
-        <stop offset="0" stopColor="#7DB3FF" /><stop offset="1" stopColor="#2563EB" />
+        <stop offset="0" stopColor="var(--accent, #93b1ed)" /><stop offset="1" stopColor="var(--accent-2, #819ed9)" />
       </linearGradient>
     </defs>
     <path d="M35 33L54 54L35 75" stroke={`url(#${back})`} opacity="0.92" />

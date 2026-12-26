@@ -1,6 +1,11 @@
+import './ui/tokens.css';
+import './ui/ui.css';
+import { initTheme } from './ui/theme';
 import { createRoot } from 'react-dom/client';
 import { ErrorBoundary } from './ui/ErrorBoundary';
 import { RealApp } from './ui/RealApp';
+
+initTheme();
 
 try {
   localStorage.removeItem('deskduo-test-ui');

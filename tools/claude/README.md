@@ -2,7 +2,20 @@
 
 AgentRelay 支持两种运行环境：Windows 本机 Claude Code CLI，以及 WSL 内的 Claude Code CLI。WSL 模式用于接续运行在同一 WSL 发行版、同一 Linux 用户下的 Claude Desktop 本地会话。Windows 网关继续承担手机配对与鉴权，Claude 的历史读取、文件访问和任务执行在 Linux 中完成。
 
-## WSL 内的 Claude Desktop → 手机 → Desktop
+## 0.6.72 手动选择连接方式
+
+同时更新手机和网关，并使用运行 Claude Desktop 的那一套 WSL 发行版和账号。进入 Claude 原有对话，点击顶部两个按钮之一。每条会话分别记住选择，不会因暂时断开自动改用另一种方式。
+
+- **桌面直连** 保持 Claude Desktop 的 Code 页原会话打开。手机沿用桌面当前模型，通过桌面的跨会话收件接口提交文字。图片在 WSL 的 AgentRelay 私有状态目录保存副本，再由 Claude 按当前权限读取。Claude Desktop 会自动附加跨会话来源提示，该提示不能替用户批准工具。
+- **WSL CLI** 由 AgentRelay 启动独立的 Claude Code 进程。适用于新建任务、使用 CLI 模型选项或接续已释放的会话。如果桌面进程仍持有这条会话，先在桌面释放它，随后在手机确认交接。同一条会话只能有一个写入进程。
+
+### 在桌面直连中启用控制
+
+默认直连只读写消息，不改项目配置。如需控制，打开「会话与交接」并选择「开启审批与停止」。它会为当前项目创建临时 `.claude/settings.local.json`，将 Bash 请求改为逐次询问。已经有该文件时会保留原配置，不开启这项控制。不会改写用户级 Claude 设置。需要同一 WSL 用户可执行 `/usr/bin/python3`。
+
+启用后要等一次新输入验证钩子。如果一直显示加载中，重新打开这条桌面会话后发送一条普通消息。手机核对原生收件和实际工具调用。没有验证通过的请求请在桌面处理。手机超时不会自动同意。停止仅针对这一轮，已经发生的副作用不会撤销。关闭控制或正常退出网关时清理本次生成且未被手动改过的设置文件。
+
+## WSL CLI 的交接流程
 
 1. 在 Windows 托盘打开「Claude CLI → 设置 Claude CLI 与允许的项目」，选择「WSL 内 Claude Desktop / CLI」。
 2. 填写运行 Desktop 的 **WSL 发行版名称和 Linux 用户名**。这两个字段必须明确填写。可以在 Windows 终端用 `wsl --list --verbose` 确认发行版；Linux 用户名以启动 Desktop 的实际用户为准。

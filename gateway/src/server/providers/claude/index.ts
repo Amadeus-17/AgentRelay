@@ -2,6 +2,7 @@ import express from 'express';
 import type { ServerMessage } from '../../../shared/protocol.js';
 import type { ClaudeOperation, ClaudeStatus } from '../../../shared/claude.js';
 import { ProviderRpcError } from '../../../shared/provider-rpc.js';
+import { unavailableModels } from './models.js';
 import { ClaudeRuntimeManager } from './runtime.js';
 import type { ClaudeBackend } from './wsl-protocol.js';
 import { ClaudeError, cursorString, pageSize, record } from './state.js';
@@ -112,8 +113,7 @@ export function claudeProvider(options: ClaudeRouterOptions) {
     res.json(raw);
   });
   router.get('/models', async (_req, res) => {
-    res.json({ provider: 'claude', effortSupported: true, data: [{ id: '', label: 'CLI 默认模型' }, { id: 'sonnet', label: 'Sonnet' },
-      { id: 'opus', label: 'Opus' }, { id: 'haiku', label: 'Haiku' }] });
+    res.json(await manager.models().catch(() => unavailableModels()));
   });
   router.get('/projects', async (_req, res) => { res.json({ provider: 'claude', data: await manager.projects() }); });
   router.get('/conversations', async (req, res) => {
@@ -121,7 +121,9 @@ export function claudeProvider(options: ClaudeRouterOptions) {
   });
   router.post('/conversations', async (req, res) => { sendReceipt(res, emitOperation(await manager.create(req.body))); });
   router.get('/conversations/:id/messages', async (req, res) => {
-    res.json(await manager.history(req.params.id, pageSize(req.query.limit), cursorString(req.query.before)));
+    const view = req.query.toolView;
+    res.json(await manager.history(req.params.id, pageSize(req.query.limit), cursorString(req.query.before),
+      view === 'summary' || view === 'detail' ? view : undefined));
   });
   router.get('/conversations/:id/file', async (req, res) => { res.json(await manager.file(req.params.id, req.query.path)); });
   router.get('/conversations/:id/control', async (req, res) => {
@@ -131,6 +133,7 @@ export function claudeProvider(options: ClaudeRouterOptions) {
   router.post('/conversations/:id/send', async (req, res) => { sendReceipt(res, emitOperation(await manager.send(req.params.id, req.body))); });
   router.post('/conversations/:id/respond', async (req, res) => { res.status(202).json(emitOperation(await manager.respond(req.params.id, req.body))); });
   router.post('/conversations/:id/stop', async (req, res) => { res.status(202).json(emitOperation(await manager.stop(req.params.id, req.body))); });
+  router.post('/conversations/:id/desktop', async (req, res) => { res.status(202).json(emitOperation(await manager.desktop(req.params.id, req.body))); });
   router.post('/conversations/:id/release', async (req, res) => { res.status(202).json(emitOperation(await manager.release(req.params.id, req.body))); });
   router.get('/operations/:id', async (req, res) => { res.json(await manager.getOperation(req.params.id)); });
   router.use((error: unknown, _req: express.Request, res: express.Response, next: express.NextFunction) => {
@@ -167,6 +170,10 @@ export function claudeProvider(options: ClaudeRouterOptions) {
           const { conversationId, ...body } = params;
           return emitOperation(await manager.respond(conversationId, body));
         }
+        case 'provider/claude/desktop': {
+          const { conversationId, ...body } = params;
+          return emitOperation(await manager.desktop(conversationId, body));
+        }
         case 'provider/claude/release': {
           const { conversationId, ...body } = params;
           return emitOperation(await manager.release(conversationId, body));
@@ -189,5 +196,9 @@ export function claudeProvider(options: ClaudeRouterOptions) {
     }
   }
 
-  return { router, close: () => manager.close(), rpc, statusSnapshot };
+  const reads = {
+    list: (limit: number, cursor?: string) => manager.list(limit, cursor),
+    history: (id: string, limit: number, before?: string) => manager.history(id, limit, before, 'summary'),
+  };
+  return { router, close: () => manager.close(), rpc, statusSnapshot, reads };
 }

@@ -2,6 +2,13 @@
 
 桌面宿主启动 Sidecar，用户级 Hook 上报状态并在同一执行链中投递补充消息。接入使用 Google 官方机制。[Sidecar](https://antigravity.google/docs/sidecars/) · [Hook](https://antigravity.google/docs/hooks/#managing-hooks-in-the-antigravity-app)
 
+## 0.6.66 消息投递
+
+- 普通发送、跟随桌面和指定模型发送采用桌面端的 NEXT_INVOCATION。后台任务会继续运行。前台任务中的补充文字通过下一次 PreInvocation 生效。
+- 选择「排队」才使用 WHEN_IDLE。手机可管理电脑端尚未投递的消息，以及 Antigravity 已接收且仍在等待空闲的消息。手机和电脑端都要更新，旧版本会隐藏管理按钮。
+- 桌面端已接收的消息必须匹配原对话、用户消息、操作编号、正文与发送回执。适配器只读桌面端的待投递记录，通过原生接口取消。立即发送会先校验模型和附件，确认撤回成功、原对话未推进后，用原操作编号提交。两步之间如果连接中断，请先核对原对话和草稿。不会自动重试。
+- 取消排队只处理选中的消息，不会停止正在执行的任务。升级不会自动重发旧消息。
+
 ## 在管理器启用或关闭
 
 安装包默认关闭。安装后，在 AgentRelay 托盘菜单选择「让手机控制 Antigravity」并确认，即可授权同一个 Windows 用户下的 Antigravity 桌面会话。勾选后再次点击就会关闭。无需逐个填写项目 UUID。

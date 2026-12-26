@@ -6,10 +6,48 @@ import { openCodexDraft } from '../codex-drafts';
 import { antigravityNewChatKey, gateway, isGatewayReadInterrupted, type AntigravityConversation, type AntigravityCreateOperation, type AntigravityGatewayError, type AntigravityProject } from '../gateway';
 import { createAntigravityTransport } from '../provider-actions';
 import { ChoiceSheet } from './ChoiceSheet';
-import { ChevronDown, FolderIcon } from './icons';
+import { AgentGlyph, BrainIcon, ChevronDown, FileIcon, FolderIcon, SparkIcon, TerminalIcon } from './icons';
+import { resolveStarterDraft, type StarterUndoState } from './NewConversation';
 import type { ChatActions, ChatModel } from './types';
+import './new-chat.css';
+
+const antigravityStarters = [
+  {
+    key: 'plan',
+    tone: 'plan',
+    icon: BrainIcon,
+    title: '规划方案',
+    sub: '拆解任务与清晰实现路径',
+    prompt: '请先调研当前项目相关代码，帮我制定一份清晰的实现方案再动手：\n',
+  },
+  {
+    key: 'module',
+    tone: 'read',
+    icon: FileIcon,
+    title: '读懂模块',
+    sub: '理清调用链与核心状态流',
+    prompt: '请帮我梳理这个项目的核心模块关系、主要调用链和关键状态流转。',
+  },
+  {
+    key: 'diagnose',
+    tone: 'terminal',
+    icon: TerminalIcon,
+    title: '排查问题',
+    sub: '分析现象并验证修复方案',
+    prompt: '帮我诊断下面这个问题，先查清根因，再给出可验证的修复方案：\n',
+  },
+  {
+    key: 'polish',
+    tone: 'search',
+    icon: SparkIcon,
+    title: '优化界面',
+    sub: '打磨视觉层次与交互细节',
+    prompt: '请审视当前页面的视觉层次、响应式布局和交互细节，提出并实施优化：\n',
+  },
+] as const;
 
 export const antigravityNewChatId = 'antigravity-unsent-chat';
+const antigravityStarterPrompts = antigravityStarters.map(item => item.prompt);
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const maxPrompt = 4000;
 const operationTimeout = 60_000;
@@ -19,7 +57,7 @@ const uncertainNotice = '创建结果还没确认。草稿已保留，请核对�
 const rejectedBeforeCreation = new Set([
   'INVALID_REQUEST', 'invalid_request', 'SESSION_EXPIRED', 'GATEWAY_CHANGED', 'OFFLINE', 'NOT_SENT',
   'forbidden', 'project_not_verified', 'invalid_text', 'RATE_LIMIT', 'unsupported', 'unconfigured',
-  'provider_unconfigured', 'create_unavailable', 'operation_conflict',
+  'provider_unconfigured', 'create_unavailable', 'operation_conflict', 'state_changed',
 ]);
 type Pending = {
   opId: string; projectId: string; text: string; model: string; startedAt: number;
@@ -71,7 +109,14 @@ export function NewAntigravityConversation({ origin, connected, canCreate = true
   const [projectCheck, setProjectCheck] = useState(0);
   const [showProjects, setShowProjects] = useState(false);
   const [historicalModels, setHistoricalModels] = useState<string[]>();
-  const [modelId, setModelId] = useState(selection.pending?.model ?? antigravityDefaultModel);
+  const [menu, setMenu] = useState<Awaited<ReturnType<typeof gateway.listAntigravityProjects>>['modelMenu']>();
+  const [modelId, setModelId] = useState(selection.pending?.model ?? '');
+  const desktop = menu?.models.find(row => row.id === menu.desktopId);
+  const available = menu?.models.length ? menu.models :
+    [...new Set([antigravityDefaultModel, ...(historicalModels ?? [])])]
+      .filter(id => !/^gemini-pro-(?:coordinator|orchestrator)/.test(id))
+      .map(id => ({ id, label: antigravityObservedModelLabel(id, []) ?? id }));
+  const chosen = modelId || (desktop ? 'follow-desktop' : available[0]?.id ?? antigravityDefaultModel);
   const [error, setError] = useState('');
   const [checking, setChecking] = useState(false);
   const query = useRef<string | undefined>(undefined);
@@ -81,7 +126,12 @@ export function NewAntigravityConversation({ origin, connected, canCreate = true
   const writeApi = useMemo(() => createAntigravityTransport(channel), [channel]);
   const draft = useMemo(() => openCodexDraft(origin, antigravityNewChatId, 'antigravity'), [origin]);
   const current = useSyncExternalStore(draft.subscribe, draft.get);
+  const [starterUndo, setStarterUndo] = useState<StarterUndoState>();
   const project = projectList?.find(item => item.id === selection.projectId);
+
+  useEffect(() => {
+    if (starterUndo && current.text !== starterUndo.applied) setStarterUndo(undefined);
+  }, [current.text, starterUndo]);
 
   useEffect(() => {
     mounted.current = true;
@@ -105,6 +155,7 @@ export function NewAntigravityConversation({ origin, connected, canCreate = true
           items.set(id, { id, name: item.name });
         }
       }
+      if (Array.isArray(result.modelMenu?.models)) setMenu(result.modelMenu);
       setProjectList([...items.values()]);
     }).catch(failure => {
       if (!active) return;
@@ -118,14 +169,14 @@ export function NewAntigravityConversation({ origin, connected, canCreate = true
   const modelConversations = useRef(conversations);
   modelConversations.current = conversations;
   useEffect(() => {
-    if (!connected || !canCreate) return;
+    if (!connected || !canCreate || !projectList || menu?.models.length) return;
     let active = true;
     setHistoricalModels(undefined);
     void readHistoricalAntigravityModels(origin, modelConversations.current, () => active).then(models => {
       if (active) setHistoricalModels(models);
     });
     return () => { active = false; };
-  }, [canCreate, connected, modelScanKey, origin]);
+  }, [canCreate, connected, modelScanKey, origin, projectList, menu]);
 
   const save = useCallback((next: Selection, requirePersistence = false) => {
     try { writeCriticalStorage(antigravityNewChatKey(origin), JSON.stringify(next)); }
@@ -203,7 +254,7 @@ export function NewAntigravityConversation({ origin, connected, canCreate = true
   const actions: ChatActions = {
     loadOlder() {}, stop() {}, answer() {},
     selectNextModel: connected && canCreate ? id => {
-      if (!receipt.current.pending && [antigravityDefaultModel, ...(historicalModels ?? [])].includes(id)) {
+      if (!receipt.current.pending && (id === '' && desktop || available.some(item => item.id === id))) {
         setModelId(id);
         setError('');
       }
@@ -218,7 +269,7 @@ export function NewAntigravityConversation({ origin, connected, canCreate = true
         setError('首条消息最多 4,000 字，且不能包含空字符。');
         return false;
       }
-      const pending: Pending = { opId: crypto.randomUUID(), projectId, text: value, model: modelId,
+      const pending: Pending = { opId: crypto.randomUUID(), projectId, text: value, model: chosen,
         phase: 'submitting', startedAt: Date.now() };
       if (!save({ projectId, pending }, true)) {
         setError('手机无法保存这次操作的记录，请稍后重试。草稿已保留。');
@@ -268,8 +319,9 @@ export function NewAntigravityConversation({ origin, connected, canCreate = true
   };
 
   const pending = selection.pending;
-  const selectedModel = pending?.model ?? modelId;
-  const modelLabel = antigravityObservedModelLabel(selectedModel, []) ?? selectedModel;
+  const following = (pending?.model ?? chosen) === 'follow-desktop';
+  const selectedModel = following ? desktop?.id ?? '' : pending?.model ?? chosen;
+  const modelLabel = antigravityObservedModelLabel(selectedModel, available) ?? selectedModel;
   const chat: ChatModel = {
     thread: { id: antigravityNewChatId, agent: 'antigravity',
       ref: { gateway: origin, provider: 'antigravity', conversationId: antigravityNewChatId },
@@ -277,8 +329,8 @@ export function NewAntigravityConversation({ origin, connected, canCreate = true
     messages: [], running: false, hasOlder: false, loadingOlder: false, loading: false, requests: [],
     model: modelLabel,
     nextModel: { label: modelLabel, selected: selectedModel,
-      options: [...new Set([antigravityDefaultModel, selectedModel, ...(historicalModels ?? [])])]
-        .map(id => ({ id, label: antigravityObservedModelLabel(id, []) ?? id })) },
+      following, desktopLabel: desktop?.label,
+      options: desktop ? [{ id: '', label: '跟随桌面' }, ...available] : available },
     showUsage: false, ready: connected && canCreate && Boolean(project),
     working: Boolean(pending && pending.phase !== 'unknown'), uncertain: pending?.phase === 'unknown',
     notice: pending?.phase === 'unknown' ? uncertainNotice : pending?.phase === 'submitted' ? '已提交，正在等待原对话创建。'
@@ -286,25 +338,70 @@ export function NewAntigravityConversation({ origin, connected, canCreate = true
     error: error || projectError, draft: current.text,
     capabilities: { send: true, queue: false, steer: false, stop: false, approve: false },
   };
+  const starterDisabled = Boolean(pending);
+  const activeStarterUndo = starterUndo && current.text === starterUndo.applied ? starterUndo : undefined;
+  const applyStarter = (item: { title: string; prompt: string }) => {
+    if (starterDisabled) return;
+    const resolved = resolveStarterDraft(draft.get().text, item, antigravityStarterPrompts, activeStarterUndo);
+    if (!resolved) return;
+    draft.edit(resolved.next);
+    setStarterUndo(resolved.undo);
+  };
+  const undoStarter = () => {
+    if (starterDisabled || !activeStarterUndo) return;
+    draft.edit(activeStarterUndo.previous);
+    setStarterUndo(undefined);
+  };
   const intro = <main className="dd-new-chat">
-    <section>
-      <p className="dd-new-label">项目</p>
-      <button type="button" className="dd-model-option" aria-label="选择项目" aria-haspopup="dialog"
-        disabled={!connected || !canCreate || Boolean(pending) || !projectList?.length} onClick={() => setShowProjects(true)}>
-        <FolderIcon size={18} /><span>{project?.name ?? (!connected || !canCreate || projectList ? '选择项目' : '正在读取项目…')}</span><ChevronDown size={14} />
-      </button>
-      {connected && !canCreate && !pending && <p className="dd-notice" role="status">电脑暂时无法新建 Antigravity 对话。</p>}
-      {projectList?.length === 0 && <p className="dd-notice" role="status">电脑当前没有可选的 Antigravity 项目。</p>}
-      {pending && <button type="button" className="dd-chip" onClick={() => void check()}
-        disabled={checking || !connected}>核对创建结果</button>}
-    </section>
+    <div className="dd-new-shell">
+      <header className="dd-new-hero">
+        <span className="dd-agent-logo dd-new-glyph" data-provider="antigravity" aria-hidden="true"><AgentGlyph agent="antigravity" size={24} /></span>
+        <h2>Antigravity</h2>
+        <p className="dd-new-sub">选择已启用项目，发首条消息即可创建</p>
+      </header>
+      <div className="dd-new-project">
+        <button type="button" className="dd-model-option dd-picker-trigger" aria-label="选择项目" aria-haspopup="dialog"
+          disabled={!connected || !canCreate || Boolean(pending) || !projectList?.length} onClick={() => setShowProjects(true)}>
+          <FolderIcon size={16} /><span>{project?.name ?? (!connected || !canCreate || projectList ? '选择项目' : '正在读取项目…')}</span><ChevronDown size={14} />
+        </button>
+      </div>
+      <div className="dd-starter-grid" aria-label="快捷开场">
+        {antigravityStarters.map(item => {
+          const Icon = item.icon;
+          const active = current.text === item.prompt || activeStarterUndo?.title === item.title;
+          return <button type="button" key={item.key} className="dd-starter-tile"
+            data-active={active ? 'true' : undefined}
+            disabled={starterDisabled}
+            onClick={() => applyStarter(item)}>
+            <span className="dd-starter-head">
+              <span className="dd-starter-icon" data-tone={item.tone} aria-hidden="true"><Icon size={14} /></span>
+              <strong className="dd-starter-title">{item.title}</strong>
+            </span>
+            <small className="dd-starter-sub">{item.sub}</small>
+          </button>;
+        })}
+      </div>
+      {activeStarterUndo && <div className="dd-starter-undo" role="status">
+        <span>{activeStarterUndo.mode === 'append'
+          ? `已追加「${activeStarterUndo.title}」，原草稿已保留`
+          : `已切换为「${activeStarterUndo.title}」`}</span>
+        <button type="button" className="dd-starter-undo-btn" disabled={starterDisabled} onClick={undoStarter}>撤销</button>
+      </div>}
+      {connected && !canCreate && !pending && <p className="dd-notice dd-new-notice" role="status">电脑暂时无法新建 Antigravity 对话。</p>}
+      {projectList?.length === 0 && <p className="dd-notice dd-new-notice" role="status">电脑当前没有可选的 Antigravity 项目。</p>}
+      {pending && <div className="dd-new-actions"><button type="button" className="dd-chip" onClick={() => void check()}
+        disabled={checking || !connected}>核对创建结果</button></div>}
+    </div>
     {showProjects && <ChoiceSheet title="选择项目" onClose={() => setShowProjects(false)}>
-      <div className="dd-model-list">
-        {projectList?.map(item => <button type="button" className="dd-model-option"
-          aria-pressed={item.id === project?.id} key={item.id}
-          onClick={() => { save({ projectId: item.id }); setError(''); setShowProjects(false); }}>
-          <strong>{item.name}</strong>{item.id === project?.id && <span className="dd-choice-tick" aria-hidden="true">✓</span>}
-        </button>)}
+      <div className="dd-sheet-group">
+        <div className="dd-model-list">
+          {projectList?.map(item => <button type="button" className="dd-model-option"
+            aria-pressed={item.id === project?.id} key={item.id}
+            onClick={() => { save({ projectId: item.id }); setError(''); setShowProjects(false); }}>
+            <span className="dd-option-body"><strong>{item.name}</strong></span>
+            {item.id === project?.id && <span className="dd-choice-tick" aria-hidden="true">✓</span>}
+          </button>)}
+        </div>
       </div>
     </ChoiceSheet>}
   </main>;

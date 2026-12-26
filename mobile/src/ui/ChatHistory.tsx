@@ -1,6 +1,6 @@
 import { elementScroll, observeElementOffset, useVirtualizer, type VirtualizerOptions } from '@tanstack/react-virtual';
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { MarkdownText, type MarkdownLink } from '../../../gateway/src/client/components/MarkdownText';
+import { MarkdownText, type MarkdownLink } from './MarkdownText';
 import { activityGroupSummary, liveReplyUpdates, historyRows, replyPreview, typedReplyLength, typingInterval, type HistoryRow, type LiveReply } from './chat-history';
 import { stamp } from './format';
 import { thinkingGroupLabel } from './chat-history';
@@ -8,14 +8,55 @@ import { questionIntro } from '../codex-async-questions';
 import { conversationKey, type ConversationRef } from '../conversation-ref';
 import { markdownHistoryImage } from '../history-media';
 import { readingPositions, type ReadingPosition } from '../reading-positions';
-import { AgentGlyph, BrainIcon, ChevronDown, ChevronRight, FileIcon, SparkIcon, TerminalIcon } from './icons';
+import { AgentGlyph, BrainIcon, ChevronDown, ChevronRight, FileIcon, SearchIcon, SparkIcon, TerminalIcon } from './icons';
 import type { AgentId, ChatActions, ChatMessageModel } from './types';
 import { HistoryFileLink, HistoryImage } from './HistoryImage';
 
-function stepIcon(label?: string) {
-  if (/命令|终端/.test(label ?? '')) return <TerminalIcon size={14} />;
-  if (/文件|修改/.test(label ?? '')) return <FileIcon size={14} />;
-  return <SparkIcon size={14} />;
+type StepTone = 'terminal' | 'read' | 'edit' | 'search' | 'web' | 'plan' | 'spark';
+
+function classifyStep(label?: string): StepTone {
+  const text = label ?? '';
+  if (/命令|终端|bash|shell|exec|run/i.test(text)) return 'terminal';
+  if (/读取|查看|读文件|read|cat|view|inspect|打开/i.test(text)) return 'read';
+  if (/修改|编辑|写入|创建|文件|patch|edit|write|apply|更新/i.test(text)) return 'edit';
+  if (/搜索|查找|检索|grep|glob|find|search/i.test(text)) return 'search';
+  if (/网页|网络|fetch|web|http|url/i.test(text)) return 'web';
+  if (/计划|规划|任务|todo|plan/i.test(text)) return 'plan';
+  return 'spark';
+}
+
+function StepBadge({ label }: { label?: string }) {
+  const tone = classifyStep(label);
+  let icon;
+  if (tone === 'terminal') icon = <TerminalIcon size={12} />;
+  else if (tone === 'search') icon = <SearchIcon size={12} />;
+  else if (tone === 'read') {
+    icon = <svg width={12} height={12} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M2.5 12s3.5-6 9.5-6 9.5 6 9.5 6-3.5 6-9.5 6-9.5-6-9.5-6z" /><circle cx="12" cy="12" r="2.8" />
+    </svg>;
+  } else if (tone === 'edit') {
+    icon = <FileIcon size={12} />;
+  } else if (tone === 'web') {
+    icon = <svg width={12} height={12} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <circle cx="12" cy="12" r="8.5" /><path d="M3.5 12h17M12 3.5a13 13 0 0 1 0 17M12 3.5a13 13 0 0 0 0 17" />
+    </svg>;
+  } else if (tone === 'plan') {
+    icon = <svg width={12} height={12} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M9 6h11M9 12h11M9 18h11M4 6l1.5 1.5L7.5 5M4 12l1.5 1.5L7.5 11M4 18l1.5 1.5L7.5 17" />
+    </svg>;
+  } else {
+    icon = <SparkIcon size={12} />;
+  }
+  return <span className="dd-step-badge" data-tone={tone} aria-hidden="true">{icon}</span>;
+}
+
+function ActivityLead({ active }: { active: boolean }) {
+  if (active) return <span className="dd-activity-lead dd-activity-lead-running" aria-hidden="true"><span className="dd-activity-dot" data-state="running" /></span>;
+  return <span className="dd-activity-lead" aria-hidden="true">
+    <svg width={13} height={13} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="m5 12.5 4.2 4.2L19 7" />
+    </svg>
+  </span>;
 }
 
 type DetailsState = 'loading' | 'retry';
@@ -39,13 +80,13 @@ const Activity = memo(function Activity({ message, open, detail, loadDetails, on
   const disclosure = expandable && (open ? <ChevronDown size={14} /> : <ChevronRight size={14} />);
   const toggle = { type: 'button' as const, 'aria-expanded': open, disabled: !expandable, onClick: () => onToggle(message) };
   if (thinking) return <>
-    <button className="dd-think" {...toggle}><BrainIcon size={14} /><span>{label}</span>{disclosure}</button>
+    <button className="dd-think" {...toggle}><span className="dd-activity-lead" aria-hidden="true"><BrainIcon size={13} /></span><span>{label}</span>{disclosure}</button>
     {open && text && <div className="dd-think-body">{text}</div>}
     {tip}
   </>;
   return <div className="dd-steps">
     <button className="dd-step" {...toggle}>
-      {stepIcon(message.label)}<b>{message.label ?? '步骤'}</b>
+      <StepBadge label={message.label} /><b>{message.label ?? '步骤'}</b>
       {(message.commandPreview || message.text) && <span>{message.commandPreview || message.text.split('\n', 1)[0]}</span>}{disclosure}
     </button>
     {open && text && <pre className="dd-step-detail">{text}</pre>}
@@ -103,10 +144,17 @@ function estimate(row: HistoryRow | undefined): number {
   return 28 + lines * 23;
 }
 
+function bottomThreshold(scrollHeight: number, clientHeight: number): number {
+  const overflow = scrollHeight - clientHeight;
+  if (overflow <= 0) return 2;
+  return Math.min(24, Math.max(2, Math.floor(overflow * 0.25)));
+}
+
 function ActivityGroup({ items, expanded, onToggle }: { items: ChatMessageModel[]; expanded: boolean; onToggle: () => void }) {
   const { title, preview } = activityGroupSummary(items);
-  return <button type="button" className="dd-activity-group" aria-expanded={expanded} onClick={onToggle}>
-    {stepIcon(title)}<b>{title}</b>{preview && <span title={preview}>{preview}</span>}
+  const running = title.startsWith('正在');
+  return <button type="button" className="dd-activity-group" data-running={running || undefined} aria-expanded={expanded} onClick={onToggle}>
+    <ActivityLead active={running} /><b>{title}</b>{preview && <span title={preview}>{preview}</span>}
     {expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
   </button>;
 }
@@ -189,19 +237,21 @@ interface HistoryProps {
   ready: boolean;
   loadOlder: ChatActions['loadOlder'];
   loadDetails?: ChatActions['loadDetails'];
+  telemetry?: { text: string; onOpen: () => void };
 }
 
 export function ChatHistory(props: HistoryProps) {
   return <ChatHistoryPanel key={props.conversationRef ? conversationKey(props.conversationRef) : ''} {...props} />;
 }
 
-function ChatHistoryPanel({ conversationRef, cwd, messages, agent, agentName, hasOlder, loadingOlder, loading, ready, loadOlder, loadDetails }: HistoryProps) {
+function ChatHistoryPanel({ conversationRef, cwd, messages, agent, agentName, hasOlder, loadingOlder, loading, ready, loadOlder, loadDetails, telemetry }: HistoryProps) {
   const claude = agent === 'claude';
   const scroller = useRef<HTMLDivElement>(null);
   const following = useRef(true);
   const [followOnAppend, setFollowOnAppend] = useState(true);
   const initialPositioned = useRef(false);
   const lastOffset = useRef(0);
+  const lastClientHeight = useRef(0);
   const [scope] = useState(conversationRef);
   const [savedPosition] = useState(() => scope && readingPositions.get(scope));
   const restore = useRef({ pages: 0, lastPage: '' });
@@ -223,6 +273,12 @@ function ChatHistoryPanel({ conversationRef, cwd, messages, agent, agentName, ha
   const previousThinkingGroups = useRef(new Map<string, string>());
   const rows = useMemo(() => historyRows(messages, hasOlder, openedGroups, previousGroups.current,
     previousThinkingGroups.current), [messages, hasOlder, openedGroups]);
+  const lastAssistantKey = useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i]?.kind === 'assistant') return messages[i]!.key;
+    }
+    return undefined;
+  }, [messages]);
   const getScrollElement = useCallback(() => scroller.current, []);
   const getItemKey = useCallback((index: number) => rows[index].key, [rows]);
   const estimateSize = useCallback((index: number) => estimate(rows[index]), [rows]);
@@ -321,15 +377,28 @@ function ChatHistoryPanel({ conversationRef, cwd, messages, agent, agentName, ha
 
   useLayoutEffect(() => {
     const root = scroller.current;
-    if (!root || typeof ResizeObserver !== 'function') return;
-    let previousHeight = root.clientHeight;
+    if (!root) return;
+    lastClientHeight.current = root.clientHeight;
+    if (typeof ResizeObserver !== 'function') return;
     const observer = new ResizeObserver(() => {
       const height = root.clientHeight;
+      const previousHeight = lastClientHeight.current;
       if (height === previousHeight) return;
-      // scrollTop can already reflect a jump before the browser dispatches its scroll event.
-      const wasAtEnd = root.scrollHeight - previousHeight - root.scrollTop <= 1;
-      previousHeight = height;
-      if (initialPositioned.current && following.current && wasAtEnd) virtual.scrollToEnd();
+      const offset = Math.max(0, root.scrollTop);
+      // Use the pre-resize height to tell whether the reader was already at the bottom
+      // before the container shrank (e.g., docked IME opening or multiline composer growth).
+      const wasAtEnd = previousHeight > 0 &&
+        root.scrollHeight - previousHeight - offset <= bottomThreshold(root.scrollHeight, previousHeight);
+      lastClientHeight.current = height;
+      if (initialPositioned.current && following.current && wasAtEnd && height < previousHeight) {
+        observedTop.current = root.scrollTop;
+        virtual.scrollToEnd();
+        const maxTop = Math.max(0, root.scrollHeight - height);
+        if (maxTop > root.scrollTop) {
+          root.scrollTop = maxTop;
+          observedTop.current = root.scrollTop;
+        }
+      }
     });
     observer.observe(root);
     return () => observer.disconnect();
@@ -385,7 +454,23 @@ function ChatHistoryPanel({ conversationRef, cwd, messages, agent, agentName, ha
     onWheel={userReading} onPointerDown={userReading} onKeyDown={userReading} onScroll={event => {
     const el = event.currentTarget;
     const offset = Math.max(0, el.scrollTop);
-    const follow = el.scrollHeight - el.clientHeight - offset <= 1;
+    const height = el.clientHeight;
+    const previousHeight = lastClientHeight.current;
+    if (previousHeight > 0 && height !== previousHeight) {
+      const wasAtEnd = el.scrollHeight - previousHeight - offset <= bottomThreshold(el.scrollHeight, previousHeight);
+      lastClientHeight.current = height;
+      if (initialPositioned.current && following.current && wasAtEnd && height < previousHeight) {
+        observedTop.current = el.scrollTop;
+        virtual.scrollToEnd();
+        const maxTop = Math.max(0, el.scrollHeight - height);
+        if (maxTop > el.scrollTop) {
+          el.scrollTop = maxTop;
+          observedTop.current = el.scrollTop;
+        }
+        return;
+      }
+    }
+    const follow = el.scrollHeight - height - offset <= bottomThreshold(el.scrollHeight, height);
     if (follow !== following.current) { following.current = follow; setFollowOnAppend(follow); }
     if (offset < 60 && offset < lastOffset.current && hasOlder && !loadingOlder) loadOlder();
     lastOffset.current = offset;
@@ -407,23 +492,44 @@ function ChatHistoryPanel({ conversationRef, cwd, messages, agent, agentName, ha
           {row.kind === 'older' ? <div className="dd-older">
             <button type="button" disabled={loadingOlder} onClick={loadOlder}>{loadingOlder ? '正在加载…' : '加载更早的消息'}</button>
           </div> : row.kind === 'stamp' ? <div className="dd-sep">{stamp(row.at)}</div>
-            : row.kind === 'author' ? <div className="dd-msg-who">
-              <span className="dd-agent-logo"><AgentGlyph agent={agent} size={14} /></span>{agentName.toUpperCase()}
+            : row.kind === 'author' ? <div className="dd-msg-who" data-provider={agent}>
+              <span className="dd-agent-logo"><AgentGlyph agent={agent} size={10.5} /></span>{agentName.toUpperCase()}
             </div> : row.kind === 'activities' ? <ActivityGroup items={row.items} expanded={openedGroups.has(row.key)} onToggle={() => toggleGroup(row.key)} />
             : row.kind === 'thinkingGroup' ? <div className="dd-activity-entry">
               <button type="button" className="dd-think" aria-expanded={openedGroups.has(row.key)} onClick={() => toggleGroup(row.key)}>
-                <BrainIcon size={14} /><span>{thinkingGroupLabel(row.items)}</span>
+                <span className="dd-activity-lead" aria-hidden="true"><BrainIcon size={13} /></span><span>{thinkingGroupLabel(row.items)}</span>
                 {openedGroups.has(row.key) ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
               </button>
             </div>
             : row.message.kind === 'activity' || row.message.kind === 'thinking'
               ? <div className="dd-activity-entry"><Activity message={row.message} open={opened.has(row.message.key)} detail={details.get(row.message.key)}
                 onToggle={toggle} onRetry={requestDetails} loadDetails={loadDetails} /></div>
-              : <Prose message={row.message} revealed={reveal.get(row.message.key)} origin={conversationRef?.gateway} cwd={cwd} conversation={conversationRef} />}
+              : <>
+                <Prose message={row.message} revealed={reveal.get(row.message.key)} origin={conversationRef?.gateway} cwd={cwd} conversation={conversationRef} />
+                {telemetry && row.message.key === lastAssistantKey && !row.message.streaming && !reveal.has(row.message.key) && (
+                  <div className="dd-turn-telemetry">
+                    <button type="button" className="dd-turn-telemetry-btn" onClick={telemetry.onOpen}>
+                      <span>{telemetry.text}</span>
+                      <ChevronRight size={12} />
+                    </button>
+                  </div>
+                )}
+              </>}
         </div>;
       })}
     </div>}
-    {!messages.length && <div className="dd-empty" role="status">{loading ? '正在读取对话…' : '这个对话还没有消息'}</div>}
+    {!messages.length && <div className="dd-empty dd-chat-empty" role="status" data-loading={loading || undefined}>
+      {loading ? <div className="dd-chat-loading-pill">
+        <span className="dd-chat-loading-spinner" aria-hidden="true" />
+        <span>正在读取对话…</span>
+      </div> : <>
+        <span className="dd-agent-logo dd-chat-empty-glyph" data-provider={agent} aria-hidden="true">
+          <AgentGlyph agent={agent} size={24} />
+        </span>
+        <strong className="dd-chat-empty-title">{agentName}</strong>
+        <p className="dd-chat-empty-caption">这个对话还没有消息</p>
+      </>}
+    </div>}
   </div>;
   if (!claude) return history;
   return <div className="dd-claude-history">

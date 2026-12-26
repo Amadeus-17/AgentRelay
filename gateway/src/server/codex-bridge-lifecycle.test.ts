@@ -103,6 +103,24 @@ describe('Desktop-owned backend lifecycle', () => {
     expect(spawn).not.toHaveBeenCalled();
   });
 
+  it('paces idle discovery and resumes fast retries when a foreground client returns', async () => {
+    await expect(bridge.ensureStarted()).rejects.toThrow();
+    await vi.advanceTimersByTimeAsync(30_000);
+    vi.mocked(desktopBridge.connect).mockClear();
+    await vi.advanceTimersByTimeAsync(9500);
+    expect(desktopBridge.connect).not.toHaveBeenCalled();
+    await expect(bridge.ensureStarted()).rejects.toThrow();
+    vi.mocked(desktopBridge.connect).mockImplementationOnce(async () => {
+      desktopBridge.emit('connected');
+      return true;
+    });
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(bridge.getStatus()).toBe('ready');
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(desktopBridge.connect).toHaveBeenCalledTimes(2);
+    expect(desktopBridge.request).not.toHaveBeenCalled();
+  });
+
   it('cancels reconnection on shutdown and rejects later requests', async () => {
     await expect(bridge.ensureStarted()).rejects.toThrow();
     bridge.shutdown();

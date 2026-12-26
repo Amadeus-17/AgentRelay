@@ -7,6 +7,7 @@ using System.Drawing;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Security;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -22,7 +23,8 @@ internal sealed partial class TrayManager
     private ToolStripMenuItem startAtLogin;
     private ToolStripMenuItem restartCodex;
     private bool recoveryNeeded;
-    private bool recoveryBusy;
+    private RecoveryWindow recoveryWindow;
+    private bool recoveryBusy { get { return recoveryWindow != null; } }
     private bool inspectingDesktop;
     private bool desktopCanRestart;
     private DateTime nextDesktopInspection;
@@ -100,7 +102,9 @@ internal sealed partial class TrayManager
                 nextDesktopInspection = DateTime.UtcNow.AddSeconds(60);
                 QueueTrayWork(_ =>
                 {
-                    var inspection = RunCodexDesktop("Inspect");
+                    Dictionary<string, object> inspection = null;
+                    try { inspection = RunCodexDesktop("Inspect"); }
+                    catch (Exception error) { WriteTrayDiagnostic("Codex inspection failed: " + error.GetType().Name); }
                     OnUi(() =>
                     {
                         inspectingDesktop = false;
@@ -114,72 +118,104 @@ internal sealed partial class TrayManager
         UpdateRecoveryMenuItem();
     }
 
+    private static void ShowRecoveryMessage(string message)
+    {
+        MessageBox.Show(message, "AgentRelay", MessageBoxButtons.OK, MessageBoxIcon.Information);
+    }
+
     private void UpdateRecoveryMenuItem()
     {
-        restartCodex.Available = recoveryNeeded && desktopCanRestart;
-        restartCodex.Enabled = !recoveryBusy;
+        restartCodex.Available = recoveryBusy || (recoveryNeeded && desktopCanRestart);
+        restartCodex.Text = !recoveryBusy ? "重启 Codex 并接入" : "查看 Codex 接入窗口";
     }
 
     private void BeginCodexRecovery()
     {
-        if (recoveryBusy || !recoveryNeeded) return;
-        recoveryBusy = true;
-        UpdateRecoveryMenuItem();
-        QueueTrayWork(_ =>
+        try
         {
-            var inspected = RunCodexDesktop("Inspect");
-            var state = RecoveryField(inspected, "status");
-            var instance = RecoveryField(inspected, "instance");
-            var startedAt = RecoveryField(inspected, "startedAt");
-            var valid = state == "running" && Regex.IsMatch(instance, "^[0-9a-f]{64}$") &&
-                Regex.IsMatch(startedAt, "^[0-9-]{10}T[0-9:.]{8,18}Z$");
-            var tasks = valid ? ReadDesktopTasks(startedAt) : null;
-            OnUi(() =>
+            if (recoveryWindow != null && !recoveryWindow.IsDisposed)
             {
-                if (!recoveryNeeded || state == "ready") { FinishCodexRecovery(null); return; }
-                if (!valid) { FinishCodexRecovery("无法确认当前的 Codex Desktop 进程，请稍后再试。"); return; }
-                if (tasks == null) { FinishCodexRecovery("无法核实 Codex Desktop 正在运行的任务。请稍后重试。"); return; }
-                if (!ConfirmCodexRecovery(tasks)) { FinishCodexRecovery(null); return; }
-                RestartConfirmedDesktop(instance, startedAt, tasks);
-            });
-        });
-    }
-
-    private void RestartConfirmedDesktop(string instance, string startedAt, List<RecoveryTask> accepted)
-    {
-        QueueTrayWork(_ =>
-        {
-            string message = null;
-            if (!Probe().DesktopReady)
-            {
-                var current = ReadDesktopTasks(startedAt);
-                if (current == null) message = "无法重新核实运行中的任务。请重新查看任务后再确认。";
-                else if (current.GroupBy(task => task.Key).Any(group => group.Count() > accepted.Count(task => task.Key == group.Key)))
-                    message = "确认期间有新的 Codex Desktop 任务开始。请重新查看任务后再确认。";
-                else
-                {
-                    var reply = RunCodexDesktop("Restart", instance);
-                    var state = RecoveryField(reply, "status");
-                    if (state == "changed") message = "Codex Desktop 状态已变化。请重新查看后再操作。";
-                    else if (state != "restarted" && state != "ready") message = "未能完成 Codex Desktop 接入。请检查桌面窗口和托盘的连接状态。";
-                }
+                recoveryWindow.Present();
+                return;
             }
-            OnUi(() => FinishCodexRecovery(message));
-        });
+            var view = new RecoveryWindow(InspectForRecovery, RestartConfirmedDesktop, WriteTrayDiagnostic);
+            recoveryWindow = view;
+            view.FormClosed += (sender, args) => ClearRecoveryWindow(view);
+            UpdateRecoveryMenuItem();
+            view.Present();
+        }
+        catch (Exception error)
+        {
+            WriteTrayDiagnostic("Codex recovery window failed: " + error.GetType().Name);
+            var view = recoveryWindow;
+            ClearRecoveryWindow(view);
+            if (view != null) view.Dispose();
+            MessageBox.Show("无法打开接入窗口，请重新点击托盘中的「重启 Codex 并接入」。",
+                "AgentRelay", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
     }
 
-    private void FinishCodexRecovery(string message)
+    private void ClearRecoveryWindow(RecoveryWindow view)
     {
-        recoveryBusy = false;
+        if (view != recoveryWindow) return;
+        recoveryWindow = null;
         nextDesktopInspection = DateTime.MinValue;
         UpdateRecoveryMenuItem();
         Refresh();
-        if (message != null) ShowRecoveryMessage(message);
     }
 
-    private static void ShowRecoveryMessage(string message)
+    private sealed class RecoveryInspection
     {
-        MessageBox.Show(message, "AgentRelay", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        public string Instance;
+        public string StartedAt;
+        public List<RecoveryTask> Tasks;
+        public string Message;
+    }
+
+    private RecoveryInspection InspectForRecovery()
+    {
+        var inspected = RunCodexDesktop("Inspect");
+        var state = RecoveryField(inspected, "status");
+        if (state == "ready")
+            return new RecoveryInspection { Message = Probe().DesktopReady
+                ? "Codex 已接入，不需要重启。" : "Codex 的本机端口已打开，网关正在尝试接入。请稍后重新检查。" };
+        if (state == "absent")
+            return new RecoveryInspection { Message = "未检测到正在运行的 Codex 桌面端。请打开 Codex 后重新检查。" };
+        var instance = RecoveryField(inspected, "instance");
+        var startedAt = RecoveryField(inspected, "startedAt");
+        if (state != "running" || !Regex.IsMatch(instance, "^[0-9a-f]{64}$") ||
+            !Regex.IsMatch(startedAt, "^[0-9-]{10}T[0-9:.]{8,18}Z$"))
+            return new RecoveryInspection { Message = "无法确认当前 Codex 进程。请检查桌面端状态后重试。" };
+        var tasks = ReadDesktopTasks(startedAt);
+        if (tasks == null)
+            return new RecoveryInspection { Message = "无法读取正在运行的 Codex 任务。未重启，请稍后重新检查。" };
+        return new RecoveryInspection { Instance = instance, StartedAt = startedAt, Tasks = tasks };
+    }
+
+    private string RestartConfirmedDesktop(RecoveryInspection accepted)
+    {
+        var before = Probe();
+        if (!before.IsGateway) return "网关暂时不可用，未重启 Codex。";
+        if (before.DesktopReady) return "Codex 已接入，不需要重启。";
+        var current = ReadDesktopTasks(accepted.StartedAt);
+        if (current == null) return "无法重新核实运行中的任务，未重启 Codex。";
+        if (current.GroupBy(task => task.Key).Any(group => group.Count() > accepted.Tasks.Count(task => task.Key == group.Key)))
+            return "确认期间有新的 Codex 任务开始，未重启。请重新检查后再确认。";
+        var reply = RunCodexDesktop("Restart", accepted.Instance);
+        var state = RecoveryField(reply, "status");
+        WriteTrayDiagnostic("Codex restart returned " + (state.Length > 0 ? state : "unconfirmed"));
+        if (state == "changed") return "Codex 进程已变化，请重新检查后再操作。";
+        if (state != "restarted" && state != "ready")
+            return "没有收到 Codex 重新启动的确认。请检查桌面窗口，再点「重新检查」。";
+
+        // Package activation confirms a launch, not a connected desktop.
+        var until = DateTime.UtcNow.AddSeconds(65);
+        do
+        {
+            if (Probe().DesktopReady) return "Codex 已接入，手机可以继续使用。";
+            Thread.Sleep(1200);
+        } while (DateTime.UtcNow < until);
+        return "Codex 已启动，网关尚未接入。请点「重新检查」查看状态。";
     }
 
     private sealed class RecoveryTask
@@ -216,32 +252,161 @@ internal sealed partial class TrayManager
         return tasks;
     }
 
-    private static bool ConfirmCodexRecovery(List<RecoveryTask> tasks)
+    private sealed class RecoveryWindow : Form
     {
-        using (var view = new Form
+        private readonly Func<RecoveryInspection> inspect;
+        private readonly Func<RecoveryInspection, string> restart;
+        private readonly Action<string> log;
+        private readonly int checkTimeout;
+        private readonly Label message = new Label();
+        private readonly ListBox list = new ListBox();
+        private readonly Button primary = new Button();
+        private readonly Button cancel = new Button();
+        private RecoveryInspection reviewed;
+        private bool restarting;
+
+        public RecoveryWindow(Func<RecoveryInspection> inspect, Func<RecoveryInspection, string> restart,
+            Action<string> log, int checkTimeout = 30000)
         {
-            Text = "重启 Codex 并接入", StartPosition = FormStartPosition.CenterScreen,
-            ClientSize = new Size(560, 340), MinimumSize = new Size(470, 330), MaximizeBox = false, MinimizeBox = false,
-            ShowIcon = false, TopMost = true, AutoScaleMode = AutoScaleMode.Font
-        })
+            this.inspect = inspect;
+            this.restart = restart;
+            this.log = log;
+            this.checkTimeout = checkTimeout;
+            Text = "重启 Codex 并接入";
+            StartPosition = FormStartPosition.Manual;
+            ClientSize = new Size(550, 302);
+            MinimumSize = new Size(465, 300);
+            MaximizeBox = false;
+            MinimizeBox = false;
+            ShowIcon = false;
+            ShowInTaskbar = true;
+            TopMost = true;
+            AutoScaleMode = AutoScaleMode.Font;
+            message.SetBounds(16, 16, 518, 50);
+            message.Anchor = AnchorStyles.Left | AnchorStyles.Top | AnchorStyles.Right;
+            message.Text = "正在检查 Codex 桌面端和运行中的任务…";
+            list.SetBounds(16, 70, 518, 170);
+            list.IntegralHeight = false;
+            list.HorizontalScrollbar = true;
+            list.Anchor = AnchorStyles.Left | AnchorStyles.Top | AnchorStyles.Right | AnchorStyles.Bottom;
+            primary.SetBounds(308, 256, 112, 32);
+            primary.Anchor = AnchorStyles.Bottom | AnchorStyles.Right;
+            primary.Text = "检查中…";
+            primary.Enabled = false;
+            primary.Click += (sender, args) => RunStep();
+            cancel.SetBounds(430, 256, 104, 32);
+            cancel.Anchor = AnchorStyles.Bottom | AnchorStyles.Right;
+            cancel.Text = "取消";
+            cancel.Click += (sender, args) => Close();
+            Controls.AddRange(new Control[] { message, list, primary, cancel });
+            CancelButton = cancel;
+            ActiveControl = cancel;
+            Shown += (sender, args) => RunStep();
+            FormClosing += (sender, args) => {
+                if (restarting && args.CloseReason == CloseReason.UserClosing) args.Cancel = true;
+            };
+        }
+
+        [DllImport("user32.dll")]
+        private static extern bool IsWindowVisible(IntPtr hWnd);
+
+        public void Present()
         {
-            var message = new Label { Location = new Point(15, 15), Size = new Size(530, 58), Anchor = AnchorStyles.Left | AnchorStyles.Top | AnchorStyles.Right,
-                Text = tasks.Count == 0
-                    ? "当前未发现正在运行的 Codex Desktop 任务。AgentRelay 会按 Windows 本机接入方式重新打开 Codex。"
-                    : "以下是正在运行或可能仍在运行的 Codex Desktop 任务。重启可能中断这些任务。" };
-            var list = new ListBox { Location = new Point(15, 77), Size = new Size(530, 210), IntegralHeight = false,
-                Anchor = AnchorStyles.Left | AnchorStyles.Top | AnchorStyles.Right | AnchorStyles.Bottom };
-            list.Items.AddRange(tasks.Select(task => (object)task.Label).ToArray());
-            if (tasks.Count == 0) list.Items.Add("没有发现运行中的任务");
-            var confirm = new Button { Text = "确认重启", DialogResult = DialogResult.OK, Size = new Size(100, 30),
-                Location = new Point(335, 295), Anchor = AnchorStyles.Right | AnchorStyles.Bottom };
-            var cancel = new Button { Text = "取消", DialogResult = DialogResult.Cancel, Size = new Size(100, 30),
-                Location = new Point(445, 295), Anchor = AnchorStyles.Right | AnchorStyles.Bottom };
-            view.Controls.AddRange(new Control[] { message, list, confirm, cancel });
-            view.CancelButton = cancel;
-            view.AcceptButton = cancel;
-            view.ActiveControl = cancel;
-            return view.ShowDialog() == DialogResult.OK;
+            if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+            if (!Visible || !Screen.AllScreens.Any(screen => screen.WorkingArea.IntersectsWith(Bounds)))
+            {
+                var area = Screen.FromPoint(Cursor.Position).WorkingArea;
+                Location = new Point(area.Left + Math.Max(0, (area.Width - Width) / 2),
+                    area.Top + Math.Max(0, (area.Height - Height) / 2));
+            }
+            if (!Visible) Show();
+            // An older updater can start this tray with STARTF_USESHOWWINDOW / SW_HIDE.
+            // On first Show(), WinForms then reports Visible=true while the HWND is hidden.
+            // Reconcile both states on this same form, preserving the pending review.
+            if (!IsWindowVisible(Handle))
+            {
+                Hide();
+                Show();
+            }
+            if (!IsWindowVisible(Handle))
+                throw new InvalidOperationException("Codex recovery window is still hidden.");
+            BringToFront();
+            Activate();
+        }
+
+        private void Report(string text)
+        {
+            reviewed = null;
+            list.Items.Clear();
+            message.Text = text;
+            primary.Text = "重新检查";
+            cancel.Text = "关闭";
+        }
+
+        private async void RunStep()
+        {
+            var accepted = reviewed;
+            reviewed = null;
+            primary.Enabled = false;
+            restarting = accepted != null;
+            cancel.Enabled = !restarting;
+            try
+            {
+                if (restarting)
+                {
+                    log("Codex recovery confirmed");
+                    primary.Text = "接入中…";
+                    message.Text = "正在重新核实任务并等待 Codex 接入，请稍候…";
+                    var result = await System.Threading.Tasks.Task.Run(() => restart(accepted));
+                    if (!IsDisposed) Report(result);
+                    return;
+                }
+
+                log("Codex recovery check started");
+                primary.Text = "检查中…";
+                cancel.Text = "取消";
+                message.Text = "正在检查 Codex 桌面端和运行中的任务…";
+                var check = System.Threading.Tasks.Task.Run(() => inspect());
+                var completed = await System.Threading.Tasks.Task.WhenAny(check, System.Threading.Tasks.Task.Delay(checkTimeout));
+                if (IsDisposed) return;
+                if (completed != check)
+                {
+                    log("Codex recovery check timed out");
+                    Report("检查超时，未重启 Codex。请点「重新检查」。");
+                    return;
+                }
+                var snapshot = await check;
+                if (snapshot.Tasks == null)
+                {
+                    log("Codex recovery check unavailable");
+                    Report(snapshot.Message);
+                    return;
+                }
+                var tasks = snapshot.Tasks;
+                message.Text = tasks.Count == 0
+                    ? "未发现正在运行的 Codex 任务。确认后将重新打开 Codex 并接入 AgentRelay。"
+                    : "以下 Codex 任务可能仍在运行。重启会中断正在执行的任务，请先确认可以中断。";
+                list.Items.AddRange(tasks.Select(task => (object)task.Label).ToArray());
+                if (tasks.Count == 0) list.Items.Add("未发现运行中的任务");
+                primary.Text = "确认重启";
+                reviewed = snapshot;
+                log("Codex recovery ready for confirmation");
+            }
+            catch (Exception error)
+            {
+                log("Codex recovery " + (restarting ? "restart" : "check") + " failed: " + error.GetType().Name);
+                if (!IsDisposed) Report(restarting ? "重启结果未确认，请重新检查。" : "检查遇到异常，未重启 Codex。请重新检查。");
+            }
+            finally
+            {
+                restarting = false;
+                if (!IsDisposed)
+                {
+                    cancel.Enabled = true;
+                    primary.Enabled = true;
+                    ActiveControl = cancel;
+                }
+            }
         }
     }
 

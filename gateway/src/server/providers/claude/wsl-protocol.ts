@@ -4,7 +4,7 @@ export const WSL_PROTOCOL_VERSION = 1;
 export const WSL_REQUEST_BYTES = 1024 * 1024;
 export const WSL_FRAME_BYTES = 16 * 1024 * 1024;
 export const WSL_PENDING_LIMIT = 64;
-export const wslMethods = ['status', 'projects', 'list', 'history', 'file', 'create', 'send', 'respond', 'stop', 'release', 'getOperation'] as const;
+export const wslMethods = ['status', 'models', 'projects', 'list', 'history', 'file', 'create', 'send', 'respond', 'stop', 'release', 'desktop', 'getOperation'] as const;
 export type WslMethod = typeof wslMethods[number];
 export type ClaudeBackend = Pick<ClaudeManager, WslMethod | 'close'>;
 export function isWslMethod(value: unknown): value is WslMethod {

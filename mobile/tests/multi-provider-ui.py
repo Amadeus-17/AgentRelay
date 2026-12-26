@@ -25,6 +25,18 @@ def open_chat_in_drawer(page, title):
     drawer.locator('.dd-thread').filter(has_text=title).first.click()
 
 
+def go_home(page):
+    page.get_by_role('button', name='全部对话', exact=True).click()
+    page.get_by_role('complementary', name='全部对话').get_by_role('button', name='回到工作台', exact=True).click()
+
+
+def open_plus_sheet(page):
+    page.get_by_role('button', name='添加与本对话设置', exact=True).click()
+    sheet = page.get_by_role('dialog', name='添加与本对话设置')
+    expect(sheet).to_be_visible()
+    return sheet
+
+
 def test_chat_scope(page):
     page.get_by_role('button', name='全部对话', exact=True).click()
     drawer = page.get_by_role('complementary', name='全部对话')
@@ -44,11 +56,14 @@ def test_chat_scope(page):
     ag.click()
     composer = page.locator('.dd-composer textarea')
     expect(page.locator('.dd-agent-switch')).to_have_attribute('aria-label', 'Antigravity')
+    expect(page.get_by_role('button', name='模型与推理', exact=True)).to_have_count(0)
     expect(page.get_by_role('button', name='模型', exact=True)).to_have_count(0)
     expect(page.get_by_role('button', name='推理强度', exact=True)).to_have_count(0)
     expect(page.get_by_role('button', name='停止', exact=True)).to_have_count(0)
     expect(page.get_by_role('button', name='查看上下文与额度', exact=False)).to_have_count(0)
-    page.locator('.dd-usage-button[data-kind=context]').click()
+    plus = open_plus_sheet(page)
+    expect(plus.get_by_role('button', name='查看上下文与额度', exact=False)).to_have_count(0)
+    plus.locator('.dd-usage-button[data-kind=context]').click()
     usage = page.get_by_role('dialog', name='Antigravity 用量')
     expect(usage.get_by_text('暂未取得调用记录', exact=True)).to_be_visible()
     expect(usage.get_by_text('5 小时和每周额度暂不可用', exact=True)).to_be_visible()
@@ -231,7 +246,7 @@ def test_quota_cache(page):
     page.wait_for_function("() => Object.keys(localStorage).some(key => key.endsWith(':codex-quota') && JSON.parse(localStorage[key])?.observedAt)")
     observed = page.evaluate("() => new Date(Object.keys(localStorage).filter(key => key.endsWith(':codex-quota')).map(key => JSON.parse(localStorage[key]))[0].observedAt).toISOString()")
     open_chat_in_drawer(page, '项目评审记录')
-    page.locator('.dd-usage-button[data-kind=quota]').click()
+    open_plus_sheet(page).locator('.dd-usage-button[data-kind=quota]').click()
     usage = page.get_by_role('dialog', name='上下文与额度')
     expect(usage.locator('time')).to_have_count(0)
     for timeout in (True, False):
@@ -261,7 +276,10 @@ def test_quota_cache(page):
     }""")
     expect(usage.get_by_text('按 API 计费', exact=True)).to_be_visible()
     expect(usage.locator('time')).to_have_count(0)
-    expect(page.locator('.dd-usage-button[data-kind=quota]')).to_have_count(0)
+    usage.get_by_role('button', name='关闭', exact=True).click()
+    plus = open_plus_sheet(page)
+    expect(plus.locator('.dd-usage-button[data-kind=quota]')).to_have_count(0)
+    plus.get_by_role('button', name='关闭选择面板').click()
     page.reload()
     expect(codex.get_by_text('按 API 计费')).to_be_visible()
     expect(codex.get_by_text('75', exact=True)).to_have_count(0)
@@ -378,6 +396,7 @@ def test_parity_gateway(page, comparison_dir):
     expect(model).to_have_text('Claude Sonnet 5.5 (Medium)')
     assert model.evaluate("el => el.tagName === 'SPAN' && !el.querySelector('button')")
     expect(page.get_by_role('button', name='新对话', exact=True)).to_have_count(0)
+    expect(page.get_by_role('button', name='模型与推理', exact=True)).to_have_count(0)
     expect(page.get_by_role('button', name='模型', exact=True)).to_have_count(0)
     expect(page.get_by_role('button', name='初始模型', exact=True)).to_have_count(0)
     expect(page.get_by_text('运行状态未知', exact=False)).to_have_count(0)
@@ -385,7 +404,7 @@ def test_parity_gateway(page, comparison_dir):
     expect(pane).not_to_contain_text('ADDITIONAL_METADATA')
     expect(pane).not_to_contain_text('INTERNAL_FIXTURE_ONLY')
     capture('antigravity', '02-history-model')
-    page.locator('.dd-usage-button[data-kind=context]').click()
+    open_plus_sheet(page).locator('.dd-usage-button[data-kind=context]').click()
     usage = page.get_by_role('dialog', name='Antigravity 用量')
     expect(usage.get_by_text('Claude Sonnet 5.5 (Medium)', exact=True)).to_be_visible()
     expect(usage.locator('time')).to_have_attribute('datetime', page.evaluate('providerFixture.observedAt'))
@@ -417,9 +436,10 @@ def test_parity_gateway(page, comparison_dir):
     open_chat_in_drawer(page, '核对文档格式 保持这两行')
     expect(note).to_have_text('模型切换为 Claude Sonnet 5.5 (Medium)')
     expect(pane.locator('.dd-msg-user')).to_have_text('核对文档格式\n保持这两行')
-    expect(page.locator('.dd-usage-button[data-kind=quota]')).to_have_accessible_name(re.compile('Gemini 5 小时额度剩余 77%'))
-    expect(page.locator('.dd-usage-button[data-kind=context]')).to_have_accessible_name(re.compile('上下文估算已用 20%'))
-    page.locator('.dd-usage-button[data-kind=quota]').click()
+    plus = open_plus_sheet(page)
+    expect(plus.locator('.dd-usage-button[data-kind=quota]')).to_have_accessible_name(re.compile('Gemini 5 小时额度剩余 77%'))
+    expect(plus.locator('.dd-usage-button[data-kind=context]')).to_have_accessible_name(re.compile('上下文估算已用 20%'))
+    plus.locator('.dd-usage-button[data-kind=quota]').click()
     expect(usage.get_by_text('本对话上下文（估算）', exact=True)).to_be_visible()
     expect(usage.get_by_text('32,000', exact=True)).to_be_visible()
     expect(usage.locator('.dd-quota-row > span:first-child')).to_have_text([
@@ -455,8 +475,10 @@ def test_parity_gateway(page, comparison_dir):
     cue = '补充核对正文格式\n请保留标题'
     composer.fill(cue)
     expect(page.get_by_role('button', name='排队', exact=True)).to_be_disabled()
-    expect(page.get_by_role('button', name='排队发送', exact=True)).to_be_disabled()
-    expect(page.get_by_role('button', name='下一步引导', exact=True)).to_be_enabled()
+    expect(page.get_by_role('button', name='排队发送', exact=True)).to_have_count(0)
+    expect(page.locator('.dd-send')).to_be_enabled()
+    expect(page.locator('.dd-send')).to_have_attribute('aria-label', '下一步引导')
+    expect(page.locator('.dd-run-actions').get_by_role('button', name='下一步引导', exact=True)).to_be_enabled()
     page.evaluate("providerFixture.foreignState({queuedOperation:null,runtime:null})")
     expect(queue_row).to_contain_text('已提交排队')
     expect(step).to_contain_text('工具')
@@ -536,8 +558,8 @@ def test_parity_gateway(page, comparison_dir):
     }""")
     drawer.locator('.dd-thread').filter(has_text='项目评审记录').click()
     expect(pane.get_by_text('格式已核对，标题和正文一致。', exact=True)).to_be_visible()
-    expect(page.get_by_role('button', name='模型', exact=True)).to_be_enabled()
-    pick = page.get_by_role('button', name='模型', exact=True)
+    expect(page.get_by_role('button', name='模型与推理', exact=True)).to_be_enabled()
+    pick = page.get_by_role('button', name='模型与推理', exact=True)
     pick.click()
     sheet = page.get_by_role('dialog', name='模型与推理')
     sheet.get_by_role('button', name='GPT-6.2 Astra', exact=True).click()
@@ -616,21 +638,23 @@ def test_antigravity_creation(page, comparison_dir):
     selector.click()
     page.get_by_role('dialog', name='选择项目').get_by_role('button', name='没有旧会话的项目', exact=False).click()
     expect(selector).to_contain_text('没有旧会话的项目')
-    model = page.get_by_role('button', name='模型', exact=True)
-    effort = page.get_by_role('button', name='推理强度', exact=True)
-    expect(model).to_have_attribute('title', 'Claude Sonnet 5.5')
-    expect(effort).to_have_text('Medium')
-    effort.click()
-    models = page.get_by_role('dialog', name='推理强度')
-    expect(models.get_by_role('button', name='Medium', exact=True)).to_have_attribute('aria-pressed', 'true')
-    verified = models.get_by_role('button', name='Low', exact=True)
+    model = page.get_by_role('button', name='模型与推理', exact=True)
+    expect(model).to_have_attribute('title', 'Claude Sonnet 5.5 · Medium')
+    expect(model).to_have_text('Sonnet 5.5 · Medium')
+    model.click()
+    models = page.get_by_role('dialog', name='模型与推理')
+    efforts = models.get_by_role('region', name='推理强度')
+    expect(efforts.get_by_role('button', name='Medium', exact=True)).to_have_attribute('aria-pressed', 'true')
+    verified = efforts.get_by_role('button', name='Low', exact=True)
     expect(verified).to_be_visible()
     expect(models.get_by_text('synthetic/vendor-model')).to_have_count(0)
     expect(models.get_by_text('synthetic-unmatched-model')).to_have_count(0)
     if comparison_dir is not None:
         page.screenshot(path=comparison_dir / '06-antigravity-initial-model.png', animations='disabled')
     verified.click()
-    expect(effort).to_have_text('Low')
+    models.get_by_role('button', name='完成', exact=True).click()
+    expect(model).to_have_text('Sonnet 5.5 · Low')
+    expect(model).to_have_attribute('title', 'Claude Sonnet 5.5 · Low')
     first_message = '新会话首句\n继续保留换行'
     draft.fill(first_message)
     assert page.evaluate('providerFixture.creations.length') == 0
@@ -873,19 +897,85 @@ def test_mobile_image_gestures(page):
         client.detach()
 
 
-def enter_control_mode(page, mode):
+def enter_control_mode(page, mode, queue_actions=False, legacy_pending=False):
     page.evaluate("""mode => {
       sessionStorage.clear();
       sessionStorage.setItem('synthetic-control-gateway', mode);
       localStorage.clear();
     }""", mode)
+    if queue_actions:
+        page.evaluate("sessionStorage.setItem('synthetic-queue-actions', 'true')")
+    if legacy_pending:
+        page.evaluate("""() => {
+          const key = 'deskduo:provider-operation:' + JSON.stringify(['http://100.64.0.1:4556','antigravity',fixture.id]);
+          localStorage.setItem(key, JSON.stringify({id:'40000000-0000-4000-8000-000000000071', text:'已在桌面排队',
+            mode:'idle', submitted:true, status:'unknown', since:Date.now() - 600000}));
+        }""")
     page.reload()
     open_chat_in_drawer(page, 'Antigravity 控制会话 A')
     expect(page.get_by_text('模拟控制会话历史', exact=True)).to_be_visible()
 
 
+def test_antigravity_orchestrator_and_follow(page):
+    enter_control_mode(page, 'v1.3')
+    page.evaluate("""() => {
+      const f = providerFixture;
+      const models = [{id:'gemini-pro-orchestrator',label:'编排器模式'}, {id:'gemini-4-neon-high',label:'Gemini Neon (High)'}];
+      f.setControlState(f.shared, {status:'idle', revision:f.controlIds.newer}, {models, currentModel:models[1]});
+    }""")
+    picker = page.get_by_role('button', name='模型与推理', exact=True)
+    expect(picker).to_have_attribute('title', '跟随桌面 · Gemini Neon (High)')
+    expect(picker).to_have_attribute('data-following', 'true')
+    expect(picker).to_have_text('跟随 · Neon')
+    picker.click()
+    sheet = page.get_by_role('dialog', name='模型与推理')
+    follow = sheet.get_by_role('button', name='跟随桌面', exact=True)
+    expect(follow).to_have_attribute('aria-pressed', 'true')
+    sheet.get_by_role('button', name='编排器模式', exact=True).click()
+    sheet.get_by_role('button', name='完成', exact=True).click()
+    expect(picker).to_have_attribute('title', '编排器模式')
+    expect(picker).not_to_have_attribute('data-following', 'true')
+    expect(picker).to_have_text('编排器模式')
+    picker.click()
+    follow.click()
+    sheet.get_by_role('button', name='完成', exact=True).click()
+    expect(picker).to_have_attribute('title', '跟随桌面 · Gemini Neon (High)')
+    expect(picker).to_have_attribute('data-following', 'true')
+    expect(picker).to_have_text('跟随 · Neon')
+    select_control_model(page, '编排器模式')
+    page.locator('.dd-composer textarea').fill('synthetic orchestration test')
+    page.get_by_role('button', name='发送', exact=True).click()
+    page.wait_for_function("() => providerFixture.controlPosts.length===1")
+    assert page.evaluate('providerFixture.controlPosts[0].model') == 'gemini-pro-orchestrator'
+    page.evaluate("""() => {
+      sessionStorage.clear(); localStorage.clear();
+      sessionStorage.setItem('synthetic-create-gateway','true');
+      sessionStorage.setItem('synthetic-model-menu','true');
+    }""")
+    page.reload()
+    open_chat_in_drawer(page, 'Antigravity 已有会话')
+    page.get_by_role('button', name='新对话', exact=True).click()
+    expect(picker).to_have_attribute('title', '跟随桌面 · Gemini Neon (High)')
+    expect(picker).to_have_attribute('data-following', 'true')
+    expect(picker).to_have_text('跟随 · Neon')
+    picker.click()
+    expect(follow).to_have_attribute('aria-pressed', 'true')
+    sheet.get_by_role('button', name='编排器模式', exact=True).click()
+    sheet.get_by_role('button', name='完成', exact=True).click()
+    expect(picker).to_have_attribute('title', '编排器模式')
+    expect(picker).not_to_have_attribute('data-following', 'true')
+    picker.click()
+    follow.click()
+    sheet.get_by_role('button', name='完成', exact=True).click()
+    expect(picker).to_have_attribute('title', '跟随桌面 · Gemini Neon (High)')
+    expect(picker).to_have_attribute('data-following', 'true')
+    assert page.evaluate('providerFixture.creations.length') == 0
+    print('PASS Antigravity desktop follow and Orchestrator selection in new and existing conversations')
+
+
 def test_antigravity_controls_without_capability(page):
     enter_control_mode(page, 'legacy')
+    expect(page.get_by_role('button', name='模型与推理', exact=True)).to_have_count(0)
     expect(page.get_by_role('button', name='模型', exact=True)).to_have_count(0)
     page.evaluate("""() => {
       const f = providerFixture;
@@ -916,10 +1006,11 @@ def check_control_post(page, index, **fields):
 
 
 def select_control_model(page, name):
-    picker = page.get_by_role('button', name='模型', exact=True)
+    picker = page.get_by_role('button', name='模型与推理', exact=True)
     picker.click()
-    sheet = page.get_by_role('dialog', name='模型')
+    sheet = page.get_by_role('dialog', name='模型与推理')
     sheet.get_by_role('button', name=name, exact=True).click()
+    sheet.get_by_role('button', name='完成', exact=True).click()
     expect(sheet).to_have_count(0)
     expect(picker).to_have_attribute('title', name)
 
@@ -944,7 +1035,7 @@ def test_antigravity_conversation_controls(page, comparison_dir):
     op_ids = [check_control_post(page, 0, action='send_model', conversationId=shared, revision=ids['idle'],
                                 model='claude-sonnet-5-5-medium', text='仅这条模拟消息使用选定模型')]
     expect(draft).to_have_value('')
-    expect(page.get_by_role('button', name='模型', exact=True)).to_have_attribute('title', 'Claude Sonnet 5.5 (Low)')
+    expect(page.get_by_role('button', name='模型与推理', exact=True)).to_have_attribute('title', '跟随桌面 · Claude Sonnet 5.5 (Low)')
     draft.fill('下一条普通模拟消息')
     send.click()
     page.wait_for_function('() => providerFixture.posted.length === 1')
@@ -1023,7 +1114,7 @@ def test_antigravity_conversation_controls(page, comparison_dir):
     }""")
     page.wait_for_function("count => providerFixture.controlDelivered.filter(read => read.revision === providerFixture.controlIds.idle).length > count",
                            arg=idle_deliveries)
-    expect(page.get_by_role('button', name='模型', exact=True)).to_be_enabled()
+    expect(page.get_by_role('button', name='模型与推理', exact=True)).to_be_enabled()
     expect(dock).to_have_count(0)
     expect(stop).to_have_count(0)
     send.click()
@@ -1046,10 +1137,11 @@ def test_antigravity_conversation_controls(page, comparison_dir):
                            arg=waiting_deliveries)
     expect(dock).to_have_count(0)
     expect(draft).to_have_value('切换后的独立草稿')
-    page.get_by_role('button', name='模型', exact=True).click()
-    picker = page.get_by_role('dialog', name='模型')
+    page.get_by_role('button', name='模型与推理', exact=True).click()
+    picker = page.get_by_role('dialog', name='模型与推理')
     expect(picker.get_by_role('button', name='Claude 测试模型', exact=True)).to_have_count(0)
     picker.get_by_role('button', name='Gemini 测试模型', exact=True).click()
+    picker.get_by_role('button', name='完成', exact=True).click()
     send.click()
     check_control_post(page, 4, action='send_model', conversationId=another, revision=ids['other'],
                        model='gemini-3-6-flash-medium', text='切换后的独立草稿')
@@ -1233,12 +1325,14 @@ def test_offline_delivery_and_heartbeat(page, comparison_dir):
     expect(page.get_by_text('上一轮的结论', exact=True)).to_be_visible()
     page.wait_for_function("() => Object.keys(localStorage).some(key => key.includes('codex-rows'))")
     page.evaluate("fixture.connect('offline')")
-    model = page.get_by_role('button', name='模型', exact=True)
+    model = page.get_by_role('button', name='模型与推理', exact=True)
     expect(model).to_be_enabled()
     model.click()
     expect(page.get_by_role('dialog', name='模型与推理')).to_be_visible()
     page.get_by_role('button', name='完成', exact=True).click()
-    expect(page.get_by_role('button', name='添加图片')).to_be_enabled()
+    plus = open_plus_sheet(page)
+    expect(plus.get_by_role('button', name='添加图片', exact=True)).to_be_enabled()
+    plus.get_by_role('button', name='关闭选择面板').click()
     draft = page.locator('.dd-composer textarea')
     draft.fill('取消这条离线草稿')
     page.get_by_role('button', name='发送', exact=True).click()
@@ -1274,7 +1368,7 @@ def test_offline_delivery_and_heartbeat(page, comparison_dir):
     if comparison_dir:
         comparison_dir.mkdir(exist_ok=True, parents=True)
         page.screenshot(path=comparison_dir / 'heartbeat.png', animations='disabled')
-    page.get_by_role('button', name='回到工作台').click()
+    go_home(page)
     page.get_by_role('button', name='设置').click()
     page.get_by_text('连接记录', exact=True).click()
     expect(page.get_by_text('中断 1.8 秒', exact=False)).to_be_visible()
@@ -1285,7 +1379,7 @@ def test_offline_delivery_and_heartbeat(page, comparison_dir):
 def test_antigravity_offline_delivery(page):
     enter_control_mode(page, 'v1.3')
     page.evaluate("fixture.connect('offline')")
-    expect(page.get_by_role('button', name='模型', exact=True)).to_be_enabled()
+    expect(page.get_by_role('button', name='模型与推理', exact=True)).to_be_enabled()
     page.locator('.dd-composer textarea').fill('Antigravity 待发送')
     page.get_by_role('button', name='发送', exact=True).click()
     expect(page.get_by_role('button', name=re.compile('待发送.*Antigravity 待发送'))).to_be_visible()
@@ -1333,6 +1427,51 @@ def test_antigravity_recovers_old_idle_conversation(page):
     assert page.evaluate("providerFixture.controlPosts[0].model === providerFixture.controlModels[0].id")
     expect(page.get_by_role('button', name=re.compile('待发送.*旧会话重连送达'))).to_have_count(0)
 
+def test_antigravity_queue_actions(page):
+    for action, label, legacy in [('send_now', '立即发送', False), ('cancel', '取消排队', False),
+                                  ('cancel', '取消排队', True)]:
+        enter_control_mode(page, 'v1.3', queue_actions=True, legacy_pending=legacy)
+        page.evaluate("""native => {
+          const f=providerFixture;
+          const opId = '40000000-0000-4000-8000-000000000071';
+          f.setControlState(f.shared,{status:'idle', revision:f.controlIds.newer, backgroundRunning:true,
+            canQueue:true, queuedOperation: native ? null : { opId, revision:f.controlIds.newer, status:'pending' }},
+            {runState:'running', canStop:false, waitingDelivery:native ? [{opId, preview:'已在桌面排队', hasImages:false}] : []});
+        }""", legacy or action == 'send_now')
+        row = page.locator('.dd-queued-message')
+        expect(row).to_have_count(1)
+        if action == 'send_now':
+            expect(row).to_contain_text('已在桌面排队')
+        draft = page.locator('.dd-composer textarea')
+        if legacy:
+            expect(page.get_by_text('我已在电脑上核对', exact=True)).to_have_count(0)
+        else:
+            draft.fill('另外一份新草稿')
+        button = row.get_by_role('button', name=label, exact=True)
+        expect(button).to_be_enabled()
+        button.evaluate('el => {el.click(); el.click()}')
+        page.wait_for_function('() => !!fixture.finishQueueUpdate')
+        expect(row.get_by_role('button', name='取消排队', exact=True)).to_be_disabled()
+        writes = page.evaluate("fixture.calls.filter(c => c.method === 'provider/antigravity/queue/update')")
+        assert len(writes) == 1
+        params = writes[0]['params']
+        assert set(params) == {'conversationId', 'targetOpId', 'opId', 'action'}
+        assert params['conversationId'] == page.evaluate('providerFixture.shared')
+        assert params['targetOpId'] == '40000000-0000-4000-8000-000000000071'
+        assert params['opId'] != params['targetOpId'] and params['action'] == action
+        page.evaluate('fixture.finishQueueUpdate()')
+        expect(row).to_have_count(0)
+        if legacy:
+            assert page.evaluate("""!localStorage.getItem('deskduo:provider-operation:' +
+              JSON.stringify(['http://100.64.0.1:4556','antigravity',fixture.id]))""")
+            draft.fill('取消后可以正常输入')
+            expect(page.get_by_role('button', name='发送', exact=True)).to_be_enabled()
+            expect(page.get_by_role('button', name='排队', exact=True)).to_be_enabled()
+        else:
+            expect(draft).to_have_value('另外一份新草稿')
+        assert page.evaluate('providerFixture.posted.length + providerFixture.controlPosts.length') == 0
+
+
 def test_antigravity_background_send(page):
     enter_control_mode(page, 'v1.3')
     page.evaluate("""() => {
@@ -1343,7 +1482,7 @@ def test_antigravity_background_send(page):
     }""")
     expect(page.get_by_text('后台任务仍在运行', exact=True)).to_be_visible()
     expect(page.get_by_text('如需停止后台任务，请在电脑上的 Antigravity 操作。')).to_have_count(0)
-    expect(page.get_by_role('button', name='模型', exact=True)).to_be_enabled()
+    expect(page.get_by_role('button', name='模型与推理', exact=True)).to_be_enabled()
     draft = page.get_by_placeholder('发消息…')
     draft.fill('后台运行期间发送')
     page.get_by_role('button', name='发送', exact=True).click()
@@ -1391,17 +1530,22 @@ def test_antigravity_file_permission_and_unconfirmed_stop(page):
 
 def test_antigravity_current_model(page):
     enter_control_mode(page, 'v1.3')
-    picker = page.get_by_role('button', name='模型', exact=True)
-    expect(picker).to_have_attribute('title', 'Claude Sonnet 5.5 (Low)')
+    picker = page.get_by_role('button', name='模型与推理', exact=True)
+    expect(picker).to_have_attribute('title', '跟随桌面 · Claude Sonnet 5.5 (Low)')
+    expect(picker).to_have_attribute('data-following', 'true')
+    expect(picker).to_have_text('跟随 · Sonnet 5.5')
     page.evaluate("""() => {
       const f = providerFixture;
       f.setControlState(f.shared, {status:'idle', revision:f.controlIds.newer}, {currentModel:f.controlModels[1]});
     }""")
-    expect(picker).to_have_text('Gemini 测试模型')
+    expect(picker).to_have_text('跟随 · Gemini 测试模型')
+    expect(picker).to_have_attribute('data-following', 'true')
     select_control_model(page, 'Claude 测试模型')
     expect(picker).to_have_text('Claude 测试模型')
+    expect(picker).not_to_have_attribute('data-following', 'true')
     select_control_model(page, 'Gemini 测试模型')
     expect(picker).to_have_text('Gemini 测试模型')
+    expect(picker).not_to_have_attribute('data-following', 'true')
     assert page.evaluate('providerFixture.controlPosts.length === 0')
 
 
@@ -1423,47 +1567,65 @@ def test_compose_usage_and_effort_row(page):
       ]};
       f.setControlState(f.shared, {status:'idle', revision:f.controlIds.newer}, {models, currentModel:models[0]});
     }""")
-    model = page.get_by_role('button', name='模型', exact=True)
-    effort = page.get_by_role('button', name='推理强度', exact=True)
-    expect(model).to_have_attribute('title', 'Claude Sonnet 5.5')
-    expect(effort).to_have_text('Low')
-    effort.click()
-    sheet = page.get_by_role('dialog', name='推理强度')
-    expect(sheet.get_by_role('button', name='High', exact=True)).to_have_count(0)
-    sheet.get_by_role('button', name='Medium', exact=True).click()
-    expect(effort).to_have_text('Medium')
-    model.click()
-    page.get_by_role('dialog', name='模型').get_by_role('button', name='Gemini 4 Neon', exact=True).click()
-    expect(model).to_have_attribute('title', 'Gemini 4 Neon')
-    effort.click()
-    sheet.get_by_role('button', name='XHigh', exact=True).click()
-    expect(effort).to_have_text('XHigh')
-    model.click()
-    page.get_by_role('dialog', name='模型').get_by_role('button', name='Claude Opus 5.5 (High)', exact=True).click()
-    expect(effort).to_have_count(0)
+    pill = page.get_by_role('button', name='模型与推理', exact=True)
+    expect(pill).to_have_attribute('title', '跟随桌面 · Claude Sonnet 5.5 · Low')
+    expect(pill).to_have_attribute('data-following', 'true')
+    expect(pill).to_have_text('跟随 · Sonnet 5.5')
+    pill.click()
+    sheet = page.get_by_role('dialog', name='模型与推理')
+    efforts = sheet.get_by_role('region', name='推理强度')
+    expect(efforts.get_by_role('button', name='High', exact=True)).to_have_count(0)
+    efforts.get_by_role('button', name='Medium', exact=True).click()
+    sheet.get_by_role('button', name='完成', exact=True).click()
+    expect(pill).to_have_text('Sonnet 5.5 · Medium')
+    pill.click()
+    sheet.get_by_role('region', name='模型').get_by_role('button', name='Gemini 4 Neon', exact=True).click()
+    efforts.get_by_role('button', name='XHigh', exact=True).click()
+    sheet.get_by_role('button', name='完成', exact=True).click()
+    expect(pill).to_have_attribute('title', 'Gemini 4 Neon · XHigh')
+    expect(pill).to_have_text('Neon · XHigh')
+    pill.click()
+    sheet.get_by_role('region', name='模型').get_by_role('button', name='Claude Opus 5.5 (High)', exact=True).click()
+    expect(sheet.get_by_role('region', name='推理强度')).to_have_count(0)
+    sheet.get_by_role('button', name='完成', exact=True).click()
     assert page.evaluate('providerFixture.controlPosts.length === 0')
 
     open_chat_in_drawer(page, '项目评审记录')
-    expect(page.locator('.dd-usage-button[data-kind=context]')).to_be_visible()
-    expect(page.locator('.dd-usage-button[data-kind=quota]')).to_have_count(0)
+    # Verify 48px single-row 3-control glass capsule and 4-slot single-row top chrome
+    assert page.locator('.dd-composer-row').evaluate("""row => {
+      const rowBox = row.getBoundingClientRect();
+      const parts = [...row.querySelectorAll('.dd-composer-plus, textarea, .dd-send')].map(el => el.getBoundingClientRect());
+      return parts.length === 3 &&
+        rowBox.height <= 56 &&
+        Math.max(...parts.map(box => box.top)) < Math.min(...parts.map(box => box.bottom)) &&
+        parts[0].right <= parts[1].left + 1 && parts[1].right <= parts[2].left + 1 &&
+        parts.every(box => box.left >= rowBox.left - 1 && box.right <= rowBox.right + 1);
+    }""")
+    assert page.locator('.dd-chat-top').evaluate("""bar => {
+      const barBox = bar.getBoundingClientRect();
+      const slots = [...bar.querySelectorAll(':scope > button, :scope > .dd-crumb, .dd-chat-top-right > button')]
+        .map(el => el.getBoundingClientRect());
+      return slots.length === 4 &&
+        Math.max(...slots.map(box => box.top)) < Math.min(...slots.map(box => box.bottom)) &&
+        slots.every((box, i) => box.left >= barBox.left - 1 && box.right <= barBox.right + 1 &&
+          (i === 0 || slots[i - 1].right <= box.left + 1));
+    }""")
+    plus = open_plus_sheet(page)
+    expect(plus.locator('.dd-usage-button[data-kind=context]')).to_be_visible()
+    expect(plus.locator('.dd-usage-button[data-kind=quota]')).to_have_count(0)
     page.evaluate("""() => {
       fixture.authMethod = 'chatgpt';
       fixture.rateLimits = {primary:{windowDurationMins:300,usedPercent:85},secondary:{windowDurationMins:10080,usedPercent:10}};
       fixture.serverFrame({type:'event',method:'account/updated',params:{}});
       fixture.context(fixture.id, 500, 1000);
     }""")
-    quota = page.get_by_role('button', name=re.compile('5 小时额度剩余 15%'))
+    quota = plus.get_by_role('button', name=re.compile('5 小时额度剩余 15%'))
     expect(quota).to_be_visible()
     expect(quota.locator('.dd-usage-ring')).to_have_css('--dd-usage-color', '#F87171')
-    assert page.locator('.dd-composer-row').evaluate("""row => {
-      const parts = [...row.querySelectorAll('.dd-model-control,.dd-usage-button,.dd-send')].map(el => el.getBoundingClientRect());
-      return parts.length === 5 && Math.max(...parts.map(box => box.top)) < Math.min(...parts.map(box => box.bottom)) &&
-        parts.every(box => box.right <= row.getBoundingClientRect().right);
-    }""")
     quota.click()
     expect(page.get_by_role('dialog', name='上下文与额度')).to_be_visible()
     page.get_by_role('button', name='关闭', exact=True).click()
-    page.locator('.dd-usage-button[data-kind=context]').click()
+    open_plus_sheet(page).locator('.dd-usage-button[data-kind=context]').click()
     expect(page.get_by_role('dialog', name='上下文与额度')).to_be_visible()
     page.get_by_role('button', name='关闭', exact=True).click()
 
@@ -1565,6 +1727,7 @@ def main():
                         test_mobile_image_gestures(page)
                         test_workbench_quota(page, options.comparison_dir)
                         test_quota_cache(page)
+                    test_antigravity_orchestrator_and_follow(page)
                     test_antigravity_controls_without_capability(page)
                     test_antigravity_offline_delivery(page)
                     test_deferred_answer_already_resolved(page)
@@ -1572,6 +1735,7 @@ def main():
                     test_antigravity_conversation_controls(page, options.comparison_dir)
                     test_antigravity_control_receipts(page)
                     test_antigravity_aged_receipt(page)
+                    test_antigravity_queue_actions(page)
                     test_antigravity_background_send(page)
                     test_antigravity_round_stop_button(page)
                     test_antigravity_file_permission_and_unconfirmed_stop(page)

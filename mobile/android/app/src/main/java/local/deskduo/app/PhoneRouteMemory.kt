@@ -52,12 +52,14 @@ internal fun orderPhoneRoutes(
     }
     val (deferred, available) = unique.partition { phoneRouteKey(it) == avoidKey }
     val (lan, tailnet) = available.partition { it.lanRoute != null }
-    val sortedLan = lan.sortedWith(compareByDescending<GatewaySession> { isOnLocalSubnet(requireNotNull(it.lanRoute)) }
+    val (nearby, other) = lan.partition { isOnLocalSubnet(requireNotNull(it.lanRoute)) }
+    val sortedLan = nearby.sortedWith(compareByDescending<GatewaySession> { phoneRouteKey(it) == remembered }
         .thenByDescending { it.lanRoute == preferredLan })
-    // Try the best LAN first, then give Tailnet both of its chances before spare LAN addresses.
-    val defaultOrder = sortedLan.take(1) + tailnet.sortedByDescending { it.useFallback } + sortedLan.drop(1)
-    val (first, rest) = defaultOrder.partition { phoneRouteKey(it) == remembered }
-    return first + rest + deferred
+    val sortedTailnet = tailnet.sortedWith(compareByDescending<GatewaySession> { phoneRouteKey(it) == remembered }
+        .thenByDescending { it.useFallback })
+    // A remembered address is a hint inside its route class. An unrelated Wi-Fi
+    // with the same private numbering can never authenticate without the paired cert.
+    return sortedLan.take(1) + sortedTailnet + sortedLan.drop(1) + other + deferred
 }
 
 internal fun directTailnetRoute(ordered: List<GatewaySession>): GatewaySession? =
