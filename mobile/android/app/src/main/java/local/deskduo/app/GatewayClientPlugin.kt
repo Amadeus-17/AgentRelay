@@ -12,6 +12,7 @@ import com.getcapacitor.annotation.CapacitorPlugin
  */
 @CapacitorPlugin(name = "GatewayClient")
 class GatewayClientPlugin : Plugin() {
+    private var computerPage: ComputerPageDialog? = null
     private var pdf: PdfViewerDialog? = null
     private val engine by lazy { GatewayConnectionEngine.get(context.applicationContext) }
     private val foregroundBridge = object : GatewayConnectionEngine.ForegroundBridge {
@@ -45,6 +46,8 @@ class GatewayClientPlugin : Plugin() {
     }
 
     override fun handleOnDestroy() {
+        computerPage?.dismiss()
+        computerPage = null
         pdf?.dismiss()
         pdf = null
         engine.detachForeground(foregroundBridge)
@@ -166,6 +169,33 @@ class GatewayClientPlugin : Plugin() {
 
     @PluginMethod
     fun readHistoryItem(call: PluginCall) = engine.readHistoryItem(call)
+
+    @PluginMethod
+    fun openComputerPage(call: PluginCall) {
+        val host = activity ?: return call.reject("请回到对话后重试。")
+        val gateway = call.getString("gateway").orEmpty()
+        val url = call.getString("url").orEmpty()
+        host.runOnUiThread {
+            if (host.isDestroyed || host.isFinishing) {
+                call.reject("请重新打开对话。")
+                return@runOnUiThread
+            }
+            try {
+                if (computerPage?.isShowing != true) {
+                    val page = ComputerPage(url)
+                    val reader = engine.computerPageReader(gateway, page)
+                    val dialog = ComputerPageDialog(host, page, reader::read, reader::close)
+                    dialog.setOnDismissListener { if (computerPage === dialog) computerPage = null }
+                    computerPage = dialog
+                    dialog.show()
+                }
+                call.resolve()
+            } catch (_: Exception) {
+                computerPage?.dismiss()
+                call.reject("电脑网页未能打开。")
+            }
+        }
+    }
 
     @PluginMethod
     fun openHistoryPdf(call: PluginCall) {

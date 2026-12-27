@@ -8,6 +8,8 @@ Continue chats, review changes and answer native questions from your phone or an
 
 [English](README.md) · [简体中文](README.zh-CN.md)
 
+The [computer webpage viewer](docs/guide.md#computer-webpages) uses the paired Android connection for desktop-approved loopback pages.
+
 The AgentRelay Android app offers an optional [butler](docs/guide.md#agentrelay-butler) using the existing paired connection. WorkBuddy processes the questions and matching conversation excerpts.
 
 [![CI](https://github.com/CoralFlower325/Codex-remote/actions/workflows/ci.yml/badge.svg)](https://github.com/CoralFlower325/Codex-remote/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/CoralFlower325/Codex-remote?color=24292f)](https://github.com/CoralFlower325/Codex-remote/releases) ![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.19-43853d) [![MIT](https://img.shields.io/badge/license-MIT-0969da)](LICENSE)

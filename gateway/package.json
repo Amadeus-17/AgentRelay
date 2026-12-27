@@ -1,6 +1,6 @@
 {
   "name": "codex-remote",
-  "version": "0.7.4",
+  "version": "0.7.5",
   "private": true,
   "type": "module",
   "description": "AgentRelay Windows gateway for Codex Desktop, Antigravity and Claude Code CLI.",

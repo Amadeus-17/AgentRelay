@@ -1849,6 +1849,13 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
         }
     }
 
+    internal fun computerPageReader(gateway: String, page: ComputerPage): ComputerPageReader {
+        val generation = pairingGeneration
+        fun current() = secureStore.session()?.takeIf { generation == pairingGeneration && displayedGateway(it) == gateway }
+        requireNotNull(current())
+        return ComputerPageReader(page, ::current) { route -> phoneNetwork.forRoute(route, readOnly = true) }
+    }
+
     internal fun downloadPdf(
         load: PdfDownload, progress: (Int) -> Unit,
         ready: (android.os.ParcelFileDescriptor) -> Unit, fail: (String) -> Unit,

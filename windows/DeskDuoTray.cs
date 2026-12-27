@@ -107,6 +107,7 @@ internal sealed partial class TrayManager : ApplicationContext
             tailscale,
             new ToolStripSeparator(),
             open,
+            new ToolStripMenuItem("手机网页预览…", null, (sender, args) => EditPhoneWebPreviews()),
             openLogs,
             new ToolStripSeparator(),
             start,
@@ -135,6 +136,65 @@ internal sealed partial class TrayManager : ApplicationContext
         return File.Exists(Path.Combine(folder, "runtime", "node.exe")) &&
             File.Exists(Path.Combine(folder, "gateway", "dist-server", "server", "index.js")) &&
             File.Exists(Path.Combine(folder, "managed-gateway.mjs"));
+    }
+
+    private void EditPhoneWebPreviews()
+    {
+        try
+        {
+            string file = Path.Combine(ResolveGatewayDataDirectory(root), "phone-web-previews.txt");
+            using (var dialog = new Form { Text = "手机网页预览", StartPosition = FormStartPosition.CenterScreen,
+                AutoScaleMode = AutoScaleMode.Font, ClientSize = new Size(540, 350), MinimumSize = new Size(510, 360),
+                Font = SystemFonts.MessageBoxFont, MinimizeBox = false, MaximizeBox = false })
+            {
+                var hint = new Label { Left = 16, Top = 14, Width = 508, Height = 90,
+                    Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+                    Text = "允许所有已配对手机读取以下电脑网页。仅添加可信的只读服务，勿添加调试或管理端口。\r\n每行一个地址，例如 http://127.0.0.1:8080 允许整个站点。带路径只允许该路径，页面资源和接口也需列出。请去掉问号和井号后的内容。清空并保存可关闭。" };
+                var rules = new TextBox { Left = 16, Top = 110, Width = 508, Height = 178, Multiline = true,
+                    Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Bottom,
+                    ScrollBars = ScrollBars.Both, WordWrap = false, MaxLength = 12000, AcceptsReturn = true,
+                    Lines = File.Exists(file) ? File.ReadAllLines(file) : new string[0] };
+                var save = new Button { Text = "保存", Left = 340, Top = 303, Width = 88, Height = 32,
+                    Anchor = AnchorStyles.Right | AnchorStyles.Bottom };
+                var cancel = new Button { Text = "取消", Left = 436, Top = 303, Width = 88, Height = 32,
+                    DialogResult = DialogResult.Cancel, Anchor = AnchorStyles.Right | AnchorStyles.Bottom };
+                save.Click += (sender, args) => {
+                    var lines = new List<string>();
+                    foreach (var raw in rules.Lines)
+                    {
+                        string value = raw.Trim();
+                        if (value.Length == 0 || lines.Contains(value)) continue;
+                        var match = System.Text.RegularExpressions.Regex.Match(value,
+                            @"^https?://(?:localhost|127\.0\.0\.1|\[::1\]):([1-9]\d{3,4})(?:/[^?#\\\s]*)?$");
+                        int port;
+                        if (!match.Success || !Int32.TryParse(match.Groups[1].Value, out port) || port < 1024 || port > 65535 ||
+                            Array.IndexOf(new int[] {2375,2376,4545,4546,4547,5037,9222,9229}, port) >= 0)
+                        {
+                            MessageBox.Show(dialog, "请检查地址和端口，仅支持带明确端口的本机 HTTP 或 HTTPS 网页。\r\n" + value,
+                                dialog.Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                            return;
+                        }
+                        lines.Add(value);
+                    }
+                    try
+                    {
+                        if (System.Text.Encoding.UTF8.GetByteCount(String.Join("\r\n", lines.ToArray())) > 16000)
+                            throw new IOException("地址列表过长。");
+                        Directory.CreateDirectory(Path.GetDirectoryName(file));
+                        var temp = file + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                        File.WriteAllLines(temp, lines.ToArray(), new System.Text.UTF8Encoding(false));
+                        if (File.Exists(file)) File.Replace(temp, file, null);
+                        else File.Move(temp, file);
+                        dialog.DialogResult = DialogResult.OK;
+                    }
+                    catch (Exception error) { MessageBox.Show(dialog, error.Message, dialog.Text); }
+                };
+                dialog.Controls.AddRange(new Control[] { hint, rules, save, cancel });
+                dialog.CancelButton = cancel;
+                dialog.ShowDialog();
+            }
+        }
+        catch (Exception error) { MessageBox.Show(error.Message, "手机网页预览"); }
     }
 
     internal static string ResolveGatewayDataDirectory(string installFolder)

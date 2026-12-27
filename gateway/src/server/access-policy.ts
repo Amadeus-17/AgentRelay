@@ -6,6 +6,7 @@ export type SessionScope = 'web' | 'mobile';
 // Phone credentials authorize conversation operations, never host administration.
 // Keep the allowlist explicit so new APIs cannot silently acquire phone access.
 export function mobileApiAllowed(path: string, method = 'GET'): boolean {
+  if (path === '/api/phone/web-preview') return method === 'POST';
   if (path === '/api/butler/status') return method === 'GET';
   if (['/api/butler/ask','/api/butler/vision','/api/butler/sync','/api/butler/clear'].includes(path)) return method === 'POST';
   if (method === 'POST' && ['/api/app/pair', '/api/app/renew', '/api/auth/logout', '/api/connection'].includes(path)) return true;

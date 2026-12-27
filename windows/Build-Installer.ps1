@@ -6,7 +6,7 @@ param(
     [string]$GatewayPayload,
     [switch]$KeepStaging,
     [switch]$StageOnly,
-    [ValidatePattern('^\d+\.\d+\.\d+$')] [string]$Version = '0.7.4'
+    [ValidatePattern('^\d+\.\d+\.\d+$')] [string]$Version = '0.7.5'
 )
 
 $ErrorActionPreference = 'Stop'

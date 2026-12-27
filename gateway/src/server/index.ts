@@ -63,6 +63,7 @@ import { watchGatewayRestartNotice } from './gateway-restart-notice.js';
 import { claudeProvider } from './providers/claude/index.js';
 import { ProviderRpcError } from '../shared/provider-rpc.js';
 import { NativeRpcError } from '../shared/native-error.js';
+import { phoneWebPreview } from './phone-web-preview.js';
 import { mobileApiAllowed, phoneApiBoundary } from './access-policy.js';
 import { FileAccessError, FileAccessPolicy, fixedWindowsFileRoots } from './file-access.js';
 import { projectFileRoots } from './project-file-roots.js';
@@ -191,7 +192,10 @@ terminalWss.on('connection', (socket, req) => {
 
 app.set('trust proxy', config.trustProxy);
 app.disable('x-powered-by');
-app.use(compression());
+app.use(compression({
+  filter: (req, res) => /^(text\/|application\/json$|application\/javascript$|image\/svg\+xml$)/.test(
+    String(res.getHeader('X-Relay-Preview-Type') ?? '')) || compression.filter(req, res),
+}));
 app.use('/api', apiBoundary(requireAuth));
 app.use('/api/connection', requireAuth, (req, _res, next) => {
   assertTrustedOrigin(req.get('origin'), allowedOrigins());
@@ -267,6 +271,11 @@ app.use('/api/butler', butlerRouter({
       blockers: (id, hint) => antigravity.peekBlockers(id, hint),
     },
   },
+}));
+app.post('/api/phone/web-preview', express.json({ limit: '16kb' }), phoneWebPreview({
+  dataDir: config.dataDir,
+  blockedPorts: [config.port, config.lanPort, config.phoneHttpsPort],
+  paired: req => ownsPhoneSocket(req) && readSessionCookie(req.headers.cookie, req.headers['user-agent'])?.scope === 'mobile'
 }));
 app.use(express.json({ limit: '1mb' }));
 app.use('/api/local-usage', (await import('./local-usage.js')).localUsageRouter(config.dataDir, config.codexHome, undefined, lifetime.signal));

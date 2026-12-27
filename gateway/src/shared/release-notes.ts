@@ -2,6 +2,9 @@ export interface ReleaseNote { version: string; changes: string[] }
 
 // Public release metadata only; never include host paths or conversation data.
 export const releaseNotes: ReleaseNote[] = [
+  { version: '0.7.5', changes: [
+    '手机点开聊天里的电脑本机网页时，可在 App 内查看已授权的页面和实时数据。通过 Windows 托盘的「手机网页预览」管理允许读取的地址。'
+  ] },
   { version: '0.7.4', changes: [
     '安卓和 Windows 网关同步更新。Codex 的模型与推理面板增加响应速度，默认跟随桌面，支持的模型可选择标准或快速。快速模式会消耗更多额度。',
     '管家 V2 根据可见卡片解析目标，发送前核验会话，离线待发恢复后重新核对。增加发送回执、忙时入口和大肥鱼形象。'

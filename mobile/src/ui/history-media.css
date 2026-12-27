@@ -34,6 +34,19 @@
   background: var(--tool-read-bg, var(--info-bg));
   color: var(--tool-read-fg, var(--info));
 }
+.dd-app .dd-history-file-link[data-file-kind="web"] {
+  min-height: 44px;
+  padding: 5px 10px 5px 6px;
+  overflow-wrap: anywhere;
+}
+.dd-app .dd-history-file-link .dd-file-badge[data-kind="web"] {
+  width: auto;
+  flex-basis: auto;
+  min-height: 23px;
+  padding-inline: 6px;
+  font-size: .78em;
+  white-space: nowrap;
+}
 .dd-app .dd-history-file-link .dd-file-badge[data-kind="pdf"] {
   background: var(--tool-pdf-bg, var(--danger-bg, var(--bad-bg)));
   color: var(--tool-pdf-fg, var(--danger, var(--bad)));

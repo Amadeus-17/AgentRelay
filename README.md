@@ -8,12 +8,12 @@
 
 *Pick up your **Codex Desktop**, **Antigravity Desktop**, and **Claude Desktop / Claude Code CLI** sessions right from your Android phone — live streaming, mid-run steering, `∞` Continuous Mode, interactive approvals, native PDF & Markdown preview, optional RelayButler companion, quota telemetry, and encrypted LAN / Tailscale direct handoff.*
 
-[![Release](https://img.shields.io/badge/Release-v0.7.4-6D5BD0?style=for-the-badge&logo=github)](https://github.com/QianLei31/AgentRelay/releases/tag/v0.7.4)
+[![Release](https://img.shields.io/badge/Release-v0.7.5-6D5BD0?style=for-the-badge&logo=github)](https://github.com/QianLei31/AgentRelay/releases/tag/v0.7.5)
 [![Platform](https://img.shields.io/badge/Windows%20%E2%86%94%20Android-Direct%20HTTPS-2563EB?style=for-the-badge)](#architecture--security)
 [![Agents](https://img.shields.io/badge/Codex%20%7C%20Antigravity%20%7C%20Claude-Unified-10B981?style=for-the-badge)](#multi-agent-capability-matrix)
 [![License: MIT](https://img.shields.io/badge/License-MIT-F59E0B?style=for-the-badge)](LICENSE)
 
-[**English**](README.md) · [**简体中文**](README_CN.md) · [**Download Android and Windows 0.7.4**](https://github.com/QianLei31/AgentRelay/releases/tag/v0.7.4) · [**Claude CLI Guide**](docs/CLAUDE-CLI.md)
+[**English**](README.md) · [**简体中文**](README_CN.md) · [**Download Android and Windows 0.7.5**](https://github.com/QianLei31/AgentRelay/releases/tag/v0.7.5) · [**Claude CLI Guide**](docs/CLAUDE-CLI.md)
 
 </div>
 
@@ -56,15 +56,16 @@ Long-running AI coding agents don't finish in 10 seconds—they run builds, exec
 
 ---
 
-## Android and Windows 0.7.4
+## Android and Windows 0.7.5
 
 Update the Windows gateway first, then install the Android app over the previous version.
 
+- **Computer webpages** open inside Android when you tap a loopback link in a reply. Opt in using the Windows tray menu **手机网页预览**. Only enable trusted read-only pages. [Setup and limitations](gateway/docs/guide.md#computer-webpages).
 - **RelayButler V2** remains accessible during tasks. It checks thread selections, tracks delivery receipts, and revalidates the destination when an offline message is ready to send.
 - **Codex speed** is available in the model picker. Follow the desktop, or choose Standard or Fast for new turns. Fast requires a supported model and increases usage.
 - **Optional external models** process your questions, selected images and relevant conversation excerpts. Review sensitive content before sending.
 
-[0.7.4 validation notes](docs/validation/0.7.4.md)
+[0.7.5 validation notes](docs/validation/0.7.5.md)
 
 ### Earlier changes in 0.7.3
 
@@ -137,9 +138,9 @@ flowchart LR
 - **Claude Desktop / Claude Code CLI** *(optional)*: Supports Claude Desktop direct connect as well as Windows native or WSL CLI mode (bundled Linux Node runtime; uses your existing CLI login). See [`docs/CLAUDE-CLI.md`](docs/CLAUDE-CLI.md).
 
 ### 2. Install & Pair in 60 Seconds
-1. Download both installers from [**GitHub Releases (v0.7.4)**](https://github.com/QianLei31/AgentRelay/releases/tag/v0.7.4):
-   - Windows Gateway & Tray: `AgentRelay-Windows-0.7.4-x64.exe`
-   - Android Client: `AgentRelay-Android-0.7.4.apk`
+1. Download both installers from [**GitHub Releases (v0.7.5)**](https://github.com/QianLei31/AgentRelay/releases/tag/v0.7.5):
+   - Windows Gateway & Tray: `AgentRelay-Windows-0.7.5-x64.exe`
+   - Android Client: `AgentRelay-Android-0.7.5.apk`
 2. Run the Windows installer. Open `http://127.0.0.1:4545/deskduo`, set your local admin password, and click **Generate Pairing QR**.
 3. Open **AgentRelay** on Android → tap **Scan QR Code** → done! Your phone remembers both LAN and Tailscale routes and switches seamlessly as you move between Wi-Fi and cellular VPN.
 

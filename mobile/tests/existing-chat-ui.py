@@ -38,6 +38,23 @@ def open_plus_sheet(page):
     return sheet
 
 
+def test_computer_page_link(page):
+    page.evaluate("""() => {
+        const text = '[打开实时监控](http://127.0.0.1:8080/?tab=cpu#server/alpha) [普通网站](https://example.org/)';
+        fixture.historyPage = () => ({items:[{turnId:'past',item:{id:'reply',type:'agentMessage',text}}],
+            activeTurnId:null, nextCursor:null, turns:[]});
+    }""")
+    page.get_by_role('button', name='项目评审记录', exact=False).first.click()
+    link = page.locator('[data-file-kind=web]')
+    expect(link).to_contain_text('打开实时监控')
+    expect(page.locator('a[href="https://example.org/"]')).to_be_visible()
+    before = page.url
+    link.click()
+    page.wait_for_function("fixture.computerPage?.gateway && fixture.computerPage.url === 'http://127.0.0.1:8080/?tab=cpu#server/alpha'")
+    assert page.url == before
+    print('PASS in-app computer link, retained hash, external link unchanged')
+
+
 def test_large_history_send(page):
     # The Windows gateway separates large user images from the history JSON.
     # An unavailable preview must not stop the next user message.
@@ -553,6 +570,8 @@ def main():
                 assert page.evaluate("localStorage.getItem('deskduo-test-ui')") is None
                 page.evaluate("history.replaceState(null, '', location.pathname)")
                 test_existing_chat(page)
+                page.goto(f'http://127.0.0.1:{server.server_port}')
+                test_computer_page_link(page)
                 page.goto(f'http://127.0.0.1:{server.server_port}')
                 test_large_history_send(page)
                 page.goto(f'http://127.0.0.1:{server.server_port}')

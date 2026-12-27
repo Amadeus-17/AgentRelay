@@ -326,6 +326,7 @@ interface GatewayClientPlugin {
   }>;
   readHistoryItem(input: { threadId: string; turnId: string; itemId: string }): Promise<{ data: unknown[] }>;
   readHistoryImage(input: { gateway: string; path: string; transferId?: string }): Promise<{ url: string }>;
+  openComputerPage(input: { gateway: string; url: string }): Promise<void>;
   openHistoryPdf(input: { gateway: string; path: string; page: number }): Promise<void>;
   readHistoryDocument(input: { gateway: string; path: string }): Promise<{
     name: string; text: string; truncated: boolean; sanitizedNulls?: PreviewSanitizedNulls;

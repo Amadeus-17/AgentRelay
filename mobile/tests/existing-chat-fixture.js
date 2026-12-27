@@ -74,7 +74,7 @@
     frame({type:'rpc.result', id:message.id, result});
   }
   const methods = {
-    GatewayClient:['connect','resumeConnection','restorePairing','disconnect','listThreads','readHistory','readHistoryImage','readHistoryDocument','listCodexModels','readCodexModelDefaults','sendChatFrame','setVisibleThread','readLocalUsage','networkDiagnostics'],
+    GatewayClient:['connect','resumeConnection','restorePairing','disconnect','listThreads','readHistory','openComputerPage','readHistoryImage','readHistoryDocument','listCodexModels','readCodexModelDefaults','sendChatFrame','setVisibleThread','readLocalUsage','networkDiagnostics'],
     App:['getInfo'], Network:[], BackgroundNotifications:['getState','setEnabled','setPersistentConnection','requestNotificationPermission'],
   };
   window.androidBridge = {};
@@ -113,6 +113,7 @@
         {id,name:'项目评审记录',cwd:'E:/Projects/Review',projectName:'评审项目',updatedAt:20,status:{type:'idle'}},
         {id:'spare-project',name:'备用记录',cwd:'E:/Projects/Spare',projectName:'备用项目',updatedAt:10,status:{type:'idle'}},
       ],nextCursor:null};
+      if (method === 'openComputerPage') { fixture.computerPage = params; return {}; }
       if (method === 'readHistory' && fixture.historyPage) return fixture.historyPage(params);
       if (method === 'readHistory') return {items:[{turnId:'previous-turn',item:{type:'agentMessage',id:'previous-reply',text:'上一轮的结论'}}],nextCursor:null,activeTurnId:fixture.turn};
       if (method === 'readHistoryImage') {

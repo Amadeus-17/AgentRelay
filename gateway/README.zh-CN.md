@@ -6,6 +6,8 @@
 
 通过手机或另一台电脑继续会话、审阅变更，并回答原生提问。
 
+[电脑网页预览](docs/guide.zh-CN.md#电脑网页预览)通过配对连接读取 Windows 允许的本机网页。
+
 AgentRelay 安卓版可选用[管家](docs/guide.zh-CN.md#agentrelay-管家)，沿用手机配对。WorkBuddy 会处理提问及匹配的会话片段。
 
 [English](README.md) · [简体中文](README.zh-CN.md)

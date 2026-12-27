@@ -1,5 +1,15 @@
 # Codex Remote Guide
 
+## Computer webpages
+
+With AgentRelay 0.7.5 on both devices, tap a loopback link in an Android chat reply to open it in a separate viewer. The gateway reads the page from the paired computer. The server can keep listening on loopback. Desktop authorization is empty by default.
+
+In the Windows tray, open **手机网页预览**. Add one exact address per line, then save. A bare origin such as `http://127.0.0.1:8080` permits all GET paths including API responses for **all paired phones**. To narrow access, list each required path instead, for example `http://127.0.0.1:8080/`, `http://127.0.0.1:8080/app.js` and `http://127.0.0.1:8080/api/status`. Paths match exactly and permit any query. Fragments stay on the phone. Remove entries and save to stop future reads.
+
+Only allow trusted read-only services. A GET can have side effects. The permission stays with the address even if a different service later takes its port. Never add admin, debugging or credential endpoints. The desktop-only rules live in `phone-web-previews.txt` in the private gateway data directory. Keep this file out of releases.
+
+HTTP and trusted HTTPS links must specify localhost, 127.0.0.1 or [::1] and an explicit, non-reserved port from 1024 to 65535. Localhost uses IPv4. Use the exact host in the link. Same-origin relative resources and GET polling are supported, up to 5 MiB per resource and 10 seconds on the gateway. Redirects, browser sign-in, writes, third-party resources and WebSockets are unsupported. Normal websites keep opening externally.
+
 ## AgentRelay butler
 
 In the Android workbench, open Butler beside the computer status. The first-use notice explains what gets sent to WorkBuddy through DeepSeek Harness. Model inputs may include your questions, persona, selected images and recent excerpts from matching conversations. Voice recognition runs locally on Android. Confirm the target and attachments before sending. The Windows gateway shares its paired phone HTTPS listener with this module. Set `AGENTRELAY_BUTLER=0` on the gateway process or create `butler.disabled` in its data directory to disable new requests. Other agent views work without DSH.
