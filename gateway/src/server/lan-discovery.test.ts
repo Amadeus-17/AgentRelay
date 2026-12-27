@@ -354,7 +354,7 @@ describe('buildMdnsResponse', () => {
     expect(a!.type).toBe(DNS_TYPE_A);
     expect(a!.rrClass).toBe(DNS_CLASS_CACHE_FLUSH);
     expect(a!.ttl).toBe(120);
-    expect([...a!.rdata]).toEqual([10, 181, 65, 171]);
+    expect([...a!.rdata]).toEqual([10, 20, 65, 171]);
   });
 
   it('emits TTL=0 goodbye packets when ttl is 0', () => {
@@ -457,7 +457,7 @@ describe('createLanDiscovery responder', () => {
       const ptrReplyRecords = parseDnsResponse(socket.sent[0]!.packet).answers;
       const aRecords = ptrReplyRecords.filter(r => r.type === DNS_TYPE_A);
       expect(aRecords).toHaveLength(1);
-      expect([...aRecords[0]!.rdata]).toEqual([10, 181, 65, 171]);
+      expect([...aRecords[0]!.rdata]).toEqual([10, 20, 65, 171]);
 
       // Immediate duplicate PTR flood 10ms later from same peer is rate-limited
       nowMs += 10;

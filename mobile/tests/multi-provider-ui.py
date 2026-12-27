@@ -1371,7 +1371,7 @@ def test_offline_delivery_and_heartbeat(page, comparison_dir):
     go_home(page)
     page.get_by_role('button', name='设置').click()
     page.get_by_text('连接记录', exact=True).click()
-    expect(page.get_by_text('中断 1.8 秒', exact=False)).to_be_visible()
+    expect(page.get_by_text('重连耗时 1.8 秒', exact=False)).to_be_visible()
     if comparison_dir: page.screenshot(path=comparison_dir / 'connection-records.png', animations='disabled')
     page.reload()
 

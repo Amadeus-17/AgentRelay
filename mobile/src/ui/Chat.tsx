@@ -13,7 +13,7 @@ import { QuestionCard } from '../../../gateway/src/client/components/QuestionDoc
 import { ClaudeUsageView, useClaudeQuotaRing } from './ClaudeUsageView';
 import { ClaudeSessionView } from './ClaudeSessionView';
 import { ChatUsage, UsageRings, contextPercent, resolveChatQuotaWindow } from './ChatUsage';
-import { ComposerPet } from './butler/ComposerPet';
+import { ButlerDockTrigger, ComposerPet, usePetVisibility } from './butler/ComposerPet';
 import { DraftImagePreview } from './DraftImages';
 import { maxAntigravityImages, maxClaudeImages, maxImages } from '../codex-images';
 import { antigravityModelFamilies } from '../antigravity-models';
@@ -344,7 +344,7 @@ function Conversation({ chat, actions, link, agents, onOpenDrawer, onHome, onNew
         : !modelPart && effortPart
           ? (settings.persistent ? '持续模式' : `默认 · ${effortPart}`)
           : `${modelPart} · ${effortPart}`;
-    const fullTitle = `${settings.modelLabel} · ${settings.effortLabel}`;
+    const fullTitle = [settings.modelLabel, settings.effortLabel, settings.speedLabel].filter(Boolean).join(' · ');
     topModelPill = <button
       type="button"
       className="dd-chrome-model"
@@ -357,6 +357,9 @@ function Conversation({ chat, actions, link, agents, onOpenDrawer, onHome, onNew
     >
       {settings.persistent ? <span className="dd-chrome-persist-mark" aria-hidden="true">∞</span> : <SparkLeadIcon />}
       <span>{displayText}</span>
+      {settings.speedLabel === '快速' && <svg className="dd-speed-mark" viewBox="0 0 16 16" width="14" height="14" role="img" aria-label="快速模式">
+        <path fill="currentColor" d="M9.7 0 2.5 9.2h4L5.7 16l7.8-9.6H9z"/>
+      </svg>}
       <ChevronDown size={13} />
     </button>;
   } else if (nextModel && claude) {
@@ -439,11 +442,26 @@ function Conversation({ chat, actions, link, agents, onOpenDrawer, onHome, onNew
     </span>;
   }
 
-  const petObstructed = Boolean(
+  const { isExplicitlyHidden: petExplicitlyHidden } = usePetVisibility();
+  const petState: 'idle' | 'running' | 'waiting' | 'error' =
+    (chat.error || localError || chat.thread.state === 'error') ? 'error'
+    : (waiting || showNativeRequests || Boolean(previewRequest) || Boolean(claude?.requests.length) || Boolean(chat.asyncQuestions?.length) || chat.thread.state === 'waiting') ? 'waiting'
+    : (running || chat.thread.state === 'running') ? 'running' : 'idle';
+  const petTucked = Boolean(
     intro || showNativeRequests || previewRequest || claude?.requests.length || chat.asyncQuestions?.length
-    || chat.error || localError || running || waitingStop || images.length > 0 || preparingImages
+    || chat.error || localError || chat.uncertain
+    || running || waiting || waitingStop
+    || Boolean(connected && chat.backgroundRunning)
+    || Boolean(!chat.error && !localError && !chat.uncertain && chat.notice)
+    || Boolean(connected && chat.stopHint)
+    || Boolean(actions.restoreClaudeDraft && !chat.uncertain && !working)
+    || Boolean(settings?.error && caps.send)
+    || Boolean(settings && !settings.error && caps.send && (settings.effortHint || (changedWhileRunning && running)))
+    || images.length > 0 || preparingImages
     || chat.pendingQueue || chat.waitingDelivery?.length || chat.outbox?.length,
   );
+  const showInlineButler = Boolean(onAskButler && petTucked && !petExplicitlyHidden);
+  const openButlerFromChat = onAskButler ? () => onAskButler(intro ? undefined : chat.thread) : undefined;
 
   return <div className="dd-chat">
     {intro ? <>
@@ -658,13 +676,15 @@ function Conversation({ chat, actions, link, agents, onOpenDrawer, onHome, onNew
       }} />}
       <div className="dd-composer">
         <ComposerPet
-          state={(chat.error || localError || chat.thread.state === 'error') ? 'error'
-            : (waiting || showNativeRequests || Boolean(previewRequest) || Boolean(claude?.requests.length) || Boolean(chat.asyncQuestions?.length) || chat.thread.state === 'waiting') ? 'waiting'
-            : (running || chat.thread.state === 'running') ? 'running' : 'idle'}
-          hidden={petObstructed}
-          onOpenButler={onAskButler ? () => onAskButler(intro ? undefined : chat.thread) : undefined}
+          state={petState}
+          hidden={petTucked}
+          onOpenButler={openButlerFromChat}
         />
-        <div className="dd-composer-row" data-provider={claude ? 'claude' : undefined}>
+        <div
+          className="dd-composer-row"
+          data-provider={claude ? 'claude' : undefined}
+          data-butler-inline={showInlineButler ? 'true' : undefined}
+        >
           <button
             type="button"
             className="dd-round dd-composer-plus"
@@ -676,6 +696,9 @@ function Conversation({ chat, actions, link, agents, onOpenDrawer, onHome, onNew
             <PlusIcon size={18} />
             {usageAlert && <span className="dd-plus-alert-dot" data-tone={usageAlert} aria-hidden="true" />}
           </button>
+          {showInlineButler && (
+            <ButlerDockTrigger state={petState} onOpenButler={openButlerFromChat} />
+          )}
           <textarea
             ref={area}
             rows={1}

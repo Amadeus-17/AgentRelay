@@ -1,3 +1,4 @@
+import { offersFast } from '../shared/codex-speed.js';
 import { withReadDeadline, type MetadataReader } from './bootstrap.js';
 import { assertLocalPath } from './file-access.js';
 
@@ -128,7 +129,7 @@ export function validateMobileRpc(method: string, value: unknown, reader?: Model
     case 'thread/start': fields = { cwd: optional(directory), projectId: optional(id), ...settings }; break;
     case 'thread/resume': fields = { ...thread, excludeTurns: choice(true) }; break;
     case 'thread/read': fields = { ...thread, includeTurns: choice(false) }; break;
-    case 'turn/start': fields = { ...input, ...settings }; break;
+    case 'turn/start': fields = { ...input, ...settings, serviceTierForTurn: optional(choice('default', 'priority')) }; break;
     case 'turn/steer': fields = { ...input, expectedTurnId: id }; break;
     case 'turn/interrupt': fields = { ...thread, turnId: id }; break;
     case 'thread/queue/add': fields = input; break;
@@ -245,8 +246,25 @@ export function validateMobileRpc(method: string, value: unknown, reader?: Model
     default: throw new MobileRpcPolicyError();
   }
   // Permission profiles and approval/sandbox policies are selected on the host.
-  // The current phone UI changes only model/effort and answers existing requests.
+  // A mobile speed override applies to a single new turn. Never change global or thread settings.
   if (!matches(params, fields)) throw new MobileRpcPolicyError();
+  if (method === 'turn/start' && params.serviceTierForTurn !== undefined) {
+    const check = (rows: readonly unknown[]) => {
+      if (!rows.some(row => record(row) && offersFast(row) &&
+          (params.model == null || (row.model ?? row.id) === params.model))) {
+        throw new MobileRpcPolicyError('当前模型未开放快速模式，请刷新列表或选择跟随桌面。消息没有发出。');
+      }
+      if (typeof params.effort === 'string' && !legacyEffort(params.effort)) {
+        assertEffortAvailable(rows, params.model, params.effort);
+      }
+    };
+    const cached = reader?.cachedModels?.();
+    if (cached) return check(cached);
+    if (!reader) throw new MobileRpcPolicyError();
+    return withReadDeadline(reader.models()).then(snapshot => check(snapshot.data), () => {
+      throw new MobileRpcPolicyError('无法核对模型速度，消息没有发出。请刷新模型列表。');
+    });
+  }
   if ((method === 'turn/start' || method === 'thread/start' || method === 'thread/settings/update') &&
       typeof params.effort === 'string' && !legacyEffort(params.effort)) {
     return checkEffort(params.model, params.effort, reader);

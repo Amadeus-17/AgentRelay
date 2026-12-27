@@ -1,6 +1,8 @@
 # AgentRelay 安卓版本基线
 
-当前源码 **0.7.3 / versionCode 101**。已有 Codex 对话支持发送后立即显示本地气泡，标明排队、接收、失败和结果未确认。沿用 Windows 0.7.1。[验证记录](../docs/validation/0.7.3.md)
+当前源码 **0.7.4 / versionCode 102**。配套 Windows 0.7.4，提供管家 V2 与 Codex 响应速度选择。[验证记录](../docs/validation/0.7.4.md)
+
+**0.7.3 / versionCode 101**。已有 Codex 对话支持发送后立即显示本地气泡，标明排队、接收、失败和结果未确认。沿用 Windows 0.7.1。[验证记录](../docs/validation/0.7.3.md)
 
 **0.7.2 / versionCode 100**。后台连接改用按需探测，切回前台更快核验，连接记录增加收包间隔、网络限制和调度延迟。[验证记录](../docs/validation/0.7.2.md)
 

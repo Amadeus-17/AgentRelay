@@ -6,6 +6,19 @@ const message = { threadId: 'synthetic-thread', clientUserMessageId: 'synthetic-
   input: [{ type: 'text', text: 'Continue the synthetic task.', text_elements: [] }] };
 
 describe('phone RPC parameter boundary', () => {
+  it('permits only supported per-turn speeds and preserves effort checks', async () => {
+    const rows = [{model:'available',serviceTiers:[{id:'priority'}],supportedReasoningEfforts:[{reasoningEffort:'xhigh'}]},
+      {model:'slow'}, {model:'locked',locked:true,additionalSpeedTiers:['fast']}];
+    const reader = {cachedModels:()=>rows,models:async()=>({data:rows,nextCursor:null,complete:true as const,generation:'t',fetchedAt:1})};
+    const fast = {...message, model:'available',serviceTierForTurn:'priority'};
+    expect(()=>validateMobileRpc('turn/start',fast,reader)).not.toThrow();
+    expect(()=>validateMobileRpc('turn/start',{...fast,serviceTierForTurn:'default'},reader)).not.toThrow();
+    for (const more of [{model:'locked'},{model:'slow'},{serviceTierForTurn:'admin'},{serviceTier:'priority'},{effort:'unknown'}])
+      expect(()=>validateMobileRpc('turn/start',{...fast,...more},reader)).toThrow();
+    for (const method of ['turn/steer','thread/queue/add','thread/settings/update'])
+      expect(()=>validateMobileRpc(method,{...message,serviceTierForTurn:'priority'},reader)).toThrow();
+    await validateMobileRpc('turn/start',fast,{...reader,cachedModels:()=>undefined});
+  });
   it.each([
     ['thread/start', {}], ['thread/start', { cwd: path.resolve('synthetic-project') }],
     ['thread/resume', { threadId: 'synthetic-thread', excludeTurns: true }],

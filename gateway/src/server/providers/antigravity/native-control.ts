@@ -55,27 +55,47 @@ async function cleanStateRead(directory: string, opId: string) {
   }
 }
 
-async function readSidecar(config: ProviderConfig, conversationId: string, now: number,
-  mode: NativeControlReadRequest['mode']): Promise<unknown> {
+async function readSidecar(
+  config: ProviderConfig,
+  conversationId: string,
+  now: number,
+  mode: NativeControlReadRequest['mode'],
+  options?: { timeoutMs?: number; signal?: AbortSignal },
+): Promise<unknown> {
+  if (options?.signal?.aborted) return null;
   const opId = randomUUID();
+  const timeoutMs = Math.max(1, Math.min(options?.timeoutMs ?? 6_500, 20_000));
   const request: NativeControlReadRequest = { opId, conversationId, mode, revision: opId,
     text: '', createdAt: new Date(now).toISOString(), expiresAt: new Date(now + 20_000).toISOString() };
-  if (!await installationEnabled(config) || !await createRequest(config.directory, request)) return null;
+  if (!await installationEnabled(config) || options?.signal?.aborted || !await createRequest(config.directory, request)) return null;
   const receiptPath = path.join(config.directory, 'receipts', opId + '.json');
-  const deadline = performance.now() + 6_500;
-  try { while (performance.now() < deadline) {
-    try {
-      const raw = await readLocal(receiptPath, config.directory, 128 * 1024);
-      const receipt = record(JSON.parse(raw));
-      if (receipt.opId !== opId) return null;
-      return receipt.status === 'applied' ? receipt.result : null;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return null;
+  const deadline = performance.now() + timeoutMs;
+  try {
+    while (!options?.signal?.aborted && performance.now() < deadline) {
+      try {
+        const raw = await readLocal(receiptPath, config.directory, 128 * 1024);
+        const receipt = record(JSON.parse(raw));
+        if (receipt.opId !== opId) return null;
+        return receipt.status === 'applied' ? receipt.result : null;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return null;
+      }
+      const remaining = deadline - performance.now();
+      if (remaining <= 0 || options?.signal?.aborted) break;
+      try {
+        await delay(
+          Math.min(150, Math.ceil(remaining)),
+          undefined,
+          options?.signal ? { signal: options.signal } : undefined,
+        );
+      } catch {
+        break;
+      }
     }
-    await delay(150);
+    return null;
+  } finally {
+    await cleanStateRead(config.directory, opId);
   }
-  return null;
-  } finally { await cleanStateRead(config.directory, opId); }
 }
 
 /** One account catalogue per currently permitted desktop enrollment. */
@@ -259,10 +279,23 @@ async function rawReceipt(config: ProviderConfig, opId: string) {
 
 type VersionedState = { state: NativeState; version: string; expires: number };
 
-export function createNativeControls(clock: () => number) {
-  const modelReader = createNativeModelReader(clock);
+export interface AntigravityPeekState {
+  runState: 'idle' | 'running' | 'cancelling' | 'waiting' | 'unknown';
+  waiting: boolean;
+  requests: ControlRequest[];
+  fromCache: boolean;
+}
+
+export interface NativeControlHooks {
+  modelReader?: (config: ProviderConfig, conversationId: string) => Promise<Models | null>;
+}
+
+export function createNativeControls(clock: () => number, hooks?: NativeControlHooks) {
+  const modelReader = hooks?.modelReader ?? createNativeModelReader(clock);
   const reads = new Map<string, Promise<NativeState | null>>();
   const versions = new Map<string, VersionedState>();
+  const peekCache = new Map<string, { state: NativeState; expires: number }>();
+  const peekReads = new Map<string, { promise: Promise<NativeState | null>; controller: AbortController; waiters: number }>();
   const contextWindows = new Map<string, { sampledAt: number; value?: { used: number; max: number; percent: number; estimated: true } }>();
   const contextReads = new Map<string, Promise<void>>();
   const applied = new Map<string, number>();
@@ -272,6 +305,27 @@ export function createNativeControls(clock: () => number) {
   const sweep = <T>(map: Map<string, T>, limit: number) => {
     if (map.size > limit) map.delete(map.keys().next().value!);
   };
+
+  function projectPeekState(target: Target, state: NativeState, fromCache: boolean): AntigravityPeekState {
+    const backgroundOnly = isBackgroundOnly(target.conversation);
+    const backgroundStale = target.conversation.status !== 'running'
+      && target.conversation.status !== 'waiting'
+      && target.conversation.backgroundState === 'stale';
+    const foregroundEvidence = hasForegroundControlEvidence(target.conversation);
+    const allowRequests = foregroundEvidence;
+    const exposedRequests = allowRequests ? state.requests : [];
+    const runState = backgroundStale
+      ? (state.runState === 'unknown' ? 'unknown' : 'idle')
+      : state.waiting && allowRequests ? 'waiting'
+        : state.runState === 'cancelling' ? 'running'
+          : !backgroundOnly && !foregroundEvidence && state.runState === 'running' ? 'idle' : state.runState;
+    return {
+      runState,
+      waiting: Boolean(state.waiting && allowRequests),
+      requests: exposedRequests,
+      fromCache,
+    };
+  }
 
   async function readState(target: Target) {
     const key = keyFor(target);
@@ -399,6 +453,102 @@ export function createNativeControls(clock: () => number) {
   }
 
   return {
+    /**
+     * Strictly read-only, non-mutating state peek for Butler blocker inspection.
+     * NEVER calls modelReader() and NEVER mutates `versions` / `stateVersion`.
+     */
+    async peekState(target: Target, timeoutMs = 2000, signal?: AbortSignal): Promise<AntigravityPeekState | null> {
+      if (signal?.aborted) return null;
+      if (!await installationEnabled(target.config) || signal?.aborted) return null;
+      const key = keyFor(target);
+      const now = clock();
+      const versioned = versions.get(key);
+      if (versioned && versioned.expires > now) {
+        return projectPeekState(target, versioned.state, true);
+      }
+      const cached = peekCache.get(key);
+      if (cached && cached.expires > now) {
+        return projectPeekState(target, cached.state, true);
+      }
+
+      const effectiveTimeout = Math.max(1, Math.min(timeoutMs, 20_000));
+      const raceWithBudget = (work: Promise<NativeState | null>) => new Promise<{ timedOut: boolean; state: NativeState | null }>(resolve => {
+        let settled = false;
+        const finish = (outcome: { timedOut: boolean; state: NativeState | null }) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          signal?.removeEventListener('abort', onAbort);
+          resolve(outcome);
+        };
+        const onAbort = () => finish({ timedOut: true, state: null });
+        const timer = setTimeout(() => finish({ timedOut: true, state: null }), effectiveTimeout);
+        timer.unref?.();
+        if (signal) {
+          if (signal.aborted) { onAbort(); return; }
+          signal.addEventListener('abort', onAbort, { once: true });
+        }
+        void work.then(
+          state => finish({ timedOut: false, state }),
+          () => finish({ timedOut: false, state: null }),
+        );
+      });
+
+      const inFlightRead = reads.get(key);
+      if (inFlightRead) {
+        const outcome = await raceWithBudget(inFlightRead);
+        if (outcome.timedOut || !outcome.state || signal?.aborted) return null;
+        if (!await installationEnabled(target.config)) return null;
+        peekCache.set(key, { state: outcome.state, expires: clock() + 5_000 });
+        sweep(peekCache, 64);
+        return projectPeekState(target, outcome.state, false);
+      }
+
+      let entry = peekReads.get(key);
+      if (!entry) {
+        const controller = new AbortController();
+        const created = {
+          controller,
+          waiters: 0,
+          promise: readSidecar(target.config, target.conversation.id, clock(), 'native_pending', {
+            timeoutMs: effectiveTimeout,
+            signal: controller.signal,
+          }).then(result => {
+            const state = projectState(target, result);
+            if (state && !controller.signal.aborted) {
+              peekCache.set(key, { state, expires: clock() + 5_000 });
+              sweep(peekCache, 64);
+            }
+            return state;
+          }).catch(() => null).finally(() => {
+            if (peekReads.get(key) === created) peekReads.delete(key);
+          }),
+        };
+        peekReads.set(key, created);
+        entry = created;
+      }
+
+      entry.waiters += 1;
+      try {
+        const outcome = await raceWithBudget(entry.promise);
+        if (outcome.timedOut || signal?.aborted) {
+          entry.waiters = Math.max(0, entry.waiters - 1);
+          if (entry.waiters === 0) {
+            entry.controller.abort();
+            // Await immediate sidecar request/claim cleanup before returning.
+            await Promise.race([entry.promise, delay(250).catch(() => {})]);
+          }
+          return null;
+        }
+        entry.waiters = Math.max(0, entry.waiters - 1);
+        if (!outcome.state || !await installationEnabled(target.config)) return null;
+        return projectPeekState(target, outcome.state, false);
+      } catch {
+        entry.waiters = Math.max(0, entry.waiters - 1);
+        if (entry.waiters === 0) entry.controller.abort();
+        return null;
+      }
+    },
     async contextUsage(target: Target, refresh: boolean) {
       const key = keyFor(target);
       const last = contextWindows.get(key);

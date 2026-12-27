@@ -7,6 +7,70 @@ import {
   type AntigravityGatewayError,
 } from './gateway';
 import { createAntigravityTransport } from './provider-actions';
+import type { DeliveryObserver, DeliveryPhase, DeliveryUpdate } from './ui/types';
+
+const controlDeliveryObservers = new Map<string, (update: DeliveryUpdate) => void>();
+const controlDeliverySnapshots = new Map<string, DeliveryUpdate>();
+if (typeof window !== 'undefined') {
+  window.addEventListener('agentrelay-forget', () => {
+    controlDeliveryObservers.clear();
+    controlDeliverySnapshots.clear();
+  });
+}
+
+function emitControlDelivery(
+  origin: string,
+  conversationId: string,
+  opId: string,
+  phase: DeliveryPhase,
+  detail?: string,
+  draftPreserved?: boolean,
+): void {
+  const update: DeliveryUpdate = {
+    opId,
+    phase,
+    gateway: origin,
+    agent: 'antigravity',
+    threadId: conversationId,
+    mode: 'idle',
+    ...(detail !== undefined ? { detail } : {}),
+    ...(draftPreserved !== undefined ? { draftPreserved } : {}),
+    updatedAt: Date.now(),
+  };
+  controlDeliverySnapshots.delete(opId);
+  controlDeliverySnapshots.set(opId, update);
+  while (controlDeliverySnapshots.size > 64) {
+    controlDeliverySnapshots.delete(controlDeliverySnapshots.keys().next().value!);
+  }
+  const cb = controlDeliveryObservers.get(opId);
+  if (cb) {
+    try { cb(update); } catch { /* observer errors must not break control flow */ }
+    if (phase === 'accepted' || phase === 'failed') controlDeliveryObservers.delete(opId);
+  }
+}
+
+export function getAntigravityControlDeliveryState(
+  opId: string,
+  origin: string,
+  conversationId: string,
+): DeliveryUpdate | undefined {
+  const snap = controlDeliverySnapshots.get(opId);
+  if (snap && snap.gateway === origin && snap.threadId === conversationId) return snap;
+  const restored = restoreOperation('deskduo-antigravity-control:' + JSON.stringify([origin, conversationId]));
+  if (restored?.opId === opId) {
+    return {
+      opId,
+      phase: restored.status === 'unknown' ? 'uncertain' : 'submitting',
+      gateway: origin,
+      agent: 'antigravity',
+      threadId: conversationId,
+      mode: 'idle',
+      draftPreserved: true,
+      updatedAt: Date.now(),
+    };
+  }
+  return undefined;
+}
 
 const supportedRequests = new Set([
   'item/commandExecution/requestApproval',
@@ -256,14 +320,36 @@ export function useAntigravityControl(origin: string, conversationId: string, re
     if (receipt.status === 'pending' || receipt.status === 'accepted' || receipt.status === 'unknown') {
       const status = nextPendingControlStatus(pendingRef.current.status, receipt.status, pendingRef.current.since);
       if (pendingRef.current.status !== status) remember({ ...operation, status });
+      if (operation.action === 'send_model') {
+        emitControlDelivery(
+          origin,
+          conversationId,
+          operation.opId,
+          status === 'unknown' ? 'uncertain' : 'submitting',
+          status === 'unknown' ? '发送结果未确认，请核对原对话。' : '已提交，等待原对话确认。',
+          true,
+        );
+      }
       return true;
     }
     if (receipt.status !== 'applied' && receipt.status !== 'state_changed' && receipt.status !== 'failed') return false;
     remember(null);
+    if (operation.action === 'send_model') {
+      const ok = receipt.status === 'applied';
+      emitControlDelivery(
+        origin,
+        conversationId,
+        operation.opId,
+        ok ? 'accepted' : 'failed',
+        ok ? '电脑已接收，请在原会话查看后续执行。'
+          : receipt.status === 'state_changed' ? '原对话状态已变化，草稿已保留。' : 'Antigravity 未能处理此操作，草稿已保留。',
+        !ok,
+      );
+    }
     onResultRef.current(operation, receipt);
     reread();
     return true;
-  }, [conversationId, remember, reread]);
+  }, [conversationId, origin, remember, reread]);
 
   const pendingId = pending?.opId;
   useEffect(() => {
@@ -316,8 +402,11 @@ export function useAntigravityControl(origin: string, conversationId: string, re
     };
   }, [channel, enabled, origin, conversationId, pendingId, pending?.since, pending?.status, reconcile, remember, writeApi]);
 
-  const submit = async (action: AntigravityControlAction, draftImages?: DraftImage[]) => {
+  const submit = async (action: AntigravityControlAction, draftImages?: DraftImage[], delivery?: DeliveryObserver) => {
     if (!scope || !revision || action.action === 'respond' && !snapshot || submitting.current || pendingRef.current || restoreOperation(operationKey)) {
+      if (delivery) {
+        emitControlDelivery(origin, conversationId, delivery.opId, 'failed', '原对话状态尚未确认，请重新读取后再操作。', true);
+      }
       throw new Error('原对话状态尚未确认，请重新读取后再操作。');
     }
     submitting.current = true;
@@ -332,11 +421,26 @@ export function useAntigravityControl(origin: string, conversationId: string, re
         }
       } catch (error) {
         submitting.current = false;
+        if (delivery) {
+          emitControlDelivery(
+            origin,
+            conversationId,
+            delivery.opId,
+            'failed',
+            error instanceof Error ? error.message : '桌面还未确认可以用所选模型开启下一轮。草稿已保留。',
+            true,
+          );
+        }
         reread();
         throw error;
       }
     }
-    const operation: PendingControl = { opId: crypto.randomUUID(), action: action.action, since: Date.now(), status: 'pending',
+    const opId = delivery?.opId || crypto.randomUUID();
+    if (delivery) {
+      controlDeliveryObservers.set(opId, delivery.onUpdate);
+      emitControlDelivery(origin, conversationId, opId, 'submitting', '正在提交到电脑…', true);
+    }
+    const operation: PendingControl = { opId, action: action.action, since: Date.now(), status: 'pending',
       ...(action.action === 'send_model' ? {
         text: action.text,
         ...(draftImages?.length ? { images: draftImages } : {}),
@@ -361,6 +465,22 @@ export function useAntigravityControl(origin: string, conversationId: string, re
         },
         reconcile,
       });
+      const latestPending = pendingRef.current as PendingControl | null;
+      if (delivery && latestPending?.opId === opId && latestPending.status === 'unknown') {
+        emitControlDelivery(origin, conversationId, opId, 'uncertain', '发送结果未确认，请先核对原对话。', true);
+      }
+    } catch (error) {
+      if (delivery) {
+        emitControlDelivery(
+          origin,
+          conversationId,
+          opId,
+          'failed',
+          error instanceof Error ? error.message : '发送失败，草稿已保留。',
+          true,
+        );
+      }
+      throw error;
     } finally {
       if (stillHere()) reread();
       submitting.current = false;

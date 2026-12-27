@@ -181,6 +181,9 @@ export interface ModelInfo {
   isDefault: boolean;
   hidden: boolean;
   supportedReasoningEfforts?: Array<{ reasoningEffort: string; description?: string }>;
+  /** Projected for the Android picker, independent of reasoning effort. */
+  fastAvailable?: boolean;
+  turnSpeedControl?: boolean;
   defaultReasoningEffort?: string;
 }
 

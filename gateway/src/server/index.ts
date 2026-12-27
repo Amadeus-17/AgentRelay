@@ -1,5 +1,6 @@
 import { createPeerHub } from './peer-hub.js';
 import { butlerRouter } from './butler/router.js';
+import { buildClaudeBlockerSnapshot, buildCodexBlockerSnapshot } from './butler/library.mjs';
 import { threadRouter } from './thread-router.js';
 import { asyncRoute } from './http-route.js';
 import fs from 'node:fs';
@@ -211,18 +212,60 @@ const claude = claudeProvider({ dataDir: config.dataDir, publish: broadcast,
 claudeRpc = claude.rpc;
 const ownsPhoneSocket = (req: Request) => phoneEntry?.owns(req.socket) === true || privateLan?.owns(req.socket) === true;
 const readCodex = (method: import('../shared/protocol.js').ClientRpcMethod, params: unknown) => codexBridge.request(method, params);
+const claudeHeadReads = new Map<string, { limit: number; promise: Promise<unknown> }>();
+const readClaudeHead = (id: string, limit: number): Promise<unknown> => {
+  const existing = claudeHeadReads.get(id);
+  if (existing && existing.limit >= limit) return existing.promise;
+  const entry = {
+    limit,
+    promise: claude.reads.history(id, limit, undefined).finally(() => {
+      if (claudeHeadReads.get(id) === entry) claudeHeadReads.delete(id);
+    }),
+  };
+  claudeHeadReads.set(id, entry);
+  return entry.promise;
+};
 app.use('/api/butler', butlerRouter({
   lifetime: lifetime.signal, dataDir: config.dataDir, ownsPhoneSocket,
   session: req => readSessionCookie(req.headers.cookie, req.headers['user-agent']),
   sources: {
     codex: {
-      list: (_limit,cursor) => workspaceSnapshots.list(cursor ?? null,false,!cursor),
-      history: (id,limit,before) => before
-        ? historyCache.historyPage(readCodex,id,before,limit,true)
-        : historyCache.headPage(readCodex,id,limit),
+      list: (_limit, cursor) => workspaceSnapshots.list(cursor ?? null, false, !cursor),
+      history: (id, limit, before) => before
+        ? historyCache.historyPage(readCodex, id, before, limit, true)
+        : historyCache.headPage(readCodex, id, limit),
+      blockers: async (id, hint) => buildCodexBlockerSnapshot(
+        id,
+        codexBridge.getPendingServerRequests(),
+        questionTracker.pendingIds(id),
+        hint,
+      ),
     },
-    claude: claude.reads,
-    antigravity: antigravity.reads,
+    claude: {
+      list: claude.reads.list,
+      history: (id, limit, before) => before
+        ? claude.reads.history(id, limit, before)
+        : readClaudeHead(id, limit),
+      blockers: async (id, hint) => {
+        try {
+          await Promise.resolve();
+          const inFlight = claudeHeadReads.get(id);
+          const head = inFlight ? await inFlight.promise : await claude.reads.history(id, 1, undefined);
+          return buildClaudeBlockerSnapshot(id, head, hint);
+        } catch {
+          return {
+            blockers: [],
+            detailUnavailable: true,
+            ...(hint?.state === 'waiting' ? { waitingDetailStatus: 'unavailable' } : {}),
+          };
+        }
+      },
+    },
+    antigravity: {
+      list: antigravity.reads.list,
+      history: antigravity.reads.history,
+      blockers: (id, hint) => antigravity.peekBlockers(id, hint),
+    },
   },
 }));
 app.use(express.json({ limit: '1mb' }));

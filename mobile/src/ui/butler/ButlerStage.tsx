@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent } from 'react';
-import { COMPANION_ART, resolveXiaoLiExpressionKey } from '../../assets/companions';
+import { COMPANION_SKINS, resolveCompanionExpressionKey } from '../../assets/companions';
 import { ButlerMascot, type MascotState } from './ButlerMascot';
 import {
   type ButlerAvatarId,
@@ -53,7 +53,7 @@ export interface ButlerStageProps {
   portraitUrl?: string | null;
   backdropUrl?: string | null;
   paused?: boolean;
-  variant?: 'welcome' | 'preview';
+  variant?: 'welcome' | 'preview' | 'compact';
   previewExpression?: StageExpression | null;
   actionTrigger?: { action: StageAction; seq: number } | null;
   onInteract?: (kind: 'tap' | 'pat' | 'dizzy') => void;
@@ -350,20 +350,33 @@ export function ButlerStage({
 
   const isCustomPhoto = avatar === 'custom' && Boolean(portraitUrl);
   const isPro = avatar === 'pro-butler';
-  const isCloudFox = avatar === 'cloud-fox';
-  const isXiaoLi = !isCustomPhoto && !isPro && !isCloudFox;
-  const xiaoLiExpr = effectiveMood === 'dizzy' ? 'shy' : resolveXiaoLiExpressionKey(effectiveMood);
+  const personaAttr = isCustomPhoto
+    ? 'custom'
+    : isPro
+      ? 'pro'
+      : avatar === 'cloud-fox'
+        ? 'cloud-fox'
+        : avatar === 'da-fei-yu'
+          ? 'da-fei-yu'
+          : 'xiao-li';
+  const illustratedSkinId = avatar === 'cloud-fox' || avatar === 'da-fei-yu' ? avatar : 'xiao-li';
+  const stageLayers = COMPANION_SKINS[illustratedSkinId].stageLayers ?? COMPANION_SKINS['xiao-li'].stageLayers!;
+  const exprKey = resolveCompanionExpressionKey(illustratedSkinId, effectiveMood);
+  const activeLayerKey = stageLayers.some(layer => layer.key === exprKey) ? exprKey : 'idle';
 
-  const tiltY = allowGaze ? Number((gaze.x * 6.5).toFixed(2)) : 0;
-  const tiltX = allowGaze ? Number((-gaze.y * 5.5).toFixed(2)) : 0;
-  const shiftX = allowGaze ? Number((gaze.x * 6).toFixed(1)) : 0;
-  const shiftY = allowGaze ? Number((gaze.y * 4).toFixed(1)) : 0;
+  const isCompact = variant === 'compact';
+  const tiltY = allowGaze && !isCompact ? Number((gaze.x * 6.5).toFixed(2)) : 0;
+  const tiltX = allowGaze && !isCompact ? Number((-gaze.y * 5.5).toFixed(2)) : 0;
+  const shiftX = allowGaze && !isCompact ? Number((gaze.x * 6).toFixed(1)) : 0;
+  const shiftY = allowGaze && !isCompact ? Number((gaze.y * 4).toFixed(1)) : 0;
   const specX = Math.round(50 + gaze.x * 28);
   const specY = Math.round(35 + gaze.y * 24);
 
-  const frameStyle = {
-    transform: `translate3d(${settings.offsetX}%, ${settings.offsetY}%, 0) scale(${settings.scale})`,
-  } as CSSProperties;
+  const frameStyle = (isCompact
+    ? undefined
+    : {
+        transform: `translate3d(${settings.offsetX}%, ${settings.offsetY}%, 0) scale(${settings.scale})`,
+      }) as CSSProperties | undefined;
 
   const tiltStyle = {
     '--bl-tilt-x': `${tiltX}deg`,
@@ -374,15 +387,22 @@ export function ButlerStage({
     '--bl-spec-y': `${specY}%`,
   } as CSSProperties;
 
+  const variantClass =
+    variant === 'preview'
+      ? ' bl-stage-preview'
+      : variant === 'compact'
+        ? ' bl-stage-compact'
+        : ' bl-stage-welcome';
+
   return (
     <div
       ref={stageRef}
       role="button"
       tabIndex={0}
       aria-label={ariaLabel}
-      className={'bl-stage' + (variant === 'preview' ? ' bl-stage-preview' : ' bl-stage-welcome')}
+      className={'bl-stage' + variantClass}
       data-mood={effectiveMood}
-      data-persona={isXiaoLi ? 'xiao-li' : isCloudFox ? 'cloud-fox' : isPro ? 'pro' : 'custom'}
+      data-persona={personaAttr}
       data-backdrop={settings.backdrop}
       data-scene={settings.backdrop === 'scene' ? settings.scene : undefined}
       data-low-power={effectiveLowPower ? 'true' : undefined}
@@ -396,7 +416,7 @@ export function ButlerStage({
     >
       {/* Atmospheric room backdrop & subtle glow */}
       <div className="bl-stage-bg" aria-hidden="true">
-        {settings.backdrop === 'image' && backdropUrl && (
+        {!isCompact && settings.backdrop === 'image' && backdropUrl && (
           <>
             <img
               src={backdropUrl}
@@ -409,7 +429,7 @@ export function ButlerStage({
           </>
         )}
         <span className="bl-stage-room-glow" />
-        {!effectiveLowPower && (
+        {!effectiveLowPower && !isCompact && (
           <span className="bl-stage-motes">
             {AMBIENT_MOTES.map((m, idx) => (
               <i
@@ -451,61 +471,39 @@ export function ButlerStage({
           ) : isPro ? (
             <div className="bl-stage-svg-wrap">
               <ButlerMascot
-                size={variant === 'preview' ? 120 : 152}
+                size={isCompact ? 46 : variant === 'preview' ? 120 : 152}
                 avatar="pro-butler"
                 state={effectiveMood}
+                compact={isCompact}
                 paused={effectiveLowPower}
                 breathingBlink={allowBreathe}
-                gaze={allowGaze ? gaze : undefined}
-              />
-            </div>
-          ) : isXiaoLi ? (
-            <div className="bl-stage-figure" data-expr={xiaoLiExpr} data-mood={effectiveMood}>
-              <img
-                src={COMPANION_ART.xiaoLi.idle}
-                alt=""
-                aria-hidden="true"
-                className="bl-stage-figure-img bl-expr-layer"
-                data-active={xiaoLiExpr === 'idle' ? 'true' : 'false'}
-                decoding="async"
-                draggable={false}
-              />
-              <img
-                src={COMPANION_ART.xiaoLi.happy}
-                alt=""
-                aria-hidden="true"
-                className="bl-stage-figure-img bl-expr-layer bl-expr-overlay"
-                data-active={xiaoLiExpr === 'happy' ? 'true' : 'false'}
-                decoding="async"
-                draggable={false}
-              />
-              <img
-                src={COMPANION_ART.xiaoLi.shy}
-                alt=""
-                aria-hidden="true"
-                className="bl-stage-figure-img bl-expr-layer bl-expr-overlay"
-                data-active={xiaoLiExpr === 'shy' ? 'true' : 'false'}
-                decoding="async"
-                draggable={false}
+                gaze={allowGaze && !isCompact ? gaze : undefined}
               />
             </div>
           ) : (
-            <div className="bl-stage-figure" data-expr="idle" data-mood={effectiveMood}>
-              <img
-                src={COMPANION_ART.cloudFox.idle}
-                alt=""
-                aria-hidden="true"
-                className="bl-stage-figure-img"
-                decoding="async"
-                draggable={false}
-              />
+            <div className="bl-stage-figure" data-expr={exprKey} data-mood={effectiveMood}>
+              {stageLayers.map((layer, idx) => (
+                <img
+                  key={layer.key}
+                  src={layer.src}
+                  alt=""
+                  aria-hidden="true"
+                  className={
+                    'bl-stage-figure-img bl-expr-layer' +
+                    (idx > 0 ? ' bl-expr-overlay' : '')
+                  }
+                  data-active={activeLayerKey === layer.key ? 'true' : 'false'}
+                  decoding="async"
+                  draggable={false}
+                />
+              ))}
             </div>
           )}
         </div>
       </div>
 
       {/* Soft atmospheric horizon mist blending the lower rim */}
-      <span className="bl-stage-horizon" aria-hidden="true" />
+      {!isCompact && <span className="bl-stage-horizon" aria-hidden="true" />}
 
       {/* Ambient sleepy cue when idling 60s */}
       {(effectiveMood === 'sleepy' || effectiveMood === 'offline') && !effectiveLowPower && (

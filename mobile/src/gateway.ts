@@ -10,6 +10,21 @@ import type { ClaudeStatus, ClaudeModels, ClaudeProject, ClaudeConversationPage,
   ClaudeCreateInput, ClaudeSendInput, ClaudeRespondInput, ClaudeFile } from '../../gateway/src/shared/claude';
 import type { PreviewSanitizedNulls } from '../../gateway/src/shared/file-preview';
 import type { UsageDetail, UsageSummary } from '../../gateway/src/shared/local-usage';
+import type {
+  ButlerAskPayload,
+  ButlerCapabilities,
+  ButlerStatusResponse,
+  ButlerVerifyResponse,
+  ButlerVerifyTarget,
+} from './ui/butler/protocol';
+
+export type {
+  ButlerAskPayload,
+  ButlerCapabilities,
+  ButlerStatusResponse,
+  ButlerVerifyResponse,
+  ButlerVerifyTarget,
+};
 
 export interface AntigravityCapabilities {
   list: boolean;
@@ -325,6 +340,58 @@ interface GatewayClientPlugin {
 }
 
 export const gateway = registerPlugin<GatewayClientPlugin>('GatewayClient');
+
+export interface ButlerBridgeSource {
+  agent: 'codex' | 'claude' | 'antigravity';
+  id: string;
+  title: string;
+  project?: string;
+  updatedAt: number;
+  state: 'running' | 'idle' | 'waiting' | 'error' | 'unknown';
+  scope?: string;
+  workspace?: string;
+  backgroundRunning?: boolean;
+  backgroundState?: 'active' | 'stale';
+}
+
+export type ButlerBridgeAskResponse =
+  | { kind: 'draft'; index: number; text: string; options: ButlerBridgeSource[]; attach?: number[]; why?: string; conflict?: string }
+  | { kind: 'reply'; reply: string; sources?: ButlerBridgeSource[]; viewId?: string }
+  | { kind: 'sync'; count: number; missing?: string[] };
+
+export interface RelayButlerPlugin {
+  ask(v: { mode: 'status'; gateway: string }): Promise<ButlerStatusResponse>;
+  ask(v: { mode: 'clear'; gateway: string }): Promise<{ ok: boolean }>;
+  ask(v: { mode: 'sync'; gateway: string }): Promise<{ kind: 'sync'; count: number; missing?: string[] }>;
+  ask(v: { mode: 'verify'; gateway: string; target: ButlerVerifyTarget }): Promise<ButlerVerifyResponse>;
+  ask(v: ButlerAskPayload): Promise<ButlerBridgeAskResponse>;
+  prepare(): Promise<void>;
+  release(): Promise<void>;
+  listen(arg: { id: string }): Promise<{ text: string }>;
+  finish(arg: { id: string; cancel: boolean }): Promise<void>;
+}
+
+export const relayButler = registerPlugin<RelayButlerPlugin>('RelayButler');
+
+export function butlerStatus(origin: string): Promise<ButlerStatusResponse> {
+  return relayButler.ask({ mode: 'status', gateway: origin });
+}
+
+export function verifyButlerTarget(origin: string, target: ButlerVerifyTarget): Promise<ButlerVerifyResponse> {
+  return relayButler.ask({ mode: 'verify', gateway: origin, target });
+}
+
+export function butlerAsk(payload: ButlerAskPayload): Promise<ButlerBridgeAskResponse> {
+  return relayButler.ask(payload);
+}
+
+export function butlerSync(origin: string): Promise<{ kind: 'sync'; count: number; missing?: string[] }> {
+  return relayButler.ask({ mode: 'sync', gateway: origin });
+}
+
+export function butlerClear(origin: string): Promise<{ ok: boolean }> {
+  return relayButler.ask({ mode: 'clear', gateway: origin });
+}
 const native = Capacitor.getPlatform() === 'android';
 export const antigravityNewChatKey = (origin: string) => 'deskduo:antigravity-new-chat:' + origin;
 

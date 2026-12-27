@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { COMPANION_ART } from '../assets/companions';
 import { ChevronDown, ChevronRight, DuoMark, FolderIcon, ScanIcon, ShieldIcon, SparkIcon, TerminalIcon } from './icons';
 import { PageBar } from './PageBar';
 import { customPreviewHex, useTheme, type AccentPreset, type IconStyle, type ThemeMode } from './theme';
@@ -59,11 +60,9 @@ const petAvatarOptions: ReadonlyArray<{ id: ComposerPetAvatarId; label: string }
   { id: 'xiao-li', label: '猫娘小璃' },
   { id: 'pro-orb', label: '星轨灵核' },
   { id: 'cloud-fox', label: '绒耳灵狐' },
+  { id: 'da-fei-yu', label: '大肥鱼' },
   { id: 'custom', label: '自定义' },
 ];
-
-const XIAO_LI_CHIBI_URL = new URL('../assets/companions/xiao-li-chibi.webp', import.meta.url).href;
-const CLOUD_FOX_CHIBI_URL = new URL('../assets/companions/cloud-fox-chibi.webp', import.meta.url).href;
 
 const petSizeOptions: ReadonlyArray<{ id: ComposerPetSize; label: string; px: number }> = [
   { id: 'small', label: '小', px: 42 },
@@ -156,7 +155,17 @@ function MiniPetPreviewSvg({ avatar, size, customPortrait }: { avatar: ComposerP
   }
   if (avatar === 'cloud-fox') {
     return <img
-      src={CLOUD_FOX_CHIBI_URL}
+      src={COMPANION_ART.cloudFox.chibi}
+      alt=""
+      aria-hidden="true"
+      draggable={false}
+      className="dd-pet-preview-chibi"
+      style={{ height: size }}
+    />;
+  }
+  if (avatar === 'da-fei-yu') {
+    return <img
+      src={COMPANION_ART.daFeiYu.chibi}
       alt=""
       aria-hidden="true"
       draggable={false}
@@ -176,7 +185,7 @@ function MiniPetPreviewSvg({ avatar, size, customPortrait }: { avatar: ComposerP
     </svg>;
   }
   return <img
-    src={XIAO_LI_CHIBI_URL}
+    src={COMPANION_ART.xiaoLi.chibi}
     alt=""
     aria-hidden="true"
     draggable={false}

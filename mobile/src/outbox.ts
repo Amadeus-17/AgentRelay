@@ -10,10 +10,11 @@ import { createAntigravityTransport } from './provider-actions';
 import { AsyncQuestionIndex, QuestionCheckTimeout, queuedQuestionDelivered, withinQuestionCheck, type MobileQuestionGroup } from './codex-async-questions';
 import { antigravityImageAttachments, discardDraftImages, imageTurnInput, type AntigravityImageAttachment, type DraftImage } from './codex-images';
 import { sameConversation, type ConversationRef } from './conversation-ref';
-import { gateway, isGatewayReadInterrupted, type AntigravityGatewayError, type AntigravitySendMode } from './gateway';
+import { gateway, verifyButlerTarget, isGatewayReadInterrupted, type AntigravityGatewayError, type AntigravitySendMode } from './gateway';
+import type { DeliveryPhase, DeliveryUpdate, SendMode } from './ui/types';
 
 export type Intent =
-  | { kind: 'message'; text: string; images: DraftImage[]; mode: 'idle' | 'queue' | 'steer'; expectedTurnId?: string; model?: string; effort?: string | null }
+  | { kind: 'message'; text: string; images: DraftImage[]; mode: 'idle' | 'queue' | 'steer'; expectedTurnId?: string; model?: string; effort?: string | null; serviceTierForTurn?: 'default' | 'priority'; butlerCheck?: { workspace?: string; turn: string | null } }
   | { kind: 'stop'; turn: string }
   | { kind: 'reply'; requestId: string | number; method: string; turn?: string; result: unknown }
   | { kind: 'question'; group: MobileQuestionGroup; text: string };
@@ -30,6 +31,99 @@ const key = 'agentrelay:outbox:v1';
 const active = new Set<string>();
 const notices = new Map<string, string>();
 const due = new Map<string, number>();
+const deliveryObservers = new Map<string, Set<(update: DeliveryUpdate) => void>>();
+const deliverySnapshots = new Map<string, DeliveryUpdate>();
+const MAX_DELIVERY_SNAPSHOTS = 64;
+
+function emitOutboxDelivery(
+  item: Pick<OutboxItem, 'id' | 'ref' | 'intent'>,
+  phase: DeliveryPhase,
+  extra?: { mode?: SendMode; detail?: string; draftPreserved?: boolean },
+): void {
+  if (item.intent.kind !== 'message') return;
+  const update: DeliveryUpdate = {
+    opId: item.id,
+    phase,
+    gateway: item.ref.gateway,
+    agent: item.ref.provider,
+    threadId: item.ref.conversationId,
+    ...(item.ref.scope !== undefined ? { scope: item.ref.scope } : {}),
+    mode: extra?.mode ?? item.intent.mode,
+    ...(extra?.detail !== undefined ? { detail: extra.detail } : {}),
+    ...(extra?.draftPreserved !== undefined ? { draftPreserved: extra.draftPreserved } : {}),
+    updatedAt: Date.now(),
+  };
+  deliverySnapshots.delete(item.id);
+  deliverySnapshots.set(item.id, update);
+  while (deliverySnapshots.size > MAX_DELIVERY_SNAPSHOTS) {
+    deliverySnapshots.delete(deliverySnapshots.keys().next().value!);
+  }
+  const listeners = deliveryObservers.get(item.id);
+  if (listeners) {
+    for (const listener of [...listeners]) {
+      try { listener(update); } catch { /* observer error must not interrupt outbox */ }
+    }
+    if (phase === 'accepted' || phase === 'failed') {
+      deliveryObservers.delete(item.id);
+    }
+  }
+}
+
+export function observeOutboxDelivery(
+  opId: string,
+  onUpdate: (update: DeliveryUpdate) => void,
+): () => void {
+  let set = deliveryObservers.get(opId);
+  if (!set) {
+    set = new Set();
+    deliveryObservers.set(opId, set);
+  }
+  set.add(onUpdate);
+  return () => {
+    const current = deliveryObservers.get(opId);
+    if (!current) return;
+    current.delete(onUpdate);
+    if (current.size === 0) deliveryObservers.delete(opId);
+  };
+}
+
+export function getOutboxDeliveryState(
+  opId: string,
+  ref: ConversationRef,
+): DeliveryUpdate | undefined {
+  const existing = store.get().find(entry => entry.id === opId && sameConversation(entry.ref, ref));
+  if (existing && existing.intent.kind === 'message') {
+    const phase: DeliveryPhase = existing.error
+      ? 'failed'
+      : active.has(opId) || existing.attempted
+        ? 'submitting'
+        : 'queued_local';
+    return {
+      opId,
+      phase,
+      gateway: ref.gateway,
+      agent: ref.provider,
+      threadId: ref.conversationId,
+      ...(ref.scope !== undefined ? { scope: ref.scope } : {}),
+      mode: existing.intent.mode,
+      detail: existing.error ?? (phase === 'queued_local' ? '手机待发，连接恢复后自动提交' : '正在提交到电脑'),
+      draftPreserved: true,
+      updatedAt: Date.now(),
+    };
+  }
+  const snap = deliverySnapshots.get(opId);
+  if (
+    snap &&
+    snap.gateway === ref.gateway &&
+    snap.agent === ref.provider &&
+    snap.threadId === ref.conversationId &&
+    (snap.scope ?? '') === (ref.scope ?? '')
+  ) {
+    return snap;
+  }
+  return undefined;
+}
+
 const store = new DurableOutbox<OutboxItem>({
   getItem: key => localStorage.getItem(key),
   setItem: (key, value) => writeCriticalStorage(key, value),
@@ -44,20 +138,24 @@ const store = new DurableOutbox<OutboxItem>({
 const save = (next: OutboxItem[]) => store.save(next);
 const revise = (item: OutboxItem, patch: Partial<OutboxItem>) => store.revise(item.id, patch);
 if (typeof window !== 'undefined') window.addEventListener('agentrelay-forget', () => {
-  store.clearMemory(); notices.clear(); due.clear();
+  store.clearMemory(); notices.clear(); due.clear(); deliveryObservers.clear(); deliverySnapshots.clear();
 });
 const noticeKey = (ref: ConversationRef) => JSON.stringify([ref.gateway, ref.provider, ref.conversationId]);
 export function outboxNotice(ref: ConversationRef) { return notices.get(noticeKey(ref)); }
 
-export function enqueue(ref: ConversationRef, intent: Intent): OutboxItem {
+export function enqueue(ref: ConversationRef, intent: Intent, opId?: string): OutboxItem {
   const matching = store.get().find(entry => sameConversation(entry.ref, ref) && !entry.error &&
     (intent.kind === 'stop' && entry.intent.kind === 'stop' && intent.turn === entry.intent.turn ||
      intent.kind === 'reply' && entry.intent.kind === 'reply' && intent.requestId === entry.intent.requestId ||
      intent.kind === 'question' && entry.intent.kind === 'question' && intent.group.id === entry.intent.group.id));
   if (matching) return matching;
-  const item = { id: crypto.randomUUID(), ref, intent, createdAt: Date.now() };
+  const item = { id: opId || crypto.randomUUID(), ref, intent, createdAt: Date.now() };
   notices.delete(noticeKey(ref));
   save([...store.get(), item]);
+  emitOutboxDelivery(item, 'queued_local', {
+    detail: '网络暂不可用，已放入手机待发队列，恢复后自动提交。',
+    draftPreserved: true,
+  });
   return item;
 }
 
@@ -71,6 +169,10 @@ export function cancelOutboxItem(id: string, restore?: (item: OutboxItem) => voi
   restore?.(item);
   store.finish(id);
   due.delete(id);
+  emitOutboxDelivery(item, 'failed', {
+    detail: '已取消发送，草稿已保留。',
+    draftPreserved: true,
+  });
   return item;
 }
 
@@ -162,12 +264,14 @@ async function prepareCodexPlan(item: OutboxItem, channel: CodexChannel, check?:
     }
     try { index.validate(intent.group, intent.text); } catch { throw new AlreadyHandled(); }
   }
+  if (intent.kind === 'message' && intent.butlerCheck && intent.butlerCheck.turn !== activeTurn)
+    throw new Error('管家目标轮次已经变化，请取回草稿重新确认。');
   if (intent.kind === 'message' && intent.expectedTurnId && activeTurn !== intent.expectedTurnId) {
     throw new Error('原持续任务已结束，补充指令未发送。可点按取回草稿。');
   }
   const ordinary = activeTurn === null;
   if (!ordinary && intent.kind === 'message' && intent.mode === 'idle' &&
-      (intent.model || intent.effort !== undefined)) throw new Retry();
+      (intent.model || intent.effort !== undefined || intent.serviceTierForTurn)) throw new Retry();
   if (ordinary) {
     const { thread } = await channel.rpc<{ thread?: { id?: string } & Parameters<typeof isTaskThread>[0] }>(
       'thread/resume', { threadId, excludeTurns: true });
@@ -190,6 +294,8 @@ export async function prepareAntigravity(
   if (latest.provider !== 'antigravity' || latest.conversationId !== ref.conversationId) throw new Retry();
   const running = latest.status === 'running' && !latest.backgroundRunning;
   if (intent.kind === 'question') throw new AlreadyHandled();
+  if (intent.kind === 'message' && intent.butlerCheck && intent.butlerCheck.turn !== (running ? latest.revision : null))
+    throw new Error('管家目标轮次已经变化，请取回草稿重新确认。');
   if (intent.kind === 'stop' && (!running || latest.revision !== intent.turn)) throw new Error('原任务已结束，未停止新的轮次。');
   // The host checks the same thread and its current turn again before applying any adjustment.
   const unconfirmedSend = intent.kind === 'message' && !latest.revision && latest.nativeRevision !== ref.conversationId;
@@ -334,7 +440,7 @@ async function execute(item: OutboxItem, plan: Plan, channel: CodexChannel, prep
       }, true) : undefined;
       const turnId = await deliverCodexMessage(channel, {
         id, threadId, input: prepared.input, method: plan.method, turn: plan.turn,
-        ...(intent.kind === 'message' ? { model: intent.model, effort: intent.effort } : {}),
+        ...(intent.kind === 'message' ? { model: intent.model, effort: intent.effort, serviceTierForTurn: intent.serviceTierForTurn } : {}),
       });
       handoff?.confirmed(turnId);
     }
@@ -365,6 +471,7 @@ export function useOutbox(origin: string | undefined, connected: boolean, channe
             if (plan?.route === 'codex-reply' && channel.pendingRequest(plan.id) === null) throw new AlreadyHandled();
             throw new Error('操作可能已执行，请先在原对话核对；已阻止自动重发。');
           }
+          emitOutboxDelivery(entry, 'submitting', { detail: '正在核对电脑回执…' });
           await execute(item, plan, channel, {});
         } else {
           const payload = await preparePayload(item);
@@ -372,18 +479,53 @@ export function useOutbox(origin: string | undefined, connected: boolean, channe
           const plan = await (item.ref.provider === 'codex' ? prepareCodex(item, channel) : prepareAntigravity(item));
           if (!mayDispatch()) return;
           if (item.intent.kind === 'stop' && Date.now() - item.createdAt >= 30_000) throw new Error('网络未恢复，未能停止。');
+          // Even after a restart an offline Butler confirmation is only an intent.
+          // Verify once more before the first write. Never replay an attempted operation.
+          if (item.intent.kind === 'message' && item.intent.butlerCheck) {
+            const { gateway: host, provider: agent, conversationId: id, scope } = item.ref;
+            const check = await verifyButlerTarget(host, { agent, id, scope, workspace: item.intent.butlerCheck.workspace });
+            if (!mayDispatch()) return;
+            if (!check.ok || check.target?.id !== id || check.target.agent !== agent ||
+              (check.target.scope ?? '') !== (scope ?? '')) {
+              throw new Error('管家目标已失效或身份变化，未发送，请取回草稿重新确认。');
+            }
+          }
           // Persist plan and intent together, immediately before the first business write.
           entry = revise(item, { plan, attempted: true });
+          emitOutboxDelivery(entry, 'submitting', { detail: '正在提交到电脑…' });
           await execute(item, plan, channel, payload);
         }
         if (entry.intent.kind === 'question') queuedQuestionDelivered(entry.ref, entry.intent.text);
         store.finish(entry.id);
+        const queuedRemote = (entry.plan?.route === 'codex' && entry.plan.method === 'thread/queue/add')
+          || (entry.plan?.route === 'ag' && entry.plan.mode === 'queue');
+        emitOutboxDelivery(entry, queuedRemote ? 'queued_remote' : 'accepted', {
+          detail: queuedRemote ? '已进入电脑排队队列。' : '电脑已接收，请在原会话查看后续执行。',
+          draftPreserved: false,
+        });
         if (entry.intent.kind === 'message' && entry.intent.images.length) void discardDraftImages(entry.intent.images, entry.ref).catch(() => {});
       } catch (error) {
         applyOutboxFailure(store, entry, error, attemptedBefore, (ref, message) => {
           notices.set(noticeKey(ref), message);
           while (notices.size > 128) notices.delete(notices.keys().next().value!);
         });
+        const latest = store.get().find(v => v.id === entry.id);
+        if (latest?.error) {
+          emitOutboxDelivery(entry, 'failed', {
+            detail: latest.error,
+            draftPreserved: true,
+          });
+        } else if (isDefinitePreSendRetryable(error, attemptedBefore)) {
+          emitOutboxDelivery(entry, 'queued_local', {
+            detail: '连接暂不可用，仍在手机待发队列中。',
+            draftPreserved: true,
+          });
+        } else if (unsettled(error) && (attemptedBefore || entry.attempted)) {
+          emitOutboxDelivery(entry, 'uncertain', {
+            detail: '提交结果尚未确认，请在原会话核对（未自动重发）。',
+            draftPreserved: true,
+          });
+        }
       } finally {
         active.delete(item.id);
         if (store.get().some(entry => entry.id === item.id)) due.set(item.id, Date.now() + 3000);

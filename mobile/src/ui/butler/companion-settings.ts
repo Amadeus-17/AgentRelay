@@ -1,12 +1,35 @@
 import { useCallback, useEffect, useState } from 'react';
+import {
+  COMPANION_SKIN_META,
+  SKIN_PERSONA_PRESETS,
+  type BuiltinCompanionSkinId,
+} from '../../assets/companions/skins';
+
+export { SKIN_PERSONA_PRESETS, type BuiltinCompanionSkinId };
 
 export type ButlerStageMode = 'stage' | 'orb' | 'off';
-export type ButlerAvatarId = 'xiao-li' | 'pro-butler' | 'cloud-fox' | 'custom';
+export type ButlerAvatarId = 'xiao-li' | 'da-fei-yu' | 'pro-butler' | 'cloud-fox' | 'custom';
 export type ButlerBackdropMode = 'theme' | 'scene' | 'image';
 export type ButlerSceneId = 'aurora' | 'sunset' | 'forest' | 'sakura';
 export type ButlerTalkStyle = 'bubbles' | 'page';
-export type ComposerPetAvatarId = 'none' | 'xiao-li' | 'pro-orb' | 'cloud-fox' | 'custom';
+export type ComposerPetAvatarId = 'none' | 'xiao-li' | 'da-fei-yu' | 'pro-orb' | 'cloud-fox' | 'custom';
 export type ComposerPetSize = 'small' | 'medium' | 'large' | 'custom';
+
+export const BUTLER_ROLES = [
+  '猫娘小璃，灵巧温柔，偶尔说喵，言简意赅',
+  '专业管家，简洁直接，先说结论',
+] as const;
+
+const PRO_STYLE_KEYWORDS = /(?:专业管家|简洁管家|星轨管家|冷静专业|商务助手|专业助手|professional\s+butler|pro\s+butler)/i;
+const COMPANION_CUES = /(?:小璃|猫娘|喵|大肥鱼|肥鱼|胖鱼|泡泡|灵狐|狐狸|小狐|萌|可爱|撒娇|贴心伙伴)/i;
+
+export function isProStyle(style: string): boolean {
+  const trimmed = style.trim();
+  if (!trimmed) return false;
+  if (trimmed === BUTLER_ROLES[1]) return true;
+  if (COMPANION_CUES.test(trimmed)) return false;
+  return PRO_STYLE_KEYWORDS.test(trimmed);
+}
 
 export interface ComposerPetSettings {
   avatar: ComposerPetAvatarId;
@@ -20,6 +43,7 @@ export interface ComposerPetSettings {
 
 export interface ButlerCompanionSettings {
   stageMode: ButlerStageMode;
+  showChatStage?: boolean;
   avatar: ButlerAvatarId;
   avatarLocked?: boolean;
   hasCustomPortrait: boolean;
@@ -62,6 +86,7 @@ export const DEFAULT_COMPOSER_PET: ComposerPetSettings = {
 
 export const DEFAULT_COMPANION_SETTINGS: ButlerCompanionSettings = {
   stageMode: 'stage',
+  showChatStage: true,
   avatar: 'xiao-li',
   avatarLocked: false,
   hasCustomPortrait: false,
@@ -87,11 +112,11 @@ export const DEFAULT_COMPANION_SETTINGS: ButlerCompanionSettings = {
 };
 
 const STAGE_MODES = new Set<ButlerStageMode>(['stage', 'orb', 'off']);
-const AVATAR_IDS = new Set<ButlerAvatarId>(['xiao-li', 'pro-butler', 'cloud-fox', 'custom']);
+const AVATAR_IDS = new Set<ButlerAvatarId>(['xiao-li', 'da-fei-yu', 'pro-butler', 'cloud-fox', 'custom']);
 const BACKDROP_MODES = new Set<ButlerBackdropMode>(['theme', 'scene', 'image']);
 const SCENE_IDS = new Set<ButlerSceneId>(['aurora', 'sunset', 'forest', 'sakura']);
 const TALK_STYLES = new Set<ButlerTalkStyle>(['bubbles', 'page']);
-const PET_AVATARS = new Set<ComposerPetAvatarId>(['none', 'xiao-li', 'pro-orb', 'cloud-fox', 'custom']);
+const PET_AVATARS = new Set<ComposerPetAvatarId>(['none', 'xiao-li', 'da-fei-yu', 'pro-orb', 'cloud-fox', 'custom']);
 const PET_SIZES = new Set<ComposerPetSize>(['small', 'medium', 'large', 'custom']);
 
 function clamp(value: unknown, min: number, max: number, fallback: number): number {
@@ -181,6 +206,7 @@ function sanitizeSettings(raw: unknown): ButlerCompanionSettings {
 
   return {
     stageMode,
+    showChatStage: typeof obj.showChatStage === 'boolean' ? obj.showChatStage : DEFAULT_COMPANION_SETTINGS.showChatStage,
     avatar,
     avatarLocked: typeof obj.avatarLocked === 'boolean' ? obj.avatarLocked : DEFAULT_COMPANION_SETTINGS.avatarLocked,
     hasCustomPortrait: portraitPresent || (typeof obj.hasCustomPortrait === 'boolean' ? obj.hasCustomPortrait && portraitPresent : false),
@@ -390,19 +416,140 @@ export const BUTLER_STYLE_MAX_LENGTH = 240;
 
 export function resolveButlerAvatar(settings: ButlerCompanionSettings, isPro: boolean): ButlerAvatarId {
   if (settings.avatarLocked) return settings.avatar;
-  if (isPro) return 'pro-butler';
+  if (isPro) {
+    return settings.avatar === 'xiao-li' || settings.avatar === 'pro-butler'
+      ? 'pro-butler'
+      : settings.avatar;
+  }
   return settings.avatar === 'pro-butler' ? 'xiao-li' : settings.avatar;
 }
 
 export function resolveDefaultButlerName(settings: ButlerCompanionSettings, isPro: boolean): string {
   const avatar = resolveButlerAvatar(settings, isPro);
-  if (avatar === 'cloud-fox') return '绒耳灵狐';
-  if (avatar === 'pro-butler' || (avatar === 'custom' && isPro)) return '星轨管家';
-  return '小璃';
+  if (avatar === 'custom' && isPro) return COMPANION_SKIN_META['pro-butler'].defaultName;
+  return COMPANION_SKIN_META[avatar].defaultName;
 }
 
 export function resolveButlerDisplayName(settings: ButlerCompanionSettings, isPro: boolean): string {
   return settings.customName.trim() || resolveDefaultButlerName(settings, isPro);
+}
+
+const BUILTIN_SKIN_IDS: readonly BuiltinCompanionSkinId[] = ['xiao-li', 'da-fei-yu', 'cloud-fox', 'pro-butler'];
+
+export function matchBuiltinPersonaPreset(style: string): BuiltinCompanionSkinId | null {
+  const trimmed = style.trim();
+  if (!trimmed) return null;
+  for (const id of BUILTIN_SKIN_IDS) {
+    if (SKIN_PERSONA_PRESETS[id].style === trimmed) return id;
+  }
+  return null;
+}
+
+export function isBuiltinOrEmptyStyle(style: string): boolean {
+  return !style.trim() || matchBuiltinPersonaPreset(style) !== null;
+}
+
+export interface SkinSwitchStyleResult {
+  nextStyle: string;
+  autoSynced: boolean;
+  offerSyncFor: BuiltinCompanionSkinId | null;
+}
+
+export function resolveSkinSwitchStyle(
+  nextAvatar: ButlerAvatarId,
+  currentStyle: string,
+): SkinSwitchStyleResult {
+  if (nextAvatar === 'custom') {
+    return { nextStyle: currentStyle, autoSynced: false, offerSyncFor: null };
+  }
+  if (isBuiltinOrEmptyStyle(currentStyle)) {
+    return {
+      nextStyle: SKIN_PERSONA_PRESETS[nextAvatar].style,
+      autoSynced: true,
+      offerSyncFor: null,
+    };
+  }
+  return {
+    nextStyle: currentStyle,
+    autoSynced: false,
+    offerSyncFor: nextAvatar,
+  };
+}
+
+export interface PersonaComboInfo {
+  avatarLabel: string;
+  toneLabel: string;
+  badgeText: string;
+  isPresetMismatch: boolean;
+  matchedPreset: BuiltinCompanionSkinId | null;
+}
+
+export function describePersonaCombo(
+  avatar: ButlerAvatarId,
+  style: string,
+): PersonaComboInfo {
+  const avatarLabel = COMPANION_SKIN_META[avatar].label;
+  const matchedPreset = matchBuiltinPersonaPreset(style);
+  const toneLabel = matchedPreset
+    ? SKIN_PERSONA_PRESETS[matchedPreset].toneLabel
+    : !style.trim()
+      ? '默认口吻'
+      : '自定义口吻';
+  const isPresetMismatch = avatar !== 'custom' && matchedPreset !== null && matchedPreset !== avatar;
+  return {
+    avatarLabel,
+    toneLabel,
+    badgeText: `${avatarLabel} · ${toneLabel}`,
+    isPresetMismatch,
+    matchedPreset,
+  };
+}
+
+export type ButlerLineKind =
+  | 'user'
+  | 'assistant'
+  | 'status_list'
+  | 'disambiguation'
+  | 'draft_prompt'
+  | 'delivery_receipt'
+  | 'error';
+
+export interface ButlerHistoryLine {
+  kind?: ButlerLineKind;
+  mine?: boolean;
+  text: string;
+  error?: boolean;
+}
+
+const ALLOWED_HISTORY_KINDS = new Set<ButlerLineKind>([
+  'user',
+  'assistant',
+  'status_list',
+  'disambiguation',
+]);
+
+const BUTLER_ERROR_ONLY_RE = /^(?:出错了|请求失败|发送失败|暂时无法|没有收到回复|连接中断|图片请求失败|管家返回格式不正确|会话信息有误)/;
+
+export function buildButlerPreviousHistory(
+  lines: readonly ButlerHistoryLine[],
+  maxTurns = 6,
+  maxChars = 450,
+): string[] {
+  const out: string[] = [];
+  for (const line of lines) {
+    if (!line || line.error) continue;
+    if (line.kind !== undefined && !ALLOWED_HISTORY_KINDS.has(line.kind)) continue;
+    const body = typeof line.text === 'string' ? line.text.trim() : '';
+    if (!body) continue;
+    if (!line.mine && BUTLER_ERROR_ONLY_RE.test(body)) continue;
+    const prefix = line.mine || line.kind === 'user' ? '用户: ' : '管家: ';
+    const maxBody = Math.max(0, maxChars - prefix.length);
+    const trimmed = body.length > maxBody
+      ? (maxBody > 1 ? body.slice(0, maxBody - 1) + '…' : body.slice(0, maxBody))
+      : body;
+    out.push(prefix + trimmed);
+  }
+  return out.slice(-maxTurns);
 }
 
 export function composerPetPixelSize(pet: ComposerPetSettings): number {
@@ -564,6 +711,9 @@ export function createEmptyButlerState(open = false) {
     busy: false,
     target: undefined,
     pinned: undefined,
+    openedFrom: undefined,
+    explicitPin: undefined,
+    activeViewId: undefined,
     draft: undefined,
     options: undefined,
     picker: false,

@@ -1307,6 +1307,63 @@
   margin-top: 0;
   min-width: 0;
 }
+.dd-app .dd-composer-row[data-butler-inline="true"] {
+  gap: 8px;
+}
+
+.dd-app .dd-round.dd-butler-dock-trigger {
+  position: relative;
+  flex: 0 0 36px;
+  display: inline-grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border-radius: var(--r-pill, 999px);
+  border: 1px solid rgba(var(--dusk-rgb, 190, 177, 230), .30);
+  background: var(--dusk-container, #352e48);
+  color: var(--on-dusk-container, #e2def1);
+  overflow: visible;
+  cursor: pointer;
+  transition: transform .12s ease, border-color .15s ease, background .15s ease;
+}
+.dd-app .dd-round.dd-butler-dock-trigger::after {
+  content: '';
+  position: absolute;
+  inset: -4px -3px;
+}
+.dd-app .dd-round.dd-butler-dock-trigger:active {
+  transform: scale(.92);
+}
+.dd-app .dd-butler-dock-avatar {
+  display: inline-grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  overflow: hidden;
+  pointer-events: none;
+}
+.dd-app .dd-butler-dock-dot {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent, #93b1ed);
+  border: 1.5px solid var(--surface-solid, #1b202b);
+  pointer-events: none;
+}
+.dd-app .dd-butler-dock-dot[data-state="waiting"] {
+  background: var(--warn, #e3b36d);
+}
+.dd-app .dd-butler-dock-dot[data-state="error"] {
+  background: var(--bad, var(--danger, #eaa7a0));
+}
+:root[data-theme="light"] .dd-app .dd-butler-dock-dot {
+  border-color: #ffffff;
+}
 
 .dd-app .dd-round.dd-composer-plus {
   position: relative;
@@ -1707,6 +1764,13 @@
 /* ---------- Chat-Specific Sheet Helpers & Claude Session Sheet (base .dd-choice-sheet lives in ui.css) ---------- */
 .dd-claude-model-heading { display: flex; gap: 6px; justify-content: space-between; flex-wrap: wrap; overflow-wrap: anywhere; }
 .dd-claude-model-heading > span + span { color: var(--faint, var(--muted)); font-weight: 400; }
+.dd-app .dd-speed-mark { flex: 0 0 14px; color: var(--accent); }
+.dd-choice-sheet.dd-sheet .dd-speed-options .dd-effort-segments button {
+  flex: 1 1 0;
+  min-height: 44px;
+  padding-inline: 4px;
+}
+.dd-speed-options .dd-effort-segments button:disabled { opacity: .52; }
 .dd-persistent-note { display: block; margin-top: 8px; line-height: 1.5; color: var(--muted); }
 .dd-effort-options small { color: var(--faint, var(--muted)); }
 

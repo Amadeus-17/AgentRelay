@@ -13,7 +13,9 @@ export function metadataRouter(requireAuth: RequestHandler, reader: MetadataRead
     }
     try {
       if (req.query.fresh === '1') reader.clear(kind === 'models' ? 'model/list' : 'project/list');
-      res.json(await (kind === 'models' ? reader.models() : readCompleteCatalog(reader.read, 'projects')));
+      res.json(kind === 'models'
+        ? { ...await reader.models(), turnSpeedControl: true }
+        : await readCompleteCatalog(reader.read, 'projects'));
     } catch (error) { next(error); }
   });
   return router;

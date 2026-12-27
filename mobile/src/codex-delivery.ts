@@ -12,6 +12,7 @@ interface Submission {
   turn?: string | null;
   model?: string;
   effort?: string | null;
+  serviceTierForTurn?: 'default' | 'priority';
 }
 
 /** Both paths use the same payload, stable write ID and receipt checks. */
@@ -20,7 +21,8 @@ export async function deliverCodexMessage(channel: Pick<CodexChannel, 'rpc'>, su
   const message = { threadId, input, clientUserMessageId: id };
   if (method === 'turn/start') {
     const result = await channel.rpc<{ turn?: { id?: string } }>(method, {
-      ...message, ...(model ? { model } : {}), ...(effort !== undefined ? { effort } : {}),
+      ...message, ...(submission.serviceTierForTurn ? { serviceTierForTurn: submission.serviceTierForTurn } : {}),
+      ...(model ? { model } : {}), ...(effort !== undefined ? { effort } : {}),
     }, true, id);
     if (!result?.turn?.id) throw new ChatActionError('发送回执缺少轮次，请先核对原会话。', true);
     return result.turn.id;

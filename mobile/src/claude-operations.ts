@@ -4,6 +4,78 @@ import type { CodexChannel } from './codex-channel';
 import { createClaudeTransport } from './provider-actions';
 import { claudeOperationMatches, claudeOperationSucceeded, claudeUuid } from './claude-contract';
 import type { ClaudeOperation, ClaudeOperationKind } from '../../gateway/src/shared/claude';
+import type { DeliveryObserver, DeliveryPhase, DeliveryUpdate, SendMode } from './ui/types';
+import type { ConversationRef } from './conversation-ref';
+
+const claudeDeliveryObservers = new Map<string, (update: DeliveryUpdate) => void>();
+const claudeDeliverySnapshots = new Map<string, DeliveryUpdate>();
+if (typeof window !== 'undefined') {
+  window.addEventListener('agentrelay-forget', () => {
+    claudeDeliveryObservers.clear();
+    claudeDeliverySnapshots.clear();
+  });
+}
+
+function emitClaudeDelivery(
+  origin: string,
+  conversationId: string,
+  scope: string,
+  opId: string,
+  phase: DeliveryPhase,
+  mode: SendMode = 'idle',
+  detail?: string,
+  draftPreserved?: boolean,
+): void {
+  const update: DeliveryUpdate = {
+    opId,
+    phase,
+    gateway: origin,
+    agent: 'claude',
+    threadId: conversationId,
+    scope,
+    mode,
+    ...(detail !== undefined ? { detail } : {}),
+    ...(draftPreserved !== undefined ? { draftPreserved } : {}),
+    updatedAt: Date.now(),
+  };
+  claudeDeliverySnapshots.delete(opId);
+  claudeDeliverySnapshots.set(opId, update);
+  while (claudeDeliverySnapshots.size > 64) {
+    claudeDeliverySnapshots.delete(claudeDeliverySnapshots.keys().next().value!);
+  }
+  const cb = claudeDeliveryObservers.get(opId);
+  if (cb) {
+    try { cb(update); } catch { /* observer error must not disrupt Claude operation flow */ }
+    if (phase === 'accepted' || phase === 'failed') claudeDeliveryObservers.delete(opId);
+  }
+}
+
+export function getClaudeDeliveryState(opId: string, ref: ConversationRef): DeliveryUpdate | undefined {
+  const snap = claudeDeliverySnapshots.get(opId);
+  if (
+    snap &&
+    snap.gateway === ref.gateway &&
+    snap.threadId === ref.conversationId &&
+    (snap.scope ?? '') === (ref.scope ?? '')
+  ) {
+    return snap;
+  }
+  const restored = restore(pendingKey(ref.gateway, ref.conversationId, ref.scope));
+  if (restored?.opId === opId) {
+    return {
+      opId,
+      phase: 'uncertain',
+      gateway: ref.gateway,
+      agent: 'claude',
+      threadId: ref.conversationId,
+      ...(ref.scope !== undefined ? { scope: ref.scope } : {}),
+      detail: '操作结果尚未确认，请在原会话核对。',
+      draftPreserved: true,
+      updatedAt: Date.now(),
+    };
+  }
+  return undefined;
+}
 
 export interface ClaudeGatewayError extends Error { code?: string; data?: { definite?: boolean; httpStatus?: number } }
 interface Pending { opId: string; kind: ClaudeOperationKind; conversationId?: string; startedAt: number; text?: string; controlKey?: string }
@@ -64,16 +136,24 @@ export function useClaudeOperation(
         retire(operation);
       }
       save();
-      setError(receipt.error?.message || 'Claude CLI 未能完成这次操作，请核对会话。');
+      const msg = receipt.error?.message || 'Claude CLI 未能完成这次操作，请核对会话。';
+      setError(msg);
+      if (operation.kind === 'send' && operation.conversationId) {
+        emitClaudeDelivery(origin, operation.conversationId, scope, operation.opId, 'failed', 'idle', msg, true);
+      }
       return false;
     }
     if (claudeOperationSucceeded(receipt)) {
       if (operation.kind === 'create' && !receipt.conversationId) return false;
       retire(operation);
-      save(); setError(''); callback.current(receipt, operation.text); return true;
+      save(); setError('');
+      if (operation.kind === 'send' && operation.conversationId) {
+        emitClaudeDelivery(origin, operation.conversationId, scope, operation.opId, 'accepted', 'idle', '电脑已接收，请在原会话查看后续执行。', false);
+      }
+      callback.current(receipt, operation.text); return true;
     }
     return false;
-  }, [save, retire]);
+  }, [origin, retire, save, scope]);
   const check = useCallback(async () => {
     const operation = pendingRef.current;
     if (!connected || !operation || checking.current) return;
@@ -108,26 +188,59 @@ export function useClaudeOperation(
       window.clearInterval(timer);
     };
   }, [channel, check, connected, pending]);
-  const submit = useCallback(async (kind: ClaudeOperationKind, request: (opId: string) => Promise<ClaudeOperation>, conversationId?: string, text?: string, controlKey?: string) => {
-    if (!connected || pendingRef.current || legacyPending || (controlKey && settled.current.has(controlKey))) return false;
-    const operation: Pending = { opId: crypto.randomUUID(), kind, conversationId, text, controlKey, startedAt: Date.now() };
+  const submit = useCallback(async (
+    kind: ClaudeOperationKind,
+    request: (opId: string) => Promise<ClaudeOperation>,
+    conversationId?: string,
+    text?: string,
+    controlKey?: string,
+    delivery?: DeliveryObserver,
+    sendMode: SendMode = 'idle',
+  ) => {
+    if (!connected || pendingRef.current || legacyPending || (controlKey && settled.current.has(controlKey))) {
+      if (delivery && kind === 'send' && conversationId) {
+        emitClaudeDelivery(origin, conversationId, scope, delivery.opId, 'failed', sendMode, '当前对话暂不可发送，请核对原会话。', true);
+      }
+      return false;
+    }
+    const opId = delivery?.opId && claudeUuid.test(delivery.opId) ? delivery.opId : crypto.randomUUID();
+    const operation: Pending = { opId, kind, conversationId, text, controlKey, startedAt: Date.now() };
+    if (delivery && kind === 'send' && conversationId) {
+      claudeDeliveryObservers.set(opId, delivery.onUpdate);
+      emitClaudeDelivery(origin, conversationId, scope, opId, 'submitting', sendMode, '正在提交到电脑…', true);
+    }
     save(operation, true);
     setError(''); setWorking(true);
     try {
       const receipt = await request(operation.opId);
-      return receive(receipt, operation);
+      const done = receive(receipt, operation);
+      const latestPending = pendingRef.current as Pending | undefined;
+      if (!done && delivery && kind === 'send' && conversationId && latestPending?.opId === opId) {
+        emitClaudeDelivery(origin, conversationId, scope, opId, 'submitting', sendMode, '已提交，等待电脑确认…', true);
+      }
+      return done;
     } catch (failure) {
       if (mounted.current && (pendingRef.current as Pending | undefined)?.opId === operation.opId) {
         const reason = failure as ClaudeGatewayError;
-        if (reason?.data?.definite === true) { save(); setError(reason.message || 'Claude CLI 拒绝了这次操作。'); }
-        else {
-          setError('操作结果未确认。请先核对会话，App 不会自动重发。');
+        if (reason?.data?.definite === true) {
+          save();
+          const msg = reason.message || 'Claude CLI 拒绝了这次操作。';
+          setError(msg);
+          if (delivery && kind === 'send' && conversationId) {
+            emitClaudeDelivery(origin, conversationId, scope, opId, 'failed', sendMode, msg, true);
+          }
+        } else {
+          const msg = '操作结果未确认。请先核对会话，App 不会自动重发。';
+          setError(msg);
+          if (delivery && kind === 'send' && conversationId) {
+            emitClaudeDelivery(origin, conversationId, scope, opId, 'uncertain', sendMode, msg, true);
+          }
           void check();
         }
       }
       return false;
     } finally { if (mounted.current) setWorking(false); }
-  }, [connected, receive, save, legacyPending, check]);
+  }, [check, connected, legacyPending, origin, receive, save, scope]);
   return { pending, working, error, submit, check, settled: (controlKey: string) => settled.current.has(controlKey),
     uncertain: !working && Boolean(pending || legacyPending),
     acknowledge() {

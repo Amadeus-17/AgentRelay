@@ -15,8 +15,80 @@ import { readAntigravityUsage } from './usage.js';
 import { createAntigravityQuotaReader, type AntigravityQuota } from './quota.js';
 import { globalConversations, readCatalogue, type CatalogueEntry } from './catalog.js';
 import { readAntigravityConversationTitle } from './titles.js';
-import { AntigravityControlError, type AntigravityControlMock } from './control.js';
+import { AntigravityControlError, type AntigravityControlMock, type ControlRequest } from './control.js';
 import { createNativeControls } from './native-control.js';
+
+export type AntigravitySafeBlocker = {
+  kind: 'turn_failed' | 'turn_cancelled' | 'approval_required' | 'question_pending';
+  toolCategory: 'shell' | 'file_edit' | 'permission' | 'user_input' | 'other';
+  safeReasonTag?: 'canceled' | 'unknown';
+  count?: number;
+  turnScope: 'current_turn' | 'live_pending';
+  at?: string;
+};
+
+export interface AntigravityBlockerSnapshot {
+  blockers: AntigravitySafeBlocker[];
+  detailUnavailable?: boolean;
+  waitingDetailStatus?: 'verified' | 'unavailable';
+}
+
+function projectControlRequestsToSafeBlockers(requests: readonly ControlRequest[]): AntigravitySafeBlocker[] {
+  const merged = new Map<string, AntigravitySafeBlocker>();
+  for (const request of requests) {
+    if (!request || typeof request !== 'object') continue;
+    let kind: 'approval_required' | 'question_pending' = 'approval_required';
+    let toolCategory: AntigravitySafeBlocker['toolCategory'] = 'other';
+    if (request.method === 'item/tool/requestUserInput') {
+      kind = 'question_pending';
+      toolCategory = 'user_input';
+    } else if (request.method === 'item/commandExecution/requestApproval') {
+      toolCategory = 'shell';
+    } else if (request.method === 'item/fileChange/requestApproval') {
+      toolCategory = 'file_edit';
+    } else if (request.method === 'item/permissions/requestApproval') {
+      toolCategory = 'permission';
+    }
+    const sig = `${kind}\0${toolCategory}`;
+    const existing = merged.get(sig);
+    if (existing) {
+      existing.count = (existing.count ?? 1) + 1;
+    } else {
+      merged.set(sig, { kind, toolCategory, turnScope: 'live_pending' });
+    }
+  }
+  return [...merged.values()].slice(0, 6);
+}
+
+function completionBlockersFor(conversation: Conversation): AntigravitySafeBlocker[] {
+  if (conversation.status === 'running' || conversation.status === 'waiting') return [];
+  const completion = conversation.completion;
+  if (!completion) return [];
+  const endedAtMs = Date.parse(completion.endedAt);
+  if (conversation.lastHook && conversation.lastHook.kind !== 'stopped' && Number.isFinite(endedAtMs)) {
+    const hookMs = Date.parse(conversation.lastHook.at);
+    if (Number.isFinite(hookMs) && hookMs >= endedAtMs) return [];
+  }
+  if (completion.outcome === 'failed') {
+    return [{
+      kind: 'turn_failed',
+      toolCategory: 'other',
+      safeReasonTag: 'unknown',
+      turnScope: 'current_turn',
+      at: completion.endedAt,
+    }];
+  }
+  if (completion.outcome === 'cancelled') {
+    return [{
+      kind: 'turn_cancelled',
+      toolCategory: 'other',
+      safeReasonTag: 'canceled',
+      turnScope: 'current_turn',
+      at: completion.endedAt,
+    }];
+  }
+  return [];
+}
 
 type AntigravityEvent = Extract<ServerMessage, { type: 'event' }> & { provider: typeof provider };
 const prefix = 'provider/antigravity/';
@@ -946,6 +1018,114 @@ export function antigravityRouter({
     }
   }
 
-  return Object.assign(router, { rpc, statusSnapshot, reads: { list: listConversations, history: conversationHistory } });
-}
+  const PEEK_MAX_CONCURRENT = 2;
+  const PEEK_MAX_THREADS_PER_BATCH = 3;
+  const PEEK_TIMEOUT_MS = 2_000;
+  const PEEK_BATCH_BUDGET_MS = 2_500;
+  let peekInFlight = 0;
+  let peekBatchStartedAt = 0;
+  let peekBatchThreads = new Set<string>();
 
+  async function peekBlockers(
+    rawId: string,
+    hint?: { scope?: string; state?: string },
+    callerSignal?: AbortSignal,
+  ): Promise<AntigravityBlockerSnapshot> {
+    const waitingFromHint = hint?.state === 'waiting';
+    const degraded = (blockers: AntigravitySafeBlocker[] = [], waiting = waitingFromHint): AntigravityBlockerSnapshot => ({
+      blockers,
+      detailUnavailable: true,
+      ...(waiting ? { waitingDetailStatus: 'unavailable' as const } : {}),
+    });
+    if (typeof rawId !== 'string' || !uuid.test(rawId)) return degraded();
+    if (callerSignal?.aborted || signal?.aborted) return degraded();
+    const id = rawId.toLowerCase();
+    const config = await configured();
+    if (!config) return degraded();
+    const current = await refresh(config).catch(() => undefined);
+    const conversation = current?.conversations.get(id);
+    if (!current || !conversation) return degraded();
+
+    const completionBlockers = completionBlockersFor(conversation);
+    const isWaiting = conversation.status === 'waiting' || waitingFromHint;
+    const needsLiveProbe = conversation.status === 'running'
+      || conversation.status === 'waiting'
+      || conversation.status === 'unobserved'
+      || waitingFromHint;
+    if (!needsLiveProbe) {
+      return { blockers: completionBlockers };
+    }
+    if (!current.transport) {
+      return degraded(completionBlockers, isWaiting);
+    }
+    if (controlMock) {
+      try {
+        const snapshot = controlMock.read(conversation);
+        const live = projectControlRequestsToSafeBlockers(snapshot.requests);
+        if (live.length) {
+          return { blockers: [...live, ...completionBlockers], waitingDetailStatus: 'verified' };
+        }
+        return isWaiting
+          ? degraded(completionBlockers, true)
+          : { blockers: completionBlockers };
+      } catch {
+        return degraded(completionBlockers, isWaiting);
+      }
+    }
+    const native = config.scope === 'global' && Boolean(config.installationId) && current.transport.nativeControls === true;
+    if (!native) {
+      return degraded(completionBlockers, isWaiting);
+    }
+
+    const nowMono = performance.now();
+    if (peekInFlight === 0 && (peekBatchStartedAt === 0 || nowMono - peekBatchStartedAt >= PEEK_BATCH_BUDGET_MS)) {
+      peekBatchStartedAt = nowMono;
+      peekBatchThreads = new Set();
+    }
+    if (peekInFlight >= PEEK_MAX_CONCURRENT) {
+      return degraded(completionBlockers, isWaiting);
+    }
+    if (!peekBatchThreads.has(id) && peekBatchThreads.size >= PEEK_MAX_THREADS_PER_BATCH) {
+      return degraded(completionBlockers, isWaiting);
+    }
+    const remainingBatchMs = Math.max(0, Math.ceil(PEEK_BATCH_BUDGET_MS - (nowMono - peekBatchStartedAt)));
+    const timeoutMs = Math.min(PEEK_TIMEOUT_MS, remainingBatchMs);
+    if (timeoutMs <= 0) {
+      return degraded(completionBlockers, isWaiting);
+    }
+
+    const combinedSignal = callerSignal && signal
+      ? AbortSignal.any([callerSignal, signal])
+      : (callerSignal ?? signal);
+
+    peekInFlight += 1;
+    peekBatchThreads.add(id);
+    try {
+      const peeked = await nativeControls.peekState(
+        { config, conversation, catalogue: current.catalogue.get(id) },
+        timeoutMs,
+        combinedSignal,
+      );
+      if (!peeked) return degraded(completionBlockers, isWaiting);
+      const live = projectControlRequestsToSafeBlockers(peeked.requests);
+      if (live.length) {
+        return { blockers: [...live, ...completionBlockers], waitingDetailStatus: 'verified' };
+      }
+      if (peeked.waiting || isWaiting) {
+        return degraded(completionBlockers, true);
+      }
+      return { blockers: completionBlockers };
+    } catch {
+      return degraded(completionBlockers, isWaiting);
+    } finally {
+      peekInFlight = Math.max(0, peekInFlight - 1);
+    }
+  }
+
+  return Object.assign(router, {
+    rpc,
+    statusSnapshot,
+    peekBlockers,
+    reads: { list: listConversations, history: conversationHistory, blockers: peekBlockers },
+  });
+}

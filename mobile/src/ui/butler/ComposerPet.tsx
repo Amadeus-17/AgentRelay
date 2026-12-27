@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState, type PointerEvent } from 'react';
+import { useEffect, useRef, useState, type CSSProperties, type PointerEvent } from 'react';
+import { COMPANION_ART, COMPANION_SKINS } from '../../assets/companions';
 import { ChoiceSheet } from '../ChoiceSheet';
 import { ButlerMascot, useDocumentHidden, type MascotState } from './ButlerMascot';
 import {
@@ -14,21 +15,99 @@ import './butler.css';
 export const OPEN_BUTLER_SETTINGS_EVENT = 'agentrelay-open-butler-settings';
 
 const PET_CHOICES: ReadonlyArray<{ id: ComposerPetAvatarId; label: string; desc: string }> = [
-  { id: 'xiao-li', label: '猫娘小璃', desc: '趴在输入框边陪你，随对话状态互动' },
-  { id: 'cloud-fox', label: '绒耳灵狐', desc: '暖金狐耳小宠，轻盈陪伴' },
-  { id: 'pro-orb', label: '星轨灵核', desc: '极简星盘，专注稳重' },
-  { id: 'custom', label: '自定义立绘', desc: '使用你在管家上传的立绘' },
+  { id: 'xiao-li', label: COMPANION_SKINS['xiao-li'].petLabel, desc: COMPANION_SKINS['xiao-li'].petDesc },
+  { id: 'da-fei-yu', label: COMPANION_SKINS['da-fei-yu'].petLabel, desc: COMPANION_SKINS['da-fei-yu'].petDesc },
+  { id: 'cloud-fox', label: COMPANION_SKINS['cloud-fox'].petLabel, desc: COMPANION_SKINS['cloud-fox'].petDesc },
+  { id: 'pro-orb', label: COMPANION_SKINS['pro-butler'].petLabel, desc: COMPANION_SKINS['pro-butler'].petDesc },
+  { id: 'custom', label: '自定义立绘', desc: COMPANION_SKINS.custom.petDesc },
   { id: 'none', label: '暂时不显示', desc: '隐藏输入框上的小宠' },
 ];
-
-const IDLE_LINES_CUTE = ['在呢喵~', '随时待命~', '长按可换造型'];
-const IDLE_LINES_PRO = ['已就绪', '待命中', '长按可调整小宠'];
 
 function toMascotAvatar(petAvatar: ComposerPetAvatarId): ButlerAvatarId {
   if (petAvatar === 'pro-orb') return 'pro-butler';
   if (petAvatar === 'cloud-fox') return 'cloud-fox';
+  if (petAvatar === 'da-fei-yu') return 'da-fei-yu';
   if (petAvatar === 'custom') return 'custom';
   return 'xiao-li';
+}
+
+export function usePetVisibility() {
+  const [settings, , patchPet] = useCompanionSettings();
+  const { pet } = settings;
+  const [nowTick, setNowTick] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (!pet.hiddenUntil) return;
+    const remaining = pet.hiddenUntil - Date.now();
+    if (remaining <= 0) {
+      setNowTick(Date.now());
+      return;
+    }
+    const timer = window.setTimeout(() => setNowTick(Date.now()), Math.min(remaining + 250, 2_147_483_647));
+    return () => window.clearTimeout(timer);
+  }, [pet.hiddenUntil]);
+
+  const isSnoozed = Boolean(pet.hiddenUntil && pet.hiddenUntil > nowTick);
+  const isExplicitlyHidden = pet.avatar === 'none' || isSnoozed;
+  return {
+    settings,
+    pet,
+    isSnoozed,
+    isExplicitlyHidden,
+    patchPet,
+    refreshSnooze: () => setNowTick(Date.now()),
+  };
+}
+
+export function ButlerDockTrigger(props: {
+  state: 'idle' | 'running' | 'waiting' | 'error';
+  onOpenButler?: () => void;
+}): React.ReactNode {
+  const { settings, pet, isExplicitlyHidden } = usePetVisibility();
+  const portraitUrl = useCustomAsset('portrait');
+  const docHidden = useDocumentHidden();
+  const reducedMotion = useReducedMotion();
+
+  if (isExplicitlyHidden || !props.onOpenButler) {
+    return null;
+  }
+
+  const effectiveLowPower = settings.lowPower || reducedMotion || docHidden;
+  const mascotAvatar = toMascotAvatar(pet.avatar);
+  const mascotState: MascotState =
+    props.state === 'error'
+      ? 'warn'
+      : props.state === 'waiting'
+        ? 'listening'
+        : props.state === 'running'
+          ? 'thinking'
+          : 'idle';
+
+  return (
+    <button
+      type="button"
+      className="dd-round dd-butler-dock-trigger"
+      aria-label="问问管家"
+      data-state={props.state}
+      data-persona={mascotAvatar}
+      onClick={props.onOpenButler}
+    >
+      <span className="dd-butler-dock-avatar" aria-hidden="true">
+        <ButlerMascot
+          size={26}
+          avatar={mascotAvatar}
+          portraitUrl={portraitUrl}
+          state={mascotState}
+          compact
+          paused={effectiveLowPower}
+          breathingBlink={settings.motionBreathingBlink && !effectiveLowPower}
+        />
+      </span>
+      {props.state !== 'idle' && (
+        <span className="dd-butler-dock-dot" data-state={props.state} aria-hidden="true" />
+      )}
+    </button>
+  );
 }
 
 export function ComposerPet(props: {
@@ -36,14 +115,12 @@ export function ComposerPet(props: {
   hidden?: boolean;
   onOpenButler?: () => void;
 }): React.ReactNode {
-  const [settings, , patchPet] = useCompanionSettings();
+  const { settings, pet, isSnoozed, patchPet, refreshSnooze } = usePetVisibility();
   const portraitUrl = useCustomAsset('portrait');
   const docHidden = useDocumentHidden();
   const reducedMotion = useReducedMotion();
-  const { pet } = settings;
 
   const railRef = useRef<HTMLDivElement>(null);
-  const [nowTick, setNowTick] = useState(() => Date.now());
   const [dragPos, setDragPos] = useState<number | null>(null);
   const [reaction, setReaction] = useState<'happy' | 'tickle' | null>(null);
   const [bubble, setBubble] = useState<string>('');
@@ -67,25 +144,13 @@ export function ComposerPet(props: {
     startX: number;
     startY: number;
     dragging: boolean;
+    aborted: boolean;
     longPressed: boolean;
     latestPos: number;
   } | null>(null);
 
-  const isSnoozed = Boolean(pet.hiddenUntil && pet.hiddenUntil > nowTick);
   const effectiveLowPower = settings.lowPower || reducedMotion || docHidden;
   const paused = effectiveLowPower || Boolean(props.hidden) || isSnoozed;
-
-  // Wake automatically when 1-hour snooze expires
-  useEffect(() => {
-    if (!pet.hiddenUntil) return;
-    const remaining = pet.hiddenUntil - Date.now();
-    if (remaining <= 0) {
-      setNowTick(Date.now());
-      return;
-    }
-    const timer = window.setTimeout(() => setNowTick(Date.now()), Math.min(remaining + 250, 2_147_483_647));
-    return () => window.clearTimeout(timer);
-  }, [pet.hiddenUntil]);
 
   // Clear all timers on unmount
   useEffect(() => {
@@ -152,7 +217,9 @@ export function ComposerPet(props: {
   };
 
   const handleTap = () => {
+    const wasSleepy = sleepy && props.state === 'idle';
     scheduleIdleTimers();
+    const bubbles = COMPANION_SKINS[toMascotAvatar(pet.avatar)].petBubbles;
     const now = Date.now();
     if (now - lastTickleAt.current < 700) {
       triggerReaction('tickle', 1400);
@@ -165,18 +232,20 @@ export function ComposerPet(props: {
       lastTickleAt.current = now;
       triggerReaction('tickle', 1400);
       burstHearts();
-      showBubble(pet.avatar === 'pro-orb' ? '星轨微颤 ✦' : '痒痒的~ ♥');
+      showBubble(bubbles.tickle);
       return;
     }
     triggerReaction('happy', 1100);
     if (props.state === 'running') {
-      showBubble('运行中…');
+      showBubble(bubbles.running);
     } else if (props.state === 'waiting') {
-      showBubble('等你处理');
+      showBubble(bubbles.waiting);
     } else if (props.state === 'error') {
-      showBubble('出错了，看看提示');
+      showBubble(bubbles.error);
+    } else if (wasSleepy) {
+      showBubble(bubbles.sleep);
     } else {
-      const bank = pet.avatar === 'pro-orb' ? IDLE_LINES_PRO : IDLE_LINES_CUTE;
+      const bank = bubbles.idle;
       const line = bank[lineIndex.current % bank.length];
       lineIndex.current++;
       showBubble(line);
@@ -200,13 +269,14 @@ export function ComposerPet(props: {
       startX: event.clientX,
       startY: event.clientY,
       dragging: false,
+      aborted: false,
       longPressed: false,
       latestPos: startPos,
     };
     clearLongPress();
     longPressTimer.current = window.setTimeout(() => {
       longPressTimer.current = undefined;
-      if (gesture.current && !gesture.current.dragging) {
+      if (gesture.current && !gesture.current.dragging && !gesture.current.aborted) {
         gesture.current.longPressed = true;
         setSheetOpen(true);
       }
@@ -215,13 +285,17 @@ export function ComposerPet(props: {
 
   const onPointerMove = (event: PointerEvent<HTMLButtonElement>) => {
     const active = gesture.current;
-    if (!active || active.id !== event.pointerId || active.longPressed) return;
+    if (!active || active.id !== event.pointerId || active.longPressed || active.aborted) return;
     const dx = event.clientX - active.startX;
     const dy = event.clientY - active.startY;
     if (!active.dragging) {
-      if (Math.hypot(dx, dy) <= 6) return;
+      if (Math.abs(dy) > 8 && Math.abs(dy) > Math.abs(dx)) {
+        active.aborted = true;
+        clearLongPress();
+        return;
+      }
+      if (Math.abs(dx) <= 6 || Math.abs(dx) < Math.abs(dy)) return;
       clearLongPress();
-      if (Math.abs(dx) < Math.abs(dy) * 0.7) return;
       active.dragging = true;
     }
     const rail = railRef.current;
@@ -244,8 +318,13 @@ export function ComposerPet(props: {
       if (!cancelled) patchPet({ position: finalPos });
       return;
     }
-    if (!cancelled && !active.longPressed) {
-      handleTap();
+    if (!cancelled && !active.longPressed && !active.aborted) {
+      if (props.onOpenButler) {
+        triggerReaction('happy', 600);
+        props.onOpenButler();
+      } else {
+        handleTap();
+      }
     }
   };
 
@@ -254,12 +333,15 @@ export function ComposerPet(props: {
   const mascotAvatar = toMascotAvatar(pet.avatar);
   const isCustomPhoto = pet.avatar === 'custom' && Boolean(portraitUrl);
   const isOrb = pet.avatar === 'pro-orb';
-  const isChibi = !isOrb && !isCustomPhoto;
+  const isFishSprite = pet.avatar === 'da-fei-yu';
+  const isChibi = !isOrb && !isCustomPhoto && !isFishSprite;
   const renderPx = isOrb
     ? Math.round(pxSize * 0.66)
     : isCustomPhoto
       ? Math.round(pxSize * 0.76)
-      : pxSize;
+      : isFishSprite
+        ? Math.round(pxSize * 1.06)
+        : pxSize;
 
   const mascotState: MascotState =
     reaction === 'tickle'
@@ -275,6 +357,30 @@ export function ComposerPet(props: {
               : sleepy
                 ? 'sleepy'
                 : 'idle';
+
+  // 8-frame sprite sheet mapping for Da Fei Yu:
+  // 0..1 idle loop, 2..3 work/thinking loop, 4 happy, 5 waiting, 6 sleep, 7 warn/tickle
+  const fishFrame =
+    reaction === 'tickle' || props.state === 'error'
+      ? 7
+      : reaction === 'happy'
+        ? 4
+        : props.state === 'waiting'
+          ? 5
+          : props.state === 'running'
+            ? 2
+            : sleepy
+              ? 6
+              : 0;
+  const fishAnim: 'idle' | 'work' | undefined =
+    paused || !settings.motionBreathingBlink
+      ? undefined
+      : reaction !== null || props.state === 'error' || props.state === 'waiting' || sleepy
+        ? undefined
+        : props.state === 'running'
+          ? 'work'
+          : 'idle';
+  const fishStripStyle = { '--pet-frame': String(fishFrame) } as CSSProperties;
 
   const bubbleAlign = pos < 0.28 ? 'left' : pos > 0.70 ? 'right' : 'center';
   const visualHidden = Boolean(props.hidden) || pet.avatar === 'none' || isSnoozed;
@@ -293,7 +399,8 @@ export function ComposerPet(props: {
             className="dd-pet-body"
             aria-label="桌面小宠"
             tabIndex={visualHidden ? -1 : 0}
-            data-kind={isChibi ? 'chibi' : isOrb ? 'orb' : 'custom'}
+            data-kind={isFishSprite ? 'sprite' : isChibi ? 'chibi' : isOrb ? 'orb' : 'custom'}
+            data-persona={mascotAvatar}
             data-state={props.state}
             data-reaction={reaction ?? undefined}
             data-dragging={dragPos !== null ? 'true' : undefined}
@@ -312,7 +419,8 @@ export function ComposerPet(props: {
             onKeyDown={e => {
               if (e.key === 'Enter' || e.key === ' ') {
                 e.preventDefault();
-                handleTap();
+                if (props.onOpenButler) props.onOpenButler();
+                else handleTap();
               }
             }}
           >
@@ -322,24 +430,49 @@ export function ComposerPet(props: {
               </span>
             )}
             <span
-              className={isChibi ? 'dd-pet-avatar dd-pet-avatar-chibi' : 'dd-pet-avatar'}
+              className={
+                isFishSprite
+                  ? 'dd-pet-avatar dd-pet-avatar-sprite'
+                  : isChibi
+                    ? 'dd-pet-avatar dd-pet-avatar-chibi'
+                    : 'dd-pet-avatar'
+              }
               style={isChibi ? { height: renderPx } : { width: renderPx, height: renderPx }}
               aria-hidden="true"
             >
-              <ButlerMascot
-                size={renderPx}
-                avatar={mascotAvatar}
-                portraitUrl={portraitUrl}
-                state={mascotState}
-                variant={isChibi ? 'chibi' : 'badge'}
-                compact={!isChibi && renderPx <= 32}
-                paused={paused}
-                breathingBlink={settings.motionBreathingBlink && !effectiveLowPower}
-              />
+              {isFishSprite ? (
+                <span
+                  className="dd-pet-sprite-viewport"
+                  data-sprite-anim={fishAnim}
+                  data-frame={fishFrame}
+                  style={{ width: renderPx, height: renderPx }}
+                >
+                  <img
+                    src={COMPANION_ART.daFeiYu.petStrip}
+                    alt=""
+                    aria-hidden="true"
+                    className="dd-pet-sprite-strip"
+                    style={fishStripStyle}
+                    decoding="async"
+                    draggable={false}
+                  />
+                </span>
+              ) : (
+                <ButlerMascot
+                  size={renderPx}
+                  avatar={mascotAvatar}
+                  portraitUrl={portraitUrl}
+                  state={mascotState}
+                  variant={isChibi ? 'chibi' : 'badge'}
+                  compact={!isChibi && renderPx <= 32}
+                  paused={paused}
+                  breathingBlink={settings.motionBreathingBlink && !effectiveLowPower}
+                />
+              )}
             </span>
             {props.state === 'waiting' && <span className="dd-pet-dot" aria-hidden="true" />}
-            {props.state === 'running' && !effectiveLowPower && <span className="dd-pet-spark" aria-hidden="true">✦</span>}
-            {sleepy && props.state === 'idle' && !reaction && <span className="dd-pet-zzz" aria-hidden="true">z</span>}
+            {!isFishSprite && props.state === 'running' && !effectiveLowPower && <span className="dd-pet-spark" aria-hidden="true">✦</span>}
+            {!isFishSprite && sleepy && props.state === 'idle' && !reaction && <span className="dd-pet-zzz" aria-hidden="true">z</span>}
             {hearts.length > 0 && (
               <span className="dd-pet-hearts" aria-hidden="true">
                 {hearts.map((id, idx) => (
@@ -359,7 +492,7 @@ export function ComposerPet(props: {
               <div className="dd-model-list">
                 {PET_CHOICES.map(choice => {
                   const active = pet.avatar === choice.id && !isSnoozed;
-                  const choiceChibi = choice.id === 'xiao-li' || choice.id === 'cloud-fox';
+                  const choiceChibi = choice.id === 'xiao-li' || choice.id === 'cloud-fox' || choice.id === 'da-fei-yu';
                   return (
                     <button
                       type="button"
@@ -405,7 +538,7 @@ export function ComposerPet(props: {
               className="dd-secondary"
               onClick={() => {
                 patchPet({ hiddenUntil: Date.now() + 3600_000 });
-                setNowTick(Date.now());
+                refreshSnooze();
                 setSheetOpen(false);
               }}
             >

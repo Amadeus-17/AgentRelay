@@ -111,6 +111,34 @@ export interface PendingRequestModel {
 
 export type SendMode = 'idle' | 'queue' | 'steer';
 
+export type DeliveryPhase =
+  | 'queued_local'
+  | 'submitting'
+  | 'queued_remote'
+  | 'accepted'
+  | 'failed'
+  | 'uncertain';
+
+export interface DeliveryUpdate {
+  opId: string;
+  phase: DeliveryPhase;
+  gateway: string;
+  agent: AgentId;
+  threadId: string;
+  scope?: string;
+  mode?: SendMode;
+  detail?: string;
+  draftPreserved?: boolean;
+  updatedAt: number;
+}
+
+export interface DeliveryObserver {
+  /** Carry the user-confirmed destination through a disconnect. */
+  verification?: { workspace?: string; turn: string | null; offline: boolean };
+  opId: string;
+  onUpdate: (update: DeliveryUpdate) => void;
+}
+
 export interface ChatCapabilities {
   send: boolean;
   queue: boolean;
@@ -208,7 +236,7 @@ export interface ChatActions {
   selectNextModel?(id: string): void | Promise<void>;
   answerAsyncQuestion?(group: MobileQuestionGroup, text: string, onDispatched?: () => void): Promise<void | 'queued'>;
   loadOlder(): void;
-  send(text: string, mode: SendMode): Promise<boolean> | boolean;
+  send(text: string, mode: SendMode, delivery?: DeliveryObserver): Promise<boolean> | boolean;
   stop(): void;
   answer(id: string | number, allow: boolean): void;
   draftChanged?(text: string): void;

@@ -1447,11 +1447,15 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
 
     fun butlerCall(call: PluginCall) {
         val request = runCatching { ButlerRequest(call) }.getOrNull()
-            ?: return call.reject("管家请求无效。")
+            ?: return call.reject("管家请求无效。", "invalid_input")
         val session = secureStore.session()
-            ?: return call.reject("请先配对电脑。")
-        if (displayedGateway(session) != request.gateway || !uiForeground) {
-            call.reject("请回到已连接的管家页面。")
+            ?: return call.reject("请先配对电脑。", "unpaired")
+        if (displayedGateway(session) != request.gateway) {
+            call.reject("配对电脑已变化，请重新打开管家。", "gateway_changed")
+            return
+        }
+        if (!uiForeground) {
+            call.reject("请回到已连接的管家页面。", "backgrounded")
             return
         }
         val generation = pairingGeneration
@@ -1461,19 +1465,23 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
             modelCall = request.modelCall,
             requestBuilder = request::request,
             consume = { route, response ->
-                if (response.code == 401) clearExpiredSessionAsync(route.cookie)
-                val data = request.consume(response)
-                if (generation != pairingGeneration || secureStore.session()?.let(::displayedGateway) != request.gateway)
-                    throw ButlerError("配对电脑已变化，请重新打开管家。")
+                val data = try {
+                    request.consume(response)
+                } catch (error: ButlerError) {
+                    if (shouldClearPairedSession(error.httpStatus, error.code)) {
+                        clearExpiredSessionAsync(route.cookie)
+                    }
+                    throw error
+                }
+                if (generation != pairingGeneration || secureStore.session()?.let(::displayedGateway) != request.gateway) {
+                    throw ButlerError("gateway_changed", "配对电脑已变化，请重新打开管家。")
+                }
                 data
             },
             onSuccess = { call.resolve(it) },
-            onFailure = {
-                call.reject(when {
-                    it is ButlerError -> it.message
-                    phonePinMismatch(it) -> "电脑证书指纹不匹配，请核对配对身份。"
-                    else -> "电脑连接暂时中断。管家没有自动重发提问。"
-                })
+            onFailure = { error ->
+                val (message, code) = butlerFailurePayload(error)
+                call.reject(message, code)
             },
         )
     }

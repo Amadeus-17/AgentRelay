@@ -1908,8 +1908,8 @@ body,
 .dd-pet-section { display: grid; gap: 6px; }
 .dd-pet-avatar-grid {
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
-  gap: 5px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
 }
 .dd-pet-avatar-btn {
   display: flex;

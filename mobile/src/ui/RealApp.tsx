@@ -189,7 +189,7 @@ function Conversation({ thread, model, channel, connected, writable, writesReady
   const actions: ChatActions = {
     refresh: () => { void conv.refresh(); },
     loadOlder: () => { void conv.loadOlder(); },
-    send: async (text, mode) => { await conv.send(text, mode); return false; },
+    send: async (text, mode, delivery) => { await conv.send(text, mode, delivery); return false; },
     stop: () => { void conv.stop(); },
     answer: (id, allow) => { conv.answer(id, allow ? 'accept' : 'decline').catch(failure => conv.reportActionError(failure)); },
     draftChanged: text => conv.setDraft(text),

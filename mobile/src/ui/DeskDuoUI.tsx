@@ -125,7 +125,7 @@ export function DeskDuoUI(props: DeskDuoUIProps) {
     onOpenThread={open} onLoadMore={filteredList?.loadMore ?? props.onLoadMoreThreads} onRefresh={props.onRefreshThreads}
     link={link}
     onHome={() => { setDrawer(false); onSelect(null); }}
-    onOpenButler={props.butler ? () => { setDrawer(false); props.butler?.patch({ open: true }); } : undefined}
+    onOpenButler={props.butler ? () => { setDrawer(false); props.butler?.patch({ open: true, openedFrom: undefined }); } : undefined}
     onNewThread={openNewThread ? () => { setDrawer(false); setNewProvider(true); } : undefined}
     onOpenUsage={() => { setDrawer(false); setStatistics(true); }}
     onOpenSettings={() => { setDrawer(false); setSettings(true); }} />;
@@ -147,12 +147,12 @@ export function DeskDuoUI(props: DeskDuoUIProps) {
       onNewThread={selected.provider === 'codex' ? props.onNewThread : selected.provider === 'claude' ? props.onNewClaudeThread : props.onNewAntigravityThread}
       onAskButler={props.butler ? (thread) => props.butler?.patch({
         open: true,
-        pinned: props.chatIntro || isUnsentNewChatThread(thread) ? undefined : thread,
+        openedFrom: props.chatIntro || isUnsentNewChatThread(thread) ? undefined : { row: thread!, fresh: true },
       }) : undefined}
       intro={props.chatIntro} />;
   } else {
     body = <Workbench
-      butler={props.butler ? <ButlerButton online={link.phase === 'connected'} hasActive={hasActiveThread} onOpen={() => props.butler?.patch({ open: true })} /> : undefined}
+      butler={props.butler ? <ButlerButton online={link.phase === 'connected'} hasActive={hasActiveThread} onOpen={() => props.butler?.patch({ open: true, openedFrom: undefined })} /> : undefined}
       link={link} agents={props.agents} threads={props.threads} loading={props.threadsLoading || Boolean(props.antigravityIndexing)}
       error={props.threadsError} usage={props.usage} onOpenUsage={() => setStatistics(true)} onOpenThread={open} onOpenDrawer={() => openDrawer()}
       onOpenSettings={() => setSettings(true)} onRefresh={props.onRefreshThreads}

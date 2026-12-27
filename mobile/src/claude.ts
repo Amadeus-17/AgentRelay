@@ -386,26 +386,52 @@ export function useClaudeConversation(ref: ConversationRef, thread: ThreadSummar
       await operation.submit('release', opId => claudeApi.releaseClaudeConversation({ gateway: origin, conversationId, opId,
         ...(runtime?.key ? { runtimeKey: runtime.key } : {}) }), conversationId);
     },
-    async send(text, sendMode) {
+    async send(text, sendMode, delivery) {
       const clean = text.trim();
       const appending = sendMode === 'steer' && canAppend;
+      const emitGuardFail = (detail: string) => {
+        if (!delivery) return;
+        const preserved = Boolean(draft.get().text.trim() || images.length > 0);
+        delivery.onUpdate({
+          opId: delivery.opId,
+          phase: 'failed',
+          gateway: origin,
+          agent: 'claude',
+          threadId: conversationId,
+          scope,
+          mode: sendMode,
+          detail,
+          draftPreserved: preserved,
+          updatedAt: Date.now(),
+        });
+      };
       if (!canWrite || !conversation || waiting || operation.pending ||
-          (!appending && (sendMode !== 'idle' || !conversation.canSend || running || conversation.requiresHandoff && !handoff))) return false;
-      if ((!clean && !(direct && images.length)) || clean.length > claudePromptLimit || clean.includes('\0')) throw new Error('消息须为 1–32,000 字，且不能包含空字符。');
+          (!appending && (sendMode !== 'idle' || !conversation.canSend || running || conversation.requiresHandoff && !handoff))) {
+        emitGuardFail('当前 Claude 会话暂不可发送，请先核对原会话状态。');
+        return false;
+      }
+      if ((!clean && !(direct && images.length)) || clean.length > claudePromptLimit || clean.includes('\0')) {
+        const msg = '消息须为 1–32,000 字，且不能包含空字符。';
+        emitGuardFail(msg);
+        throw new Error(msg);
+      }
       if (direct) {
-        if (!desktop || !runtime?.key) return false;
+        if (!desktop || !runtime?.key) {
+          emitGuardFail('未找到 Claude 桌面直连会话，未发送。');
+          return false;
+        }
         const files = await claudeImageAttachments(origin, conversationId, images);
         sentImages.current = images;
         await operation.submit('send', opId => claudeApi.sendClaudeMessage({ gateway: origin, conversationId, opId,
           text: clean || '请查看附图。', desktopBinding: desktop.binding, runtimeKey: runtime.key!,
           ...(appending ? { appendTo: desktop.appendTo } : {}),
-          ...(files.length ? { images: files } : {}) }), conversationId, clean);
+          ...(files.length ? { images: files } : {}) }), conversationId, clean, undefined, delivery, sendMode);
         return false;
       }
       sentImages.current = [];
       await operation.submit('send', opId => claudeApi.sendClaudeMessage({ gateway: origin, conversationId, opId, text: clean,
         ...(modelId ? { model: modelId } : {}), ...(effortOptions.length ? { effort } : {}), permissionMode: mode, handoffConfirmed: handoff,
-        ...(runtime?.key ? { runtimeKey: runtime.key } : {}) }), conversationId, clean);
+        ...(runtime?.key ? { runtimeKey: runtime.key } : {}) }), conversationId, clean, undefined, delivery, sendMode);
       return false;
     },
     stop() {

@@ -2,6 +2,10 @@ export interface ReleaseNote { version: string; changes: string[] }
 
 // Public release metadata only; never include host paths or conversation data.
 export const releaseNotes: ReleaseNote[] = [
+  { version: '0.7.4', changes: [
+    '安卓和 Windows 网关同步更新。Codex 的模型与推理面板增加响应速度，默认跟随桌面，支持的模型可选择标准或快速。快速模式会消耗更多额度。',
+    '管家 V2 根据可见卡片解析目标，发送前核验会话，离线待发恢复后重新核对。增加发送回执、忙时入口和大肥鱼形象。'
+  ] },
   { version: '0.6.85', changes: [
     '管家查询进度时同时查找会话标题和历史正文，优先核对同项目的近期工作。单独标记历史依据，原会话转发仍需确认。安卓沿用 0.6.84。'
   ] },

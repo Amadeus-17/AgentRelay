@@ -1,4 +1,4 @@
-import { cancelOutboxItem, enqueue, outboxNotice, type OutboxItem } from './outbox';
+import { cancelOutboxItem, enqueue, observeOutboxDelivery, outboxNotice, type OutboxItem } from './outbox';
 import { openCodexDraft } from './codex-drafts';
 import { sameConversation } from './conversation-ref';
 import type { ChatActions, ChatModel } from './ui/types';
@@ -16,11 +16,17 @@ export function withChatDelivery(chat: ChatModel, initial: ChatActions, outbox: 
   const model = { ...chat, outbox: pending, canDefer: true, notice: outboxNotice(ref) || chat.notice };
   const actions: ChatActions = {
     ...initial,
-    async send(text, mode) {
-      if (!offline && !pending.length) return initial.send(text, mode);
+    async send(text, mode, delivery) {
+      if (!offline && !pending.length && !delivery?.verification?.offline) return initial.send(text, mode, delivery);
       const images = [...(draft.get().images ?? [])];
-      const delivery = chat.persistentTurn && mode === 'steer' ? { expectedTurnId: turn } : modelOverrides;
-      enqueue(ref, { kind: 'message', text, images, mode, ...delivery });
+      const deliveryOverrides = chat.persistentTurn && mode === 'steer' ? { expectedTurnId: turn } : modelOverrides;
+      const opId = delivery?.opId;
+      if (delivery) {
+        observeOutboxDelivery(delivery.opId, delivery.onUpdate);
+      }
+      const guard = delivery?.verification;
+      enqueue(ref, { kind: 'message', text, images, mode, ...deliveryOverrides,
+        ...(guard ? { butlerCheck: { workspace: guard.workspace, turn: guard.turn } } : {}) }, opId);
       draft.moveToOutbox(text, images);
       return false;
     },

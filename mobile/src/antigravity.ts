@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import { antigravityConversationTitle, antigravityMessageProjection, antigravitySystemNote } from './antigravity-text';
 import { reconcileAntigravityHistory } from './antigravity-history-window';
 import { antigravityQuotaReading } from './antigravity-quota';
-import { useAntigravityControl } from './antigravity-control';
+import { getAntigravityControlDeliveryState, useAntigravityControl } from './antigravity-control';
 import { antigravityObservedModelLabel } from './antigravity-models';
 import { readPreference, writePreference } from './local-preferences';
 import type { CodexChannel } from './codex-channel';
@@ -27,7 +27,85 @@ import {
   type AgentActivity,
   type GlobalActivityOverview,
 } from './ui/agent-lights';
-import type { ChatActions, ChatMessageModel, ChatModel, ThreadBackgroundState, ThreadSummaryModel } from './ui/types';
+import type { ChatActions, ChatMessageModel, ChatModel, DeliveryObserver, DeliveryPhase, DeliveryUpdate, SendMode, ThreadBackgroundState, ThreadSummaryModel } from './ui/types';
+
+const agDeliveryObservers = new Map<string, (update: DeliveryUpdate) => void>();
+const agDeliverySnapshots = new Map<string, DeliveryUpdate>();
+if (typeof window !== 'undefined') {
+  window.addEventListener('agentrelay-forget', () => {
+    agDeliveryObservers.clear();
+    agDeliverySnapshots.clear();
+  });
+}
+
+function agSendModeOf(mode: AntigravityOperation['mode']): SendMode {
+  return mode === 'queue' ? 'queue' : mode === 'steer' ? 'steer' : 'idle';
+}
+
+function emitAntigravityDelivery(
+  origin: string,
+  conversationId: string,
+  opId: string,
+  phase: DeliveryPhase,
+  mode: AntigravityOperation['mode'] | SendMode,
+  detail?: string,
+  draftPreserved?: boolean,
+): void {
+  const sendMode: SendMode = mode === 'queue' ? 'queue' : mode === 'steer' ? 'steer' : 'idle';
+  const update: DeliveryUpdate = {
+    opId,
+    phase,
+    gateway: origin,
+    agent: 'antigravity',
+    threadId: conversationId,
+    mode: sendMode,
+    ...(detail !== undefined ? { detail } : {}),
+    ...(draftPreserved !== undefined ? { draftPreserved } : {}),
+    updatedAt: Date.now(),
+  };
+  agDeliverySnapshots.delete(opId);
+  agDeliverySnapshots.set(opId, update);
+  while (agDeliverySnapshots.size > 64) {
+    agDeliverySnapshots.delete(agDeliverySnapshots.keys().next().value!);
+  }
+  const cb = agDeliveryObservers.get(opId);
+  if (cb) {
+    try { cb(update); } catch { /* observer error must not disrupt Antigravity state */ }
+    if (phase === 'accepted' || phase === 'failed') agDeliveryObservers.delete(opId);
+  }
+}
+
+export function getAntigravityDeliveryState(
+  opId: string,
+  ref: ConversationRef,
+): DeliveryUpdate | undefined {
+  const snap = agDeliverySnapshots.get(opId);
+  if (snap && snap.gateway === ref.gateway && snap.threadId === ref.conversationId) return snap;
+  const ctrl = getAntigravityControlDeliveryState(opId, ref.gateway, ref.conversationId);
+  if (ctrl) return ctrl;
+  for (const slot of ['message', 'queue'] as const) {
+    const pendingOp = loadPending(ref, slot);
+    if (pendingOp?.id === opId) {
+      const phase: DeliveryPhase = pendingOp.status === 'unknown'
+        ? 'uncertain'
+        : pendingOp.mode === 'queue' && pendingOp.submitted
+          ? 'queued_remote'
+          : 'submitting';
+      return {
+        opId,
+        phase,
+        gateway: ref.gateway,
+        agent: 'antigravity',
+        threadId: ref.conversationId,
+        mode: agSendModeOf(pendingOp.mode),
+        detail: pendingNotice(pendingOp),
+        draftPreserved: true,
+        updatedAt: Date.now(),
+      };
+    }
+  }
+  return undefined;
+}
 
 export const ANTIGRAVITY_STEER_IMAGES_ERROR = '下一步引导暂不支持附带图片，请等空闲或排队发送，草稿已保留。';
 export const ANTIGRAVITY_BACKGROUND_STALE_MS = 15 * 60_000;
@@ -728,6 +806,7 @@ function resultNotice(op: AntigravityOperation): string {
 }
 
 export function reconcileAntigravityOperation(deps: {
+  origin?: string;
   conversationId: string;
   op: AntigravityOperation;
   getPending: (slot: OperationSlot) => Pending | undefined;
@@ -738,7 +817,7 @@ export function reconcileAntigravityOperation(deps: {
   read: () => void;
   now?: () => number;
 }) {
-  const { conversationId, op, getPending, remember, clearSentDraft, acknowledgeDraft, setNotice, read, now = Date.now } = deps;
+  const { origin, conversationId, op, getPending, remember, clearSentDraft, acknowledgeDraft, setNotice, read, now = Date.now } = deps;
   const slot = operationSlot(op.mode);
   const current = getPending(slot);
   if (!current || current.id !== op.opId || op.provider !== 'antigravity' || op.conversationId !== conversationId || current.mode !== op.mode) return;
@@ -748,7 +827,12 @@ export function reconcileAntigravityOperation(deps: {
       acknowledgeDraft();
     }
     remember(slot);
-    setNotice({ text: resultNotice(op), temporary: op.status === 'applied' });
+    const noticeText = resultNotice(op);
+    setNotice({ text: noticeText, temporary: op.status === 'applied' });
+    if (origin && slot !== 'stop') {
+      const ok = op.status === 'applied';
+      emitAntigravityDelivery(origin, conversationId, op.opId, ok ? 'accepted' : 'failed', op.mode, noticeText, !ok);
+    }
     read();
   } else {
     const downgradeToPending = (current.status === 'accepted' || current.status === 'unknown') && op.status === 'pending';
@@ -756,7 +840,16 @@ export function reconcileAntigravityOperation(deps: {
       now() - current.since > ANTIGRAVITY_OPERATION_TIMEOUT_MS;
     if (!downgradeToPending && !expiredUnknownRecovery && (!current.submitted || current.status !== op.status)) {
       if (current.status === 'unknown' && op.status === 'accepted') setNotice(undefined);
-      remember(slot, { ...current, status: op.status, submitted: true });
+      const nextPending = { ...current, status: op.status, submitted: true };
+      remember(slot, nextPending);
+      if (origin && slot !== 'stop') {
+        const phase: DeliveryPhase = op.status === 'unknown'
+          ? 'uncertain'
+          : op.mode === 'queue'
+            ? 'queued_remote'
+            : 'submitting';
+        emitAntigravityDelivery(origin, conversationId, op.opId, phase, op.mode, pendingNotice(nextPending), true);
+      }
     }
   }
 }
@@ -909,11 +1002,28 @@ export async function runAntigravitySubmit(deps: {
       const fallbackText = definite
         ? resultNotice({ provider: 'antigravity', opId: op.id, conversationId, mode, status: reason?.code === 'state_changed' ? 'state_changed' : 'failed' })
         : pendingNotice({ ...op, status: 'unknown' });
-      setNotice({ text: reason?.message || fallbackText });
+      const msg = reason?.message || fallbackText;
+      setNotice({ text: msg });
+      if (slot !== 'stop') {
+        emitAntigravityDelivery(origin, conversationId, op.id, definite ? 'failed' : 'uncertain', mode, msg, true);
+      }
       read();
     }
   } catch (failure) {
-    if (!dispatched) throw failure;
+    if (!dispatched) {
+      if (slot !== 'stop') {
+        emitAntigravityDelivery(
+          origin,
+          conversationId,
+          op.id,
+          'failed',
+          mode,
+          failure instanceof Error ? failure.message : '发送失败，草稿已保留。',
+          true,
+        );
+      }
+      throw failure;
+    }
   } finally {
     onSubmittingChange?.(op.id, false);
   }
@@ -1133,6 +1243,7 @@ export function useAntigravityConversation(ref: ConversationRef, thread: ThreadS
 
   const reconcile = useCallback((op: AntigravityOperation) => {
     reconcileAntigravityOperation({
+      origin,
       conversationId,
       op,
       getPending: slot => pendingRef.current[slot],
@@ -1142,7 +1253,7 @@ export function useAntigravityConversation(ref: ConversationRef, thread: ThreadS
       setNotice,
       read: () => { void read(); },
     });
-  }, [conversationId, draft, read, remember]);
+  }, [conversationId, draft, origin, read, remember]);
 
   useEffect(() => {
     if (!notice?.temporary) return;
@@ -1270,10 +1381,20 @@ export function useAntigravityConversation(ref: ConversationRef, thread: ThreadS
         : '电脑尚未确认当前执行轮次，如需立即停止请在电脑上操作。'
     : canStopImmediate && stopBlocked ? '正在核对上一次控制操作。' : undefined;
 
-  const submit = async (mode: AntigravityOperation['mode'], revision: string, text = '', attachments: DraftImage[] = []) => {
-    if (!connected || !verified) return;
+  const submit = async (mode: AntigravityOperation['mode'], revision: string, text = '', attachments: DraftImage[] = [], delivery?: DeliveryObserver) => {
+    if (!connected || !verified) {
+      if (delivery) emitAntigravityDelivery(origin, conversationId, delivery.opId, 'failed', mode, '连接或对话尚未同步，草稿已保留。', true);
+      return;
+    }
     const action = draft.begin();
-    if (!action) return;
+    if (!action) {
+      if (delivery) emitAntigravityDelivery(origin, conversationId, delivery.opId, 'failed', mode, '有操作等待确认，未发送。', true);
+      return;
+    }
+    if (delivery) {
+      agDeliveryObservers.set(delivery.opId, delivery.onUpdate);
+      emitAntigravityDelivery(origin, conversationId, delivery.opId, 'submitting', mode, '正在提交到电脑…', true);
+    }
     const life = lifetime.current;
     try {
       await runAntigravitySubmit({
@@ -1283,6 +1404,7 @@ export function useAntigravityConversation(ref: ConversationRef, thread: ThreadS
         revision,
         text,
         attachments,
+        opId: delivery?.opId,
         api: writeApi,
         isAlive: () => lifetime.current === life,
         getPending: slot => pendingRef.current[slot],
@@ -1397,26 +1519,44 @@ export function useAntigravityConversation(ref: ConversationRef, thread: ThreadS
       if (control.uncertain && !inQueue(control.pendingOpId)) control.acknowledge();
       setNotice(undefined);
     },
-    async send(text, mode) {
+    async send(text, mode, delivery) {
       const life = lifetime.current;
       const clean = text.trim();
       const attachments = [...(draft.get().images ?? [])];
+      const hasDraftContent = () => Boolean(draft.get().text.trim() || (draft.get().images?.length ?? 0) > 0);
+      const notifyFail = (detail: string) => {
+        if (delivery) emitAntigravityDelivery(origin, conversationId, delivery.opId, 'failed', mode, detail, hasDraftContent());
+      };
       if (!connected || !verified || (!clean && !attachments.length) || pendingRef.current.message || pendingRef.current.stop || queueBusy ||
-          current.uncertain || control.uncertain || control.working) return false;
-      if (mode === 'queue' && (pendingRef.current.queue || session?.queuedOperation)) return false;
+          current.uncertain || control.uncertain || control.working) {
+        notifyFail('当前对话暂不可发送，请核对原对话状态。');
+        return false;
+      }
+      if (mode === 'queue' && (pendingRef.current.queue || session?.queuedOperation)) {
+        notifyFail('当前对话已有排队消息，未重复提交。');
+        return false;
+      }
       if (attachments.length > 0 && status?.capabilities.images !== true) {
-        throw new Error('当前电脑网关暂不支持 Antigravity 发送图片，请移除图片或升级网关后重试。');
+        const msg = '当前电脑网关暂不支持 Antigravity 发送图片，请移除图片或升级网关后重试。';
+        notifyFail(msg);
+        throw new Error(msg);
       }
       if (attachments.length > 0 && mode === 'steer') {
+        notifyFail(ANTIGRAVITY_STEER_IMAGES_ERROR);
         throw new Error(ANTIGRAVITY_STEER_IMAGES_ERROR);
       }
       if ((nextModelId || verifiedIdleModel) && mode === 'idle') {
         const selectedModel = nextModelId ? nextModel : verifiedIdleModel;
         if (!selectedModel || waiting || running) {
-          throw new Error('请在原对话空闲时重新确认下一轮模型，草稿已保留。');
+          const msg = '请在原对话空闲时重新确认下一轮模型，草稿已保留。';
+          notifyFail(msg);
+          throw new Error(msg);
         }
         const action = draft.begin();
-        if (!action) return false;
+        if (!action) {
+          notifyFail('有操作等待确认，未发送。');
+          return false;
+        }
         setNotice(undefined);
         try {
           const images = attachments.length ? await antigravityImageAttachments(origin, conversationId, attachments) : undefined;
@@ -1424,27 +1564,44 @@ export function useAntigravityConversation(ref: ConversationRef, thread: ThreadS
           await control.submit({
             action: 'send_model', model: selectedModel.id, text: clean,
             ...(images?.length ? { images } : {}),
-          }, attachments);
+          }, attachments, delivery);
+        } catch (err) {
+          notifyFail(err instanceof Error ? err.message : '发送失败，草稿已保留。');
+          throw err;
         } finally { action.finish(); }
         return false;
       }
       // Resolve the user's action against the most recent state of this exact conversation.
       // A button can still reflect a previous run while the desktop is already on the next one.
       const latest = await gateway.readAntigravityMessages({ gateway: origin, conversationId, limit: 1 }).catch(error => {
-        if (isGatewayReadInterrupted(error)) throw new Error('连接暂不可用，消息没有发出，草稿已保留。');
+        const msg = isGatewayReadInterrupted(error) ? '连接暂不可用，消息没有发出，草稿已保留。'
+          : error instanceof Error ? error.message : '发送失败，草稿已保留。';
+        notifyFail(msg);
+        if (isGatewayReadInterrupted(error)) throw new Error(msg);
         throw error;
       });
-      if (lifetime.current !== life) throw new Error('连接或对话已变化，消息没有发出。');
+      if (lifetime.current !== life) {
+        const msg = '连接或对话已变化，消息没有发出。';
+        notifyFail(msg);
+        throw new Error(msg);
+      }
       if (latest.provider !== 'antigravity' || latest.conversationId !== conversationId) {
-        throw new Error('未发送。无法确认目标对话，草稿已保留。');
+        const msg = '未发送。无法确认目标对话，草稿已保留。';
+        notifyFail(msg);
+        throw new Error(msg);
       }
       const plan = selectAntigravitySendMode(latest, conversationId, status?.capabilities, mode, attachments.length > 0);
       if (!plan) {
         void read();
-        throw new Error('未发送。Antigravity 暂未提供能接收这条指令的执行状态，草稿已保留。');
+        const msg = '未发送。Antigravity 暂未提供能接收这条指令的执行状态，草稿已保留。';
+        notifyFail(msg);
+        throw new Error(msg);
       }
-      if ('error' in plan) throw new Error(plan.error);
-      await submit(plan.mode, plan.revision, clean, attachments);
+      if ('error' in plan) {
+        notifyFail(plan.error);
+        throw new Error(plan.error);
+      }
+      await submit(plan.mode, plan.revision, clean, attachments, delivery);
       return false;
     },
   };

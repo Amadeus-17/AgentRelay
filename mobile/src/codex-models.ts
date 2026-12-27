@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { codexSpeed, offersFast, type CodexSpeed } from '../../gateway/src/shared/codex-speed';
 import type { ModelInfo } from '../../gateway/src/client/types';
 import { findModelInfo, modelDisplayName, reasoningOptionsForModel } from '../../gateway/src/client/workspace-model';
 import { isCatalogSnapshot } from '../../gateway/src/shared/catalog';
@@ -13,12 +14,14 @@ export interface CodexModelOption {
 }
 
 export interface CodexTurnOverrides {
+  serviceTierForTurn?: CodexSpeed;
   model?: string;
   effort?: string;
 }
 
-type Selection = { model: string; effort: string; previousEffort?: string };
-type NativeSettings = { model?: string | null; effort?: string | null; provider?: string | null; cwd?: string };
+type Selection = { model: string; effort: string; previousEffort?: string; speed?: CodexSpeed };
+type ModelDefaults = { model: string | null; effort: string | null; speed?: CodexSpeed };
+type NativeSettings = { speed?: CodexSpeed | null; model?: string | null; effort?: string | null; provider?: string | null; cwd?: string };
 type CatalogState = { origin?: string; models: ModelInfo[]; status: 'loading' | 'ready' | 'error' };
 const inherit: Selection = { model: '', effort: '' };
 const nativeEmpty: NativeSettings = {};
@@ -58,6 +61,8 @@ export function parseCodexModels(snapshot: unknown): ModelInfo[] {
       description: readString(entry.description) ?? '',
       isDefault: entry.isDefault === true,
       hidden: false,
+      fastAvailable: offersFast(entry),
+      turnSpeedControl: record(snapshot).turnSpeedControl === true,
       supportedReasoningEfforts: [...efforts.values()],
     }];
   });
@@ -83,13 +88,15 @@ export function threadModelSettings(result: unknown, threadId: string): NativeSe
   const effort = reported === undefined ? nativeEffort(thread) : reported;
   const provider = readString(response.modelProvider) ?? readString(thread.modelProvider);
   const cwd = readString(response.cwd) ?? readString(thread.cwd);
+  const tier = 'serviceTier' in response ? response.serviceTier : thread.serviceTier;
   return {
     ...(model !== undefined ? { model } : {}), ...(effort !== undefined ? { effort } : {}),
     ...(provider ? { provider } : {}), ...(cwd ? { cwd } : {}),
+    ...(tier !== undefined ? { speed: codexSpeed(tier) ?? null } : {}),
   };
 }
 
-export function effectiveThreadSettings(thread: NativeSettings, defaults?: { model: string | null; effort: string | null }): NativeSettings {
+export function effectiveThreadSettings(thread: NativeSettings, defaults?: ModelDefaults): NativeSettings {
   return {
     ...thread,
     // A missing field is unknown. Only an explicit inheritance marker can use project configuration.
@@ -102,7 +109,7 @@ function followDesktop(detail?: string): string {
   return detail ? `跟随桌面 · ${detail}` : '跟随桌面';
 }
 
-export function codexModelView(models: ModelInfo[], requested: Selection, native: NativeSettings = nativeEmpty) {
+export function codexModelView(models: ModelInfo[], requested: Selection, native: NativeSettings = nativeEmpty, defaults?: ModelDefaults) {
   const explicitModel = findModelInfo(models, requested.model, native.provider);
   const activeModel = explicitModel ?? findModelInfo(models, native.model, native.provider);
   const candidates = activeModel ? [activeModel] : !native.model && !requested.model ? models : [];
@@ -136,7 +143,20 @@ export function codexModelView(models: ModelInfo[], requested: Selection, native
   const previous = ordinary.find(option => option.value === requested.previousEffort)
     ?? ordinary.find(option => sameModel && option.value === native.effort)
     ?? ordinary.at(-1);
+  // A configured default can describe the picker, but cannot prove the tier
+  // actually running on a thread. Only a native settings event can do that.
+  const speedModel = activeModel ?? (!native.model && !requested.model ? findModelInfo(models, defaults?.model, native.provider) : undefined);
+  const speedControl = models.some(entry => entry.turnSpeedControl);
+  const canSetSpeed = speedControl && (!requested.model || !!explicitModel) &&
+    (speedModel ? !!speedModel.fastAvailable : candidates.length > 0 && candidates.every(entry => entry.fastAvailable));
+  const speed = canSetSpeed ? codexSpeed(requested.speed) : undefined;
+  const displaySpeed = (tier: CodexSpeed) => tier === 'priority' ? '快速' : '标准';
+  const speedNote = !speedControl ? '请更新 Windows 网关并刷新模型列表。'
+    : !canSetSpeed ? speedModel ? '这个模型没有提供快速模式。' : '先选择一个支持快速模式的模型。'
+    : sameModel && native.speed ? '会话速度 · ' + displaySpeed(native.speed)
+    : defaults?.speed ? '桌面默认 · ' + displaySpeed(defaults.speed) : '未指定时沿用桌面设置';
   const turnOverrides: CodexTurnOverrides = {
+    ...(speed ? { serviceTierForTurn: speed } : {}),
     // Bind an explicitly chosen model-specific level to the model shown in the picker.
     // Following Desktop leaves both fields untouched.
     ...(model ? { model } : effort && activeModel && (effort === 'persistent' || !Object.hasOwn(effortNames, effort))
@@ -151,6 +171,8 @@ export function codexModelView(models: ModelInfo[], requested: Selection, native
     persistent,
     desktopEffort: native.effort,
     previousEffort: previous,
+    speed, canSetSpeed, speedNote,
+    speedLabel: speed ? displaySpeed(speed) : sameModel && native.speed ? displaySpeed(native.speed) : undefined,
     modelLabel: explicitModel?.model ?? desktopModel ?? '模型·跟随桌面',
     effortLabel: persistent ? '持续模式' : effectiveEffort ? '推理 ' + effectiveEffort : '推理·跟随桌面',
     effortHint,
@@ -162,12 +184,13 @@ export function codexModelView(models: ModelInfo[], requested: Selection, native
 // mode the default for a different task, including on upgrades from older APKs.
 export function savedCodexSelection(selection: Selection, draft: boolean): Selection {
   if (draft && selection.effort === 'persistent') return { model: selection.model, effort: selection.previousEffort ?? '' };
+  if (draft && selection.speed) return { model: selection.model, effort: selection.effort };
   return selection;
 }
 
 export const CODEX_MODELS_CACHE_TTL_MS = 5 * 60_000;
 const modelsMemoryCache = new Map<string, { models: ModelInfo[]; expiresAt: number }>();
-const defaultsMemoryCache = new Map<string, { model: string | null; effort: string | null; expiresAt: number }>();
+const defaultsMemoryCache = new Map<string, ModelDefaults & { expiresAt: number }>();
 
 export function readCachedCodexModels(origin: string, now = Date.now()): ModelInfo[] | undefined {
   if (!origin) return;
@@ -187,7 +210,7 @@ export function writeCachedCodexModels(origin: string, models: ModelInfo[], now 
   while (modelsMemoryCache.size > 16) modelsMemoryCache.delete(modelsMemoryCache.keys().next().value!);
 }
 
-export function readCachedCodexDefaults(scope: string, now = Date.now()): { model: string | null; effort: string | null } | undefined {
+export function readCachedCodexDefaults(scope: string, now = Date.now()): ModelDefaults | undefined {
   if (!scope) return;
   const entry = defaultsMemoryCache.get(scope);
   if (!entry) return;
@@ -195,10 +218,10 @@ export function readCachedCodexDefaults(scope: string, now = Date.now()): { mode
     defaultsMemoryCache.delete(scope);
     return;
   }
-  return { model: entry.model, effort: entry.effort };
+  return { model: entry.model, effort: entry.effort, ...(entry.speed ? { speed: entry.speed } : {}) };
 }
 
-export function writeCachedCodexDefaults(scope: string, value: { model: string | null; effort: string | null }, now = Date.now()) {
+export function writeCachedCodexDefaults(scope: string, value: ModelDefaults, now = Date.now()) {
   if (!scope) return;
   defaultsMemoryCache.delete(scope);
   defaultsMemoryCache.set(scope, { ...value, expiresAt: now + CODEX_MODELS_CACHE_TTL_MS });
@@ -226,14 +249,14 @@ export function useCodexModels(
   const [selections, setSelections] = useState(() => new Map<string, Selection>());
   const [catalog, setCatalog] = useState<CatalogState>();
   const [thread, setThread] = useState<{ scope: string; settings: NativeSettings }>();
-  const [defaults, setDefaults] = useState<{ scope: string; model: string | null; effort: string | null }>();
+  const [defaults, setDefaults] = useState<ModelDefaults & { scope: string }>();
   const [reloadCount, setReloadCount] = useState(0);
   const lastCatalogReload = useRef(0);
   const lastDefaultsReload = useRef(0);
   const threadSettings = thread?.scope === scope ? thread.settings : undefined;
   const directory = threadSettings?.cwd ?? cwd;
   const defaultsScope = JSON.stringify([origin ?? '', directory ?? '']);
-  const needsDefaults = Boolean(draft || directory && (threadSettings?.model === null || threadSettings?.effort === null));
+  const needsDefaults = Boolean(draft || directory && (threadSettings?.model == null || threadSettings?.effort === null || threadSettings?.speed == null));
   const hasThread = Boolean(threadId);
   const catalogKey = 'agentrelay:codex-models:' + (origin ?? '');
   const choiceKey = 'agentrelay:codex-choice:' + scope;
@@ -264,11 +287,12 @@ export function useCodexModels(
         const settings = record(params.threadSettings);
         desktopChanges = {
           ...desktopChanges,
+          ...('serviceTier' in settings ? { speed: codexSpeed(settings.serviceTier) ?? null } : {}),
           ...('model' in settings ? { model: settingField(settings.model) } : {}),
           ...(nativeEffort(settings) !== undefined ? { effort: nativeEffort(settings) } : {}),
           ...('cwd' in settings ? { cwd: readString(settings.cwd) } : {}),
         };
-      } else if (message.type === 'rpc.result' && 'model' in record(message.result)) {
+      } else if (message.type === 'rpc.result' && ('model' in record(message.result) || 'serviceTier' in record(message.result))) {
         const settings = threadModelSettings(message.result, threadId);
         if (!settings) return;
         observed = { ...observed, ...settings };
@@ -313,14 +337,14 @@ export function useCodexModels(
     const fresh = reloadCount !== lastDefaultsReload.current;
     const cached = !fresh && origin ? readCachedCodexDefaults(defaultsScope) : undefined;
     if (cached) {
-      setDefaults({ scope: defaultsScope, model: cached.model, effort: cached.effort });
+      setDefaults({ scope: defaultsScope, ...cached });
       return;
     }
     void gateway.readCodexModelDefaults(directory ? { cwd: directory } : {}).then(result => {
       if (!active) return;
       lastDefaultsReload.current = reloadCount;
       const data = record(record(result).defaults);
-      const next = { model: readString(data.model) ?? null, effort: readString(data.reasoningEffort) ?? null };
+      const next = { model: readString(data.model) ?? null, effort: readString(data.reasoningEffort) ?? null, speed: codexSpeed(data.serviceTier) };
       if (origin) writeCachedCodexDefaults(defaultsScope, next);
       setDefaults({ scope: defaultsScope, ...next });
     }, () => {});
@@ -333,26 +357,27 @@ export function useCodexModels(
   const stored = useMemo(() => origin ? readPreference<ModelInfo[]>(catalogKey) : undefined, [catalogKey, origin]);
   const models = ownCatalog?.models.length ? ownCatalog.models : Array.isArray(stored) ? stored : noModels;
   const selected = scope ? selections.get(scope) ?? savedCodexSelection(readPreference<Selection>(choiceKey) ?? inherit, draft) : inherit;
-  const view = codexModelView(models, selected, native);
+  const view = codexModelView(models, selected, native, desktop);
   const status = hasThread ? ownCatalog?.status ?? (connected ? 'loading' : 'idle') : 'idle';
 
   function select(field: keyof Selection, value: string) {
     if (!scope) return;
     setSelections(previous => {
-      const current = codexModelView(models, previous.get(scope) ?? selected, native);
-      const options = field === 'model' ? current.models : current.efforts;
-      if (!options.some(option => option.value === value)) return previous;
+      const current = codexModelView(models, previous.get(scope) ?? selected, native, desktop);
+      if (field === 'speed') {
+        if (!current.canSetSpeed || (value !== '' && !codexSpeed(value))) return previous;
+      } else if (!(field === 'model' ? current.models : current.efforts).some(option => option.value === value)) return previous;
       const toggleOff = field === 'effort' && value === 'persistent' && current.persistent;
       const choice = toggleOff ? current.previousEffort?.value ?? '' : value;
-      const next = codexModelView(models, { model: current.model, effort: current.effort, [field]: choice }, native);
-      const nextChoice: Selection = { model: next.model, effort: next.effort };
+      const next = codexModelView(models, { model: current.model, effort: current.effort, speed: current.speed, [field]: choice }, native, desktop);
+      const nextChoice: Selection = { model: next.model, effort: next.effort, ...(next.speed ? { speed: next.speed } : {}) };
       if (next.effort === 'persistent') {
         nextChoice.previousEffort = current.persistent ? current.previousEffort?.value : current.effort;
       }
       const selections = new Map(previous);
       const saved = savedCodexSelection(nextChoice, draft);
-      writePreference(choiceKey, saved.model || saved.effort ? saved : undefined);
-      if (next.model || next.effort) selections.set(scope, nextChoice);
+      writePreference(choiceKey, saved.model || saved.effort || saved.speed ? saved : undefined);
+      if (next.model || next.effort || next.speed) selections.set(scope, nextChoice);
       else selections.delete(scope);
       return selections;
     });
@@ -362,6 +387,7 @@ export function useCodexModels(
     ...view,
     status,
     error: status === 'error' ? '暂时无法读取 Codex 模型列表，请重试。' : undefined,
+    selectSpeed: (value: string) => select('speed', value),
     selectModel: (value: string) => select('model', value),
     selectEffort: (value: string) => select('effort', value),
     reload: () => setReloadCount(value => value + 1),

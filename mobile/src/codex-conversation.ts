@@ -14,7 +14,7 @@ import { CodexTimeline, type CodexMessage } from './codex-timeline';
 import { gateway, isGatewayReadInterrupted, nextInterruptedReadDelay } from './gateway';
 import { readChatHistoryCache } from './history-cache';
 import { AsyncQuestionIndex, onQueuedQuestionDelivered, questionStates, withinQuestionCheck, type MobileQuestionGroup } from './codex-async-questions';
-import type { ChatMessageModel } from './ui/types';
+import type { ChatMessageModel, DeliveryObserver, DeliveryPhase } from './ui/types';
 
 export type { CodexActivity, CodexMessage } from './codex-timeline';
 export type { CodexRequestCard, CodexRequestResponse } from './codex-requests';
@@ -26,7 +26,7 @@ export interface ConversationOptions {
   writable?: boolean;
   origin?: string;
   beforeMessagesChange?: (change: ConversationChange) => void;
-  nextTurnSettings?: { model?: string; effort?: string | null };
+  nextTurnSettings?: { model?: string; effort?: string | null; serviceTierForTurn?: 'default' | 'priority' };
 }
 
 type Snapshot = Extract<ServerMessage, { type: 'server.request.snapshot' }>;
@@ -289,18 +289,43 @@ export function useCodexConversation(
     }
   };
 
-  const perform = async (textInput: string, mode: SendMode | 'stop') => {
+  const perform = async (textInput: string, mode: SendMode | 'stop', delivery?: DeliveryObserver) => {
     const attachments = draft.get().images ?? [];
-    if (!writable || (mode !== 'stop' && !textInput.trim() && !attachments.length)) return;
-    if (draft.get().working) return failAction('这条对话还有操作等待确认，请稍后查看。');
-    if (draft.get().uncertain) return failAction('上次操作的结果未确认，请先核对原对话。');
+    const id = delivery?.opId || crypto.randomUUID();
+    const hasPreservedDraft = () => Boolean(draft.get().text.trim() || (draft.get().images?.length ?? 0) > 0);
+    const emitDelivery = (phase: DeliveryPhase, detail?: string, draftPreserved?: boolean) => {
+      if (!delivery || mode === 'stop') return;
+      delivery.onUpdate({
+        opId: id,
+        phase,
+        gateway: options.origin ?? '',
+        agent: 'codex',
+        threadId,
+        mode,
+        ...(detail !== undefined ? { detail } : {}),
+        ...(draftPreserved !== undefined ? { draftPreserved } : {}),
+        updatedAt: Date.now(),
+      });
+    };
+    const rejectGuard = (message: string) => {
+      failAction(message);
+      emitDelivery('failed', message, hasPreservedDraft());
+    };
+    if (!writable || (mode !== 'stop' && !textInput.trim() && !attachments.length)) {
+      emitDelivery('failed', '当前连接不可写或消息为空，未发送。', hasPreservedDraft());
+      return;
+    }
+    if (draft.get().working) return rejectGuard('这条对话还有操作等待确认，请稍后查看。');
+    if (draft.get().uncertain) return rejectGuard('上次操作的结果未确认，请先核对原对话。');
     if (mode !== 'stop') draft.edit(textInput);
-    if (!connected || !state.loaded) return failAction('连接或对话尚未同步，草稿已保留。');
+    if (!connected || !state.loaded) return rejectGuard('连接或对话尚未同步，草稿已保留。');
     const expected = timeline.activeTurnId;
-    if ((mode === 'idle') !== (expected === null)) return failAction('正在执行的轮次已变化，草稿已保留。');
-    const id = crypto.randomUUID();
+    if ((mode === 'idle') !== (expected === null)) return rejectGuard('正在执行的轮次已变化，草稿已保留。');
     const operation = draft.begin(mode === 'stop' ? undefined : textInput, mode !== 'stop');
-    if (!operation) return;
+    if (!operation) {
+      emitDelivery('failed', '这条对话还有操作等待确认，未发送。', hasPreservedDraft());
+      return;
+    }
     const echo = mode === 'stop' ? undefined : echoes.begin({
       id, mode, turn: expected, text: textInput.trim(), images: attachments.length,
     });
@@ -308,6 +333,7 @@ export function useCodexConversation(
     state.actionError = '';
     state.actionNotice = '';
     try {
+      emitDelivery('submitting', '正在提交到电脑…');
       verifyActionContext(connection);
       const input = mode === 'stop' ? [] : await imageTurnInput(options.origin ?? '', threadId, textInput.trim(), attachments);
       verifyActionContext(connection);
@@ -340,10 +366,18 @@ export function useCodexConversation(
       if (turnId && revision === timeline.turnRevision) timeline.setActiveTurn(turnId);
       echo?.confirmed(turnId);
       operation.confirmed();
+      emitDelivery(
+        mode === 'queue' ? 'queued_remote' : 'accepted',
+        mode === 'queue' ? '已进入电脑排队队列。' : '电脑已接收，请在原会话查看后续执行。',
+        false,
+      );
     } catch (failure) {
-      echo?.failed(failure instanceof ChatActionError && failure.uncertain);
-      if (failure instanceof ChatActionError && failure.uncertain) operation.uncertain();
-      failAction(isGatewayReadInterrupted(failure) ? '连接暂不可用，本次操作没有发出。' : detailOf(failure, '发送失败，草稿已保留。'));
+      const uncertain = failure instanceof ChatActionError && failure.uncertain;
+      echo?.failed(uncertain);
+      if (uncertain) operation.uncertain();
+      const msg = isGatewayReadInterrupted(failure) ? '连接暂不可用，本次操作没有发出。' : detailOf(failure, '发送失败，草稿已保留。');
+      failAction(msg);
+      emitDelivery(uncertain ? 'uncertain' : 'failed', msg, hasPreservedDraft());
     } finally {
       operation.finish();
       if (latest.current.state === state) render();
@@ -479,7 +513,7 @@ export function useCodexConversation(
       }
     },
     removeImage: draft.removeImage,
-    send: (text: string, mode: SendMode) => perform(text, mode),
+    send: (text: string, mode: SendMode, delivery?: DeliveryObserver) => perform(text, mode, delivery),
     stop: () => perform('', 'stop'),
     answer: (id: string | number, decision: unknown) => answer(id, decision),
     respondToRequest: (id: string | number, response: CodexRequestResponse) => answer(id, undefined, response),

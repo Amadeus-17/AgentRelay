@@ -1,7 +1,20 @@
-import { registerPlugin } from '@capacitor/core'
-import { Fragment, type ReactNode, useEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, type ReactNode, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { COMPANION_SKINS } from '../../assets/companions'
+import { COMPANION_SKIN_META } from '../../assets/companions/skins'
 import { conversationKey, sameConversation } from '../../conversation-ref'
-import type { ThreadSummaryModel as Row } from '../types'
+import {
+  butlerAsk,
+  butlerClear,
+  butlerStatus,
+  butlerSync,
+  relayButler as bridge,
+  verifyButlerTarget,
+  type ButlerBridgeSource as Source,
+} from '../../gateway'
+import { getOutboxDeliveryState } from '../../outbox'
+import { getAntigravityDeliveryState } from '../../antigravity'
+import { getClaudeDeliveryState } from '../../claude-operations'
+import type { SendMode, ThreadSummaryModel as Row } from '../types'
 import type { DeskDuoUIProps } from '../DeskDuoUI'
 import { AgentGlyph, ChevronLeft, ChevronRight, CloseIcon, FolderIcon, SearchIcon, SendIcon, SparkIcon } from '../icons'
 import { blockReason, label, names } from './routing'
@@ -17,9 +30,12 @@ import {
   useDocumentHidden,
 } from './ButlerMascot'
 import {
+  type BuiltinCompanionSkinId,
+  buildButlerPreviousHistory,
   buildEffectiveButlerStyle,
   type ButlerAvatarId,
   type ButlerBackdropMode,
+  type ButlerLineKind,
   type ButlerSceneId,
   type ButlerStageMode,
   type ButlerTalkStyle,
@@ -27,6 +43,7 @@ import {
   type ComposerPetAvatarId,
   type ComposerPetSize,
   createEmptyButlerState,
+  describePersonaCombo,
   getButlerStyleBudget,
   isConfirmedBackgroundThread,
   pickButlerActiveThread,
@@ -35,14 +52,26 @@ import {
   resolveButlerAvatar,
   resolveButlerDisplayName,
   resolveDefaultButlerName,
+  resolveSkinSwitchStyle,
   saveCustomBackdrop,
   saveCustomPortrait,
   shouldSpeakButlerReply,
+  SKIN_PERSONA_PRESETS,
   toButlerPinned,
   useCompanionSettings,
   useCustomAsset,
   useReducedMotion,
 } from './companion-settings'
+import {
+  buildButlerAskPayload,
+  formatButlerError,
+  negotiateButlerCapabilities,
+  shouldApplyActiveViewId,
+  type ButlerIntentHint,
+  type ButlerOpenedFromState,
+  type NegotiatedButlerCapabilities,
+} from './protocol'
+import { ButlerDeliveryTracker, DELIVERY_PHASE_LABELS } from './delivery-tracker'
 import {
   ButlerStage,
   STAGE_ACTIONS,
@@ -52,38 +81,45 @@ import {
 } from './ButlerStage'
 import { OPEN_BUTLER_SETTINGS_EVENT } from './ComposerPet'
 
-type Source=Pick<Row,'agent'|'id'|'title'|'project'|'updatedAt'|'state'>&{scope?:string}
-const bridge=registerPlugin<{
-  ask(v:{mode:'status';gateway:string}):Promise<{available:boolean;reason?:string}>
-  ask(v:{mode:'clear';gateway:string}):Promise<{ok:boolean}>
-  ask(v:object):Promise<{kind:'draft';index:number;text:string;options:Source[];attach?:number[];why?:string}|{kind:'reply';reply:string;sources?:Source[]}|{kind:'sync';count:number;missing?:string[]}>
-  prepare():Promise<void>
-  release():Promise<void>
-  listen(arg:{id:string}):Promise<{text:string}>
-  finish(arg:{id:string;cancel:boolean}):Promise<void>
-}>('RelayButler')
-
-type Line={mine?:boolean;text:string;sources?:Row[];photos?:Photo[]}
-export type ButlerState={photos:Photo[];choices?:Photo[];include?:number[];why?:string;open:boolean; lines:Line[]; input:string; busy:boolean; target?:Row; pinned?:Row; draft?:string; options?:Row[]; picker?:boolean; hint?:string}
+type Line = {
+  kind?: ButlerLineKind
+  mine?: boolean
+  text: string
+  sources?: Row[]
+  viewId?: string
+  photos?: Photo[]
+  error?: boolean
+  opId?: string
+  targetRef?: Row['ref']
+  targetTitle?: string
+  targetAgent?: Row['agent']
+  targetId?: string
+}
+export type ButlerState = {
+  photos: Photo[]
+  choices?: Photo[]
+  include?: number[]
+  why?: string
+  open: boolean
+  lines: Line[]
+  input: string
+  busy: boolean
+  target?: Row
+  pinned?: Row
+  openedFrom?: ButlerOpenedFromState<Row>
+  explicitPin?: Row
+  activeViewId?: string
+  draft?: string
+  options?: Row[]
+  picker?: boolean
+  hint?: string
+}
 export { shouldSpeakButlerReply, toButlerPinned, type ReplySpeechGuard }
-export const emptyButlerState:ButlerState=createEmptyButlerState(false)
-export function resetButlerState(open=false):ButlerState{
+export const emptyButlerState: ButlerState = createEmptyButlerState(false)
+export function resetButlerState(open = false): ButlerState {
   return createEmptyButlerState(open)
 }
-const empty=emptyButlerState
-
-const CAT_GREETINGS=[
-  '直接问项目进度，我会查最近的对话；要转达指令时，会先拟稿给你确认。',
-  '在呢～直接问我哪条线程在跑、卡在哪一步就行喵。',
-  '截图或报错也可以直接发给我，我看完帮你整理成清晰的指令。',
-  '先指定一条会话后，我可以一直帮你盯紧它的上下文。',
-]
-const PRO_GREETINGS=[
-  '直接查询会话进度或起草转发指令，发出前可核对目标、正文与附图。',
-  '已就绪，可直接询问当前运行中的线程或快速检索历史记录。',
-  '支持带图提问与草稿核对，不会在未经确认前自动发送。',
-  '可先指定目标会话，缩小检索范围并提升定位精度。',
-]
+const empty = emptyButlerState
 
 const STAGE_MODE_OPTIONS: ReadonlyArray<{ id: ButlerStageMode; label: string }> = [
   { id: 'stage', label: '交互舞台' },
@@ -92,10 +128,11 @@ const STAGE_MODE_OPTIONS: ReadonlyArray<{ id: ButlerStageMode; label: string }> 
 ]
 
 const AVATAR_OPTIONS: ReadonlyArray<{ id: ButlerAvatarId; label: string; desc: string }> = [
-  { id: 'xiao-li', label: '猫娘小璃', desc: '灵巧猫耳 · 视线互动' },
-  { id: 'pro-butler', label: '星轨管家', desc: '几何星盘 · 沉稳聚焦' },
-  { id: 'cloud-fox', label: '绒耳灵狐', desc: '蓬松狐耳 · 轻盈灵动' },
-  { id: 'custom', label: '自定义立绘', desc: '本地 2.5D 倾斜呼吸' },
+  { id: 'xiao-li', label: COMPANION_SKINS['xiao-li'].label, desc: COMPANION_SKINS['xiao-li'].shortDesc },
+  { id: 'da-fei-yu', label: COMPANION_SKINS['da-fei-yu'].label, desc: COMPANION_SKINS['da-fei-yu'].shortDesc },
+  { id: 'pro-butler', label: COMPANION_SKINS['pro-butler'].label, desc: COMPANION_SKINS['pro-butler'].shortDesc },
+  { id: 'cloud-fox', label: COMPANION_SKINS['cloud-fox'].label, desc: COMPANION_SKINS['cloud-fox'].shortDesc },
+  { id: 'custom', label: COMPANION_SKINS.custom.label, desc: COMPANION_SKINS.custom.shortDesc },
 ]
 
 const SCENE_OPTIONS: ReadonlyArray<{ id: ButlerSceneId; label: string; desc: string }> = [
@@ -107,10 +144,11 @@ const SCENE_OPTIONS: ReadonlyArray<{ id: ButlerSceneId; label: string; desc: str
 
 const PET_AVATAR_OPTIONS: ReadonlyArray<{ id: ComposerPetAvatarId; label: string }> = [
   { id: 'none', label: '不显示' },
-  { id: 'xiao-li', label: '猫娘小璃' },
-  { id: 'pro-orb', label: '星轨灵核' },
-  { id: 'cloud-fox', label: '绒耳灵狐' },
-  { id: 'custom', label: '自定义' },
+  { id: 'xiao-li', label: COMPANION_SKINS['xiao-li'].petLabel },
+  { id: 'da-fei-yu', label: COMPANION_SKINS['da-fei-yu'].petLabel },
+  { id: 'pro-orb', label: COMPANION_SKINS['pro-butler'].petLabel },
+  { id: 'cloud-fox', label: COMPANION_SKINS['cloud-fox'].petLabel },
+  { id: 'custom', label: COMPANION_SKINS.custom.petLabel },
 ]
 
 const PET_SIZE_OPTIONS: ReadonlyArray<{ id: ComposerPetSize; label: string }> = [
@@ -123,9 +161,30 @@ const PET_SIZE_OPTIONS: ReadonlyArray<{ id: ComposerPetSize; label: string }> = 
 export function useButler(origin?:string){
   const [data,set]=useState(()=>({origin,...resetButlerState(false)}))
   const epoch=useRef(0)
-  useEffect(()=>{epoch.current++;set({origin,...resetButlerState(false)})},[origin])
-  function patch(diff:Partial<ButlerState>){set(old=>old.origin===origin?{...old,...diff}:old)}
-  return {origin,state:data.origin===origin?data:empty,patch,epoch}
+  const trackerRef=useRef<ButlerDeliveryTracker|null>(null)
+  if(!trackerRef.current)trackerRef.current=new ButlerDeliveryTracker(origin)
+  useEffect(()=>{
+    epoch.current++
+    trackerRef.current!.setGateway(origin)
+    set({origin,...resetButlerState(false)})
+  },[origin])
+  useEffect(()=>{
+    const onForget=()=>{
+      epoch.current++
+      trackerRef.current!.clear()
+      set({origin,...resetButlerState(false)})
+    }
+    window.addEventListener('agentrelay-forget',onForget)
+    return ()=>window.removeEventListener('agentrelay-forget',onForget)
+  },[origin])
+  function patch(diff:Partial<ButlerState>|((old:ButlerState)=>Partial<ButlerState>)){
+    set(old=>{
+      if(old.origin!==origin)return old
+      const next=typeof diff==='function'?diff(old):diff
+      return {...old,...next}
+    })
+  }
+  return {origin,state:data.origin===origin?data:empty,patch,epoch,tracker:trackerRef.current}
 }
 
 function MicIcon({size=15}:{size?:number}){
@@ -248,8 +307,9 @@ export function ButlerButton({onOpen,online=true,hasActive=false}:{onOpen:()=>vo
 }
 
 export function Butler({controller,app}:{controller:ReturnType<typeof useButler>;app:DeskDuoUIProps}){
-  const {state:s,patch,origin,epoch}=controller
+  const {state:s,patch,origin,epoch,tracker}=controller
   const {threads,chat,chatActions:actions}=app
+  useSyncExternalStore(cb=>tracker.subscribe(cb),()=>tracker.getVersion())
   const [style,setStyle]=useButlerStyle()
   const [companion,patchCompanion,patchPet]=useCompanionSettings()
   const portraitUrl=useCustomAsset('portrait')
@@ -265,6 +325,8 @@ export function Butler({controller,app}:{controller:ReturnType<typeof useButler>
   const [unavailable,explain]=useState('')
   const [attempt,recheck]=useState(0)
   const [probed,markReady]=useState(false)
+  const [negotiated,setNegotiated]=useState<NegotiatedButlerCapabilities>(()=>negotiateButlerCapabilities(null))
+  const [syncOfferAvatar,setSyncOfferAvatar]=useState<BuiltinCompanionSkinId|null>(null)
   const [greetIndex,setGreetIndex]=useState(0)
   const [stageNote,setStageNote]=useState('')
   const [transient,setTransient]=useState<'speaking'|'warn'|'happy'|null>(null)
@@ -285,6 +347,8 @@ export function Butler({controller,app}:{controller:ReturnType<typeof useButler>
   const [backdropMsg,setBackdropMsg]=useState('')
   const pendingSettingsOpen=useRef(false)
   const mountedRef=useRef(true)
+  const latestApp=useRef(app)
+  latestApp.current=app
   const latestOpenRef=useRef(s.open)
   const latestOriginRef=useRef(origin)
   const latestEnabledRef=useRef(enabled)
@@ -409,6 +473,7 @@ export function Butler({controller,app}:{controller:ReturnType<typeof useButler>
     prevLineCount.current=0
     prevHint.current=undefined
     epoch.current++
+    tracker.clear()
     patch(resetButlerState(true))
     toggle(false)
     filter('')
@@ -416,26 +481,47 @@ export function Butler({controller,app}:{controller:ReturnType<typeof useButler>
     report(undefined)
     setGreetIndex(0)
     setStageNote('')
-    if(origin)void bridge.ask({gateway:origin,mode:'clear'}).catch(()=>{})
+    if(origin)void butlerClear(origin).catch(()=>{})
   }
   useEffect(()=>{
     if(!origin||!s.open||app.link.phase!=='connected')return
     let live=true
     explain('')
-    bridge.ask({gateway:origin,mode:'status'}).then(result=>{
+    butlerStatus(origin).then(result=>{
       if(!live)return
-      markReady(result.available)
-      if(!result.available)explain(result.reason==='disabled'?'这台电脑已关闭管家。':'请在电脑安装 DeepSeek Harness，添加 WorkBuddy 插件并登录。')
-    }).catch(e=>{if(live){markReady(false);explain(e?.message||'暂时无法连接电脑管家。')}})
+      const next=negotiateButlerCapabilities(result)
+      setNegotiated(next)
+      const usable=next.canModel||next.canLocalStatus
+      markReady(usable)
+      if(!usable){
+        explain(result.reason==='disabled'?'这台电脑已关闭管家。':'请在电脑安装 DeepSeek Harness，添加 WorkBuddy 插件并登录。')
+      }
+    }).catch(e=>{
+      if(live){
+        setNegotiated(negotiateButlerCapabilities(null))
+        markReady(false)
+        explain(formatButlerError(e,'暂时无法连接电脑管家。'))
+      }
+    })
     return ()=>{live=false}
   },[s.open,origin,app.link.phase,attempt])
+  useEffect(()=>{
+    if(!s.open||!origin)return
+    tracker.reconcile(rec=>{
+      const ref={gateway:rec.gateway,provider:rec.agent,conversationId:rec.threadId,...(rec.scope!==undefined?{scope:rec.scope}:{})}
+      if(rec.agent==='codex')return getOutboxDeliveryState(rec.opId,ref)
+      if(rec.agent==='antigravity')return getOutboxDeliveryState(rec.opId,ref)??getAntigravityDeliveryState(rec.opId,ref)
+      if(rec.agent==='claude')return getClaudeDeliveryState(rec.opId,ref)
+      return undefined
+    })
+  },[s.open,origin,app.link.phase,tracker])
   useEffect(()=>{
     if(!enabled||!probed||!origin||!s.open||app.link.phase!=='connected')return
     let live=true
     async function sync(){
       if(document.hidden)return
       try{
-        const result=await bridge.ask({gateway:origin,mode:'sync'})
+        const result=await butlerSync(origin!)
         if(live&&result.kind==='sync')report(result)
       }catch{ /* foreground queries retry independently */ }
     }
@@ -453,16 +539,22 @@ export function Butler({controller,app}:{controller:ReturnType<typeof useButler>
   const [preparing,setPreparing]=useState(false)
   const importForSend=usePictureImport(app)
   const attached=(s.choices||[]).filter((_,i)=>s.include?.includes(i+1))
+  const explicitPin=s.explicitPin??s.pinned
+  const openedFrom=s.openedFrom
   const numberFor=useMemo(()=>sessionNumbers([
     ...threads,...(s.options??[]),...s.lines.flatMap(line=>line.sources??[]),
-    ...(s.pinned?[s.pinned]:[]),...(s.target?[s.target]:[]),
-  ]),[threads,s.options,s.lines,s.pinned,s.target])
+    ...(explicitPin?[explicitPin]:[]),...(openedFrom?[openedFrom.row]:[]),...(s.target?[s.target]:[]),
+  ]),[threads,s.options,s.lines,explicitPin,openedFrom,s.target])
   const online=app.link.phase==='connected' && !!origin
   const isPro=isProStyle(style)
   const resolvedAvatar=resolveButlerAvatar(companion,isPro)
+  const effectivePro=resolvedAvatar==='pro-butler'||(resolvedAvatar==='custom'&&isPro)
+  const activeSkin=COMPANION_SKINS[effectivePro?'pro-butler':resolvedAvatar]
+  const personaCombo=useMemo(()=>describePersonaCombo(resolvedAvatar,style),[resolvedAvatar,style])
   const defaultHeaderName=resolveDefaultButlerName(companion,isPro)
   const displayName=resolveButlerDisplayName(companion,isPro)
-  const companionName=companion.customName.trim()||(resolvedAvatar==='cloud-fox'?'灵狐':isPro?'管家':'小璃')
+  const companionName=companion.customName.trim()||activeSkin.shortName
+  const localOnly=probed&&!negotiated.canModel&&negotiated.canLocalStatus
   const styleBudget=useMemo(()=>getButlerStyleBudget(style,companion),[style,companion.customName,companion.callMe])
   const activeThread=useMemo(()=>pickButlerActiveThread(threads),[threads])
   const activeThreadBackground=Boolean(activeThread&&activeThread.state!=='waiting'&&activeThread.state!=='running'&&isConfirmedBackgroundThread(activeThread))
@@ -532,13 +624,13 @@ export function Butler({controller,app}:{controller:ReturnType<typeof useButler>
     :'idle'
 
   function pokeStage(kind:'tap'|'pat'|'dizzy'='tap'){
-    const bank=isPro?PRO_GREETINGS:CAT_GREETINGS
+    const bank=activeSkin.greetings
     if(kind==='pat'){
-      setStageNote(isPro?'收到致意，随时准备协助。':'呼噜呼噜…摸头好舒服喵 ♥')
+      setStageNote(activeSkin.patLine)
       return
     }
     if(kind==='dizzy'){
-      setStageNote(isPro?'请慢一点，我一直都在。':'呜哇～戳得有点晕啦～')
+      setStageNote(activeSkin.dizzyLine)
       return
     }
     setStageNote('')
@@ -581,14 +673,15 @@ export function Butler({controller,app}:{controller:ReturnType<typeof useButler>
   function source(r:Source):Row{
     if(!origin||!r?.id||!(r.agent in names))throw Error('会话信息有误，请重新查询')
     const ref={gateway:origin,provider:r.agent,conversationId:r.id,scope:r.scope}
-    return threads.find(t=>sameConversation(t.ref,ref))||{...r,ref}
+    const local=threads.find(t=>sameConversation(t.ref,ref))
+    return local||{...r,ref,cwd:r.workspace}
   }
   function pick(row:Row){
     filter('')
     if(s.draft!==undefined){
       patch({target:row,picker:false,hint:''})
       app.onSelect(row.ref)
-    }else patch({pinned:row,picker:false})
+    }else patch({explicitPin:row,pinned:row,picker:false})
   }
   async function choose(files:File[]){
     if(!files.length||s.busy||picking.current||pressed.current)return
@@ -603,39 +696,81 @@ export function Butler({controller,app}:{controller:ReturnType<typeof useButler>
     }catch(e){if(epoch.current===ticket)patch({hint:(e as Error).message||'图片处理失败，请重选。'})}
     finally{picking.current=false;setPreparing(false)}
   }
-  async function ask(value:string,options?:{pinned?:Row|null;preserveInput?:boolean}){
+  async function ask(value:string,options?:{explicitPin?:Row|null;preserveInput?:boolean;intentHint?:ButlerIntentHint}){
     const preserveInput=Boolean(options?.preserveInput)
-    const hasPinnedOverride=Boolean(options&&'pinned' in options)
-    const prevPinned=s.pinned
-    const requestPinned=hasPinnedOverride?(options?.pinned??undefined):s.pinned
+    const hasPinOverride=Boolean(options&&'explicitPin' in options)
+    const prevPin=explicitPin
+    const requestPin=hasPinOverride?(options?.explicitPin??undefined):explicitPin
+    const requestOpenedFrom=openedFrom
     const photos=preserveInput?[]:s.photos
     const text=value.trim()||(photos.length?'请帮我看看图片，解释一下图里的重要信息。':'')
     if(!text||s.busy||!online||pressed.current||picking.current)return
+    if(localOnly&&options?.intentHint?.kind!=='status'){
+      patch({hint:formatButlerError({code:'dsh_missing'})})
+      return
+    }
     cancelSpeech()
     const ticket=++epoch.current
-    const requestOrigin=origin
-    const next=[...lines,{mine:true,text,photos}].slice(-40)
+    const requestOrigin=origin!
+    const next:Line[]=[...lines,{kind:'user' as const,mine:true,text,photos}].slice(-40)
+    const nextOpenedFrom=requestOpenedFrom?.fresh?{...requestOpenedFrom,fresh:false}:requestOpenedFrom
     const optimistic:Partial<ButlerState>={
       busy:true,
       lines:next,
       hint:'',
+      ...(nextOpenedFrom!==requestOpenedFrom?{openedFrom:nextOpenedFrom}:{}),
       ...(!preserveInput?{input:'',photos:[]}:{}),
-      ...(options?.pinned?{pinned:options.pinned}:{}),
+      ...(options?.explicitPin?{explicitPin:options.explicitPin,pinned:options.explicitPin}:{}),
     }
     patch(optimistic)
     try{
       const images=photos.length?await photoBlocks(photos):undefined
       const effectiveStyle=buildEffectiveButlerStyle(style,companion)
-      const result=await bridge.ask({gateway:requestOrigin,text,style:effectiveStyle,images,
-        previous:lines.filter(l=>l.mine).slice(-3).map(l=>l.text.slice(0,400)),
-        pinned:toButlerPinned(requestPinned)})
+      // The view identifier belongs to the cards that are actually rendered,
+      // including results delivered while the panel was closed.
+      const list=[...lines].reverse().find(line=>line.sources?.length)
+      const useView=list&&shouldApplyActiveViewId({
+        kind:'reply',viewId:list.viewId,sourceCount:list.sources?.length??0,
+        isOpen:latestOpenRef.current,epochMatches:epoch.current===ticket,originMatches:latestOriginRef.current===requestOrigin,
+      })
+      const payload=buildButlerAskPayload({
+        gateway:requestOrigin,
+        text,
+        style:effectiveStyle,
+        previous:buildButlerPreviousHistory(lines),
+        images,
+        openedFrom:requestOpenedFrom,
+        explicitPin:requestPin,
+        activeViewId:useView?list.viewId:undefined,
+        intentHint:options?.intentHint,
+        negotiated,
+      })
+      const result=await butlerAsk(payload)
       if(epoch.current!==ticket||latestOriginRef.current!==requestOrigin)return
       if(result.kind==='draft'){
         const rows=result.options.map(source)
         const target=rows.length===1&&result.index===0?rows[0]:undefined
-        patch({busy:false,draft:result.text,options:rows,target,choices:photos,include:result.attach||[],why:result.why,lines:[...next,{text:target?'拟好了，请核对会话和内容。':'请选一下要发到哪条会话。'}]})
+        patch({
+          busy:false,
+          draft:result.text,
+          options:rows,
+          target,
+          choices:photos,
+          include:result.attach||[],
+          why:result.why,
+          lines:[...next,{kind:'draft_prompt',text:target?'拟好了，请核对会话和内容。':'请选一下要发到哪条会话。'}],
+        })
       }else if(result.kind==='reply'){
-        patch({busy:false,lines:[...next,{text:result.reply,sources:result.sources?.map(source)}]})
+        const mappedSources=result.sources?.map(source)
+        const lineKind:ButlerLineKind=options?.intentHint?.kind==='status'
+          ?'status_list'
+          :mappedSources&&mappedSources.length>1
+            ?(/请选择/.test(result.reply)?'disambiguation':'status_list')
+            :'assistant'
+        patch({
+          busy:false,
+          lines:[...next,{kind:lineKind,text:result.reply,sources:mappedSources,viewId:result.viewId}],
+        })
         const liveCompanion=latestCompanionRef.current
         if(shouldSpeakButlerReply({
           mounted:mountedRef.current,
@@ -650,37 +785,150 @@ export function Butler({controller,app}:{controller:ReturnType<typeof useButler>
         })){
           speakText(result.reply,liveCompanion.voiceRate,liveCompanion.voicePitch)
         }
-      }else throw Error('管家返回格式不正确')
+      }else throw Object.assign(Error('bad_format'),{code:'bad_format'})
     }catch(e){
       if(epoch.current===ticket&&latestOriginRef.current===requestOrigin){
         patch({
           busy:false,
           lines,
-          hint:(e as Error).message||'没有收到回复，请稍后再试。',
+          hint:formatButlerError(e),
           ...(!preserveInput?{input:value,photos}:{}),
-          ...(options?.pinned?{pinned:prevPinned}:{}),
+          ...(options?.explicitPin?{explicitPin:prevPin,pinned:prevPin}:{}),
         })
       }
     }
   }
   async function deliver(){
-    if(!s.target||!s.draft?.trim()||!selected||!actions||!chat||reason||sending.current)return
+    if(!s.target||!s.draft?.trim()||!selected||!actions||!chat||reason||sending.current||!origin)return
+    if(!tracker.acquireConfirmLock())return
     sending.current=true
+    const target=s.target
     const content=s.draft.trim()
-    const detail=attached.length?'（附 '+attached.length+' 张图片）':''
-    const next=[...lines,{text:'已请求向「'+s.target.title+'」发送'+detail+'。请在原会话查看回执。'}]
+    const attachedPhotos=attached
+    const sendMode:SendMode=chat.running?'steer':'idle'
+    const canOfflineQueue=Boolean(chat.canDefer&&!chat.claude&&sameConversation(target.ref,chat.thread.ref))
+    const willQueueOffline=(!online||!app.butlerReady||chat.ready===false)&&canOfflineQueue
+    const ticket=epoch.current
+    const checkTarget={agent:target.agent,id:target.id,scope:target.ref.scope,workspace:target.cwd}
+    const isCurrent=()=>mountedRef.current&&latestOriginRef.current===origin&&epoch.current===ticket&&latestOpenRef.current
+    if(willQueueOffline&&!negotiated.capabilities.verifyTarget){
+      tracker.releaseConfirmLock()
+      sending.current=false
+      patch({hint:'请先恢复连接并核对目标，未发送。'})
+      return
+    }
     patch({busy:true,hint:''})
     try{
-      const a=attached.length?await importForSend(attached):actions
+      let failMsg=''
+      if(online&&negotiated.capabilities.verifyTarget){
+        try{
+          const verified=await verifyButlerTarget(origin,checkTarget)
+          if(!verified.ok||verified.target?.id!==target.id||verified.target.agent!==target.agent||
+              (verified.target.scope??'')!==(target.ref.scope??'')){
+            failMsg='目标会话已失效，未发送，草稿已保留'
+          }
+        }catch(verifyErr){
+          failMsg=formatButlerError(verifyErr,'无法核验目标会话')+'（未发送，草稿已保留）'
+        }
+      }else if(online&&!threads.some(t=>sameConversation(t.ref,target.ref))){
+        failMsg='目标会话已失效，未发送，草稿已保留'
+      }
+      if(!isCurrent())return
+      if(failMsg){
+        const failed=tracker.recordImmediateFailure({
+          gateway:origin,agent:target.agent,threadId:target.id,scope:target.ref.scope,
+          title:target.title,mode:sendMode,text:content,imageCount:attachedPhotos.length,
+          detail:failMsg,draftPreserved:true,
+        })
+        patch(old=>({
+          busy:false,hint:failMsg,target:undefined,
+          lines:[...old.lines,{
+            kind:'delivery_receipt' as const,opId:failed.opId,text:failMsg,
+            targetRef:target.ref,targetTitle:target.title,targetAgent:target.agent,targetId:target.id,
+          }].slice(-40),
+        }))
+        return
+      }
+      // Do not dispatch through a stale closure if selection or turn changed during validation.
+      const current=latestApp.current
+      const c=current.chat
+      if(!c||!sameConversation(current.selected,target.ref)||!sameConversation(c.thread.ref,target.ref)||
+          c.running!==chat.running||c.targetTurnId!==chat.targetTurnId||c.claude?.route!==chat.claude?.route||
+          !current.chatActions||blockReason(target,c,!!current.butlerReady&&current.link.phase==='connected')){
+        patch({busy:false,hint:'原会话状态已变化，未发送，请重新核对。'})
+        return
+      }
+      const a=attachedPhotos.length?await importForSend(attachedPhotos):current.chatActions
+      if(!isCurrent())return
+
+      // 3. Create operation-bound receipt, collapse draft card, keep Butler OPEN, preserve openedFrom & explicitPin
+      const {opId,observer}=tracker.begin({
+        gateway:origin,
+        agent:target.agent,
+        threadId:target.id,
+        scope:target.ref.scope,
+        title:target.title,
+        mode:sendMode,
+        text:content,
+        imageCount:attachedPhotos.length,
+        initialPhase:willQueueOffline?'queued_local':'submitting',
+        detail:willQueueOffline?'网络暂不可用，已放入手机待发队列，恢复后自动提交。':'正在提交到电脑…',
+        draftPreserved:willQueueOffline,
+      })
+      const receiptLine:Line={
+        kind:'delivery_receipt',
+        opId,
+        text:'向「'+target.title+'」发送指令',
+        targetRef:target.ref,
+        targetTitle:target.title,
+        targetAgent:target.agent,
+        targetId:target.id,
+      }
+      if(negotiated.capabilities.verifyTarget){
+        observer.verification={workspace:target.cwd,turn:chat.targetTurnId??null,offline:willQueueOffline}
+      }
       a.draftChanged?.(content)
-      patch({open:false,busy:false,lines:next,target:undefined,draft:undefined,pinned:undefined,options:undefined,
-        choices:undefined,include:undefined,why:'',hint:''})
-      await a.send(content,chat.running?'steer':'idle')
+      patch(old=>({
+        open:true,
+        busy:false,
+        lines:[...old.lines,receiptLine].slice(-40),
+        target:undefined,
+        draft:undefined,
+        options:undefined,
+        choices:undefined,
+        include:undefined,
+        why:'',
+        hint:'',
+      }))
+      try{
+        await a.send(content,sendMode,observer)
+      }catch(sendErr){
+        const currentRec=tracker.get(opId)
+        if(currentRec&&currentRec.phase!=='accepted'&&currentRec.phase!=='failed'){
+          const errMsg=(sendErr as Error)?.message||'发送失败，请在原会话核对。'
+          tracker.apply({
+            opId,
+            phase:'failed',
+            gateway:origin,
+            agent:target.agent,
+            threadId:target.id,
+            scope:target.ref.scope,
+            mode:sendMode,
+            detail:errMsg,
+            draftPreserved:Boolean(content||attachedPhotos.length),
+            updatedAt:Date.now(),
+          })
+        }
+        actions.reportError?.(sendErr)
+      }
     }catch(e){
       patch({busy:false,hint:(e as Error).message||'请在原会话检查发送结果。'})
       actions.reportError?.(e)
     }
-    finally{sending.current=false}
+    finally{
+      sending.current=false
+      tracker.releaseConfirmLock()
+    }
   }
   async function record(e:React.PointerEvent<HTMLButtonElement>){
     if(voice||pressed.current||picking.current||s.busy||!e.isPrimary)return
@@ -740,8 +988,8 @@ export function Butler({controller,app}:{controller:ReturnType<typeof useButler>
       <p className="bl-intro-sub">问进度、看图片，或让{companionName}向原会话传话。转发前可以核对文字、目标和附图。</p>
       <div className="bl-card bl-intro-card">
         <div className="bl-card-kicker"><span className="bl-spark-dot"/><b>WorkBuddy · DeepSeek Flash</b></div>
-        <p>电脑会把你的提问、角色、最近三次提问和选中的图片交给外部模型。查进度时，还会发送匹配会话的近期对话片段。</p>
-        <small>语音在手机上转写。可在「角色」中停用管家，其他智能体不受影响。</small>
+        <p>发送提问时，电脑会把你的文字、角色设定、近期管家上下文与匹配会话摘要交给外部模型；原始失败命令和审批正文不会自动外发。</p>
+        <small>附图将交给外部看图模型，无法自动像素脱敏，发送前可点击预览或移除。语音在本机转写，可在「角色」中随时停用。</small>
       </div>
       <p className="bl-status-line" role="status">{!online?'请先连接已配对的电脑。':unavailable||(!probed?'正在检查电脑上的管家服务…':'')}</p>
       {unavailable
@@ -751,13 +999,29 @@ export function Butler({controller,app}:{controller:ReturnType<typeof useButler>
   </section>
 
   const canSend=online&&!locked&&(Boolean(s.input.trim())||s.photos.length>0)
-  const greetings=isPro?PRO_GREETINGS:CAT_GREETINGS
+  const greetings=activeSkin.greetings
   const greetingText=stageNote||greetings[greetIndex%greetings.length]
   const indexSummary=online
     ?(index?`已连接 · ${index.count} 条会话索引${index.missing?.length?'（部分）':''}`:`已连接 · ${threads.length} 条会话就绪`)
     :'等待电脑连接'
   const petSnoozed=Boolean(companion.pet.hiddenUntil&&companion.pet.hiddenUntil>Date.now())
   const isRoomWelcome=!settings&&!s.picker&&!lines.length&&companion.stageMode==='stage'
+  const showInChatStage=!settings&&!s.picker&&lines.length>0&&companion.stageMode==='stage'
+  const chatStageExpanded=companion.showChatStage!==false
+  const chatStageStatus=
+    !online?'等待电脑连接'
+    :handling?'正在倾听…'
+    :s.busy?(s.draft!==undefined?'核对附件中…':'查进度中…')
+    :s.draft!==undefined?'草稿待核对'
+    :transient==='speaking'?'刚回复完'
+    :transient==='happy'?'互动中'
+    :'在线陪伴中'
+  const chatStageCaption=
+    stageNote
+    ||(handling?'松开即可完成语音转写'
+      :s.busy?(lines.at(-1)?.photos?.length?`${companionName}正在看图…`:effectivePro?'正在检索会话与进度…':`${companionName}正在帮你核对会话…`)
+      :s.draft!==undefined?'请核对下方目标会话与正文后再发'
+      :activeSkin.tapBubble)
 
   return <section
     className="bl"
@@ -776,7 +1040,7 @@ export function Butler({controller,app}:{controller:ReturnType<typeof useButler>
       </span>
       <div className="bl-head-title">
         <span className="bl-head-name"><b>{displayName}</b><span className="bl-live-dot" data-online={online}/></span>
-        <small>{online?'DeepSeek Flash'+(index?' · '+index.count+' 条'+(index.missing?.length?'（部分）':''):''):'等待电脑连接'}</small>
+        <small>{online?(localOnly?'仅本机状态可用 · 缺少模型组件':`${personaCombo.badgeText}${index?' · '+index.count+' 条'+(index.missing?.length?'（部分）':''):''}`):'等待电脑连接'}</small>
       </div>
       <button type="button" className={'bl-head-action'+(settings?' active':'')} disabled={locked} onClick={()=>{patch({picker:false});toggle(!settings)}}>{settings?'完成':'角色'}</button>
     </header>
@@ -853,7 +1117,18 @@ export function Butler({controller,app}:{controller:ReturnType<typeof useButler>
               role="radio"
               aria-checked={active}
               className={'bl-avatar-card'+(active?' active':'')}
-              onClick={()=>patchCompanion({avatar:opt.id,avatarLocked:true})}
+              onClick={()=>{
+                const syncResult=resolveSkinSwitchStyle(opt.id,style)
+                patchCompanion({avatar:opt.id,avatarLocked:true})
+                if(syncResult.autoSynced){
+                  setStyle(syncResult.nextStyle)
+                  setSyncOfferAvatar(null)
+                }else{
+                  setSyncOfferAvatar(syncResult.offerSyncFor)
+                }
+                setGreetIndex(0)
+                setStageNote('')
+              }}
             >
               <span className="bl-avatar-thumb">
                 {opt.id==='custom'&&!portraitUrl
@@ -867,6 +1142,33 @@ export function Butler({controller,app}:{controller:ReturnType<typeof useButler>
               {active&&<span className="bl-role-check" aria-hidden="true">✓</span>}
             </button>
           })}
+        </div>
+        <div className="bl-persona-sync-row">
+          <span className="bl-persona-combo-badge">{personaCombo.badgeText}</span>
+          {personaCombo.isPresetMismatch&&resolvedAvatar!=='custom'&&<button
+            type="button"
+            className="bl-chip-btn bl-accent-chip"
+            onClick={()=>{
+              setStyle(SKIN_PERSONA_PRESETS[resolvedAvatar].style)
+              setSyncOfferAvatar(null)
+            }}
+          >一键同步</button>}
+          {!personaCombo.isPresetMismatch&&syncOfferAvatar&&syncOfferAvatar===resolvedAvatar&&<span className="bl-sync-offer">
+            <button
+              type="button"
+              className="bl-chip-btn bl-accent-chip"
+              onClick={()=>{
+                setStyle(SKIN_PERSONA_PRESETS[syncOfferAvatar].style)
+                setSyncOfferAvatar(null)
+              }}
+            >{`同步为${COMPANION_SKIN_META[syncOfferAvatar].defaultName}口吻`}</button>
+            <button
+              type="button"
+              className="bl-sync-dismiss"
+              aria-label="保持自定义口吻"
+              onClick={()=>setSyncOfferAvatar(null)}
+            >×</button>
+          </span>}
         </div>
 
         {(resolvedAvatar==='custom'||portraitUrl)&&<div className="bl-upload-box">
@@ -1092,8 +1394,8 @@ export function Butler({controller,app}:{controller:ReturnType<typeof useButler>
         <div className="bl-pet-card-grid" role="radiogroup" aria-label="输入框小宠形象">
           {PET_AVATAR_OPTIONS.map(opt=>{
             const active=companion.pet.avatar===opt.id&&!petSnoozed
-            const isChibiOpt=opt.id==='xiao-li'||opt.id==='cloud-fox'
-            const optAvatar:ButlerAvatarId=opt.id==='pro-orb'?'pro-butler':opt.id==='cloud-fox'?'cloud-fox':opt.id==='custom'?'custom':'xiao-li'
+            const isChibiOpt=opt.id==='xiao-li'||opt.id==='cloud-fox'||opt.id==='da-fei-yu'
+            const optAvatar:ButlerAvatarId=opt.id==='pro-orb'?'pro-butler':opt.id==='cloud-fox'?'cloud-fox':opt.id==='da-fei-yu'?'da-fei-yu':opt.id==='custom'?'custom':'xiao-li'
             return <button
               type="button"
               key={opt.id}
@@ -1187,20 +1489,21 @@ export function Butler({controller,app}:{controller:ReturnType<typeof useButler>
           >恢复默认</button>
         </div>
         <div className="bl-role-grid">
-          {roles.map((r,i)=>{
-            const active=r===style
-            return <button type="button" className={'bl-role-card'+(active?' active':'')} key={r} onClick={()=>{
-              setStyle(r)
+          {(['xiao-li','da-fei-yu','cloud-fox','pro-butler'] as const).map(skinId=>{
+            const preset=SKIN_PERSONA_PRESETS[skinId]
+            const meta=COMPANION_SKIN_META[skinId]
+            const active=preset.style===style
+            return <button type="button" className={'bl-role-card'+(active?' active':'')} key={skinId} onClick={()=>{
+              setStyle(preset.style)
+              setSyncOfferAvatar(null)
               setGreetIndex(0)
               setStageNote('')
-              if(!companion.avatarLocked||companion.avatar==='xiao-li'||companion.avatar==='pro-butler'){
-                patchCompanion({avatar:i===1?'pro-butler':'xiao-li',avatarLocked:false})
-              }
+              patchCompanion({avatar:skinId,avatarLocked:true})
             }}>
-              <span className="bl-avatar"><ButlerMascot size={32} pro={i===1} state={active?'happy':'idle'} compact paused={motionPaused}/></span>
+              <span className="bl-avatar"><ButlerMascot size={32} avatar={skinId} state={active?'happy':'idle'} compact paused={motionPaused}/></span>
               <span className="bl-role-text">
-                <b>{i?'简洁管家':'猫娘小璃'}</b>
-                <small>{i?'简洁直接，先说结论':'灵巧温柔，言简意赅'}</small>
+                <b>{skinId==='pro-butler'?'简洁管家':meta.label}</b>
+                <small>{preset.summary}</small>
               </span>
               {active&&<span className="bl-role-check" aria-hidden="true">✓</span>}
             </button>
@@ -1292,7 +1595,7 @@ export function Butler({controller,app}:{controller:ReturnType<typeof useButler>
       </div>}
 
       <div className="bl-panel bl-privacy-box">
-        <small>角色只影响聊天。语音在手机转写。WorkBuddy 会收到你的文字、角色设定和最近三次提问，查进度时还会收到相关会话最近的对话片段。带图提问时，所选图片会交给 WorkBuddy 看图。转发给工作线程前可修改附图。</small>
+        <small>外发数据边界：发送提问时，电脑会将你的文字、角色设定、近期管家上下文与匹配会话摘要发给已配置模型，原始失败命令与审批正文不会自动外发。附图无法自动像素脱敏，发送前可点击预览或移除；语音仅在手机本地转写。</small>
       </div>
       <div className="bl-panel bl-danger-group">
         <button type="button" className="bl-btn bl-full" disabled={locked} onClick={reset}>清空本次管家对话</button>
@@ -1316,6 +1619,51 @@ export function Butler({controller,app}:{controller:ReturnType<typeof useButler>
         ?<button type="button" className="bl-btn bl-full" onClick={()=>expand(limit+60)}>显示更多</button>
         :app.hasMoreThreads&&<button type="button" className="bl-btn bl-full" onClick={app.onLoadMoreThreads}>加载更早的会话</button>}
     </main>:<>
+    {showInChatStage&&(
+      <div className={'bl-chat-stage'+(chatStageExpanded?'':' is-collapsed')} data-persona={resolvedAvatar}>
+        {chatStageExpanded?(
+          <>
+            <ButlerStage
+              settings={companion}
+              avatar={resolvedAvatar}
+              state={mascotState}
+              portraitUrl={portraitUrl}
+              backdropUrl={backdropUrl}
+              paused={paused}
+              variant="compact"
+              onInteract={pokeStage}
+              ariaLabel={`互动${companionName}`}
+            />
+            <div className="bl-chat-stage-copy">
+              <div className="bl-chat-stage-head">
+                <b>{displayName}</b>
+                <span className="bl-chat-stage-badge" data-state={mascotState}>{chatStageStatus}</span>
+              </div>
+              <p className="bl-chat-stage-caption">{chatStageCaption}</p>
+            </div>
+            <button
+              type="button"
+              className="bl-chat-stage-toggle"
+              aria-label="收起伙伴舞台"
+              onClick={()=>patchCompanion({showChatStage:false})}
+            >
+              <span>收起</span>
+            </button>
+          </>
+        ):(
+          <button
+            type="button"
+            className="bl-chat-stage-restore"
+            aria-label="展开伙伴舞台"
+            onClick={()=>patchCompanion({showChatStage:true})}
+          >
+            <span className="bl-live-dot" data-online={online} aria-hidden="true"/>
+            <span className="bl-chat-stage-restore-text">{displayName} · {chatStageStatus}</span>
+            <span className="bl-chat-stage-restore-action">展开舞台</span>
+          </button>
+        )}
+      </div>
+    )}
     <main ref={feed} className={'bl-feed'+(isRoomWelcome?' bl-feed-room':'')} data-talk={companion.talkStyle}>
       {!lines.length&&(isRoomWelcome?(
         <div className="bl-welcome bl-welcome-room" data-stage-mode="stage">
@@ -1328,7 +1676,7 @@ export function Butler({controller,app}:{controller:ReturnType<typeof useButler>
             paused={paused}
             variant="welcome"
             onInteract={pokeStage}
-            ariaLabel={isPro?`和${companionName}打个招呼`:`摸摸${companionName}`}
+            ariaLabel={effectivePro?`和${companionName}打个招呼`:`摸摸${companionName}`}
           />
           <div className="bl-room-overlay">
             <span className="bl-status-pill bl-room-pill" data-online={online}>
@@ -1337,10 +1685,10 @@ export function Butler({controller,app}:{controller:ReturnType<typeof useButler>
             </span>
             <p className="bl-room-caption">{greetingText}</p>
             <div className="bl-quick-chips">
-              <button type="button" className="bl-quick-btn" disabled={!online||locked||!!s.photos.length} onClick={()=>void ask('哪些线程在跑？',{pinned:null,preserveInput:true})}><SparkIcon size={14}/>哪些线程在跑？</button>
+              <button type="button" className="bl-quick-btn" disabled={!online||locked||!!s.photos.length} onClick={()=>void ask('哪些线程在跑？',{explicitPin:null,preserveInput:true,intentHint:{kind:'status'}})}><SparkIcon size={14}/>哪些线程在跑？</button>
               <button type="button" className="bl-quick-btn" disabled={locked} onClick={()=>patch({picker:true})}><FolderIcon size={14}/>选一条会话</button>
-              {activeThread&&<button type="button" className="bl-quick-btn bl-quick-live" disabled={!online||locked||!!s.photos.length}
-                onClick={()=>void ask(activeThreadPrompt,{pinned:activeThread,preserveInput:true})}>
+              {activeThread&&!localOnly&&<button type="button" className="bl-quick-btn bl-quick-live" disabled={!online||locked||!!s.photos.length}
+                onClick={()=>void ask(activeThreadPrompt,{preserveInput:true,intentHint:toButlerPinned(activeThread)?{kind:'read',target:toButlerPinned(activeThread)!}:undefined})}>
                 <span className="bl-quick-dot" data-state={activeThreadDotState} aria-hidden="true"/>
                 {activeThreadChipLabel}
               </button>}
@@ -1360,20 +1708,20 @@ export function Butler({controller,app}:{controller:ReturnType<typeof useButler>
               breathingBlink={companion.motionBreathingBlink}
               interactive
               onClick={()=>pokeStage('tap')}
-              ariaLabel={isPro?`和${companionName}打个招呼`:`摸摸${companionName}`}
+              ariaLabel={effectivePro?`和${companionName}打个招呼`:`摸摸${companionName}`}
             />
           )}
           <span className="bl-status-pill" data-online={online}>
             <span className="bl-live-dot" data-online={online} aria-hidden="true"/>
             <span>{indexSummary}</span>
           </span>
-          <h2>{isPro?'需要跟进哪项工作？':'今天想安排什么？'}</h2>
+          <h2>{effectivePro?'需要跟进哪项工作？':'今天想安排什么？'}</h2>
           <p className="bl-welcome-sub">{greetingText}</p>
           <div className="bl-quick-chips">
-            <button type="button" className="bl-quick-btn" disabled={!online||locked||!!s.photos.length} onClick={()=>void ask('哪些线程在跑？',{pinned:null,preserveInput:true})}><SparkIcon size={14}/>哪些线程在跑？</button>
+            <button type="button" className="bl-quick-btn" disabled={!online||locked||!!s.photos.length} onClick={()=>void ask('哪些线程在跑？',{explicitPin:null,preserveInput:true,intentHint:{kind:'status'}})}><SparkIcon size={14}/>哪些线程在跑？</button>
             <button type="button" className="bl-quick-btn" disabled={locked} onClick={()=>patch({picker:true})}><FolderIcon size={14}/>选一条会话</button>
-            {activeThread&&<button type="button" className="bl-quick-btn bl-quick-live" disabled={!online||locked||!!s.photos.length}
-              onClick={()=>void ask(activeThreadPrompt,{pinned:activeThread,preserveInput:true})}>
+            {activeThread&&!localOnly&&<button type="button" className="bl-quick-btn bl-quick-live" disabled={!online||locked||!!s.photos.length}
+              onClick={()=>void ask(activeThreadPrompt,{preserveInput:true,intentHint:toButlerPinned(activeThread)?{kind:'read',target:toButlerPinned(activeThread)!}:undefined})}>
               <span className="bl-quick-dot" data-state={activeThreadDotState} aria-hidden="true"/>
               {activeThreadChipLabel}
             </button>}
@@ -1381,8 +1729,35 @@ export function Butler({controller,app}:{controller:ReturnType<typeof useButler>
         </div>
       ))}
       {lines.map((l,i)=>{
-        const prevSame=i>0&&Boolean(lines[i-1]?.mine)===Boolean(l.mine)
-        const nextSame=i<lines.length-1&&Boolean(lines[i+1]?.mine)===Boolean(l.mine)
+        if(l.kind==='delivery_receipt'&&l.opId){
+          const rec=tracker.get(l.opId)
+          const phase=rec?.phase??'uncertain'
+          const phaseLabel=DELIVERY_PHASE_LABELS[phase]
+          const recTitle=rec?.title??l.targetTitle??'目标会话'
+          const recAgent=rec?.agent??l.targetAgent??'codex'
+          const recId=rec?.threadId??l.targetId??''
+          const recRef=l.targetRef??(origin&&recId?{gateway:origin,provider:recAgent,conversationId:recId,...(rec?.scope!==undefined?{scope:rec.scope}:{})}:undefined)
+          const showDraftPreserved=Boolean(rec?.draftPreserved&&(phase==='failed'||phase==='uncertain')&&!(rec.detail&&rec.detail.includes('草稿已保留')))
+          return <div key={l.opId+':'+i} className="bl-card bl-receipt-card" data-phase={phase} role="status">
+            <div className="bl-receipt-head">
+              <span className="bl-receipt-target">
+                <AgentGlyph agent={recAgent} size={13}/>
+                <b>{recTitle}</b>
+                {recId&&<bdi className="bl-session-number" dir="ltr">#{numberFor(recId)}</bdi>}
+              </span>
+              <span className="bl-receipt-badge" data-phase={phase}>{phaseLabel}</span>
+            </div>
+            {rec?.text&&<p className="bl-receipt-preview">{rec.text}{rec.imageCount>0?`（附 ${rec.imageCount} 图）`:''}</p>}
+            {(rec?.detail||showDraftPreserved)&&<small className="bl-receipt-detail">
+              {[rec?.detail,showDraftPreserved?'草稿已保留':''].filter(Boolean).join(' · ')}
+            </small>}
+            {recRef&&<div className="bl-receipt-foot">
+              <button type="button" className="bl-link-chip" onClick={()=>{close();app.onSelect(recRef)}}>查看原会话</button>
+            </div>}
+          </div>
+        }
+        const prevSame=i>0&&lines[i-1]?.kind!=='delivery_receipt'&&Boolean(lines[i-1]?.mine)===Boolean(l.mine)
+        const nextSame=i<lines.length-1&&lines[i+1]?.kind!=='delivery_receipt'&&Boolean(lines[i+1]?.mine)===Boolean(l.mine)
         const cls='bl-msg'+(l.mine?' mine':'')+(prevSame?' prev-same':'')+(nextSame?' next-same':'')
         return <div key={i} className={cls}>
           {!l.mine&&companion.talkStyle==='page'&&!prevSame&&<span className="bl-msg-speaker" aria-hidden="true">{displayName}</span>}
@@ -1407,7 +1782,7 @@ export function Butler({controller,app}:{controller:ReturnType<typeof useButler>
       })}
       {s.busy&&<div className="bl-thinking" role="status">
         <span className="bl-dots" aria-hidden="true"><i/><i/><i/></span>
-        <span>{s.draft!==undefined?'正在核对附件…':lines.at(-1)?.photos?.length?`${companionName}正在看图…`:isPro?'正在检索会话与进度…':`${companionName}正在理解问题、核对会话…`}</span>
+        <span>{s.draft!==undefined?'正在核对附件…':lines.at(-1)?.photos?.length?`${companionName}正在看图…`:effectivePro?'正在检索会话与进度…':`${companionName}正在理解问题、核对会话…`}</span>
       </div>}
       {s.draft!==undefined&&<div className="bl-card bl-draft-card">
         <div className="bl-card-head">
@@ -1416,7 +1791,7 @@ export function Butler({controller,app}:{controller:ReturnType<typeof useButler>
         </div>
         <div className="bl-target-group">{s.target?rowButton(s.target):s.options?.map(rowButton)}</div>
         {!!s.choices?.length&&<div className="bl-draft-media">
-          <p className="bl-suggestion">{s.why?(isPro?'管家建议 · ':`${companionName}的建议 · `)+s.why:'点选下方要转发的图片'}</p>
+          <p className="bl-suggestion">{s.why?(effectivePro?'管家建议 · ':`${companionName}的建议 · `)+s.why:'点选下方要转发的图片'}</p>
           <Pictures photos={s.choices} selected={s.include||[]} disabled={s.busy} toggle={n=>{
             const chosen=s.include||[]
             patch({include:chosen.includes(n)?chosen.filter(i=>i!==n):[...chosen,n],hint:''})
@@ -1439,19 +1814,56 @@ export function Butler({controller,app}:{controller:ReturnType<typeof useButler>
       </div>}
     </main>
     {s.draft===undefined&&<footer className="bl-dock">
-      {s.pinned&&<div className="bl-pinned-bar">
-        <span className="bl-pinned-pill">
-          <AgentGlyph agent={s.pinned.agent} size={13}/>
-          <span>已指定 {names[s.pinned.agent]} · {s.pinned.title}</span>
-          <bdi className="bl-session-number" dir="ltr">#{numberFor(s.pinned.id)}</bdi>
-        </span>
-      </div>}
-      {(s.hint||preparing||s.photos.length>0)&&<small className={'bl-dock-hint'+(s.hint&&!/转写/.test(s.hint)?' warn':'')}>
-        {s.hint||(preparing?'正在处理图片…':'点提问后，'+s.photos.length+' 张图将交给 WorkBuddy · Flash')}
+      {explicitPin&&openedFrom&&!sameConversation(explicitPin.ref,openedFrom.row.ref)?(
+        <div className="bl-pinned-bar" data-mode="locked-conflict">
+          <span className="bl-pinned-pill">
+            <AgentGlyph agent={explicitPin.agent} size={13}/>
+            <span>已锁定 {explicitPin.title}</span>
+            <bdi className="bl-session-number" dir="ltr">#{numberFor(explicitPin.id)}</bdi>
+          </span>
+          <span className="bl-context-actions">
+            <button type="button" className="bl-context-btn" disabled={locked} onClick={()=>patch({explicitPin:openedFrom.row,pinned:openedFrom.row})}>
+              切到当前 {openedFrom.row.title}
+            </button>
+            <button type="button" className="bl-context-btn bl-context-cancel" disabled={locked} onClick={()=>patch({explicitPin:undefined,pinned:undefined})}>
+              取消
+            </button>
+          </span>
+        </div>
+      ):explicitPin?(
+        <div className="bl-pinned-bar" data-mode="locked">
+          <span className="bl-pinned-pill">
+            <AgentGlyph agent={explicitPin.agent} size={13}/>
+            <span>已锁定 {names[explicitPin.agent]} · {explicitPin.title}</span>
+            <bdi className="bl-session-number" dir="ltr">#{numberFor(explicitPin.id)}</bdi>
+          </span>
+          <button type="button" className="bl-context-btn bl-context-cancel" disabled={locked} onClick={()=>patch({explicitPin:undefined,pinned:undefined})}>
+            取消
+          </button>
+        </div>
+      ):openedFrom?(
+        <div className="bl-pinned-bar" data-mode="source">
+          <span className="bl-pinned-pill bl-source-pill">
+            <AgentGlyph agent={openedFrom.row.agent} size={13}/>
+            <span>当前来源 {names[openedFrom.row.agent]} · {openedFrom.row.title}</span>
+            <bdi className="bl-session-number" dir="ltr">#{numberFor(openedFrom.row.id)}</bdi>
+          </span>
+          <span className="bl-context-actions">
+            <button type="button" className="bl-context-btn" disabled={locked} onClick={()=>patch({explicitPin:openedFrom.row,pinned:openedFrom.row})}>
+              锁定
+            </button>
+            <button type="button" className="bl-context-btn bl-context-dismiss" aria-label="清除当前来源" disabled={locked} onClick={()=>patch({openedFrom:undefined})}>
+              ×
+            </button>
+          </span>
+        </div>
+      ):null}
+      {(s.hint||preparing||s.photos.length>0||localOnly)&&<small className={'bl-dock-hint'+(s.hint&&!/转写/.test(s.hint)?' warn':'')}>
+        {s.hint||(preparing?'正在处理图片…':s.photos.length>0?`点提问后，${s.photos.length} 张图将发给外部模型（图片无法像素脱敏，发送前可预览或移除）`:'电脑未检测到管家模型组件，当前仅支持查本机任务状态。')}
       </small>}
       <Pictures photos={s.photos} disabled={locked} remove={i=>patch({photos:s.photos.filter((_,j)=>i!==j),hint:''})}/>
       <div className="bl-composer" data-recording={handling?'true':undefined} data-cancel={handling&&cancel?'true':undefined}>
-        <textarea rows={1} onPaste={e=>{const files=Array.from(e.clipboardData.files).filter(f=>f.type.startsWith('image/'));if(files.length){e.preventDefault();void choose(files)}}} maxLength={2000} disabled={locked} placeholder={isPro?'向管家提问或起草指令…':`和${companionName}说点什么…`} value={s.input} onChange={e=>patch({input:e.target.value})}/>
+        <textarea rows={1} onPaste={e=>{const files=Array.from(e.clipboardData.files).filter(f=>f.type.startsWith('image/'));if(files.length){e.preventDefault();void choose(files)}}} maxLength={2000} disabled={locked} placeholder={effectivePro?'向管家提问或起草指令…':`和${companionName}说点什么…`} value={s.input} onChange={e=>patch({input:e.target.value})}/>
         <div className="bl-toolbar" data-recording={handling}>
           <input ref={chooser} type="file" accept="image/*" hidden multiple onChange={e=>{
             const files=Array.from(e.currentTarget.files||[]);e.currentTarget.value='';void choose(files)
@@ -1462,8 +1874,8 @@ export function Butler({controller,app}:{controller:ReturnType<typeof useButler>
               <path d="M12 3H6a3 3 0 0 0-3 3v12a3 3 0 0 0 3 3h12a3 3 0 0 0 3-3v-6M3 17l5-5 4 4 3-3 6 6M18 2v7M14.5 5.5h7"/><circle cx="8" cy="8" r="1"/>
             </svg>
           </button>
-          <button type="button" className={'bl-pin-btn'+(s.pinned?' active':'')} disabled={locked} onClick={()=>s.pinned?patch({pinned:undefined}):patch({picker:true})}>
-            {s.pinned?'取消指定':'指定会话'}
+          <button type="button" className={'bl-pin-btn'+(explicitPin?' active':'')} disabled={locked} onClick={()=>explicitPin?patch({explicitPin:undefined,pinned:undefined}):patch({picker:true})}>
+            {explicitPin?'取消指定':'指定会话'}
           </button>
           <button type="button" className={'bl-talk'+(handling?(cancel?' cancel':' active'):'')} disabled={s.busy||!!voice&&!handling} onPointerDown={record}
             onPointerMove={e=>{if(pressed.current){pressed.current.cancel=pressed.current.y-e.clientY>55;setCancel(pressed.current.cancel)}}}
@@ -1477,7 +1889,7 @@ export function Butler({controller,app}:{controller:ReturnType<typeof useButler>
           </button>
         </div>
       </div>
-      {!s.photos.length&&s.pinned&&s.input.trim()&&<button type="button" className="bl-chip-btn bl-direct-draft" disabled={locked} onClick={()=>patch({target:s.pinned,draft:s.input.trim(),input:'',hint:''})}>按原话拟稿</button>}
+      {!s.photos.length&&explicitPin&&s.input.trim()&&<button type="button" className="bl-chip-btn bl-direct-draft" disabled={locked} onClick={()=>patch({target:explicitPin,draft:s.input.trim(),input:'',hint:''})}>按原话拟稿</button>}
     </footer>}
     </>}
   </section>

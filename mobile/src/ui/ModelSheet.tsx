@@ -31,6 +31,17 @@ export function ModelSheet({ settings, focus = 'model', onChanged, onClose }: {
         </div>
       </div>
     </section>
+    <section className="dd-speed-options" aria-label="响应速度">
+      <h3>响应速度</h3>
+      <div className="dd-effort-segments">
+        {([['', '跟随桌面'], ['default', '标准'], ['priority', '快速']] as const).map(([value, label]) =>
+          <button type="button" key={value} aria-pressed={(settings.speed ?? '') === value}
+            disabled={Boolean(value && !settings.canSetSpeed)}
+            onClick={() => { settings.selectSpeed(value); onChanged(); }}>{label}</button>)}
+      </div>
+      <small className="dd-persistent-note">{settings.speedNote}
+        {settings.canSetSpeed && '。快速模式会消耗更多额度，仅影响新一轮发送。'}</small>
+    </section>
     <section className="dd-effort-options" aria-label="推理强度">
       <h3>推理强度</h3>
       <div className="dd-effort-segments">

@@ -6,15 +6,36 @@ import {agents,key,normal,transcript} from './library.mjs'
 const MAX_CHARS=12*1024*1024
 const MAX_THREAD_CHARS=768*1024
 const PAGE_SIZE=100
-const revision=r=>JSON.stringify([r.updatedAt,r.project,r.title])
+const revision=r=>JSON.stringify([r.updatedAt,r.project,r.title,r.workspace||''])
 const ready=(entry,r)=>entry?.stamp===revision(r)
 const sameProject=(r,projects)=>!!r.project&&projects.has(normal(r.project))
 const clock=()=>performance.now()
+
+const CJK_FILLERS=/[的里中和把被在将给向跟与从于了着过吗呢吧呀啊]/gu
+
+export function cjkBigrams(text){
+  const stripped=String(text||'').normalize('NFKC').replace(CJK_FILLERS,' ')
+  const runs=stripped.match(/\p{Script=Han}{2,}/gu)||[]
+  const set=new Set()
+  for(const run of runs){
+    for(let i=0;i<=run.length-2;i++)set.add(run.slice(i,i+2))
+  }
+  return [...set]
+}
 
 function matchWords(query){
   const whole=normal(query)
   const parts=[...new Set(query.toLowerCase().split(/[\s,，、]+/u).map(normal).filter(v=>v.length>1))]
   return text=>whole.length>=2&&(text.includes(whole)||(parts.length>1&&parts.every(t=>text.includes(t))))
+}
+
+function matchBigrams(bigrams){
+  if(bigrams.length<2)return ()=>0
+  return text=>{
+    let count=0
+    for(const bg of bigrams)if(text.includes(bg))count++
+    return count>=2?count:0
+  }
 }
 
 function around(s,needle){
@@ -52,21 +73,32 @@ function nearbyName(label,query){
 function metadata(rows,query,raw){
   const q=normal(query),spoken=normal(raw)
   const releases=[...query.matchAll(/(?<![\d.])\d+\.\d+\.\d+(?!\d|\.\d)/g)].map(m=>m[0])
-  const projects=new Set(), scores=new Map()
+  const bigrams=cjkBigrams(query)
+  const projects=new Set(), scores=new Map(), tier2Keys=new Set()
   for(const r of rows){
-    const title=normal(r.title),project=normal(r.project)
+    const title=normal(r.title),project=normal(r.project),ws=normal(r.workspace)
     if(releases.length&&!releases.some(v=>(r.title+' '+r.project).match(/(?<![\d.])\d+\.\d+\.\d+(?!\d|\.\d)/g)?.includes(v)))continue
     const named=title.length>=3&&(q===title||spoken.includes(title))
     const titleHit=q.length>1&&title.includes(q)
     const projectHit=project.length>=3&&(project===q||spoken.includes(project))
+    const wsHit=ws.length>=3&&(q.includes(ws)||spoken.includes(ws))
     const alias=!titleHit&&nearbyName(title,query)
-    const score=named?148:titleHit?84:projectHit?79:alias?72:0
+    let score=named?148:titleHit?84:projectHit?79:alias?72:0
+    if(wsHit&&score)score+=20
+    if(!score&&bigrams.length>=2){
+      let bgHits=0
+      for(const bg of bigrams)if(title.includes(bg)||project.includes(bg))bgHits++
+      if(bgHits>=2){
+        score=Math.min(55,20+bgHits*8)
+        tier2Keys.add(key(r))
+      }
+    }
     if(score){
       scores.set(key(r),score)
       if(project)projects.add(project)
     }
   }
-  return {projects,scores}
+  return {projects,scores,tier2Keys,bigrams}
 }
 
 export class PassageIndex{
@@ -89,6 +121,19 @@ export class PassageIndex{
     const entry=this.entries.get(key(r))
     if(!ready(entry,r))return
     return entry.blocks.find(b=>b.body.split('\n').some(test))
+  }
+
+  matchTier2(r,bgScorer){
+    const entry=this.entries.get(key(r))
+    if(!ready(entry,r))return null
+    let best=null,bestCount=0
+    for(const b of entry.blocks){
+      for(const line of b.body.split('\n')){
+        const count=bgScorer(line)
+        if(count>bestCount){bestCount=count;best=b}
+      }
+    }
+    return best?{block:best,count:bestCount}:null
   }
 
   async advance(read,r,signal){
@@ -144,8 +189,9 @@ export class PassageIndex{
   }
 
   async search(read,rows,query,raw,signal,book=rows){
-    const {projects,scores}=metadata(book,query,raw)
+    const {projects,scores,tier2Keys,bigrams}=metadata(book,query,raw)
     const test=matchWords(query)
+    const bgScorer=matchBigrams(bigrams)
     const until=clock()+4000
     if(normal(query).length>=2){
       await Promise.all(agents.map(async agent=>{
@@ -169,21 +215,30 @@ export class PassageIndex{
     signal.throwIfAborted()
     const now=Date.now()
     const relevant=[]
+    const finalTier2=new Set(tier2Keys)
     for(const r of rows){
-      const name=scores.get(key(r))||0
-      const block=this.match(r,test)
+      const id=key(r)
+      const name=scores.get(id)||0
+      const tier1Block=this.match(r,test)
+      const tier2Hit=!name&&!tier1Block?this.matchTier2(r,bgScorer):null
+      const block=tier1Block||tier2Hit?.block
       if(!name&&!block)continue
+      if(tier2Hit)finalTier2.add(id)
+      if(tier1Block)finalTier2.delete(id)
       const peer=sameProject(r,projects)
       const hours=Math.max(0,now-r.updatedAt)/3600000
       const freshness=42/(1+hours/36)
       // A shared project is positive evidence, never a hard requirement.
-      const bodyScore=block?(peer?97:projects.size?46:78):0
+      const bodyScore=tier1Block?(peer?97:projects.size?46:78):tier2Hit?Math.min(44,18+tier2Hit.count*6):0
       const score=Math.max(name,bodyScore)+freshness+(r.state==='running'?5:0)
-      relevant.push({r,score,name,block,peer})
+      relevant.push({r,score,name,block,peer,isTier2:finalTier2.has(id)})
     }
-    const result=relevant
-    result.sort((a,b)=>b.score-a.score||b.r.updatedAt-a.r.updatedAt)
-    return {hits:result.map(v=>v.r),matches:new Map(result.filter(v=>v.block&&!v.name).map(v=>[key(v.r),v.block]))}
+    relevant.sort((a,b)=>b.score-a.score||b.r.updatedAt-a.r.updatedAt)
+    return {
+      hits:relevant.map(v=>v.r),
+      matches:new Map(relevant.filter(v=>v.block&&!v.name).map(v=>[key(v.r),v.block])),
+      tier2Keys:finalTier2,
+    }
   }
 
   async evidence(read,row,query,block,signal){
@@ -191,7 +246,9 @@ export class PassageIndex{
     try{
       const page=await read.history(row.agent,row.id,block.before,PAGE_SIZE)
       const matches=matchWords(query)
-      const message=transcript(row,page,true).reverse().find(m=>matches(normal(m.text)))
+      const bgScorer=matchBigrams(cjkBigrams(query))
+      const visible=transcript(row,page,true).reverse()
+      const message=visible.find(m=>matches(normal(m.text)))||visible.find(m=>bgScorer(normal(m.text))>=2)
       if(message)return {...message,text:around(message.text,query)}
     }catch{ /* An edited or expired cursor must be rediscovered. */ }
     this.drop(key(row))

@@ -1,6 +1,8 @@
 import { useEffect, useId, useState, type CSSProperties } from 'react';
-import { COMPANION_ART, resolveXiaoLiPortrait } from '../../assets/companions';
-import type { ButlerAvatarId } from './companion-settings';
+import { COMPANION_ART, COMPANION_SKINS, resolveCompanionPortrait } from '../../assets/companions';
+import { BUTLER_ROLES, isProStyle, type ButlerAvatarId } from './companion-settings';
+
+export { BUTLER_ROLES, isProStyle };
 
 export type MascotState =
   | 'idle'
@@ -16,11 +18,6 @@ export type MascotState =
   | 'sleepy'
   | 'dizzy';
 
-export const BUTLER_ROLES = [
-  '猫娘小璃，灵巧温柔，偶尔说喵，言简意赅',
-  '专业管家，简洁直接，先说结论',
-] as const;
-
 export const BUTLER_STYLE_EVENT = 'agentrelay-butler-style';
 
 export function readButlerStyle(): string {
@@ -29,10 +26,6 @@ export function readButlerStyle(): string {
   } catch {
     return BUTLER_ROLES[0];
   }
-}
-
-export function isProStyle(style: string): boolean {
-  return style !== BUTLER_ROLES[0];
 }
 
 export function saveButlerStyle(next: string): void {
@@ -170,12 +163,14 @@ export function ButlerMascot({
     ? 'pro'
     : resolvedAvatar === 'cloud-fox'
       ? 'fox'
-      : 'cat';
+      : resolvedAvatar === 'da-fei-yu'
+        ? 'fish'
+        : 'cat';
 
-  // Illustrated studio WebP rendering for Xiao Li & Cloud Fox
-  if (personaKey === 'cat' || personaKey === 'fox') {
+  // Illustrated studio WebP rendering for Xiao Li, Da Fei Yu & Cloud Fox
+  if (personaKey === 'cat' || personaKey === 'fox' || personaKey === 'fish') {
     if (variant === 'chibi') {
-      const chibiSrc = personaKey === 'fox' ? COMPANION_ART.cloudFox.chibi : COMPANION_ART.xiaoLi.chibi;
+      const chibiSrc = COMPANION_SKINS[resolvedAvatar].chibiSrc ?? COMPANION_ART.xiaoLi.chibi;
       const chibiStyle = {
         height: size,
         '--bl-gaze-x': `${pupilShiftX}px`,
@@ -206,12 +201,19 @@ export function ButlerMascot({
     }
 
     // Circular badge / avatar mode:
-    // - Small avatars (<=40px or compact): crisp chibi face zoom (big expressive anime eyes & ears!)
-    // - Larger badges (>40px, e.g. CompanionOrb): studio half-body portrait with live expression swap!
-    const useChibiFace = compact || size <= 40;
-    const badgeSrc = personaKey === 'fox'
-      ? (useChibiFace ? COMPANION_ART.cloudFox.chibi : COMPANION_ART.cloudFox.idle)
-      : (useChibiFace ? COMPANION_ART.xiaoLi.chibi : resolveXiaoLiPortrait(state));
+    // - Da Fei Yu: centered round crowned fish portrait with live idle/happy swap
+    // - Xiao Li & Cloud Fox: small avatars use chibi face zoom; larger badges use half-body portrait
+    const useChibiFace = personaKey !== 'fish' && (compact || size <= 40);
+    const badgeSrc = personaKey === 'fish'
+      ? resolveCompanionPortrait('da-fei-yu', state)
+      : personaKey === 'fox'
+        ? (useChibiFace ? COMPANION_ART.cloudFox.chibi : COMPANION_ART.cloudFox.idle)
+        : (useChibiFace ? COMPANION_ART.xiaoLi.chibi : resolveCompanionPortrait('xiao-li', state));
+    const badgeImgClass = personaKey === 'fish'
+      ? 'bl-mascot-art-img bl-mascot-art-fish'
+      : useChibiFace
+        ? 'bl-mascot-art-img bl-mascot-art-chibi'
+        : 'bl-mascot-art-img bl-mascot-art-portrait';
 
     return (
       <span
@@ -227,7 +229,7 @@ export function ButlerMascot({
           src={badgeSrc}
           alt=""
           aria-hidden="true"
-          className={useChibiFace ? 'bl-mascot-art-img bl-mascot-art-chibi' : 'bl-mascot-art-img bl-mascot-art-portrait'}
+          className={badgeImgClass}
           decoding="async"
           draggable={false}
         />
