@@ -12,9 +12,11 @@ import { DraftImagePreview } from './DraftImages';
 import { isCompactCommand } from '../codex-commands';
 import { imageLimit } from '../codex-images';
 import { conversationKey } from '../conversation-ref';
+import { buildReferencedConversationsPrompt, flattenReferableConversations } from '../conversation-refs-prompt';
+import { ConversationRefSheet } from './ConversationRefSheet';
 import { elapsed, relativeTime } from './format';
-import { AgentGlyph, ChevronDown, FolderIcon, HomeIcon, PlusIcon, QueueIcon, SendIcon, ShieldIcon, SidebarIcon, SteerIcon, StopIcon } from './icons';
-import type { AgentCardModel, AgentCommand, ChatActions, ChatMessageModel, ChatModel, LinkInfo, QueuedMessageModel, SendMode } from './types';
+import { AgentGlyph, ChevronDown, FolderIcon, HomeIcon, LinkChatIcon, PlusIcon, QueueIcon, SendIcon, ShieldIcon, SidebarIcon, SteerIcon, StopIcon } from './icons';
+import type { AgentCardModel, AgentCommand, ChatActions, ChatMessageModel, ChatModel, LinkInfo, QueuedMessageModel, SendMode, ThreadSummaryModel } from './types';
 import './chat.css';
 
 function RunningLabel({ hasDraft, agentName, startedAt, compact }: { hasDraft: boolean; agentName: string; startedAt?: number; compact?: boolean }) {
@@ -104,6 +106,8 @@ interface ChatProps {
   actions: ChatActions;
   link: LinkInfo;
   agents: AgentCardModel[];
+  threads?: ThreadSummaryModel[];
+  onRefreshThreads?: () => void;
   onOpenDrawer: () => void;
   onHome: () => void;
   onNewThread?: () => void;
@@ -116,14 +120,28 @@ export function Chat(props: ChatProps) {
 
 type OptimisticMessage = ChatMessageModel & { matchText: string; withImages: boolean; existing: Set<string>; expires?: number };
 
-function Conversation({ chat, onSwitchConversation, actions, link, agents, onOpenDrawer, onHome, onNewThread, intro }: ChatProps) {
+function Conversation({ chat, onSwitchConversation, actions, link, agents, threads, onRefreshThreads, onOpenDrawer, onHome, onNewThread, intro }: ChatProps) {
   const [showSides, setShowSides] = useState(false);
+  const [showRefPicker, setShowRefPicker] = useState(false);
+  const [selectedRefKeys, setSelectedRefKeys] = useState<string[]>([]);
+  const [readAllRefs, setReadAllRefs] = useState(false);
+  const referable = useMemo(
+    () => threads ? flattenReferableConversations(threads, intro ? undefined : chat.thread.ref.conversationId) : [],
+    [threads, intro, chat.thread.ref.conversationId],
+  );
+  const selectedRefs = useMemo(() => {
+    if (readAllRefs || !selectedRefKeys.length) return [];
+    const byKey = new Map(referable.map(item => [item.key, item]));
+    return selectedRefKeys.map(k => byKey.get(k)).filter((v): v is NonNullable<typeof v> => Boolean(v));
+  }, [referable, selectedRefKeys, readAllRefs]);
+  const hasRefs = readAllRefs || selectedRefs.length > 0;
   const pane = chat.thread.agent === 'antigravity' && onSwitchConversation ? chat.sidePane : undefined;
   const sideRunning = pane?.items.some(item => item.status === 'running') ?? false;
   const [draft, setDraft] = useState(chat.draft ?? '');
   const [sending, setSending] = useState<SendMode | 'interrupt' | null>(null);
   const [optimisticMessages, setOptimisticMessages] = useState<OptimisticMessage[]>([]);
   const [unconfirmed, setUnconfirmed] = useState<{ key: string; original: string; imageIds: string[];
+    refKeys: string[]; readAll: boolean;
     feedback?: ReturnType<typeof voice.takeFeedback> }>();
   const nextId = useRef(0);
   const newerText = useRef('');
@@ -191,7 +209,7 @@ function Conversation({ chat, onSwitchConversation, actions, link, agents, onOpe
       return remaining.length === ids.length ? ids : remaining;
     });
   }, [chat.draftImages]);
-  const hasDraft = draft.trim().length > 0 || images.length > 0;
+  const hasDraft = draft.trim().length > 0 || images.length > 0 || hasRefs;
   const connected = link.phase === 'connected';
   const canCompose = Boolean(caps.send || running || waiting || !connected || (chat.ready === false && !intro));
   const canPick = canCompose && !!chat.commands?.length;
@@ -287,8 +305,10 @@ function Conversation({ chat, onSwitchConversation, actions, link, agents, onOpe
     setDraft(chat.draft);
   }, [chat.draft]);
 
-  function restore(original: string, imageIds: string[]) {
+  function restore(original: string, imageIds: string[], refKeys?: string[], readAll?: boolean) {
     setHiddenImageIds(ids => ids.filter(id => !imageIds.includes(id)));
+    if (refKeys?.length) setSelectedRefKeys(refKeys);
+    if (readAll) setReadAllRefs(true);
     const restored = [original, newerText.current].filter(Boolean).join('\n');
     newerText.current = restored;
     setDraft(restored);
@@ -300,12 +320,12 @@ function Conversation({ chat, onSwitchConversation, actions, link, agents, onOpe
     if (!unconfirmed || (chat.working && !chat.sendFailed)) return;
     suppressedDraft.current = undefined;
     setUnconfirmed(undefined);
-    const { original, imageIds, key } = unconfirmed;
+    const { original, imageIds, key, refKeys, readAll } = unconfirmed;
     const retained = original.trim() ? chat.draft?.trim() === original.trim()
       : chat.draftImages?.some(image => imageIds.includes(image.id));
     if (chat.draft === undefined || retained || chat.uncertain || chat.sendFailed) {
       setOptimisticMessages(items => items.filter(item => item.key !== key));
-      restore(original, imageIds);
+      restore(original, imageIds, refKeys, readAll);
       unconfirmed.feedback?.restore();
     } else unconfirmed.feedback?.confirm();
   }, [unconfirmed, chat.working, chat.draft, chat.draftImages, chat.uncertain, chat.sendFailed]);
@@ -326,9 +346,19 @@ function Conversation({ chat, onSwitchConversation, actions, link, agents, onOpe
   });
 
   const submit = async (mode: SendMode | 'interrupt') => {
-    const text = draft.trim();
+    const rawText = draft.trim();
     if (!canSubmit(mode)) return;
-    const feedback = voice.takeFeedback(text);
+    const refKeysSnapshot = [...selectedRefKeys];
+    const readAllSnapshot = readAllRefs;
+    const text = hasRefs
+      ? buildReferencedConversationsPrompt({
+          userText: rawText,
+          selected: selectedRefs,
+          readAll: readAllRefs,
+          maxChars: intro && chat.thread.agent === 'antigravity' ? 3800 : 12000,
+        })
+      : rawText;
+    const feedback = voice.takeFeedback(rawText);
     actions.firstSendFeedback?.(feedback?.confirm);
     setConfirmStop(false);
     setLocalError('');
@@ -337,6 +367,8 @@ function Conversation({ chat, onSwitchConversation, actions, link, agents, onOpe
     newerText.current = '';
     setSlashOverride(undefined);
     setDraft('');
+    setSelectedRefKeys([]);
+    setReadAllRefs(false);
     if (imageIds.length) setHiddenImageIds(ids => [...ids, ...imageIds]);
     if (mode === 'queue') {
       const id = 'optimistic-queue:' + ++nextId.current;
@@ -347,7 +379,7 @@ function Conversation({ chat, onSwitchConversation, actions, link, agents, onOpe
           if (await actions.send(text, 'queue', imageIds)) feedback?.confirm();
         } catch (error) {
           feedback?.restore();
-          restore(draft, imageIds);
+          restore(draft, imageIds, refKeysSnapshot, readAllSnapshot);
           report(error);
         } finally {
           setOptimisticQueue(items => items.filter(item => item.id !== id));
@@ -366,7 +398,7 @@ function Conversation({ chat, onSwitchConversation, actions, link, agents, onOpe
     }
     try {
       const ok = mode === 'interrupt' ? await actions.interruptAndSend!(text) : await actions.send(text, mode);
-      if (!ok) setUnconfirmed({ key, original: draft, imageIds, feedback });
+      if (!ok) setUnconfirmed({ key, original: draft, imageIds, refKeys: refKeysSnapshot, readAll: readAllSnapshot, feedback });
       else { suppressedDraft.current = undefined; feedback?.confirm(); }
       const expires = Date.now() + 65_000;
       setOptimisticMessages(items => items.map(item => item.key === key ? { ...item, expires } : item));
@@ -374,7 +406,7 @@ function Conversation({ chat, onSwitchConversation, actions, link, agents, onOpe
       suppressedDraft.current = undefined;
       feedback?.restore();
       setOptimisticMessages(items => items.filter(item => item.key !== key));
-      restore(draft, imageIds);
+      restore(draft, imageIds, refKeysSnapshot, readAllSnapshot);
       report(error);
     } finally {
       setSending(null);
@@ -515,6 +547,25 @@ function Conversation({ chat, onSwitchConversation, actions, link, agents, onOpe
         </div>}
         {images.length > 0 && <small className="dd-image-hint">大图或多图会按需等比压缩</small>}
         {preparingImages && <small role="status">正在准备图片…</small>}
+        {hasRefs && <div className="dd-ref-strip" aria-label="已引用要读取的历史对话">
+          {readAllRefs ? (
+            <span className="dd-ref-pill" data-all="true">
+              <button type="button" className="dd-ref-pill-body" onClick={() => setShowRefPicker(true)}>
+                <LinkChatIcon size={13} /> 读取全部近期对话 · cross-session-synthesis
+              </button>
+              <button type="button" className="dd-ref-pill-x" aria-label="取消读取全部" onClick={() => setReadAllRefs(false)}>×</button>
+            </span>
+          ) : selectedRefs.map(item => (
+            <span className="dd-ref-pill" key={item.key}>
+              <button type="button" className="dd-ref-pill-body" onClick={() => setShowRefPicker(true)}>
+                <AgentGlyph agent={item.agent} size={12} />
+                <span>{item.title}</span>
+              </button>
+              <button type="button" className="dd-ref-pill-x" aria-label={'移除 ' + item.title}
+                onClick={() => setSelectedRefKeys(keys => keys.filter(k => k !== item.key))}>×</button>
+            </span>
+          ))}
+        </div>}
         {voice.bar}
         <textarea ref={area} rows={1} value={draft}
           placeholder={placeholder}
@@ -541,6 +592,14 @@ function Conversation({ chat, onSwitchConversation, actions, link, agents, onOpe
           </>}
           {canPick && <button type="button" className="dd-mini dd-slash-trigger" aria-label="指令与技能"
             aria-expanded={showSlash} onClick={() => setSlashOverride(!showSlash)}>/</button>}
+          {threads && canCompose && <button type="button" className="dd-mini dd-ref-trigger"
+            aria-label="引用历史对话" title="选择要读取的历史对话（自动调用 cross-session-synthesis）"
+            data-active={hasRefs ? 'true' : undefined}
+            disabled={Boolean(working || chat.uncertain)}
+            onClick={() => setShowRefPicker(true)}>
+            <LinkChatIcon size={15} />
+            {readAllRefs ? <span>全部</span> : selectedRefs.length > 0 ? <span>{selectedRefs.length}</span> : null}
+          </button>}
           {settings ? <>
             <Choice name="模型" label={settings.modelLabel} disabled={Boolean(modelDisabled || settings.models.length < 2)}
               onOpen={() => setPicker('model')} />
@@ -582,6 +641,14 @@ function Conversation({ chat, onSwitchConversation, actions, link, agents, onOpe
         </button>)}
       </div>
     </ChoiceSheet>}
+    {showRefPicker && threads && <ConversationRefSheet
+      items={referable}
+      selectedKeys={selectedRefKeys}
+      readAll={readAllRefs}
+      onApply={({ keys, readAll }) => { setSelectedRefKeys(keys); setReadAllRefs(readAll); }}
+      onRefresh={onRefreshThreads}
+      onClose={() => setShowRefPicker(false)}
+    />}
     {picker && settings && <ModelSheet settings={settings} focus={picker}
       onChanged={() => setChangedWhileRunning(running)} onClose={() => setPicker(undefined)} />}
   </div>;

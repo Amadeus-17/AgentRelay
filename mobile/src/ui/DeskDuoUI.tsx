@@ -107,6 +107,7 @@ export function DeskDuoUI(props: DeskDuoUIProps) {
     body = <UsagePage origin={props.usageOrigin} usage={props.usage} onBack={() => setStatistics(false)} />;
   } else if (selected && chat && chatActions) {
     body = <Chat onSwitchConversation={conversationId => onSelect({ ...chat.thread.ref, conversationId })} chat={chat} actions={chatActions} link={link} agents={props.agents}
+      threads={props.threads} onRefreshThreads={props.onRefreshThreads}
       onOpenDrawer={() => openDrawer(selected.provider)} onHome={() => onSelect(null)}
       onNewThread={props.chatIntro ? undefined : create[selected.provider]} intro={props.chatIntro} />;
   } else {

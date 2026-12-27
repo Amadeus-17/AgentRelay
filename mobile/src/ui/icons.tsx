@@ -35,6 +35,7 @@ export const ShieldIcon = (p: IconProps) => <svg {...base(p)}><path d="M12 3.5 1
 export const QueueIcon = (p: IconProps) => <svg {...base(p)}><path d="M5 7h10M5 12h10M5 17h6" /><path d="m17 14 3 3-3 3" /></svg>;
 export const SteerIcon = (p: IconProps) => <svg {...base(p)}><path d="M5 19c0-6 4-10 12-10" /><path d="m13.5 5 3.5 4-3.5 4" /></svg>;
 export const RefreshIcon = (p: IconProps) => <svg {...base(p)}><path d="M19.5 12a7.5 7.5 0 1 1-2.2-5.3" /><path d="M19.5 4.5V9H15" /></svg>;
+export const LinkChatIcon = (p: IconProps) => <svg {...base(p)}><path d="M4.5 6.5h11a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2H9l-3.5 3v-3h-1a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2Z" /><path d="M17.5 9.5h2a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-1v2.5l-3-2.5H11" /></svg>;
 
 /** AgentRelay's two forward chevrons. */
 export function DuoMark({ size = 40 }: { size?: number }) {
