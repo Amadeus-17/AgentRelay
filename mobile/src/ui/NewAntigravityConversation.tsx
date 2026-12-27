@@ -18,7 +18,7 @@ const rejectedBeforeCreation = new Set([
   'forbidden', 'project_not_verified', 'invalid_text', 'RATE_LIMIT', 'unsupported', 'unconfigured', 'create_unavailable',
 ]);
 type Pending = {
-  opId: string; projectId: string; text: string; imageIds?: string[]; model: string; startedAt: number;
+  opId: string; projectId: string; text: string; draftText?: string; imageIds?: string[]; model: string; startedAt: number;
   phase: 'submitting' | 'submitted' | 'unknown';
 };
 type Slot = { projectId?: string; pending?: Pending; draftId?: string };
@@ -33,7 +33,8 @@ function readSlot(value?: Slot): Slot {
     && Date.now() - pending.startedAt <= 10 * 60_000
     && ['submitting', 'submitted', 'unknown'].includes(pending.phase)) {
     const model = typeof pending.model === 'string' && antigravityCreateModelId.test(pending.model) ? pending.model : antigravityDefaultModel;
-    return { draftId, projectId: value.projectId, pending: { ...pending, model } };
+    const draftText = typeof pending.draftText === 'string' && pending.draftText.length <= maxPrompt ? pending.draftText : undefined;
+    return { draftId, projectId: value.projectId, pending: { ...pending, model, ...(draftText !== undefined ? { draftText } : {}) } };
   }
   return { draftId, projectId: value.projectId };
 }
@@ -171,18 +172,30 @@ export function NewAntigravityConversation({ origin, connected, canCreate = true
     return true;
   }, [origin]);
 
-  const receive = useCallback((value: unknown) => {
+  const receive = useCallback((value: unknown): false | 'handled' | 'applied' => {
     const pending = receipt.current.pending;
     if (!pending || !matchesReceipt(value, pending)) return false;
     const { projectId } = pending;
     if (value.status === 'applied' || value.status === 'accepted') draft.confirmImages(pending.imageIds);
-    if (!mounted.current) return false;
     if (value.status === 'applied') {
-      if (draft.get().text.trim() === pending.text) draft.edit('');
-      const previous = receipt.current.previous;
-      save(previous && !previous.pending ? { ...previous, previous: undefined } : { projectId });
-      onConfirmed.current(value.conversationId);
-    } else if (value.status === 'state_changed' || value.status === 'failed') {
+      const currentText = draft.get().text.trim();
+      const submittedDraft = pending.draftText ?? pending.text;
+      if (!currentText || currentText === pending.text || currentText === submittedDraft) {
+        draft.edit('');
+      }
+      draft.acknowledge();
+      const cleanSlot: Selection = { projectId, draftId: crypto.randomUUID(), pending: undefined, previous: undefined };
+      try { localStorage.setItem(antigravityNewChatKey(origin), JSON.stringify(cleanSlot)); }
+      catch { /* Keep clean state in memory if storage is unavailable. */ }
+      receipt.current = cleanSlot;
+      if (mounted.current) {
+        setSelection(cleanSlot);
+        onConfirmed.current(value.conversationId);
+      }
+      return 'applied';
+    }
+    if (!mounted.current) return false;
+    if (value.status === 'state_changed' || value.status === 'failed') {
       save({ projectId });
       setError(value.code === 'project_not_verified' ? '这个项目暂不可选。草稿已保留，请重新选择项目。'
         : 'Antigravity 未能创建对话。草稿已保留。');
@@ -191,8 +204,8 @@ export function NewAntigravityConversation({ origin, connected, canCreate = true
     } else if ((value.status === 'pending' || value.status === 'accepted') && pending.phase === 'submitting') {
       save({ projectId, pending: { ...pending, phase: 'submitted' } });
     }
-    return true;
-  }, [draft, save]);
+    return 'handled';
+  }, [draft, origin, save]);
 
   const markUnknown = useCallback((opId: string) => {
     const pending = receipt.current.pending;
@@ -227,8 +240,9 @@ export function NewAntigravityConversation({ origin, connected, canCreate = true
     if (pendingId) void check();
   }, [check, pendingId]);
   useEffect(() => {
-    if (!connected || !pendingId || selection.pending?.phase === 'unknown') return;
-    const timer = setInterval(() => void check(), 2_000);
+    if (!connected || !pendingId) return;
+    const interval = selection.pending?.phase === 'unknown' ? 5_000 : 2_000;
+    const timer = setInterval(() => void check(), interval);
     return () => clearInterval(timer);
   }, [check, connected, pendingId, selection.pending?.phase]);
 
@@ -258,7 +272,8 @@ export function NewAntigravityConversation({ origin, connected, canCreate = true
       finally { action.finish(); }
       if (!mounted.current) return false;
       if (prompt.length > maxPrompt) throw Error('首条消息含图片路径最多 4,000 字，草稿已保留。');
-      const pending: Pending = { opId: crypto.randomUUID(), projectId, text: value, model: modelId,
+      const rawDraftText = draft.get().text.trim();
+      const pending: Pending = { opId: crypto.randomUUID(), projectId, text: value, draftText: rawDraftText, model: modelId,
         imageIds: current.images?.map(image => image.id),
         phase: 'submitting', startedAt: Date.now() };
       if (!save({ projectId, pending }, true)) {
@@ -270,7 +285,9 @@ export function NewAntigravityConversation({ origin, connected, canCreate = true
         const result = await gateway.createAntigravityConversation({
           gateway: origin, opId: pending.opId, projectId, text: prompt, model: pending.model,
         });
-        if (!receive(result)) markUnknown(pending.opId);
+        const outcome = receive(result);
+        if (!outcome) markUnknown(pending.opId);
+        if (outcome === 'applied') return true;
       } catch (error) {
         const active = receipt.current.pending;
         if (mounted.current && active?.opId === pending.opId) {

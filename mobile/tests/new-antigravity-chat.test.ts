@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { antigravityNewChatKey } from '../src/gateway';
-import { openCodexDraft } from '../src/codex-drafts';
+import { createCodexDrafts, openCodexDraft } from '../src/codex-drafts';
 import { antigravityNewChatId, readSelection, resetCreation } from '../src/ui/NewAntigravityConversation';
 
 test('expires old creation locks and resets both draft slots without losing the project', () => {
@@ -48,4 +48,25 @@ test('expires old creation locks and resets both draft slots without losing the 
     if (saved) Object.defineProperty(globalThis, 'localStorage', saved);
     else Reflect.deleteProperty(globalThis, 'localStorage');
   }
+});
+
+test('codex-drafts clears draft on confirm even when prompt expanded or state updated mid-flight', () => {
+  const store = new Map<string, string>();
+  const drafts = createCodexDrafts({
+    getItem: k => store.get(k) ?? null,
+    setItem: (k, v) => { store.set(k, v); },
+    removeItem: k => { store.delete(k); },
+  });
+  const d = drafts.open('https://draft.test', 'deskduo-unsent-chat', 'codex');
+  d.edit('总结这几个对话');
+  const op = d.begin('[引用历史对话]\n总结这几个对话');
+  assert.ok(op);
+  // Even if the UI re-writes the raw text while in-flight (breaking object identity), confirm still clears it.
+  d.edit('总结这几个对话');
+  op.dispatched();
+  op.confirmed();
+  op.finish();
+  assert.equal(d.get().text, '');
+  assert.equal(d.get().uncertain, false);
+  assert.equal(store.size, 0);
 });

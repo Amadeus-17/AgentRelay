@@ -46,7 +46,7 @@ export function NewClaude({ origin, status, onSent, children }: {
     stop() { if (run) return gateway.stopClaude({ gateway: origin, conversationId: run.id }); },
     async send(text) {
       if (!project || run || (!text.trim() && !current.images?.length)) return false;
-      const action = draft.begin(text);
+      const action = draft.begin(draft.get().text || text);
       if (!action) return false;
       const requestId = crypto.randomUUID();
       try {

@@ -112,7 +112,7 @@ export function useChatGptConversation(thread: ThreadSummaryModel, status?: Chat
     stop: () => gateway.stopChatGpt({ gateway: origin, conversationId }).then(() => read.current?.(true)),
     async send(text) {
       if (!ready || working || running || (!text.trim() && !current.images?.length)) return false;
-      const action = draft.begin(text);
+      const action = draft.begin(draft.get().text || text);
       if (!action) return false;
       try {
         const imagePaths = await photos.upload();

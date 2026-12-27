@@ -94,7 +94,8 @@ export function NewConversation({ origin, rows, connected, channel, onSent, chil
         setError('新对话暂无可压缩的上下文，请先打开已有对话。');
         return false;
       }
-      const operation = draft.begin(text);
+      const rawDraft = draft.get().text;
+      const operation = draft.begin(rawDraft || text);
       if (!operation) return false;
       setError('');
       try {
@@ -124,7 +125,7 @@ export function NewConversation({ origin, rows, connected, channel, onSent, chil
         receipt.current = undefined;
         saveThread(origin);
         if (mounted.current) onConfirmed.current(thread);
-        return false;
+        return true;
       } catch (failure) {
         if (failure instanceof ChatActionError && failure.uncertain) operation.uncertain();
         if (mounted.current) setError(failure instanceof Error ? failure.message : '暂时无法发送，草稿已保留。');

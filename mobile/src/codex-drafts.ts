@@ -150,7 +150,8 @@ export function createCodexDrafts(storage?: DraftStorage, now = Date.now) {
           if (live.get(key) !== entry || entry.active) return;
           const action = { dispatched: false };
           entry.active = action;
-          const submitted = { ...get(), text: text ?? get().text, working: true };
+          const priorText = get().text;
+          const submitted = { ...get(), text: text ?? priorText, working: true };
           update(submitted);
           const active = () => entry.active === action && live.get(key) === entry;
           return {
@@ -160,7 +161,10 @@ export function createCodexDrafts(storage?: DraftStorage, now = Date.now) {
               action.dispatched = false;
               const current = get();
               if (text === undefined) { update(current); return; }
-              const next = { ...current, text: current === submitted ? '' : current.text };
+              const unchanged = current === submitted
+                || current.text.trim() === submitted.text.trim()
+                || current.text.trim() === priorText.trim();
+              const next = { ...current, text: unchanged ? '' : current.text, uncertain: false };
               if (submitted.images?.length) {
                 delete next.images;
                 void discardDraftImages(submitted.images, { gateway: host, provider, conversationId: threadId }).catch(() => {});
