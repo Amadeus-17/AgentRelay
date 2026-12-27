@@ -417,31 +417,51 @@ export function createPcReadWatcher(options: {
     };
   }
 
-  const intervalMs = options.intervalMs ?? 2000;
+  const intervalMs = options.intervalMs ?? 1500;
   let running = false;
   let closed = false;
+  let hasBaseline = false;
   let lastFocusSignature = '';
   let lastFocusChangedAt = 0;
 
   async function tick() {
     if (running || closed) return;
     const unread = options.getUnread();
-    if (!unread.length) return;
+    if (!unread.length) {
+      hasBaseline = false;
+      lastFocusSignature = '';
+      lastFocusChangedAt = 0;
+      return;
+    }
     running = true;
     try {
       const state = options.probe ? await options.probe() : await defaultProbe(unread);
       if (!state || closed) return;
       const now = clock();
-      const focusSig = [state.processName, state.windowTitle, state.codexActiveTitle ?? '',
-        state.codexActiveThreadId ?? '', state.chatgptActiveId ?? '', state.claudeActiveTitle ?? ''].join('\0');
-      if (focusSig !== lastFocusSignature) {
+      // Normalize titles so passive unread badge updates like "(2)" -> "(3)" never mimic a user focus switch.
+      const focusSig = [
+        state.processName.toLowerCase(),
+        normalizeDesktopTitle(state.windowTitle),
+        normalizeDesktopTitle(state.codexActiveTitle ?? ''),
+        state.codexActiveThreadId ?? '',
+        state.chatgptActiveId ?? '',
+        normalizeDesktopTitle(state.claudeActiveTitle ?? ''),
+      ].join('\0');
+      if (!hasBaseline) {
+        hasBaseline = true;
+        lastFocusSignature = focusSig;
+      } else if (focusSig !== lastFocusSignature) {
         lastFocusSignature = focusSig;
         lastFocusChangedAt = now;
       }
-      // Guard against falsely clearing notifications when the user walked away from an unlocked PC.
-      const eligible = state.idleMs === undefined
+      // Guard against falsely clearing notifications when the user walked away from an unlocked PC:
+      // require real keyboard/mouse activity AFTER the notification arrived (or a genuine active focus switch).
+      const lastInputAt = state.idleMs === undefined ? undefined : now - state.idleMs;
+      const eligible = lastInputAt === undefined
         ? unread
-        : unread.filter(item => (now - state.idleMs!) >= item.at - 10_000 || lastFocusChangedAt >= item.at);
+        : unread.filter(item =>
+            lastInputAt >= item.at + 500 ||
+            (lastFocusChangedAt >= item.at && state.idleMs! <= 15_000 && lastInputAt >= item.at - 1_000));
       if (!eligible.length) return;
       const sideLookup = eligible.some(item => item.provider === 'antigravity')
         ? await readSideLookup().catch(() => undefined)

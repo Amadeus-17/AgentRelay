@@ -206,6 +206,7 @@ let chatGptButlerHook: import('./butler/indexer.js').ChatGptButlerHook | undefin
 app.use('/api/providers/antigravity', (await import('./providers/antigravity/index.js')).antigravityRouter({
   publish, checkWriteOrigin: origin => assertTrustedOrigin(origin, allowedOrigins()),
   onHidden: id => recentNotifications.forgetAntigravityConversation(id),
+  onSeedActive: ids => recentNotifications.seedActive('antigravity', ids),
   isHidden: id => butlerService?.isHidden('antigravity', id) ?? false,
 }));
 app.use('/api/providers/claude', (await import('./providers/claude/index.js')).claudeRouter({

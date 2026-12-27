@@ -190,7 +190,7 @@ class KeepAliveService : Service() {
 
     private fun scheduleHeartbeat() {
         if (!started || !receiverRegistered) return
-        val interval = if (BackgroundMonitor.hasActiveWork()) 30_000L else 45_000L
+        val interval = if (BackgroundMonitor.hasActiveWork()) 20_000L else 35_000L
         val at = SystemClock.elapsedRealtime() + interval
         try {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || alarmManager.canScheduleExactAlarms()) {
@@ -438,7 +438,7 @@ class KeepAliveService : Service() {
                 approvalSnapshot?.let(::deliver)
                 approvalSnapshot = null
                 reconcile = !message.optBoolean("resumed")
-                reconcileRecentNotifications(force = reconcile)
+                reconcileRecentNotifications(force = true)
                 releaseIfReady()
                 readActiveStatus(socket)
                 updateWatch()

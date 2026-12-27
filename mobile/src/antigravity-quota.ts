@@ -25,6 +25,7 @@ export function parseAntigravityQuota(value: unknown): AntigravityAccountQuota |
 export function useAntigravityAccountQuota(origin: string | undefined, connected: boolean, conversationId?: string) {
   const [snapshot, setSnapshot] = useState<{ origin: string; quota?: AntigravityAccountQuota }>();
   const legacyOrigin = useRef<string | undefined>(undefined);
+  const latestBars = useRef<AntigravityAccountQuota['bars']>([]);
   // Learn endpoint availability again after a reconnect, since the Windows gateway may have upgraded.
   useEffect(() => { legacyOrigin.current = undefined; }, [connected, origin]);
   useEffect(() => {
@@ -33,9 +34,12 @@ export function useAntigravityAccountQuota(origin: string | undefined, connected
     let reading = false;
     let lastRead = 0;
     const read = async () => {
-      if (reading || Date.now() - lastRead < 60_000) return;
+      const nowMs = Date.now();
+      const hasExpiredBar = latestBars.current.some(b => typeof b.resetsAt === 'number' && b.resetsAt * 1000 <= nowMs);
+      const minGap = hasExpiredBar ? 10_000 : 60_000;
+      if (reading || nowMs - lastRead < minGap) return;
       reading = true;
-      lastRead = Date.now();
+      lastRead = nowMs;
       try {
         let quota: AntigravityAccountQuota | null | undefined;
         if (legacyOrigin.current !== origin) {
@@ -53,7 +57,9 @@ export function useAntigravityAccountQuota(origin: string | undefined, connected
           const result = await gateway.readAntigravityUsage({ gateway: origin, conversationId });
           if (result.provider === 'antigravity' && result.conversationId === conversationId) quota = result.quota;
         }
-        if (active) setSnapshot({ origin, quota: parseAntigravityQuota(quota) });
+        const parsed = parseAntigravityQuota(quota);
+        latestBars.current = parsed?.bars ?? [];
+        if (active) setSnapshot({ origin, quota: parsed });
       } catch {
         if (active) setSnapshot({ origin });
       } finally {

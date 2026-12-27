@@ -27,6 +27,20 @@ internal fun claimNotification(keys: JSONArray, key: String): Boolean {
     return true
 }
 
+internal fun recordServerDismissal(dismissedAt: MutableMap<String, Long>, key: String, serverAt: Long) {
+    // Only record authoritative server timestamps; local UI dismissals (at <= 0) must not
+    // store phone local clock values that could outpace PC clock and swallow the next completion.
+    if (serverAt <= 0L) return
+    val prev = dismissedAt[key] ?: 0L
+    if (serverAt > prev) dismissedAt[key] = serverAt
+    if (dismissedAt.size > 512) dismissedAt.remove(dismissedAt.keys.first())
+}
+
+internal fun isDismissedItem(dismissedAt: Map<String, Long>, key: String, itemAt: Long): Boolean {
+    val dismissedTime = dismissedAt[key] ?: return false
+    return itemAt in 0L..dismissedTime
+}
+
 internal fun deliverSingle(
     gateway: String, item: JSONObject, muted: (String) -> Boolean, claim: (String) -> Boolean,
     watching: (String, String) -> Boolean, post: (BackgroundEvent, String, String) -> Unit,
@@ -170,11 +184,7 @@ internal object BackgroundMonitor {
     ) {
         if (!NotificationConversation("", provider, conversationId).isValid()) return
         val gateway = origin ?: gatewayOverride ?: ""
-        val key = "$provider:$conversationId"
-        val stamp = if (at > 0L) at else System.currentTimeMillis()
-        val prev = dismissedAt[key] ?: 0L
-        if (stamp > prev) dismissedAt[key] = stamp
-        if (dismissedAt.size > 512) dismissedAt.remove(dismissedAt.keys.first())
+        recordServerDismissal(dismissedAt, "$provider:$conversationId", at)
         TaskNotifications.dismiss(context, gateway, provider, conversationId)
     }
 
@@ -227,7 +237,7 @@ internal object BackgroundMonitor {
         updateWork(context) {
             val gateway = origin ?: return@updateWork
             val status = p.optString("status")
-            if (status == "running") {
+            if (status == "running" || status == "waiting") {
                 if (mutedNotification(p) || frame.optBoolean("suppressNotification")) {
                     providerRuns.remove(key)
                     return@updateWork
@@ -351,8 +361,7 @@ internal object BackgroundMonitor {
             val provider = item.optString("provider")
             val id = item.optString("conversationId")
             val itemAt = item.optLong("at", -1L)
-            val dismissedTime = dismissedAt["$provider:$id"]
-            if (dismissedTime != null && itemAt in 0L..dismissedTime) {
+            if (isDismissedItem(dismissedAt, "$provider:$id", itemAt)) {
                 latest = maxOf(latest, itemAt)
                 continue
             }

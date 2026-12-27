@@ -67,6 +67,7 @@ export function readQuotaSnapshot(input: unknown, now: number): AntigravityQuota
       if (seen.has(key)) continue;
       seen.add(key);
       const resetTime = typeof reset === 'string' && reset.endsWith('Z') ? utc(reset) : undefined;
+      if (resetTime && Date.parse(resetTime) <= now) continue;
       bars.push({ label, minutes, usedPercent: Math.round((1 - remaining) * 10_000) / 100,
         ...(resetTime ? { resetsAt: Math.floor(Date.parse(resetTime) / 1000) } : {}) });
     }
@@ -153,28 +154,99 @@ type Bars = AntigravityQuota['bars'];
 
 function addWindow(bars: Bars, label: string, minutes: 300 | 10080, fraction: unknown, reset: number, now: number) {
   if (typeof fraction !== 'number' || !(fraction >= 0 && fraction <= 1) || !Number.isFinite(reset) ||
-      minutes === 300 && reset <= now || bars.some(b => b.label === label && b.minutes === minutes)) return;
+      reset <= now || bars.some(b => b.label === label && b.minutes === minutes)) return;
   bars.push({ label, minutes, usedPercent: Math.round((1 - fraction) * 10000) / 100, resetsAt: Math.floor(reset / 1000) });
 }
 
-function sampleBars(input: unknown, now: number): Bars {
+type LocalWindowCandidate = {
+  account: string;
+  time: number;
+  label: 'Gemini' | 'Claude / GPT';
+  minutes: 300 | 10080;
+  fraction: number;
+  reset: number;
+};
+
+function latestSampleFraction(entry: Record<string, unknown>): { fraction?: number; atMs: number } {
+  const candidates: Array<{ fraction: number; atMs: number }> = [];
+  const pushPoint = (pt: unknown) => {
+    const row = record(pt);
+    const frac = row.fraction;
+    const atMs = typeof row.atMs === 'number' ? row.atMs : Date.parse(String(row.atMs ?? ''));
+    if (typeof frac === 'number' && frac >= 0 && frac <= 1) {
+      candidates.push({ fraction: frac, atMs: Number.isFinite(atMs) ? atMs : 0 });
+    }
+  };
+  if (Array.isArray(entry.checkpoints) && entry.checkpoints.length) pushPoint(entry.checkpoints.at(-1));
+  if (entry.pendingCheckpoint) pushPoint(entry.pendingCheckpoint);
+  if (Array.isArray(entry.curve) && entry.curve.length) pushPoint(entry.curve.at(-1));
+  candidates.sort((a, b) => b.atMs - a.atMs);
+  return candidates[0] ?? { atMs: 0 };
+}
+
+function sampleCandidates(input: unknown): LocalWindowCandidate[] {
   const root = record(input);
   const collection = root.samples ?? root.windows ?? root.series ?? input;
   const entries = Array.isArray(collection) ? collection : Object.values(record(collection));
-  const samples = entries.flatMap(entry => {
-    const { id, lastAt, checkpoints, resetTimeMs } = record(entry);
+  return entries.flatMap(entry => {
+    const row = record(entry);
+    const { id, lastAt, resetTimeMs } = row;
     const match = typeof id === 'string' && /^(.+?)[:|/_-]+(gemini|3p)-(5h|weekly)(?:[:|/_-].*)?$/.exec(id);
-    const time = typeof lastAt === 'number' ? lastAt : Date.parse(String(lastAt));
-    if (!match || !Number.isFinite(time) || !Array.isArray(checkpoints)) return [];
-    return [{ account: match[1], time, label: match[2] === 'gemini' ? 'Gemini' : 'Claude / GPT',
-      minutes: windowMinutes.get(match[3]!)!, fraction: record(checkpoints.at(-1)).fraction, reset: Number(resetTimeMs) }];
-  }).sort((a, b) => b.time - a.time);
+    const baseTime = typeof lastAt === 'number' ? lastAt : Date.parse(String(lastAt));
+    const latest = latestSampleFraction(row);
+    const time = Math.max(Number.isFinite(baseTime) ? baseTime : 0, latest.atMs);
+    const reset = Number(resetTimeMs);
+    if (!match || !Number.isFinite(time) || time <= 0 || typeof latest.fraction !== 'number' || !Number.isFinite(reset)) return [];
+    return [{
+      account: match[1]!.toLowerCase(),
+      time,
+      label: match[2] === 'gemini' ? 'Gemini' as const : 'Claude / GPT' as const,
+      minutes: windowMinutes.get(match[3]!)!,
+      fraction: latest.fraction,
+      reset,
+    }];
+  });
+}
+
+function snapshotCandidates(input: unknown): LocalWindowCandidate[] {
+  const root = record(input);
+  const out: LocalWindowCandidate[] = [];
+  for (const [key, raw] of Object.entries(root)) {
+    const snap = record(raw);
+    const observedAt = typeof snap.observedAt === 'number' ? snap.observedAt : Date.parse(String(snap.observedAt ?? ''));
+    const account = (typeof snap.email === 'string' && snap.email.trim() ? snap.email.trim() : key).toLowerCase();
+    if (!account || !Number.isFinite(observedAt) || observedAt <= 0 || !Array.isArray(snap.groups)) continue;
+    for (const group of snap.groups) {
+      const g = record(group);
+      const label = typeof g.displayName === 'string' ? poolNames.get(g.displayName) : undefined;
+      if (!label || !Array.isArray(g.buckets)) continue;
+      for (const bucket of g.buckets) {
+        const b = record(bucket);
+        const minutes = typeof b.window === 'string' ? windowMinutes.get(b.window) : undefined;
+        const fraction = b.remainingFraction;
+        const reset = Number(b.resetTimeMs ?? b.resetAt);
+        if (!minutes || typeof fraction !== 'number' || !(fraction >= 0 && fraction <= 1) || !Number.isFinite(reset)) continue;
+        out.push({
+          account,
+          time: observedAt,
+          label: label as 'Gemini' | 'Claude / GPT',
+          minutes,
+          fraction,
+          reset,
+        });
+      }
+    }
+  }
+  return out;
+}
+
+function selectLocalBars(candidates: LocalWindowCandidate[], now: number): Bars {
+  const sorted = [...candidates].sort((a, b) => b.time - a.time || b.reset - a.reset);
+  const activeAccount = sorted[0]?.account;
+  if (!activeAccount) return [];
   const bars: Bars = [];
-  const seen = new Set<string>();
-  for (const sample of samples) {
-    const key = sample.label + sample.minutes;
-    if (sample.account !== samples[0]?.account || seen.has(key)) continue;
-    seen.add(key);
+  for (const sample of sorted) {
+    if (sample.account !== activeAccount) continue;
     addWindow(bars, sample.label, sample.minutes, sample.fraction, sample.reset, now);
   }
   return bars;
@@ -201,10 +273,15 @@ async function latestModels(directory: string) {
 export async function readLocalQuota(profile: string | undefined, directory: string, now: number): Promise<AntigravityQuota | null> {
   let bars: Bars = [];
   if (profile && path.isAbsolute(profile)) {
-    const file = path.join(profile, '.gemini', 'antigravity', 'plugin_data', 'agy-powertools', 'quota-samples.json');
-    try {
-      bars = sampleBars(JSON.parse(await readLocal(file, profile, 8 << 20)), now);
-    } catch { /* Optional plugin. */ }
+    const ptDir = path.join(profile, '.gemini', 'antigravity', 'plugin_data', 'agy-powertools');
+    const [snapshotsRaw, samplesRaw] = await Promise.all([
+      readLocal(path.join(ptDir, 'quota-snapshots.json'), profile, 2 << 20).then(JSON.parse).catch(() => null),
+      readLocal(path.join(ptDir, 'quota-samples.json'), profile, 8 << 20).then(JSON.parse).catch(() => null),
+    ]);
+    bars = selectLocalBars([
+      ...(snapshotsRaw ? snapshotCandidates(snapshotsRaw) : []),
+      ...(samplesRaw ? sampleCandidates(samplesRaw) : []),
+    ], now);
   }
   if (bars.filter(b => b.minutes === 300).length < 2) {
     for (const model of await latestModels(path.join(directory, 'receipts')).catch(() => [])) {

@@ -46,10 +46,13 @@ export function ChatUsage({ usage, account, provider = 'codex', invocation, acco
   const percent = usage?.windowTokens ? Math.min(100, usage.usedTokens * 100 / usage.windowTokens) : undefined;
   const label = percent === undefined ? '上下文占用未知' : '上下文已用 ' + Math.round(percent) + '%';
   const quota = accountQuota?.bars ?? account?.quota ?? [];
+  const nowSec = Math.floor(Date.now() / 1000);
+  const isExpired = (bar: { resetsAt?: number }) => typeof bar.resetsAt === 'number' && bar.resetsAt <= nowSec;
+  const activeQuota = quota.filter(bar => !isExpired(bar));
   const pool = /gemini/i.test(model ?? invocation?.model ?? '') ? 'gemini'
     : /claude|gpt/i.test(model ?? invocation?.model ?? '') ? 'claude' : undefined;
   const windows = [300, 10080].flatMap(minutes => {
-    const bar = quota.find(b => b.minutes === minutes && Number.isFinite(b.usedPercent) &&
+    const bar = activeQuota.find(b => b.minutes === minutes && Number.isFinite(b.usedPercent) &&
       (!antigravity || pool && b.label.toLowerCase().includes(pool)));
     return bar ? [Math.round(100 - bar.usedPercent) + '%'] : [];
   });
@@ -100,16 +103,18 @@ export function ChatUsage({ usage, account, provider = 'codex', invocation, acco
         {Number.isFinite(quotaObservedAt) &&
           <small>读取时间 <time dateTime={accountQuota?.observedAt}>{stamp(quotaObservedAt)}</time></small>}
         {quota.map(bar => {
+          const expired = isExpired(bar);
           const remaining = Math.round(100 - bar.usedPercent);
           const period = bar.minutes === 300 ? '5 小时' : bar.minutes === 10080 ? '每周' : bar.label;
           return <div key={bar.label + '/' + (bar.minutes ?? '')}>
             <div className="dd-quota-row"><span>{antigravity ? bar.label + ' · ' + period : period}</span>
-              <span className="dd-bar"><i style={{ width: (100 - bar.usedPercent) + '%' }} /></span><b>剩余 {remaining}%</b></div>
+              <span className="dd-bar"><i style={{ width: (expired ? 0 : 100 - bar.usedPercent) + '%' }} /></span>
+              <b>{expired ? '已到重置时间，等待同步' : `剩余 ${remaining}%`}</b></div>
             {bar.resetsAt && <small>重置时间 {new Date(bar.resetsAt * 1000).toLocaleString('zh-CN')}</small>}
           </div>;
         })}
-        {(!quota.some(bar => bar.minutes === 300) || !quota.some(bar => bar.minutes === 10080)) &&
-          <small>{[!quota.some(bar => bar.minutes === 300) && '5 小时', !quota.some(bar => bar.minutes === 10080) && '每周'].filter(Boolean).join('、')}额度暂未上报</small>}
+        {(!activeQuota.some(bar => bar.minutes === 300) || !activeQuota.some(bar => bar.minutes === 10080)) &&
+          <small>{[!activeQuota.some(bar => bar.minutes === 300) && '5 小时', !activeQuota.some(bar => bar.minutes === 10080) && '每周'].filter(Boolean).join('、')}额度暂未上报</small>}
       </div> : <p>{antigravity ? '5 小时和每周额度暂不可用' : account?.note || '额度暂不可用'}</p>}
     </dialog>
   </>;

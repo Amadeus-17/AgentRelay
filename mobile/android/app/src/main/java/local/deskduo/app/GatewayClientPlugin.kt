@@ -37,6 +37,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.net.ConnectException
@@ -1225,6 +1226,14 @@ class GatewayClientPlugin : Plugin() {
                         val message = runCatching { JSONObject(text) }.getOrNull() ?: return@submit
                         val msgType = message.optString("type")
                         if (msgType == "pong") return@submit
+                        if (msgType == "notification.event") {
+                            val item = message.optJSONObject("item")
+                            if (item != null) {
+                                BackgroundMonitor.restoreOrigin(session.origin)
+                                BackgroundMonitor.deliverSingle(context.applicationContext, item)
+                            }
+                            return@submit
+                        }
                         if (msgType == "notification.dismiss") {
                             val dismissProvider = message.optString("provider")
                             val dismissId = message.optString("conversationId")
@@ -1342,24 +1351,32 @@ class GatewayClientPlugin : Plugin() {
         try { pool.execute(task) } catch (_: RejectedExecutionException) { /* Activity has closed. */ }
     }
 
-    private fun syncRecentDismissalsOnResume() {
+    private fun syncRecentNotificationsOnResume() {
         val appContext = context.applicationContext
         readExecutor.execute {
             runCatching {
                 val session = secureStore.session() ?: return@runCatching
                 BackgroundMonitor.restoreOrigin(session.origin)
-                val req = gatewayRequest(session, "api/notifications/recent").build()
-                networkFor(session).newCall(req).execute().use { response ->
+                val cursor = BackgroundMonitor.notificationCursor(appContext)
+                val since = recentNotificationSince(cursor)
+                val baseReq = gatewayRequest(session, "api/notifications/recent").build()
+                val url = baseReq.url.newBuilder().addQueryParameter("since", since.toString()).build()
+                networkFor(session).newCall(baseReq.newBuilder().url(url).build()).execute().use { response ->
                     if (!response.isSuccessful) return@use
                     val payload = JSONObject(response.body?.string() ?: return@use)
-                    val dismissed = payload.optJSONArray("dismissed") ?: return@use
-                    for (i in 0 until dismissed.length()) {
-                        val entry = dismissed.optJSONObject(i) ?: continue
-                        val p = entry.optString("provider")
-                        val cid = entry.optString("conversationId")
-                        val at = entry.optLong("at", 0L)
-                        if (p.isNotBlank() && cid.isNotBlank()) {
-                            BackgroundMonitor.dismissConversation(appContext, p, cid, at, session.origin)
+                    val items = payload.optJSONArray("items") ?: JSONArray()
+                    val dismissed = payload.optJSONArray("dismissed")
+                    val serverNow = payload.optLong("now", 0L)
+                    synchronized(BackgroundMonitor) {
+                        if (BackgroundMonitor.isCurrentOrigin(session.origin)) {
+                            BackgroundMonitor.updateServerActiveCount(payload.optInt("activeCount", -1))
+                            BackgroundMonitor.deliverRecent(
+                                appContext,
+                                items,
+                                serverNow,
+                                seedOnly = cursor == null,
+                                dismissed = dismissed,
+                            )
                         }
                     }
                 }
@@ -1371,7 +1388,7 @@ class GatewayClientPlugin : Plugin() {
         runCatching { secureStore.session()?.origin }.getOrNull()?.let { BackgroundMonitor.restoreOrigin(it) }
         BackgroundMonitor.activity(context, true)
         probeSocket()
-        syncRecentDismissalsOnResume()
+        syncRecentNotificationsOnResume()
     }
     override fun handleOnPause() { BackgroundMonitor.activity(context, false) }
 

@@ -132,6 +132,7 @@ function operationPayload(req: Request, id: string, now: number, stop = false): 
 interface RouterOptions {
   publish: (event: AntigravityEvent) => void;
   onHidden?: (id: string) => void;
+  onSeedActive?: (ids: string[]) => void;
   isHidden?: (id: string) => boolean;
   checkWriteOrigin?: (origin: string | undefined) => void;
   configPath?: string | undefined;
@@ -153,7 +154,7 @@ interface HostView {
 }
 
 export function antigravityRouter({
-  publish, onHidden, isHidden, checkWriteOrigin, configPath = defaultConfigPath(),
+  publish, onHidden, onSeedActive, isHidden, checkWriteOrigin, configPath = defaultConfigPath(),
   clock = Date.now, polling = true, signal,
   readQuota = createAntigravityQuotaReader({ clock }),
   controlMock,
@@ -586,6 +587,16 @@ export function antigravityRouter({
             host.hiddenIds.has(id) !== next.hiddenIds.has(id)))) {
           emit('catalogue/changed', { indexing: next.indexing });
         }
+      }
+      if (!initialRead && running.length) {
+        const activeIds = running
+          .filter(row => {
+            const title = config.scope === 'global' ? scanned.items.get(row.id)?.title
+              : typeof config.titles[row.id] === 'string' ? (config.titles[row.id] as string).trim() : undefined;
+            return !isCollabMuted({ provider, id: row.id, title });
+          })
+          .map(row => row.id);
+        if (activeIds.length) onSeedActive?.(activeIds);
       }
       forgetNewlyHidden(next.hiddenIds);
       initialRead = true;

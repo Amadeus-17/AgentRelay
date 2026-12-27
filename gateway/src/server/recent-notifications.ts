@@ -179,6 +179,12 @@ export class RecentNotifications {
 
   // A worker may be identified after its first hook. No further conversation
   // event will arrive to clear that run or its pending approvals.
+  seedActive(provider: RecentNotification['provider'], conversationIds: Iterable<string>) {
+    for (const id of conversationIds) {
+      if (id) this.active.add(provider + ':' + id);
+    }
+  }
+
   forgetAntigravityConversation(conversationId: string) {
     this.active.delete('antigravity:' + conversationId);
     this.syncAntigravityApprovals(conversationId, '', []);

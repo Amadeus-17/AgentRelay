@@ -41,3 +41,24 @@ test('a live completion rate is only reused for the same turn', () => {
     quota: [{ minutes: 10080, label: 'week', usedPercent: 77 }] } });
   assert.match(html, /23%/);
 });
+
+test('expired quota windows are hidden from telemetry bar and labeled pending refresh in dialog', () => {
+  const pastSec = Math.floor(Date.now() / 1000) - 3600;
+  const futureSec = Math.floor(Date.now() / 1000) + 3600;
+  const fullHtml = renderToStaticMarkup(createElement(ChatUsage, {
+    provider: 'antigravity',
+    model: 'gemini-4-neon',
+    accountQuota: {
+      observedAt: new Date().toISOString(),
+      bars: [
+        { label: 'Gemini', minutes: 300, usedPercent: 5, resetsAt: futureSec },
+        { label: 'Gemini', minutes: 10080, usedPercent: 88, resetsAt: pastSec },
+      ],
+    },
+  }));
+  const [pill, dialog] = fullHtml.split('<dialog');
+  assert.ok(pill.includes('95%'));
+  assert.ok(!pill.includes('12%'));
+  assert.ok(dialog.includes('已到重置时间，等待同步'));
+  assert.ok(!dialog.includes('剩余 12%'));
+});

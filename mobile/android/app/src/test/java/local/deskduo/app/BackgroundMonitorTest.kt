@@ -1,6 +1,7 @@
 package local.deskduo.app
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.json.JSONArray
 import org.json.JSONObject
@@ -94,5 +95,17 @@ class BackgroundMonitorTest {
         assertEquals(103_000L, reconcileNotificationCursor(cursor, 101_000L, false) { 103_000L })
         assertEquals(cursor, reconcileNotificationCursor(cursor, 101_000L, false) { 0L })
         assertEquals(0L, recentNotificationSince(100L))
+    }
+
+    @Test fun localDismissDoesNotPoisonServerTimestampsUnderClockSkew() {
+        val dismissedAt = mutableMapOf<String, Long>()
+        // Local UI dismiss (at = 0L) must not record phone clock into dismissedAt
+        recordServerDismissal(dismissedAt, "antigravity:conv-1", 0L)
+        assertFalse(isDismissedItem(dismissedAt, "antigravity:conv-1", 100_000L))
+        // Authoritative server dismiss at 100_000 suppresses events <= 100_000, not newer completions
+        recordServerDismissal(dismissedAt, "antigravity:conv-1", 100_000L)
+        assertTrue(isDismissedItem(dismissedAt, "antigravity:conv-1", 99_500L))
+        assertTrue(isDismissedItem(dismissedAt, "antigravity:conv-1", 100_000L))
+        assertFalse(isDismissedItem(dismissedAt, "antigravity:conv-1", 100_500L))
     }
 }

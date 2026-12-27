@@ -85,10 +85,68 @@ describe('pc-read-watcher', () => {
     await watcher.tick();
     expect(dismiss).not.toHaveBeenCalled();
 
-    // User returns to PC and moves mouse (idleMs = 500) -> immediately dismisses!
-    probe.mockResolvedValue({ processName: 'Codex', windowTitle: 'Codex', codexActiveTitle: '评估模拟电路设计学习流程', idleMs: 500 });
+    // User returns to PC and moves mouse (idleMs = 200, lastInputAt > item.at + 500) -> immediately dismisses!
+    probe.mockResolvedValue({ processName: 'Codex', windowTitle: 'Codex', codexActiveTitle: '评估模拟电路设计学习流程', idleMs: 200 });
     await watcher.tick();
     expect(dismiss).toHaveBeenCalledWith('codex', 't-1');
+    watcher.close();
+  });
+
+  it('does not falsely dismiss on first cold-start tick, unread badge title bump, or pre-completion mouse movement', async () => {
+    let now = 2_000_000;
+    const probe = vi.fn().mockResolvedValue({
+      processName: 'Antigravity',
+      windowTitle: '(2) AgentRelay Source Code Analysis',
+      idleMs: 180_000, // User walked away 3 minutes ago
+    });
+    const dismiss = vi.fn();
+    let unread: RecentNotification[] = [
+      { id: 'a1', provider: 'antigravity', conversationId: '978dfc01', title: 'AgentRelay Source Code Analysis', kind: 'completed', revision: 'r1', at: now - 500 },
+    ];
+    const watcher = createPcReadWatcher({
+      getUnread: () => unread,
+      dismiss,
+      probe,
+      intervalMs: 60_000,
+      clock: () => now,
+      readSideLookup: async () => ({ parentBySide: new Map(), titleById: new Map() }),
+    });
+
+    // 1. Cold-start first tick while PC is idle on matching window must NOT dismiss.
+    await watcher.tick();
+    expect(dismiss).not.toHaveBeenCalled();
+
+    // 2. Electron bumps unread badge "(2)" -> "(3)" with no user input -> must NOT dismiss.
+    now += 2_000;
+    probe.mockResolvedValue({
+      processName: 'Antigravity',
+      windowTitle: '(3) AgentRelay Source Code Analysis',
+      idleMs: 182_000,
+    });
+    await watcher.tick();
+    expect(dismiss).not.toHaveBeenCalled();
+
+    // 3. User touched mouse 5s BEFORE completion then walked away -> must NOT dismiss.
+    now += 1_000;
+    unread = [
+      { id: 'a2', provider: 'antigravity', conversationId: '978dfc01', title: 'AgentRelay Source Code Analysis', kind: 'completed', revision: 'r2', at: now - 1_000 },
+    ];
+    probe.mockResolvedValue({
+      processName: 'Antigravity',
+      windowTitle: '(3) AgentRelay Source Code Analysis',
+      idleMs: 6_000, // lastInputAt = now - 6000 < item.at (now - 1000)
+    });
+    await watcher.tick();
+    expect(dismiss).not.toHaveBeenCalled();
+
+    // 4. User returns and interacts AFTER completion (lastInputAt = now - 200 >= item.at + 500) -> dismisses!
+    probe.mockResolvedValue({
+      processName: 'Antigravity',
+      windowTitle: '(3) AgentRelay Source Code Analysis',
+      idleMs: 200,
+    });
+    await watcher.tick();
+    expect(dismiss).toHaveBeenCalledWith('antigravity', '978dfc01');
     watcher.close();
   });
 });

@@ -1,5 +1,8 @@
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { expect, it, vi } from 'vitest';
-import { createAntigravityQuotaReader, quotaProcessEnvironment, readQuotaSnapshot } from './quota.js';
+import { createAntigravityQuotaReader, quotaProcessEnvironment, readLocalQuota, readQuotaSnapshot } from './quota.js';
 
 const now = Date.parse('2026-12-02T14:15:00Z');
 const reset = '2026-12-02T18:15:00Z';
@@ -111,4 +114,79 @@ it('does not convert a non-loopback, credentialed, unsupported bypass policy or 
     expect(await quotaProcessEnvironment(env, async () => bad)).toBe(env);
   }
   expect(await quotaProcessEnvironment(env, async () => { throw Error('lookup failed'); })).toBe(env);
+});
+
+it('drops expired weekly and 5h windows from both official snapshots and local plugin caches', async () => {
+  const expiredReset = new Date(now - 60_000).toISOString();
+  const futureReset = new Date(now + 4 * 3600_000).toISOString();
+  const futureWeeklyMs = now + 5 * 86400_000;
+
+  expect(readQuotaSnapshot(fixture([
+    { name: 'Gemini Models', buckets: [
+      { window: 'weekly', remaining_fraction: 0.12, reset_time: expiredReset },
+      { window: '5h', remaining_fraction: 0.95, reset_time: futureReset },
+    ] },
+  ]), now)).toEqual({
+    observedAt: new Date(now).toISOString(),
+    bars: [{ label: 'Gemini', minutes: 300, usedPercent: 5, resetsAt: Date.parse(futureReset) / 1000 }],
+  });
+
+  const root = await mkdtemp(path.join(tmpdir(), 'ag-quota-'));
+  try {
+    const ptDir = path.join(root, '.gemini', 'antigravity', 'plugin_data', 'agy-powertools');
+    const bridgeDir = path.join(root, 'bridge');
+    await mkdir(ptDir, { recursive: true });
+    await mkdir(path.join(bridgeDir, 'receipts'), { recursive: true });
+
+    await writeFile(path.join(ptDir, 'quota-samples.json'), JSON.stringify([
+      {
+        id: 'user@example.com::gemini-weekly',
+        lastAt: now - 10 * 3600_000,
+        resetTimeMs: now - 3600_000, // expired 1h ago
+        checkpoints: [{ atMs: now - 10 * 3600_000, fraction: 0.1239 }],
+      },
+      {
+        id: 'user@example.com::3p-weekly',
+        lastAt: now - 10 * 3600_000,
+        resetTimeMs: futureWeeklyMs,
+        checkpoints: [{ atMs: now - 11 * 3600_000, fraction: 0.6 }],
+        curve: [{ atMs: now - 10 * 3600_000, fraction: 0.5 }],
+      },
+    ]));
+    await writeFile(path.join(bridgeDir, 'receipts', 'models.json'), JSON.stringify({
+      result: {
+        models: [
+          { id: 'gemini-4-neon-high', quota: { remainingFraction: 0.95, resetTime: futureReset } },
+        ],
+      },
+    }));
+
+    const localQuota = await readLocalQuota(root, bridgeDir, now);
+    expect(localQuota).toEqual({
+      observedAt: new Date(now).toISOString(),
+      bars: [
+        { label: 'Claude / GPT', minutes: 10080, usedPercent: 50, resetsAt: Math.floor(futureWeeklyMs / 1000) },
+        { label: 'Gemini', minutes: 300, usedPercent: 5, resetsAt: Math.floor(Date.parse(futureReset) / 1000) },
+      ],
+    });
+
+    // When a newer non-expired snapshot arrives in quota-snapshots.json, it supersedes stale samples.
+    const refreshedWeeklyMs = now + 7 * 86400_000;
+    await writeFile(path.join(ptDir, 'quota-snapshots.json'), JSON.stringify({
+      'user@example.com': {
+        email: 'user@example.com',
+        observedAt: now - 30_000,
+        groups: [{
+          displayName: 'Gemini Models',
+          buckets: [{ bucketId: 'gemini-weekly', window: 'weekly', remainingFraction: 0.98, resetTimeMs: refreshedWeeklyMs }],
+        }],
+      },
+    }));
+    const refreshed = await readLocalQuota(root, bridgeDir, now);
+    expect(refreshed?.bars).toContainEqual({
+      label: 'Gemini', minutes: 10080, usedPercent: 2, resetsAt: Math.floor(refreshedWeeklyMs / 1000),
+    });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
