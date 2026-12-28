@@ -169,28 +169,32 @@ export class ButlerIndexer {
         const sig = `${row.updatedAt}:${row.status}`;
         const needsHistory = deepCount < 10 && existing?.lastSignature !== sig;
         let summary = existing?.summary;
+        let indexedOk = false;
         if (needsHistory) {
           deepCount++;
           const page = await readAntigravityHistory(config.transcriptRoot, row.id, { limit: 16 }).catch(() => undefined);
-          if (page?.items?.length) {
-            const msgs: StoredMessageInput[] = [];
-            for (const item of page.items) {
-              if ((item.kind === 'user' || item.kind === 'assistant') && item.text.trim()) {
-                msgs.push({
-                  id: item.id,
-                  provider: 'antigravity',
-                  conversationId: row.id,
-                  role: item.kind,
-                  ...(item.createdAt ? { createdAt: item.createdAt } : {}),
-                  text: item.text,
-                });
+          if (page) {
+            indexedOk = true;
+            if (page.items?.length) {
+              const msgs: StoredMessageInput[] = [];
+              for (const item of page.items) {
+                if ((item.kind === 'user' || item.kind === 'assistant') && item.text.trim()) {
+                  msgs.push({
+                    id: item.id,
+                    provider: 'antigravity',
+                    conversationId: row.id,
+                    role: item.kind,
+                    ...(item.createdAt ? { createdAt: item.createdAt } : {}),
+                    text: item.text,
+                  });
+                }
               }
-            }
-            if (msgs.length) {
-              this.deps.store.upsertMessages(msgs);
-              const lastAssistant = [...msgs].reverse().find(m => m.role === 'assistant');
-              const lastUser = [...msgs].reverse().find(m => m.role === 'user');
-              summary = (lastAssistant?.text ?? lastUser?.text ?? '').replace(/\s+/g, ' ').slice(0, 160);
+              if (msgs.length) {
+                this.deps.store.upsertMessages(msgs);
+                const lastAssistant = [...msgs].reverse().find(m => m.role === 'assistant');
+                const lastUser = [...msgs].reverse().find(m => m.role === 'user');
+                summary = (lastAssistant?.text ?? lastUser?.text ?? '').replace(/\s+/g, ' ').slice(0, 160);
+              }
             }
           }
         }
@@ -201,7 +205,7 @@ export class ButlerIndexer {
           ...(row.project ? { project: row.project } : {}),
           status: row.status,
           updatedAt: row.updatedAt,
-          ...(needsHistory ? { lastIndexedAt: nowIso, lastSignature: sig } : {}),
+          ...(indexedOk ? { lastIndexedAt: nowIso, lastSignature: sig } : {}),
           ...(summary ? { summary } : {}),
           pendingCount: 0,
         });
@@ -244,28 +248,32 @@ export class ButlerIndexer {
         const sig = `${s.updatedAt}:${s.size ?? 0}:${status}`;
         const needsHistory = deepCount < 10 && existing?.lastSignature !== sig;
         let summary = existing?.summary;
+        let indexedOk = false;
         if (needsHistory) {
           deepCount++;
           const page = await readClaudeHistory(s.file, { limit: 16, latest: s.latest }).catch(() => undefined);
-          if (page?.items?.length) {
-            const msgs: StoredMessageInput[] = [];
-            for (const item of page.items) {
-              if ((item.kind === 'user' || item.kind === 'assistant') && item.text.trim()) {
-                msgs.push({
-                  id: item.id,
-                  provider: 'claude',
-                  conversationId: id,
-                  role: item.kind,
-                  ...(item.createdAt ? { createdAt: item.createdAt } : {}),
-                  text: item.text,
-                });
+          if (page) {
+            indexedOk = true;
+            if (page.items?.length) {
+              const msgs: StoredMessageInput[] = [];
+              for (const item of page.items) {
+                if ((item.kind === 'user' || item.kind === 'assistant') && item.text.trim()) {
+                  msgs.push({
+                    id: item.id,
+                    provider: 'claude',
+                    conversationId: id,
+                    role: item.kind,
+                    ...(item.createdAt ? { createdAt: item.createdAt } : {}),
+                    text: item.text,
+                  });
+                }
               }
-            }
-            if (msgs.length) {
-              this.deps.store.upsertMessages(msgs);
-              const lastAssistant = [...msgs].reverse().find(m => m.role === 'assistant');
-              const lastUser = [...msgs].reverse().find(m => m.role === 'user');
-              summary = (lastAssistant?.text ?? lastUser?.text ?? '').replace(/\s+/g, ' ').slice(0, 160);
+              if (msgs.length) {
+                this.deps.store.upsertMessages(msgs);
+                const lastAssistant = [...msgs].reverse().find(m => m.role === 'assistant');
+                const lastUser = [...msgs].reverse().find(m => m.role === 'user');
+                summary = (lastAssistant?.text ?? lastUser?.text ?? '').replace(/\s+/g, ' ').slice(0, 160);
+              }
             }
           }
         }
@@ -278,7 +286,7 @@ export class ButlerIndexer {
           wslPath: s.project.wslPath,
           status,
           updatedAt: s.updatedAt,
-          ...(needsHistory ? { lastIndexedAt: nowIso, lastSignature: sig } : {}),
+          ...(indexedOk ? { lastIndexedAt: nowIso, lastSignature: sig } : {}),
           ...(summary ? { summary } : {}),
           pendingCount: 0,
         });
@@ -324,32 +332,37 @@ export class ButlerIndexer {
         const sig = `${updatedAt}:${status}`;
         const needsHistory = deepCount < 8 && existing?.lastSignature !== sig;
         let summary = existing?.summary;
+        let indexedOk = false;
         if (needsHistory) {
           deepCount++;
-          const itemsRes = asObj(await this.deps.codexBridge.request('thread/items/list', {
+          const rawRes = await this.deps.codexBridge.request('thread/items/list', {
             threadId: id,
             limit: 16,
-          }).catch(() => ({})));
-          const items = Array.isArray(itemsRes.data) ? itemsRes.data.map(asObj)
-            : Array.isArray(itemsRes.items) ? itemsRes.items.map(asObj) : [];
-          const msgs: StoredMessageInput[] = [];
-          for (let i = 0; i < items.length; i++) {
-            const parsed = extractCodexItemText(items[i]!);
-            if (!parsed) continue;
-            msgs.push({
-              id: asStr(items[i]!.id) || `idx-${i}`,
-              provider: 'codex',
-              conversationId: id,
-              role: parsed.role,
-              ...(items[i]!.createdAt ? { createdAt: toIso(items[i]!.createdAt, updatedAt) } : { createdAt: updatedAt }),
-              text: parsed.text,
-            });
-          }
-          if (msgs.length) {
-            this.deps.store.upsertMessages(msgs);
-            const lastAssistant = [...msgs].reverse().find(m => m.role === 'assistant');
-            const lastUser = [...msgs].reverse().find(m => m.role === 'user');
-            summary = (lastAssistant?.text ?? lastUser?.text ?? '').replace(/\s+/g, ' ').slice(0, 160);
+          }).catch(() => undefined);
+          if (rawRes !== undefined) {
+            indexedOk = true;
+            const itemsRes = asObj(rawRes);
+            const items = Array.isArray(itemsRes.data) ? itemsRes.data.map(asObj)
+              : Array.isArray(itemsRes.items) ? itemsRes.items.map(asObj) : [];
+            const msgs: StoredMessageInput[] = [];
+            for (let i = 0; i < items.length; i++) {
+              const parsed = extractCodexItemText(items[i]!);
+              if (!parsed) continue;
+              msgs.push({
+                id: asStr(items[i]!.id) || `idx-${i}`,
+                provider: 'codex',
+                conversationId: id,
+                role: parsed.role,
+                ...(items[i]!.createdAt ? { createdAt: toIso(items[i]!.createdAt, updatedAt) } : { createdAt: updatedAt }),
+                text: parsed.text,
+              });
+            }
+            if (msgs.length) {
+              this.deps.store.upsertMessages(msgs);
+              const lastAssistant = [...msgs].reverse().find(m => m.role === 'assistant');
+              const lastUser = [...msgs].reverse().find(m => m.role === 'user');
+              summary = (lastAssistant?.text ?? lastUser?.text ?? '').replace(/\s+/g, ' ').slice(0, 160);
+            }
           }
         }
         this.deps.store.upsertConversation({
@@ -360,7 +373,7 @@ export class ButlerIndexer {
           ...(cwd ? { cwd } : {}),
           status,
           updatedAt,
-          ...(needsHistory ? { lastIndexedAt: nowIso, lastSignature: sig } : {}),
+          ...(indexedOk ? { lastIndexedAt: nowIso, lastSignature: sig } : {}),
           ...(summary ? { summary } : {}),
           pendingCount: 0,
         });

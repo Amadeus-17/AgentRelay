@@ -149,4 +149,28 @@ describe('pc-read-watcher', () => {
     expect(dismiss).toHaveBeenCalledWith('antigravity', '978dfc01');
     watcher.close();
   });
+
+  it('uses exact active thread ID without fuzzy-dismissing sibling Codex threads and fails closed when idleMs is absent', async () => {
+    const unread: RecentNotification[] = [
+      { id: 'c1', provider: 'codex', conversationId: 'thr_1', title: '实验分析报告', kind: 'completed', revision: 'r1', at: 100 },
+      { id: 'c2', provider: 'codex', conversationId: 'thr_2', title: '实验分析报告', kind: 'completed', revision: 'r2', at: 101 },
+    ];
+    expect(matchReadConversations(
+      { processName: 'Codex', windowTitle: '实验分析报告', codexActiveTitle: '实验分析报告', codexActiveThreadId: 'thr_1' },
+      unread,
+    )).toEqual([{ provider: 'codex', conversationId: 'thr_1' }]);
+
+    const dismiss = vi.fn();
+    const watcher = createPcReadWatcher({
+      getUnread: () => unread,
+      dismiss,
+      probe: async () => ({ processName: 'Codex', windowTitle: '实验分析报告', codexActiveThreadId: 'thr_1' }),
+      intervalMs: 60_000,
+      clock: () => 50_000,
+      readSideLookup: async () => ({ parentBySide: new Map(), titleById: new Map() }),
+    });
+    await watcher.tick();
+    expect(dismiss).not.toHaveBeenCalled();
+    watcher.close();
+  });
 });

@@ -1,14 +1,15 @@
 import type { AppUpdate } from '../app-update';
 import { AppUpdateBanner } from './AppUpdateBanner';
-import { useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import type { ConversationRef, ProviderId } from '../conversation-ref';
 import { ChoiceSheet } from './ChoiceSheet';
-import { ButlerView } from './ButlerView';
 import { Chat } from './Chat';
 import { Drawer } from './Drawer';
 import { Pairing, RestoringPairing, Settings } from './Pairing';
 import { Workbench } from './Workbench';
 import { UsagePage, type LocalUsageView } from './UsagePage';
+
+const ButlerView = lazy(() => import('./ButlerView').then(m => ({ default: m.ButlerView })));
 import type {
   AgentCreationActions, AgentCardModel, ChatActions, ChatModel, LinkInfo, PairingActions, SettingsActions, ThreadSummaryModel,
 } from './types';
@@ -100,9 +101,11 @@ export function DeskDuoUI(props: DeskDuoUIProps) {
   if (settings) {
     body = <Settings update={props.update} link={link} actions={props.settings} onBack={() => setSettings(false)} />;
   } else if (butlerOpen && !selected) {
-    body = <ButlerView origin={props.usageOrigin} connected={link.phase === 'connected'}
-      onBack={() => setButlerOpen(false)}
-      onOpenConversation={ref => { setButlerOpen(false); onSelect(ref); }} />;
+    body = <Suspense fallback={<div className="dd-page"><p className="dd-notice">正在连接 Amadeus 终端…</p></div>}>
+      <ButlerView origin={props.usageOrigin} connected={link.phase === 'connected'}
+        onBack={() => setButlerOpen(false)}
+        onOpenConversation={ref => { setButlerOpen(false); onSelect(ref); }} />
+    </Suspense>;
   } else if (statistics && !selected) {
     body = <UsagePage origin={props.usageOrigin} usage={props.usage} onBack={() => setStatistics(false)} />;
   } else if (selected && chat && chatActions) {

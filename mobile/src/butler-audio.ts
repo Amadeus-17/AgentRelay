@@ -138,6 +138,9 @@ export function useAmadeusVoiceClips(
   const decodedCacheRef = useRef<Map<string, AudioBuffer>>(new Map());
   const activeSourceRef = useRef<AudioBufferSourceNode | null>(null);
   const rafRef = useRef<number>(0);
+  const playSeqRef = useRef<number>(0);
+  const mutedRef = useRef<boolean>(muted);
+  mutedRef.current = muted;
   const lastPickRef = useRef<Partial<Record<VoiceClipSlot, string>>>({});
   const mouthCbRef = useRef(onMouthLevel);
   mouthCbRef.current = onMouthLevel;
@@ -154,6 +157,7 @@ export function useAmadeusVoiceClips(
   useEffect(() => { void reload(); }, [reload]);
 
   const stop = useCallback(() => {
+    playSeqRef.current++;
     if (rafRef.current) {
       cancelAnimationFrame(rafRef.current);
       rafRef.current = 0;
@@ -171,18 +175,20 @@ export function useAmadeusVoiceClips(
   }, [stop]);
 
   const setMuted = useCallback((next: boolean) => {
+    mutedRef.current = next;
     setMutedState(next);
     if (next) stop();
     try { localStorage.setItem(MUTE_KEY, next ? '1' : '0'); } catch { /* ignore */ }
   }, [stop]);
 
   const play = useCallback(async (slot: VoiceClipSlot) => {
-    if (muted) return false;
+    if (mutedRef.current) return false;
     const customCandidates = customClipsRef.current.filter(c => c.slot === slot);
     const builtinUrls = syncedPackRef.current[slot] ?? [];
     if (!customCandidates.length && !builtinUrls.length) return false;
 
     stop();
+    const seq = playSeqRef.current;
     try {
       const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       if (!AudioCtx) return false;
@@ -191,6 +197,7 @@ export function useAmadeusVoiceClips(
       if (ctx.state === 'suspended') {
         await ctx.resume().catch(() => {});
       }
+      if (playSeqRef.current !== seq || mutedRef.current) return false;
 
       let decoded: AudioBuffer;
       if (customCandidates.length > 0) {
@@ -214,6 +221,7 @@ export function useAmadeusVoiceClips(
           decodedCacheRef.current.set(chosenUrl, decoded);
         }
       }
+      if (playSeqRef.current !== seq || mutedRef.current) return false;
 
       const source = ctx.createBufferSource();
       source.buffer = decoded;

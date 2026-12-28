@@ -79,4 +79,27 @@ describe('buildReferencedConversationsPrompt', () => {
     expect(prompt).toContain('读取范围：全部近期对话');
     expect(prompt).toContain('【后续任务】');
   });
+
+  it('never truncates the user prompt even when many referenced conversations exceed maxChars', () => {
+    const many = flattenReferableConversations(Array.from({ length: 30 }, (_, i) =>
+      makeThread({
+        id: `00000000-0000-4000-8000-${String(i).padStart(12, '0')}`,
+        agent: 'antigravity',
+        title: `很长的科研实验对话标题编号-${i}-用于测试长度溢出`,
+        updatedAt: 5000 - i,
+        state: 'idle',
+        project: 'universal',
+      }),
+    ));
+    const userInstruction = '这是最核心的用户指令，无论引用多少个对话都绝对不能被截断_UNIQUE_TAIL_MARKER';
+    const prompt = buildReferencedConversationsPrompt({
+      userText: userInstruction,
+      selected: many,
+      readAll: false,
+      maxChars: 600,
+    });
+    expect(prompt).toContain(userInstruction);
+    expect(prompt).toContain('省略');
+    expect(prompt.length).toBeLessThanOrEqual(600);
+  });
 });

@@ -130,6 +130,7 @@ const DEFAULT_CONFIG: ButlerConfig = {
 export class ButlerStore {
   private readonly db: SqliteDatabase;
   private ftsAvailable = false;
+  private hiddenIdsCache: Partial<Record<'claude' | 'antigravity', Set<string>>> = {};
 
   constructor(filePath: string) {
     if (filePath !== ':memory:') {
@@ -237,6 +238,11 @@ export class ButlerStore {
     this.db.close();
   }
 
+  private invalidateHiddenCache(key: string) {
+    if (key === 'hidden_claude_ids' || key === 'claude_session_id') delete this.hiddenIdsCache.claude;
+    if (key === 'hidden_antigravity_ids' || key === 'ag_conversation_id') delete this.hiddenIdsCache.antigravity;
+  }
+
   getMeta(key: string): string | undefined {
     const row = this.db.prepare('SELECT value FROM meta WHERE key = ?').get(key);
     return typeof row?.value === 'string' ? row.value : undefined;
@@ -245,13 +251,17 @@ export class ButlerStore {
   setMeta(key: string, value: string) {
     this.db.prepare('INSERT INTO meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
       .run(key, value);
+    this.invalidateHiddenCache(key);
   }
 
   deleteMeta(key: string) {
     this.db.prepare('DELETE FROM meta WHERE key = ?').run(key);
+    this.invalidateHiddenCache(key);
   }
 
   getHiddenIds(provider: 'claude' | 'antigravity'): Set<string> {
+    const cached = this.hiddenIdsCache[provider];
+    if (cached) return cached;
     const raw = this.getMeta(`hidden_${provider}_ids`);
     const ids = new Set<string>();
     const active = this.getMeta(provider === 'claude' ? 'claude_session_id' : 'ag_conversation_id');
@@ -264,12 +274,13 @@ export class ButlerStore {
         }
       } catch { /* ignore */ }
     }
+    this.hiddenIdsCache[provider] = ids;
     return ids;
   }
 
   registerHiddenId(provider: 'claude' | 'antigravity', id: string) {
     const normalized = id.toLowerCase();
-    const current = this.getHiddenIds(provider);
+    const current = new Set(this.getHiddenIds(provider));
     current.add(normalized);
     this.setMeta(`hidden_${provider}_ids`, JSON.stringify([...current].slice(-64)));
     // Purge any accidental indexed entries for this butler-owned conversation.

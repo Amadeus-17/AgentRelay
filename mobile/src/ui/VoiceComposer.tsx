@@ -24,6 +24,8 @@ export function useVoiceComposer(target: ConversationRef, enabled: boolean, draf
   const [seconds, setSeconds] = useState(0);
   const session = useRef<AbortController | null>(null);
   const recorder = useRef<Recorder | null>(null);
+  const phaseRef = useRef<Phase>('idle');
+  phaseRef.current = phase;
   const latest = useRef({ draft, change });
   const current = useRef<VoiceDraft | undefined>(undefined);
   const started = useRef(0);
@@ -54,7 +56,8 @@ export function useVoiceComposer(target: ConversationRef, enabled: boolean, draf
   }
   useLayoutEffect(() => () => cancelWork(), []);
   useEffect(() => {
-    if (!enabled && session.current) dismiss();
+    // Never abort an active local recording on a brief gateway reconnect flicker.
+    if (!enabled && session.current && phaseRef.current !== 'recording') dismiss();
   }, [enabled]);
   useEffect(() => {
     if (phase !== 'recording') return;

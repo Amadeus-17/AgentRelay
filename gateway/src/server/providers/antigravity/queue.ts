@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { maxPrompt, uuid } from './state.js';
 
@@ -36,7 +36,9 @@ export class QueueStore {
       const head = items[0];
       if (head?.status !== 'dispatching') continue;
       let delivered = false;
+      let requestExists = false;
       if (head.opId && uuid.test(head.opId)) {
+        requestExists = existsSync(path.join(directory, 'requests', head.opId + '.json'));
         try {
           const receipt = JSON.parse(readFileSync(path.join(directory, 'receipts', head.opId + '.json'), 'utf8'));
           delivered = receipt.opId === head.opId && ['accepted', 'applied'].includes(receipt.status);
@@ -45,7 +47,9 @@ export class QueueStore {
         }
       }
       if (delivered) this.complete(id, head.id);
-      else this.requeue(id, head.id);
+      // If the request file was already exposed to the Sidecar, keep dispatching with the SAME opId
+      // so dispatch() polls its existing receipt/expiry instead of duplicating with a brand-new opId.
+      else if (!requestExists) this.requeue(id, head.id);
     }
   }
 
@@ -68,10 +72,16 @@ export class QueueStore {
     }
   }
 
-  enqueue(id: string, text: unknown) {
+  enqueue(id: string, text: unknown, clientId?: unknown) {
     const items = this.list(id);
+    const validText = validate(text);
+    const key = typeof clientId === 'string' && uuid.test(clientId) ? clientId.toLowerCase() : undefined;
+    if (key) {
+      const existing = items.find(row => row.id === key);
+      if (existing) return { ...existing };
+    }
     if (items.length >= 20) throw new QueueError('待发队列最多 20 条。');
-    const item = { id: randomUUID(), text: validate(text), createdAt: new Date(this.clock()).toISOString(), status: 'queued' as const };
+    const item = { id: key ?? randomUUID(), text: validText, createdAt: new Date(this.clock()).toISOString(), status: 'queued' as const };
     this.commit(id, [...items, item]);
     return { ...item };
   }

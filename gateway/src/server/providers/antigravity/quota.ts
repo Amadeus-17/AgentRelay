@@ -65,9 +65,9 @@ export function readQuotaSnapshot(input: unknown, now: number): AntigravityQuota
       if (!minutes || typeof remaining !== 'number' || !Number.isFinite(remaining) || remaining < 0 || remaining > 1) continue;
       const key = label + '/' + minutes;
       if (seen.has(key)) continue;
-      seen.add(key);
       const resetTime = typeof reset === 'string' && reset.endsWith('Z') ? utc(reset) : undefined;
       if (resetTime && Date.parse(resetTime) <= now) continue;
+      seen.add(key);
       bars.push({ label, minutes, usedPercent: Math.round((1 - remaining) * 10_000) / 100,
         ...(resetTime ? { resetsAt: Math.floor(Date.parse(resetTime) / 1000) } : {}) });
     }
@@ -240,16 +240,19 @@ function snapshotCandidates(input: unknown): LocalWindowCandidate[] {
   return out;
 }
 
-function selectLocalBars(candidates: LocalWindowCandidate[], now: number): Bars {
+function selectLocalBars(candidates: LocalWindowCandidate[], now: number): { bars: Bars; observedAtMs: number } {
   const sorted = [...candidates].sort((a, b) => b.time - a.time || b.reset - a.reset);
   const activeAccount = sorted[0]?.account;
-  if (!activeAccount) return [];
+  if (!activeAccount) return { bars: [], observedAtMs: 0 };
   const bars: Bars = [];
+  let observedAtMs = 0;
   for (const sample of sorted) {
     if (sample.account !== activeAccount) continue;
+    const before = bars.length;
     addWindow(bars, sample.label, sample.minutes, sample.fraction, sample.reset, now);
+    if (bars.length > before && sample.time > observedAtMs) observedAtMs = sample.time;
   }
-  return bars;
+  return { bars, observedAtMs };
 }
 
 async function latestModels(directory: string) {
@@ -272,16 +275,19 @@ async function latestModels(directory: string) {
 
 export async function readLocalQuota(profile: string | undefined, directory: string, now: number): Promise<AntigravityQuota | null> {
   let bars: Bars = [];
+  let observedAtMs = 0;
   if (profile && path.isAbsolute(profile)) {
     const ptDir = path.join(profile, '.gemini', 'antigravity', 'plugin_data', 'agy-powertools');
     const [snapshotsRaw, samplesRaw] = await Promise.all([
       readLocal(path.join(ptDir, 'quota-snapshots.json'), profile, 2 << 20).then(JSON.parse).catch(() => null),
       readLocal(path.join(ptDir, 'quota-samples.json'), profile, 8 << 20).then(JSON.parse).catch(() => null),
     ]);
-    bars = selectLocalBars([
+    const selected = selectLocalBars([
       ...(snapshotsRaw ? snapshotCandidates(snapshotsRaw) : []),
       ...(samplesRaw ? sampleCandidates(samplesRaw) : []),
     ], now);
+    bars = selected.bars;
+    observedAtMs = selected.observedAtMs;
   }
   if (bars.filter(b => b.minutes === 300).length < 2) {
     for (const model of await latestModels(path.join(directory, 'receipts')).catch(() => [])) {
@@ -316,7 +322,16 @@ export function createAntigravityQuotaReader({ clock = Date.now, run = officialU
     pending = { scope, result };
     const value = await result;
     if (pending?.result === result) {
-      cache = { scope, until: clock() + (value ? 120_000 : 30_000), value };
+      const now = clock();
+      let until = now + (value ? 120_000 : 30_000);
+      if (value) {
+        for (const bar of value.bars) {
+          if (typeof bar.resetsAt === 'number' && Number.isFinite(bar.resetsAt)) {
+            until = Math.min(until, bar.resetsAt * 1000);
+          }
+        }
+      }
+      cache = { scope, until, value };
       pending = undefined;
     }
     return value;

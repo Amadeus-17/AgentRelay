@@ -44,6 +44,7 @@ async function codexTitle(id: string, resolveMeta: ResolveMeta, allowTimeout = f
 export class RecentNotifications {
   private items: RecentNotification[] = [];
   private dismissed: DismissedNotification[] = [];
+  private readonly seenIds = new Map<string, number>();
 
   private readonly active = new Set<string>();
   private readonly pendingApprovals = new Map<string, string>();
@@ -82,6 +83,10 @@ export class RecentNotifications {
     }
     while (this.dismissed.length && (this.dismissed.length > this.maxItems || this.dismissed[0]!.at <= now - this.maxAgeMs)) {
       this.dismissed.shift();
+    }
+    for (const [id, at] of this.seenIds) {
+      if (at <= now - this.maxAgeMs || this.seenIds.size > this.maxItems * 2) this.seenIds.delete(id);
+      else break;
     }
   }
 
@@ -122,12 +127,18 @@ export class RecentNotifications {
   }
 
   record(entry: RecentNotification): boolean {
-    this.prune(Date.now());
-    if (this.has(entry.id)) return false;
-    this.items.push(entry);
+    const now = Date.now();
+    this.prune(now);
+    if (this.has(entry.id) || (entry.kind !== 'approval' && this.seenIds.has(entry.id))) return false;
+    // Prevent same-millisecond collision when a completion is recorded right after an approval dismiss.
+    const sameConvDismiss = this.dismissed.find(d => d.provider === entry.provider && d.conversationId === entry.conversationId);
+    const at = sameConvDismiss && entry.at <= sameConvDismiss.at ? sameConvDismiss.at + 1 : entry.at;
+    const stamped = at === entry.at ? entry : { ...entry, at };
+    if (stamped.kind !== 'approval') this.seenIds.set(stamped.id, stamped.at);
+    this.items.push(stamped);
     this.items.sort((a, b) => a.at - b.at);
-    this.prune(Date.now());
-    this.onRecorded?.(entry);
+    this.prune(now);
+    this.onRecorded?.(stamped);
     return true;
   }
 
@@ -278,7 +289,7 @@ export class RecentNotifications {
     const revision = string(turn.id);
     const kind = turn.status;
     if (!conversationId || !revision || p.suppressNotification === true || (kind !== 'completed' && kind !== 'failed')) return;
-    const title = await codexTitle(conversationId, resolveMeta);
+    const title = await codexTitle(conversationId, resolveMeta, true);
     if (!title) return;
     this.record({ id: 'codex:' + conversationId + ':' + revision, provider: 'codex', conversationId, title, kind, revision, at: Date.now() });
   }

@@ -197,17 +197,17 @@ try {
         Copy-Item -Path "$WorkDir\$dir\*" -Destination "$SyncDir\$dir" -Recurse -Force
     }
     Copy-Item -LiteralPath $apk -Destination "$SyncDir\AgentRelay-release.apk" -Force
-    $stage = 'publish'
-    Set-AtomicFile $pending "$ReleaseDir\$name"
-    Set-AtomicFile $manifest "$ReleaseDir\release.json"
-    Get-ChildItem -LiteralPath $ReleaseDir -File | Where-Object {
-        $_.Name -match '^AgentRelay-v\d+\.\d+\.\d+-b\d+\.apk$' -and $_.Name -ne $name
-    } | ForEach-Object { Remove-Item -LiteralPath $_.FullName }
-
     $stage = 'gateway restart'
     Stop-ScheduledTask -TaskName AgentRelayGateway -ErrorAction SilentlyContinue | Out-Null
     $portPids = (Get-NetTCPConnection -LocalPort 4545,4546 -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique)
-    foreach ($portPid in $portPids) { Stop-Process -Id $portPid -Force -ErrorAction SilentlyContinue }
+    foreach ($portPid in $portPids) {
+        $procInfo = Get-CimInstance Win32_Process -Filter "ProcessId = $portPid" -ErrorAction SilentlyContinue
+        if ($procInfo -and $procInfo.Name -eq 'node.exe' -and $procInfo.CommandLine -match '(?:dist-server|agentrelay|deskduo)') {
+            Stop-Process -Id $portPid -Force -ErrorAction SilentlyContinue
+        } elseif ($procInfo) {
+            throw "Refusing to stop unexpected process on port 4545/4546: PID=$portPid ($($procInfo.Name))"
+        }
+    }
     for ($i = 0; $i -lt 20 -and (Get-ScheduledTask -TaskName AgentRelayGateway).State -eq 'Running'; $i++) {
         Start-Sleep -Milliseconds 500
     }
@@ -225,6 +225,13 @@ try {
     if (!$healthy) { throw 'Health timeout' }
     $stage = 'Antigravity sidecar restart'
     Sync-AntigravityRuntime
+    # Publish release.json and prune old APKs ONLY after Gateway & Sidecar health checks pass.
+    $stage = 'publish'
+    Set-AtomicFile $pending "$ReleaseDir\$name"
+    Set-AtomicFile $manifest "$ReleaseDir\release.json"
+    Get-ChildItem -LiteralPath $ReleaseDir -File | Where-Object {
+        $_.Name -match '^AgentRelay-v\d+\.\d+\.\d+-b\d+\.apk$' -and $_.Name -ne $name
+    } | ForEach-Object { Remove-Item -LiteralPath $_.FullName }
     [ordered]@{ versionCode = $code; versionName = $version; file = $name; size = $size
         sha256 = $hash; publishedAt = $release.publishedAt; gatewayHealthy = $healthy } | ConvertTo-Json
 } catch {

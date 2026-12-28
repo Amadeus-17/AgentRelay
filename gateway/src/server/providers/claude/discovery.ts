@@ -184,7 +184,7 @@ export interface Session {
   project: { id: string; name: string; path: string; wslPath: string }; latest: Partial<ReturnType<typeof claudeMetrics>> & Pick<Meta, 'model' | 'usage'>;
 }
 type DiscoveryOptions = {
-  id?: string | undefined; projectsRoots?: string[] | undefined; knownFile?: string | undefined; now?: number;
+  id?: string | undefined; projectsRoots?: string[] | undefined; knownFile?: string | undefined; now?: number; strict?: boolean;
 };
 type Scan = { key: string; promise: Promise<Session[]>; expires: number; rows?: Session[] };
 let fullScan: Scan | undefined;
@@ -192,7 +192,7 @@ let fullScan: Scan | undefined;
 export function invalidateClaudeDiscoveryCache() { fullScan = undefined; }
 
 export function discoverClaude(options: DiscoveryOptions = {}) {
-  if (options.id !== undefined || options.projectsRoots) return scanClaude(options);
+  if (options.id !== undefined || options.projectsRoots || options.strict) return scanClaude(options);
   const key = JSON.stringify([distro(), process.env.DESKDUO_CLAUDE_PROJECTS_ROOT, process.env.DESKDUO_CLAUDE_WSL_USER]);
   const now = options.now ?? Date.now();
   if (fullScan?.key === key && now < fullScan.expires) return fullScan.promise;
@@ -245,18 +245,35 @@ async function scanClaude(options: DiscoveryOptions) {
   }
   const jobs: Array<() => Promise<void>> = [];
   const result = new Map<string, Session>();
-  for (const root of options.projectsRoots ?? await defaultRoots()) for (const dir of await dirs(root)) {
-    const folder = path.join(root, dir.name);
-    for (const entry of await readdir(folder, { withFileTypes: true }).catch(() => [])) {
-      const id = entry.name.slice(0, -6).toLowerCase();
-      if (!entry.isFile() || !entry.name.endsWith('.jsonl') || !uuid.test(id) || options.id && options.id !== id) continue;
-      jobs.push(async () => {
-        try {
-          const session = await readSession(id, path.join(folder, entry.name), now);
-          if (session && (!result.has(id) || result.get(id)!.updatedAt < session.updatedAt)) result.set(id, session);
-        } catch { /* A distro can stop or a transcript can rotate during discovery. */ }
-      });
+  const roots = options.projectsRoots ?? await defaultRoots();
+  if (options.strict && !roots.length) {
+    throw new Error('claude_roots_unavailable');
+  }
+  let readableRoots = 0;
+  for (const root of roots) {
+    let entries;
+    try {
+      entries = (await readdir(root, { withFileTypes: true })).filter(d => d.isDirectory());
+      readableRoots++;
+    } catch {
+      continue;
     }
+    for (const dir of entries) {
+      const folder = path.join(root, dir.name);
+      for (const entry of await readdir(folder, { withFileTypes: true }).catch(() => [])) {
+        const id = entry.name.slice(0, -6).toLowerCase();
+        if (!entry.isFile() || !entry.name.endsWith('.jsonl') || !uuid.test(id) || options.id && options.id !== id) continue;
+        jobs.push(async () => {
+          try {
+            const session = await readSession(id, path.join(folder, entry.name), now);
+            if (session && (!result.has(id) || result.get(id)!.updatedAt < session.updatedAt)) result.set(id, session);
+          } catch { /* A distro can stop or a transcript can rotate during discovery. */ }
+        });
+      }
+    }
+  }
+  if (options.strict && readableRoots === 0) {
+    throw new Error('claude_roots_unreadable');
   }
   let cursor = 0;
   async function worker() {

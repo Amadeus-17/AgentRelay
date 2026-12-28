@@ -1,4 +1,4 @@
-import { appendFile, link, lstat, mkdir, readFile, readdir, realpath, rename, rmdir, stat, unlink, writeFile } from 'node:fs/promises';
+import { appendFile, link, lstat, mkdir, open, readFile, readdir, realpath, rename, rmdir, stat, unlink, writeFile } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { homedir, tmpdir } from 'node:os';
@@ -18,6 +18,8 @@ const qaModels = new Set(['claude-sonnet-5-5-low', 'claude-sonnet-5-5-medium', '
 
 const windowsCommandMaxUnits = 32_767;
 const hookDiagnosticsMaxBytes = 256 * 1024;
+const maxEventsTailBytes = 4 * 1024 * 1024;
+const eventsCache = new Map();
 
 async function installedStateFor(localAppData) {
   return path.join(await realpath(localAppData), 'DeskDuo', 'AntigravityBridge');
@@ -118,7 +120,8 @@ async function enabled({ state, project, scope, installationId, enabledAt }) {
 
 async function locked(state, action, name = '.bridge-lock') {
   const lock = path.join(state, name);
-  const deadline = Date.now() + 1000;
+  const staleLockMs = 4_000;
+  const deadline = Date.now() + 5_000;
   for (;;) {
     try { await mkdir(lock); break; }
     catch (error) {
@@ -127,7 +130,7 @@ async function locked(state, action, name = '.bridge-lock') {
         if (err.code !== 'ENOENT') throw err;
       });
       if (!info) continue;
-      if (info.isDirectory() && Date.now() - info.mtimeMs > 15_000) {
+      if (info.isDirectory() && Date.now() - info.mtimeMs > staleLockMs) {
         await rmdir(lock).catch(() => {});
         continue;
       }
@@ -135,7 +138,7 @@ async function locked(state, action, name = '.bridge-lock') {
     }
   }
   try { return await action(); }
-  finally { await rmdir(lock); }
+  finally { await rmdir(lock).catch(() => {}); }
 }
 
 async function writeHookDiagnostic(configFile, row) {
@@ -164,11 +167,96 @@ async function writeHookDiagnostic(configFile, row) {
   }, '.hook-diagnostics-lock');
 }
 
+function parseEventLines(chunk, target) {
+  for (const line of chunk.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === 'object') target.push(parsed);
+    } catch { /* Skip corrupt or truncated JSONL lines so one bad line never bricks hooks/sidecar. */ }
+  }
+}
+
 async function readEvents(state) {
-  let data;
-  try { data = await readFile(path.join(state, 'events.jsonl'), 'utf8'); }
-  catch (error) { if (error.code === 'ENOENT') return []; throw error; }
-  return data.split('\n').filter(Boolean).map(line => JSON.parse(line));
+  const file = path.join(state, 'events.jsonl');
+  let info;
+  try { info = await stat(file); }
+  catch (error) {
+    if (error.code === 'ENOENT') {
+      eventsCache.delete(state);
+      return [];
+    }
+    throw error;
+  }
+  const cached = eventsCache.get(state);
+  if (cached && cached.size === info.size && cached.mtimeMs === info.mtimeMs) {
+    return cached.events;
+  }
+  // Incremental tail read when file only grew (normal append-only path).
+  if (cached && info.size > cached.size && info.size - cached.offset <= maxEventsTailBytes) {
+    const deltaBytes = info.size - cached.offset;
+    const handle = await open(file, 'r');
+    try {
+      const buf = Buffer.allocUnsafe(deltaBytes);
+      const { bytesRead } = await handle.read(buf, 0, deltaBytes, cached.offset);
+      const combined = cached.carry + buf.subarray(0, bytesRead).toString('utf8');
+      const lastNewline = combined.lastIndexOf('\n');
+      const complete = lastNewline >= 0 ? combined.slice(0, lastNewline) : '';
+      const carry = lastNewline >= 0 ? combined.slice(lastNewline + 1) : combined;
+      const nextEvents = cached.events.slice();
+      if (complete) parseEventLines(complete, nextEvents);
+      // Keep memory bounded proportionally to the 4MB tail window.
+      if (nextEvents.length > 25_000) nextEvents.splice(0, nextEvents.length - 20_000);
+      eventsCache.set(state, { size: info.size, mtimeMs: info.mtimeMs, offset: cached.offset + bytesRead, carry, events: nextEvents });
+      return nextEvents;
+    } finally {
+      await handle.close();
+    }
+  }
+  // Cold read or truncated/rotated file: read up to the last 4MB (aligned with Gateway's state.ts window).
+  const start = Math.max(0, info.size - maxEventsTailBytes);
+  const length = info.size - start;
+  const handle = await open(file, 'r');
+  try {
+    const buf = Buffer.allocUnsafe(length);
+    const { bytesRead } = await handle.read(buf, 0, length, start);
+    let text = buf.subarray(0, bytesRead).toString('utf8');
+    if (start > 0) {
+      const firstNl = text.indexOf('\n');
+      text = firstNl >= 0 ? text.slice(firstNl + 1) : '';
+    }
+    const lastNewline = text.lastIndexOf('\n');
+    const complete = lastNewline >= 0 ? text.slice(0, lastNewline) : '';
+    const carry = lastNewline >= 0 ? text.slice(lastNewline + 1) : text;
+    const events = [];
+    if (complete) parseEventLines(complete, events);
+    eventsCache.set(state, { size: info.size, mtimeMs: info.mtimeMs, offset: start + bytesRead, carry, events });
+    return events;
+  } finally {
+    await handle.close();
+  }
+}
+
+function requestPriority(mode) {
+  // User sends/stops/approvals always preempt background probes.
+  if (mode === 'native_pending' || mode === 'native_state') return 1;
+  return 0;
+}
+
+async function pruneOldOperations(state, maxAgeMs = 2 * 60 * 60_000) {
+  const cutoff = Date.now() - maxAgeMs;
+  for (const sub of ['requests', 'claims', 'receipts']) {
+    const dir = path.join(state, sub);
+    const entries = await readdir(dir).catch(() => []);
+    for (const name of entries) {
+      const full = path.join(dir, name);
+      const info = await stat(full).catch(() => undefined);
+      if (info?.isFile() && info.mtimeMs < cutoff) {
+        await unlink(full).catch(() => {});
+      }
+    }
+  }
 }
 
 async function readRequests(state, enabledAt) {
@@ -197,7 +285,10 @@ async function readRequests(state, enabledAt) {
       if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) throw error;
     }
   }
-  return queued.sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.opId.localeCompare(b.opId));
+  return queued.sort((a, b) =>
+    requestPriority(a.mode) - requestPriority(b.mode)
+    || a.createdAt.localeCompare(b.createdAt)
+    || a.opId.localeCompare(b.opId));
 }
 
 async function claim(state, opId) {
@@ -734,8 +825,11 @@ async function sidecar(cfg) {
   await refreshCreateProjects();
   await beat();
   const timer = setInterval(() => { void beat().catch(() => {}); }, 2000);
+  let nextPruneAt = Date.now() + 60_000;
+  let idleDelayMs = 40;
   try {
     while (await enabled(cfg)) {
+      const hadPending = (await readdir(path.join(cfg.state, 'requests')).catch(() => [])).length > 0;
       const created = await idleTick(
         cfg,
         cli,
@@ -750,7 +844,12 @@ async function sidecar(cfg) {
       );
       if (created) catalogue?.requestScan(created);
       if (catalogue) void catalogue.tick().catch(() => {});
-      await sleep(40);
+      if (Date.now() >= nextPruneAt) {
+        nextPruneAt = Date.now() + 60_000;
+        void pruneOldOperations(cfg.state).catch(() => {});
+      }
+      idleDelayMs = (created || hadPending) ? 40 : Math.min(200, idleDelayMs + 20);
+      await sleep(idleDelayMs);
     }
   } finally {
     clearInterval(timer);

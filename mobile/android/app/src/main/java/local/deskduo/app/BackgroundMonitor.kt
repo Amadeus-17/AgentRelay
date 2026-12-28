@@ -22,7 +22,7 @@ internal fun reconcileNotificationCursor(
 
 internal fun claimNotification(keys: JSONArray, key: String): Boolean {
     for (i in 0 until keys.length()) if (keys.optString(i) == key) return false
-    if (keys.length() >= 128) keys.remove(0)
+    if (keys.length() >= 256) keys.remove(0)
     keys.put(key)
     return true
 }
@@ -185,7 +185,7 @@ internal object BackgroundMonitor {
         if (!NotificationConversation("", provider, conversationId).isValid()) return
         val gateway = origin ?: gatewayOverride ?: ""
         recordServerDismissal(dismissedAt, "$provider:$conversationId", at)
-        TaskNotifications.dismiss(context, gateway, provider, conversationId)
+        TaskNotifications.dismiss(context, gateway, provider, conversationId, at)
     }
 
     private fun watching(context: Context, provider: String, id: String) =
@@ -330,8 +330,12 @@ internal object BackgroundMonitor {
         return if (prefs.contains("last_notification_at")) prefs.getLong("last_notification_at", 0L) else null
     }
 
-    fun deliverSingle(context: Context, item: JSONObject) {
-        deliverRecent(context, JSONArray().put(item), 0L, seedOnly = false)
+    @Synchronized fun deliverSingle(context: Context, item: JSONObject) {
+        val gateway = origin ?: return
+        if (!enabled(context) || !hasPermission(context)) return
+        // Never advance the HTTP catch-up cursor from a single live push so older missed items
+        // from a disconnect gap are still retrieved on the next /api/notifications/recent sync.
+        deliverItems(context, JSONArray().put(item), gateway)
     }
 
     @Synchronized fun deliverRecent(context: Context, items: JSONArray, serverNow: Long, seedOnly: Boolean, dismissed: JSONArray? = null) {
@@ -368,7 +372,7 @@ internal object BackgroundMonitor {
             val parentId = item.optString("parentId").takeIf { it.isNotBlank() }
             val at = deliverSingle(gateway, item, work::muted, { claim(context, it) },
                 { p, cid -> watching(context, p, cid) }) { event, title, p ->
-                TaskNotifications.post(context, event, title, gateway, p, parentId)
+                TaskNotifications.post(context, event, title, gateway, p, parentId, itemAt)
             }
             latest = maxOf(latest, at)
         }

@@ -145,14 +145,36 @@ export function buildReferencedConversationsPrompt(options: {
   const maxChars = options.maxChars ?? 3800;
   if (combined.length <= maxChars || readAll) return combined;
 
-  // Compact fallback when many conversations are selected so creation stays within prompt caps.
-  const compact: string[] = [
-    '请先调用并严格遵循 `cross-session-synthesis` 技能无截断读取以下指定对话，再完成后续任务：',
-    ...selected.map(item =>
-      `- [${AGENT_LABELS[item.agent]}] ${item.title.slice(0, 48)} | id=${item.id}${item.project ? ` (${item.project})` : ''}`),
-    '',
-    '【后续任务】',
-    task || '请基于上述对话完整原文进行汇总并给出下一步建议。',
-  ];
-  return compact.join('\n').slice(0, maxChars);
+  // Compact fallback when many conversations are selected: ALWAYS preserve the full user prompt
+  // first, and allocate the remaining character budget to referenced conversations.
+  const header = '请先调用并严格遵循 `cross-session-synthesis` 技能无截断读取以下指定对话，再完成后续任务：';
+  const tail = `\n\n【后续任务】\n${task || '请基于上述对话完整原文进行汇总并给出下一步建议。'}`;
+  const reservedNotice = '\n…（其余 999 个已选对话因长度上限省略）';
+  const budget = maxChars - header.length - tail.length;
+  if (budget <= 0) {
+    // Even if user's own prompt alone exceeds maxChars, never truncate the user's instruction.
+    const minimalRef = selected[0]
+      ? `（已附 ${selected.length} 个引用对话，首个 id=${selected[0].id}）\n\n`
+      : '';
+    return `${minimalRef}${task}`;
+  }
+  const refLines: string[] = [];
+  let used = 0;
+  let omitted = 0;
+  for (let i = 0; i < selected.length; i++) {
+    const item = selected[i]!;
+    const line = `- [${AGENT_LABELS[item.agent]}] ${item.title.slice(0, 48)} | id=${item.id}${item.project ? ` (${item.project})` : ''}`;
+    const remaining = selected.length - i - 1;
+    const reserve = remaining > 0 ? reservedNotice.length : 0;
+    if (used + 1 + line.length + reserve > budget) {
+      omitted = selected.length - i;
+      break;
+    }
+    refLines.push(line);
+    used += 1 + line.length;
+  }
+  if (omitted > 0) {
+    refLines.push(`…（其余 ${omitted} 个已选对话因长度上限省略）`);
+  }
+  return `${header}\n${refLines.join('\n')}${tail}`;
 }

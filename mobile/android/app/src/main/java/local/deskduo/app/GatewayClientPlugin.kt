@@ -57,6 +57,7 @@ class GatewayClientPlugin : Plugin() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val claudeCreation = Executors.newSingleThreadExecutor()
     private val providerExecutor = Executors.newFixedThreadPool(2)
+    private val providerWriteExecutor = Executors.newFixedThreadPool(2)
     private val mediaExecutor = Executors.newFixedThreadPool(2)
     private val voiceExecutor = Executors.newFixedThreadPool(2)
     private val transcriptions = java.util.concurrent.ConcurrentHashMap<String, okhttp3.Call>()
@@ -316,8 +317,14 @@ class GatewayClientPlugin : Plugin() {
                 failure.httpStatus?.let { put("httpStatus", it) }
             })
         }
+        val targetExecutor = if (action in setOf(
+                AntigravityAction.SEND, AntigravityAction.STOP_NEXT, AntigravityAction.CREATE,
+                AntigravityAction.CONTROL_SUBMIT,
+                AntigravityAction.QUEUE_ADD, AntigravityAction.QUEUE_UPDATE,
+                AntigravityAction.QUEUE_DELETE, AntigravityAction.QUEUE_REORDER,
+            )) providerWriteExecutor else providerExecutor
         try {
-            providerExecutor.execute {
+            targetExecutor.execute {
                 try {
                     val request = AntigravityRequest(action, call.data)
                     val session = secureStore.session()
@@ -675,8 +682,13 @@ class GatewayClientPlugin : Plugin() {
                 failure.httpStatus?.let { put("httpStatus", it) }
             })
         }
+        val targetExecutor = when {
+            action == ClaudeAction.CREATE && !chat -> claudeCreation
+            action == ClaudeAction.CREATE || action == ClaudeAction.SEND || action == ClaudeAction.STOP -> providerWriteExecutor
+            else -> providerExecutor
+        }
         try {
-            (if (action == ClaudeAction.CREATE) claudeCreation else providerExecutor).execute {
+            targetExecutor.execute {
                 try {
                     val request = ClaudeRequest(action, call.data, chat)
                     val session = secureStore.session()
@@ -1398,6 +1410,7 @@ class GatewayClientPlugin : Plugin() {
         readExecutor.shutdownNow()
         claudeCreation.shutdownNow()
         providerExecutor.shutdownNow()
+        providerWriteExecutor.shutdownNow()
         updateExecutor.shutdownNow()
         mediaExecutor.shutdownNow()
         transcriptions.values.forEach { it.cancel() }

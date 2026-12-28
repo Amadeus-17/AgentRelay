@@ -64,11 +64,24 @@ export function useChatGptList(channel: CodexChannel, origin: string | undefined
   return { rows, status, loading, refresh: () => refresh.current?.(), more: false, loadMore() {} };
 }
 
+function isDefiniteChatGptRejection(error: unknown): boolean {
+  const err = error as { code?: string; data?: { httpStatus?: number; definite?: boolean } } | null;
+  if (err?.data?.definite === true) return true;
+  const status = err?.data?.httpStatus;
+  if (typeof status === 'number' && status >= 400 && status < 500 && status !== 408 && status !== 429) return true;
+  return err?.code === 'OFFLINE' || err?.code === 'INVALID_REQUEST' || err?.code === 'SESSION_EXPIRED' || err?.code === 'GATEWAY_CHANGED';
+}
+
 export function useChatGptConversation(thread: ThreadSummaryModel, status?: ChatGptStatus, channel?: CodexChannel,
   onSent?: (id: string) => void) {
   const { gateway: origin, conversationId } = thread.ref;
   const [page, setPage] = useState<ChatGptHistory>();
   const [error, setError] = useState('');
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
   const draft = useMemo(() => openCodexDraft(origin, conversationId, 'chatgpt'), [origin, conversationId]);
   const current = useSyncExternalStore(draft.subscribe, draft.get, draft.get);
   const photos = providerImages(draft, origin, conversationId, 'chatgpt');
@@ -98,8 +111,9 @@ export function useChatGptConversation(thread: ThreadSummaryModel, status?: Chat
   const chat: ChatModel = {
     commands: status?.commands,
     draft: current.text, draftImages: current.images, imageOrigin: origin,
-    thread, messages: page?.items.map(claudeMessage) ?? [], running, working, ready,
-    notice: page?.items.at(-1)?.kind === 'thinking' ? page.items.at(-1)?.text : undefined,
+    thread, messages: page?.items.map(claudeMessage) ?? [], running, working, uncertain: current.uncertain, ready,
+    notice: current.uncertain ? '上次 ChatGPT 发送结果尚未确认，请刷新核对后再决定是否重发。'
+      : page?.items.at(-1)?.kind === 'thinking' ? page.items.at(-1)?.text : undefined,
     runningSince: Date.parse(page?.startedAt ?? '') || undefined, requests: [], showUsage: false,
     hasOlder: false, loadingOlder: false, loading: !page && !onSent && canRead && !error,
     error: error || (page?.completion?.status === 'failed' ? 'ChatGPT 生成失败或超时。' : ''),
@@ -107,27 +121,39 @@ export function useChatGptConversation(thread: ThreadSummaryModel, status?: Chat
     capabilities: { send: ready && !running, stop: running, approve: false, queue: false, steer: false },
   };
   const actions: ChatActions = {
-    draftChanged: draft.edit, ...photos.actions,
+    draftChanged: draft.edit,
+    acknowledgeDraft: clear => {
+      draft.acknowledge();
+      if (clear) {
+        draft.edit('');
+        draft.confirmImages(draft.get().images?.map(image => image.id));
+      }
+    },
+    ...photos.actions,
     answer() {}, loadOlder() {}, refresh: () => read.current?.(false),
     stop: () => gateway.stopChatGpt({ gateway: origin, conversationId }).then(() => read.current?.(true)),
     async send(text) {
-      if (!ready || working || running || (!text.trim() && !current.images?.length)) return false;
+      if (!ready || working || running || current.uncertain || (!text.trim() && !current.images?.length)) return false;
       const action = draft.begin(draft.get().text || text);
       if (!action) return false;
       try {
         const imagePaths = await photos.upload();
         const body = { gateway: origin, text, ...settings.turnOverrides, ...(imagePaths.length ? { imagePaths } : {}) };
+        action.dispatched();
         if (onSent) {
           const result = await gateway.createChatGptConversation(body);
           action.confirmed();
           remember(result.conversationId);
-          onSent(result.conversationId);
+          if (mounted.current) onSent(result.conversationId);
         } else {
           await gateway.sendChatGptMessage({ ...body, conversationId });
           action.confirmed();
           read.current?.(true);
         }
         return true;
+      } catch (err) {
+        if (!isDefiniteChatGptRejection(err)) action.uncertain();
+        throw err;
       } finally { action.finish(); }
     },
   };

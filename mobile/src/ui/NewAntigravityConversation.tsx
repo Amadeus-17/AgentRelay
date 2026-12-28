@@ -18,7 +18,7 @@ const rejectedBeforeCreation = new Set([
   'forbidden', 'project_not_verified', 'invalid_text', 'RATE_LIMIT', 'unsupported', 'unconfigured', 'create_unavailable',
 ]);
 type Pending = {
-  opId: string; projectId: string; text: string; draftText?: string; imageIds?: string[]; model: string; startedAt: number;
+  opId: string; projectId: string; text: string; draftText?: string; draftRevision?: number; imageIds?: string[]; model: string; startedAt: number;
   phase: 'submitting' | 'submitted' | 'unknown';
 };
 type Slot = { projectId?: string; pending?: Pending; draftId?: string };
@@ -69,17 +69,13 @@ export function readSelection(origin: string): Selection {
     const value: Selection | null = JSON.parse(localStorage.getItem(antigravityNewChatKey(origin)) ?? 'null');
     const previous = readSlot(value?.previous);
     const slot = readSlot(value ?? undefined);
-    const expired = value?.pending && !slot.pending;
-    const previousExpired = value?.previous?.pending && !previous.pending;
-    if (expired) {
-      clearDraft(origin, value);
-      slot.draftId = crypto.randomUUID();
-    }
-    if (previousExpired) clearDraft(origin, value.previous!);
+    const expired = Boolean(value?.pending && !slot.pending);
+    const previousExpired = Boolean(value?.previous?.pending && !previous.pending);
+    // Never auto-delete user drafts or attachments on timeout; only unlock the stale pending op.
     const selection = freshSelection({ ...slot, previous: previous.projectId && !previousExpired ? previous : undefined });
     if (expired || previousExpired) {
       try { localStorage.setItem(antigravityNewChatKey(origin), JSON.stringify(selection)); }
-      catch { /* Keep the clean selection in memory when storage is unavailable. */ }
+      catch { /* Keep the unlocked selection in memory when storage is unavailable. */ }
     }
     return selection;
   } catch { return {}; }
@@ -178,15 +174,28 @@ export function NewAntigravityConversation({ origin, connected, canCreate = true
     const { projectId } = pending;
     if (value.status === 'applied' || value.status === 'accepted') draft.confirmImages(pending.imageIds);
     if (value.status === 'applied') {
-      const currentText = draft.get().text.trim();
+      const state = draft.get();
+      const currentText = state.text.trim();
       const submittedDraft = pending.draftText ?? pending.text;
-      if (!currentText || currentText === pending.text || currentText === submittedDraft) {
+      const unchanged = pending.draftRevision !== undefined
+        ? draft.revision() === pending.draftRevision
+        : (!currentText || currentText === pending.text || currentText === submittedDraft);
+      if (unchanged && currentText) {
         draft.edit('');
       }
       draft.acknowledge();
       const cleanSlot: Selection = { projectId, draftId: crypto.randomUUID(), pending: undefined, previous: undefined };
-      try { localStorage.setItem(antigravityNewChatKey(origin), JSON.stringify(cleanSlot)); }
-      catch { /* Keep clean state in memory if storage is unavailable. */ }
+      try {
+        const storedRaw = localStorage.getItem(antigravityNewChatKey(origin));
+        const stored = storedRaw ? JSON.parse(storedRaw) as Selection : null;
+        if (!stored || stored.pending?.opId === pending.opId) {
+          localStorage.setItem(antigravityNewChatKey(origin), JSON.stringify(cleanSlot));
+        } else if (stored.previous?.pending?.opId === pending.opId) {
+          // User already switched to a newer draft; only strip the completed previous slot.
+          const { previous: _done, ...rest } = stored;
+          localStorage.setItem(antigravityNewChatKey(origin), JSON.stringify(rest));
+        }
+      } catch { /* Keep clean state in memory if storage is unavailable. */ }
       receipt.current = cleanSlot;
       if (mounted.current) {
         setSelection(cleanSlot);
@@ -265,6 +274,11 @@ export function NewAntigravityConversation({ origin, connected, canCreate = true
         setError('首条消息最多 4,000 字，且不能包含空字符。');
         return false;
       }
+      // Freeze draft snapshot BEFORE async photo upload so edits typed during upload are never wiped.
+      const snapshot = draft.get();
+      const rawDraftText = snapshot.text.trim();
+      const draftRevision = draft.revision();
+      const frozenImageIds = snapshot.images?.map(image => image.id);
       const action = draft.begin();
       if (!action) return false;
       let prompt: string;
@@ -272,9 +286,8 @@ export function NewAntigravityConversation({ origin, connected, canCreate = true
       finally { action.finish(); }
       if (!mounted.current) return false;
       if (prompt.length > maxPrompt) throw Error('首条消息含图片路径最多 4,000 字，草稿已保留。');
-      const rawDraftText = draft.get().text.trim();
-      const pending: Pending = { opId: crypto.randomUUID(), projectId, text: value, draftText: rawDraftText, model: modelId,
-        imageIds: current.images?.map(image => image.id),
+      const pending: Pending = { opId: crypto.randomUUID(), projectId, text: value, draftText: rawDraftText, draftRevision, model: modelId,
+        imageIds: frozenImageIds,
         phase: 'submitting', startedAt: Date.now() };
       if (!save({ projectId, pending }, true)) {
         setError('手机无法保存这次操作的记录，请稍后重试。草稿已保留。');

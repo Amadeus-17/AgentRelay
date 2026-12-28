@@ -47,14 +47,16 @@ function valid(value: unknown, now: number): value is SavedDraft {
 
 interface LiveDraft {
   state: Draft;
+  editRevision: number;
   listeners: Set<() => void>;
   origin: string;
   active?: { dispatched: boolean };
 }
 
-export function createCodexDrafts(storage?: DraftStorage, now = Date.now) {
+export function createCodexDrafts(storage?: DraftStorage, now = Date.now, debounceMs = 0) {
   const saved = new Map<string, SavedDraft>();
   const live = new Map<string, LiveDraft>();
+  let flushTimer: ReturnType<typeof setTimeout> | undefined;
   try {
     const raw = storage?.getItem(storageKey);
     if (raw && raw.length <= maxStorage) {
@@ -68,6 +70,10 @@ export function createCodexDrafts(storage?: DraftStorage, now = Date.now) {
   } catch { /* A damaged or unavailable store leaves drafts in memory. */ }
 
   function flush() {
+    if (flushTimer !== undefined) {
+      clearTimeout(flushTimer);
+      flushTimer = undefined;
+    }
     if (!storage) return;
     const kept = [...saved.values()].filter(item => valid(item, now()))
       .sort((a, b) => Number(b.dispatched || b.uncertain) - Number(a.dispatched || a.uncertain) || b.updatedAt - a.updatedAt)
@@ -85,6 +91,22 @@ export function createCodexDrafts(storage?: DraftStorage, now = Date.now) {
     } catch { /* The active draft is still available for the lifetime of the WebView. */ }
   }
 
+  function scheduleFlush(immediate: boolean) {
+    if (!storage) return;
+    if (immediate || debounceMs <= 0) {
+      flush();
+      return;
+    }
+    if (flushTimer !== undefined) clearTimeout(flushTimer);
+    flushTimer = setTimeout(flush, debounceMs);
+  }
+
+  if (debounceMs > 0 && typeof window !== 'undefined') {
+    const flushNow = () => { if (flushTimer !== undefined) flush(); };
+    window.addEventListener('pagehide', flushNow);
+    document.addEventListener('visibilitychange', () => { if (document.hidden) flushNow(); });
+  }
+
   flush();
   return {
     open(origin: string | undefined, threadId: string, provider: ProviderId = 'codex') {
@@ -96,11 +118,12 @@ export function createCodexDrafts(storage?: DraftStorage, now = Date.now) {
           text: restored.text, ...(restored.images?.length ? {images: restored.images} : {}),
           uncertain: restored.uncertain || restored.dispatched, working: false,
         } : empty,
+        editRevision: 0,
         listeners: new Set<() => void>(), origin: host,
       };
       live.set(key, entry);
       const get = () => entry.state;
-      const update = (next: Draft) => {
+      const update = (next: Draft, immediate = true) => {
         if (live.get(key) !== entry) return;
         const old = entry.state;
         entry.state = next;
@@ -112,9 +135,9 @@ export function createCodexDrafts(storage?: DraftStorage, now = Date.now) {
             if (previous?.text !== text || previous.uncertain !== next.uncertain || previous.dispatched !== dispatched
               || previous.images !== next.images) {
               saved.set(key, { origin: host, provider, threadId, text, images: next.images, uncertain: next.uncertain, dispatched, updatedAt: now() });
-              flush();
+              scheduleFlush(immediate);
             }
-          } else if (saved.delete(key)) flush();
+          } else if (saved.delete(key)) scheduleFlush(true);
         }
         if (next !== old) entry.listeners.forEach(listener => listener());
       };
@@ -129,11 +152,18 @@ export function createCodexDrafts(storage?: DraftStorage, now = Date.now) {
       };
       return {
         get,
+        revision() { return entry.editRevision; },
         subscribe(listener: () => void) {
           entry.listeners.add(listener);
           return () => { entry.listeners.delete(listener); };
         },
-        edit(text: string) { if (get().text !== text) update({ ...get(), text }); },
+        edit(text: string) {
+          const current = get();
+          if (current.text !== text) {
+            entry.editRevision++;
+            update({ ...current, text }, false);
+          }
+        },
         addImages(images: DraftImage[]) {
           const current = get();
           const combined = [...(current.images ?? []), ...images];
@@ -150,36 +180,43 @@ export function createCodexDrafts(storage?: DraftStorage, now = Date.now) {
           if (live.get(key) !== entry || entry.active) return;
           const action = { dispatched: false };
           entry.active = action;
-          const priorText = get().text;
-          const submitted = { ...get(), text: text ?? priorText, working: true };
-          update(submitted);
+          const prior = get();
+          const startRevision = entry.editRevision;
+          const submittedText = text ?? prior.text;
+          const displayText = text === undefined ? prior.text : (prior.text || text);
+          const submitted = { ...prior, text: displayText, working: true };
+          update(submitted, true);
           const active = () => entry.active === action && live.get(key) === entry;
           return {
-            dispatched() { if (active()) { action.dispatched = true; update(get()); } },
+            dispatched() { if (active()) { action.dispatched = true; update(get(), true); } },
             confirmed() {
               if (!active()) return;
               action.dispatched = false;
               const current = get();
-              if (text === undefined) { update(current); return; }
-              const unchanged = current === submitted
-                || current.text.trim() === submitted.text.trim()
-                || current.text.trim() === priorText.trim();
-              const next = { ...current, text: unchanged ? '' : current.text, uncertain: false };
+              if (text === undefined) { update(current, true); return; }
+              // Clear strictly by monotonic editRevision so editing A -> B -> A never wipes the user's newer draft.
+              const unchanged = entry.editRevision === startRevision;
+              if (unchanged && current.text) entry.editRevision++;
+              const next = {
+                ...current,
+                text: unchanged ? '' : current.text,
+                uncertain: false,
+              };
               if (submitted.images?.length) {
                 delete next.images;
                 void discardDraftImages(submitted.images, { gateway: host, provider, conversationId: threadId }).catch(() => {});
               }
-              update(next);
+              update(next, true);
             },
             uncertain() {
               if (!active()) return;
               action.dispatched = false;
-              update({ ...get(), text: get().text || submitted.text, uncertain: true });
+              update({ ...get(), text: get().text || submittedText, uncertain: true }, true);
             },
             finish() {
               if (!active()) return;
               entry.active = undefined;
-              update({ ...get(), working: false });
+              update({ ...get(), working: false }, true);
             },
           };
         },
@@ -202,7 +239,7 @@ function webViewStorage() {
   try { return typeof window === 'undefined' ? undefined : window.localStorage; } catch { return undefined; }
 }
 
-const drafts = createCodexDrafts(webViewStorage());
+const drafts = createCodexDrafts(webViewStorage(), Date.now, typeof window === 'undefined' ? 0 : 250);
 export const openCodexDraft = drafts.open;
 export function clearCodexDrafts(origin: string) {
   drafts.clearOrigin(origin);

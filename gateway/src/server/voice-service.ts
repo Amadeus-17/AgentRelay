@@ -252,6 +252,7 @@ export class VoiceService {
     }
     const [rawText, cleanedText, styledText, finalText] = fields as [string, string, string, string];
     const line = JSON.stringify({ rawText, cleanedText, styledText, finalText, edited, provider }) + '\n';
+    this.pruneClips();
     const id = typeof clipId === 'string' && uuidRe.test(clipId) ? clipId : undefined;
     const pending = id ? this.pendingClips.get(id) : undefined;
     if (id) this.pendingClips.delete(id);

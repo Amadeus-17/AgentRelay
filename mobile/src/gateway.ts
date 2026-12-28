@@ -279,7 +279,7 @@ interface GatewayClientPlugin {
   getAntigravityControlOperation(input: {
     gateway: string; conversationId: string; opId: string; action: AntigravityControlAction['action'];
   }): Promise<AntigravityControlReceipt>;
-  enqueueAntigravityMessage(input: { gateway: string; conversationId: string; text: string }): Promise<QueueResult & { item: AntigravityQueuedItem }>;
+  enqueueAntigravityMessage(input: { gateway: string; conversationId: string; text: string; clientId?: string }): Promise<QueueResult & { item: AntigravityQueuedItem }>;
   updateAntigravityQueueItem(input: { gateway: string; conversationId: string; itemId: string; text: string }): Promise<QueueResult & { item: AntigravityQueuedItem }>;
   deleteAntigravityQueueItem(input: { gateway: string; conversationId: string; itemId: string }): Promise<QueueResult>;
   reorderAntigravityQueue(input: { gateway: string; conversationId: string; ids: string[] }): Promise<QueueResult>;

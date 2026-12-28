@@ -106,7 +106,7 @@ export class ButlerDispatcher {
       const matched = q
         ? providerProjects.filter(p => p.name.toLowerCase().includes(q) || (p.cwd ?? '').toLowerCase().includes(q) || (p.wslPath ?? '').toLowerCase().includes(q))
         : providerProjects;
-      const chosen = matched[0] ?? providerProjects[0];
+      const chosen = matched[0] ?? (!q && providerProjects.length === 1 ? providerProjects[0] : undefined);
       if (chosen) {
         proposal.projectId = chosen.id;
         proposal.projectName = chosen.name;
@@ -231,9 +231,14 @@ export class ButlerDispatcher {
     if (!transport || transport.kind !== 'native') throw new Error('Antigravity 桌面当前离线。');
 
     if (proposal.action === 'create') {
-      const projectId = proposal.projectId && transport.createProjects.has(proposal.projectId)
-        ? proposal.projectId : transport.createProjects.keys().next().value;
-      if (!projectId) throw new Error('Antigravity 暂无可用项目。');
+      const projectId = proposal.projectId
+        ? (transport.createProjects.has(proposal.projectId) ? proposal.projectId : undefined)
+        : (transport.createProjects.size === 1 ? transport.createProjects.keys().next().value : undefined);
+      if (!projectId) {
+        throw new Error(proposal.projectId
+          ? '所选 Antigravity 项目当前离线或不可用，请重新选择项目。'
+          : '请先明确选择要在哪个 Antigravity 项目中新建对话。');
+      }
       const opId = randomUUID();
       const req = {
         opId,
@@ -248,6 +253,9 @@ export class ButlerDispatcher {
       await createRequest(config.directory, req);
       const op = await this.waitAgOp(config.directory, req, 20_000);
       if (op.status === 'failed' || op.status === 'state_changed') throw new Error('Antigravity 创建对话未通过，请重试。');
+      if (op.status !== 'applied' && op.status !== 'accepted') {
+        throw new Error('Antigravity 创建请求超时未确认，请检查桌面端后再决定是否重试。');
+      }
       return {
         ok: true,
         provider: 'antigravity',
@@ -279,6 +287,9 @@ export class ButlerDispatcher {
     if (op.status === 'failed' || op.status === 'state_changed') {
       throw new Error('目标 Antigravity 对话状态已变化，草稿未发送。');
     }
+    if (mode !== 'queue' && op.status !== 'applied' && op.status !== 'accepted') {
+      throw new Error('目标 Antigravity 对话派发超时未确认，请检查桌面端状态。');
+    }
     return {
       ok: true,
       provider: 'antigravity',
@@ -305,10 +316,16 @@ export class ButlerDispatcher {
       let projectId = proposal.projectId;
       if (!wslPath) {
         const list = await this.deps.claudeHook.listProjects();
-        const first = list.find(p => p.id === projectId) ?? list[0];
-        if (!first) throw new Error('未发现可用的 WSL Claude 项目目录。');
-        wslPath = first.wslPath;
-        projectId = first.id;
+        const chosen = projectId
+          ? list.find(p => p.id === projectId)
+          : (list.length === 1 ? list[0] : undefined);
+        if (!chosen) {
+          throw new Error(projectId
+            ? '所选 WSL Claude 项目目录当前不可用，请重新选择项目。'
+            : '请先明确选择 WSL Claude 项目目录。');
+        }
+        wslPath = chosen.wslPath;
+        projectId = chosen.id;
       }
       const created = await this.deps.claudeHook.create({
         wslPath,
@@ -344,6 +361,9 @@ export class ButlerDispatcher {
 
   private async dispatchChatGpt(proposal: ButlerActionProposal, dispatchedAt: string): Promise<ButlerDispatchReceipt> {
     if (!this.deps.chatGptHook) throw new Error('ChatGPT 服务未挂载。');
+    if (proposal.action === 'continue' && !proposal.conversationId) {
+      throw new Error('请先选择要继续的 ChatGPT 对话。');
+    }
     const sent = await this.deps.chatGptHook.send({
       ...(proposal.action === 'continue' && proposal.conversationId ? { conversationId: proposal.conversationId } : {}),
       text: proposal.text,

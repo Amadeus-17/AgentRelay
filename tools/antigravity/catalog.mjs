@@ -135,14 +135,22 @@ export function createCatalogueWorker({
   const priorityIds = new Set();
   let scanAt = -Infinity;
   let scanRequested = false;
+  let dirty = true;
+  let lastIndexing;
   let written;
   let inFlight;
 
   async function publishEntries() {
+    const indexing = pending.size > 0;
+    if (!dirty && written !== undefined && lastIndexing === indexing) return;
     const items = [...entries.values()].sort((left, right) =>
       right.updatedAt.localeCompare(left.updatedAt) || left.id.localeCompare(right.id));
-    const data = JSON.stringify({ installationId, items, indexing: pending.size > 0 }) + '\n';
-    if (data !== written && await publish(filename, data, isAllowed)) written = data;
+    const data = JSON.stringify({ installationId, items, indexing }) + '\n';
+    if (data === written || await publish(filename, data, isAllowed)) {
+      written = data;
+      lastIndexing = indexing;
+      dirty = false;
+    }
   }
 
   async function registerCreated(conversationId, project, updatedAt) {
@@ -154,6 +162,7 @@ export function createCatalogueWorker({
       : new Date(clock()).toISOString();
     if (!entries.has(id)) {
       entries.set(id, { id, project: normalizedProject, updatedAt: iso, hasHistory: false });
+      dirty = true;
     }
     due.delete(id);
     priorityIds.add(id);
@@ -165,16 +174,23 @@ export function createCatalogueWorker({
   async function tick() {
     if (!await isAllowed()) return;
     const now = clock();
+    if (!scanRequested && now < scanAt && pending.size === 0 && !dirty) return;
     if (scanRequested || now >= scanAt) {
       scanRequested = false;
       const candidates = await discover(transcriptRoot, conversationsRoot);
       if (scanAt === -Infinity) {
-        for (const cached of await loadSnapshot(filename, installationId)) entries.set(cached.id, cached);
+        for (const cached of await loadSnapshot(filename, installationId)) {
+          entries.set(cached.id, cached);
+          dirty = true;
+        }
       }
       for (const collection of [entries, due, pending]) {
         for (const id of collection.keys()) {
           // Keep freshly registered creations briefly even before their transcript/db hits disk.
-          if (!candidates.has(id) && !priorityIds.has(id)) collection.delete(id);
+          if (!candidates.has(id) && !priorityIds.has(id)) {
+            if (collection === entries) dirty = true;
+            collection.delete(id);
+          }
         }
       }
       // Put newly created conversations first, then unseen conversations, ahead of
@@ -210,13 +226,16 @@ export function createCatalogueWorker({
         catch { return; } // A single inaccessible conversation must not stop the catalogue.
         if (!local) {
           if (!priorityIds.has(id)) {
-            entries.delete(id);
+            if (entries.delete(id)) dirty = true;
             due.delete(id);
           }
           return;
         }
         const cached = entries.get(id);
-        if (cached) entries.set(id, { ...cached, ...local });
+        if (cached && (cached.hasHistory !== local.hasHistory || cached.updatedAt !== local.updatedAt)) {
+          entries.set(id, { ...cached, ...local });
+          dirty = true;
+        }
         if ((due.get(id) ?? -Infinity) > clock() || !await isAllowed()) return;
         let found;
         try { found = validatedRow(id, await lookup(id), local); }
@@ -224,6 +243,7 @@ export function createCatalogueWorker({
         if (found) {
           const title = found.title ?? await readDesktopSummaryTitle(path.dirname(transcriptRoot), id, found.project.id);
           entries.set(id, title ? { ...found, title } : found);
+          dirty = true;
           priorityIds.delete(id);
         }
         due.set(id, clock() + (found ? refreshMetadataMs : rescanMs));

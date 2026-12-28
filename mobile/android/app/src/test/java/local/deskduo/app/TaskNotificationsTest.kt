@@ -24,5 +24,15 @@ class TaskNotificationsTest {
         assertTrue(matchesNotificationExtras("antigravity", "side-1", "main-1", "antigravity", "main-1"))
         assertTrue(matchesNotificationExtras("antigravity", "side-1", "main-1", "antigravity", "side-1"))
         assertFalse(matchesNotificationExtras("antigravity", "side-1", "main-1", "antigravity", "other-1"))
+        // Gateway mismatch must not dismiss another host's notifications
+        assertFalse(matchesNotificationExtras("codex", "thr-1", null, "codex", "thr-1", "https://host-a", "https://host-b"))
+        assertTrue(matchesNotificationExtras("codex", "thr-1", null, "codex", "thr-1", "https://host-a", "https://host-a"))
+    }
+
+    @Test fun olderServerDismissalNeverCancelsNewerNotification() {
+        assertTrue(shouldDismissNotification(eventAt = 1000L, dismissAt = 0L))
+        assertTrue(shouldDismissNotification(eventAt = 1000L, dismissAt = 1000L))
+        assertTrue(shouldDismissNotification(eventAt = 1000L, dismissAt = 1500L))
+        assertFalse(shouldDismissNotification(eventAt = 2000L, dismissAt = 1500L))
     }
 }

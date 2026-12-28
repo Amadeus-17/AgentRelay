@@ -60,10 +60,22 @@ export function claudeRouter(opts: Options) {
   }
   let projects: Session['project'][] = [];
   let user = process.env.DESKDUO_CLAUDE_WSL_USER;
-  const discover = async (id?: string) => {
-    const all = (await discoverClaude({ id, projectsRoots: opts.projectsRoots, now: clock(),
-      knownFile: id ? externalRuns.get(id)?.file : undefined }))
+  const knownFiles = new Map<string, string>();
+  const discover = async (id?: string, strict = false) => {
+    const knownFile = id ? (externalRuns.get(id)?.file ?? knownFiles.get(id)) : undefined;
+    let all = (await discoverClaude({ id, projectsRoots: opts.projectsRoots, now: clock(), knownFile, strict })
+      .catch(async err => {
+        if (id && knownFile) {
+          knownFiles.delete(id);
+          return discoverClaude({ id, projectsRoots: opts.projectsRoots, now: clock(), strict });
+        }
+        throw err;
+      }))
       .filter(s => !opts.isHidden?.(s.id));
+    for (const s of all) {
+      knownFiles.set(s.id, s.file);
+      if (knownFiles.size > 500) knownFiles.delete(knownFiles.keys().next().value!);
+    }
     if (!id) {
       projects = [...new Map(all.map(s => [s.project.id, s.project])).values()];
       user ||= all[0]?.wslUser;
@@ -105,7 +117,9 @@ export function claudeRouter(opts: Options) {
       watching = true;
       try {
         if (full) {
-          const sessions = await discover();
+          // Use strict discovery when tracking active external runs so a transient WSL outage
+          // never looks like "0 sessions" and triggers false completion notifications.
+          const sessions = await discover(undefined, externalRuns.size > 0);
           if (opts.signal?.aborted) return;
           const missing = new Set(externalRuns.keys());
           for (const s of sessions) {
@@ -206,8 +220,8 @@ export function claudeRouter(opts: Options) {
     },
     async create({ wslPath, projectId, text, model, effort }) {
       const all = await discover();
-      const source = all.find(s => s.project.wslPath === wslPath && (!projectId || s.project.id === projectId)) ?? all[0];
-      if (!source) fail(404, 'project_missing', '未发现可用的 Claude 工作目录。');
+      const source = all.find(s => s.project.wslPath === wslPath && (!projectId || s.project.id === projectId));
+      if (!source) fail(404, 'project_missing', '未发现匹配的 Claude 工作目录。');
       const res = await runner.start(source, text, randomUUID(), { ...(model ? { model } : {}), ...(effort ? { effort } : {}) });
       invalidateClaudeDiscoveryCache();
       return { conversationId: res.conversationId, is_error: res.is_error };

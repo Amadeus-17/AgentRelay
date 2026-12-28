@@ -19,20 +19,29 @@ internal fun matchesNotificationExtras(
     extrasParentId: String?,
     provider: String,
     conversationId: String,
+    extrasGateway: String? = null,
+    gateway: String = "",
 ): Boolean {
     if (extrasProvider != provider) return false
+    if (gateway.isNotBlank() && !extrasGateway.isNullOrBlank() && extrasGateway != gateway) return false
     return extrasConversationId == conversationId ||
         (provider == "antigravity" && !extrasParentId.isNullOrBlank() && extrasParentId == conversationId)
 }
+
+internal fun shouldDismissNotification(eventAt: Long, dismissAt: Long): Boolean =
+    dismissAt <= 0L || eventAt <= 0L || eventAt <= dismissAt
 
 internal object TaskNotifications {
     internal const val TASK_CHANNEL = "deskduo-updates-v3"
     internal const val EXTRA_PROVIDER = "deskduo.provider"
     internal const val EXTRA_CONVERSATION_ID = "deskduo.conversationId"
     internal const val EXTRA_PARENT_ID = "deskduo.parentId"
+    internal const val EXTRA_GATEWAY = "deskduo.gateway"
+    internal const val EXTRA_EVENT_AT = "deskduo.eventAt"
     internal val vibrationPattern get() = longArrayOf(0L, 220L, 120L, 220L)
     private val nextId = AtomicInteger(1)
     private val lastIds = mutableMapOf<String, Int>()
+    private val lastEventAt = mutableMapOf<String, Long>()
 
     internal fun nextNotificationId(): Int = nextId.getAndUpdate {
         if (it == Int.MAX_VALUE) 1 else it + 1
@@ -68,6 +77,7 @@ internal object TaskNotifications {
         gateway: String,
         provider: String = "codex",
         parentId: String? = null,
+        eventAt: Long = 0L,
     ) {
         val manager = context.getSystemService(NotificationManager::class.java)
         registerChannels(context)
@@ -85,6 +95,8 @@ internal object TaskNotifications {
         val extras = Bundle().apply {
             putString(EXTRA_PROVIDER, provider)
             putString(EXTRA_CONVERSATION_ID, event.threadId)
+            if (gateway.isNotBlank()) putString(EXTRA_GATEWAY, gateway)
+            if (eventAt > 0L) putLong(EXTRA_EVENT_AT, eventAt)
             if (!parentId.isNullOrBlank()) putString(EXTRA_PARENT_ID, parentId)
         }
         val notification = Notification.Builder(context, TASK_CHANNEL)
@@ -113,17 +125,22 @@ internal object TaskNotifications {
         while (id in previous) id = nextNotificationId()
         manager.notify(tag, id, notification)
         lastIds[tag] = id
+        if (eventAt > 0L) lastEventAt[tag] = eventAt else lastEventAt.remove(tag)
     }
 
     @Synchronized
-    fun dismiss(context: Context, gateway: String, provider: String, conversationId: String) {
+    fun dismiss(context: Context, gateway: String, provider: String, conversationId: String, at: Long = 0L) {
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
         val targets = mutableListOf<Pair<String?, Int>>()
         val exactTag = if (gateway.isNotBlank()) {
             "deskduo-task:" + notificationKey(NotificationConversation(gateway, provider, conversationId))
         } else null
         if (exactTag != null) {
-            lastIds.remove(exactTag)?.let { targets.add(exactTag to it) }
+            val recordedAt = lastEventAt[exactTag] ?: 0L
+            if (shouldDismissNotification(recordedAt, at)) {
+                lastIds.remove(exactTag)?.let { targets.add(exactTag to it) }
+                lastEventAt.remove(exactTag)
+            }
         }
         runCatching { manager.activeNotifications }.getOrNull()?.forEach { active ->
             val extras = active.notification?.extras
@@ -134,16 +151,24 @@ internal object TaskNotifications {
                 extras.getString(EXTRA_PARENT_ID),
                 provider,
                 conversationId,
+                extras.getString(EXTRA_GATEWAY),
+                gateway,
             )
             if (matchesTag || matchesMeta) {
-                targets.add(active.tag to active.id)
-                active.tag?.let { lastIds.remove(it) }
+                val activeEventAt = extras?.getLong(EXTRA_EVENT_AT, 0L) ?: 0L
+                if (shouldDismissNotification(activeEventAt, at)) {
+                    targets.add(active.tag to active.id)
+                    active.tag?.let {
+                        lastIds.remove(it)
+                        lastEventAt.remove(it)
+                    }
+                }
             }
         }
         for ((tag, id) in targets.distinct()) {
             if (tag != null) manager.cancel(tag, id) else manager.cancel(id)
         }
-        if (provider == "codex") manager.cancel("deskduo-task:" + conversationId, 1)
+        if (provider == "codex" && at <= 0L) manager.cancel("deskduo-task:" + conversationId, 1)
     }
 
     private fun notificationKey(ref: NotificationConversation): String =

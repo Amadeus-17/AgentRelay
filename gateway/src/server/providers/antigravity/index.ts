@@ -24,7 +24,9 @@ import { createNativeControls, type PendingApproval } from './native-control.js'
 type AntigravityEvent = Extract<ServerMessage, { type: 'event' }> & { provider: typeof provider };
 const prefix = 'provider/antigravity/';
 const pollMs = 150;
+const idlePollMs = 750;
 const approvalProbeMs = 3000;
+const maxQueueRetries = 5;
 
 class RouteError extends Error {
   constructor(readonly status: number, readonly code: string, message: string) { super(message); }
@@ -170,6 +172,9 @@ export function antigravityRouter({
   let reading: Promise<HostView> | undefined;
   let probingApprovals = false;
   let nextApprovalProbe = 0;
+  let approvalProbeCursor = 0;
+  const queueRetryState = new Map<string, { revision: string; count: number; nextAt: number }>();
+  const pendingControlDispatches = new Map<string, { opId: string; revision: string; expiresAt: number }>();
   const transcripts = new Map<string, { size: number; mtimeMs: number; pushedAt: number | undefined }>();
   let initialRead = false;
   let scope: string | undefined;
@@ -194,7 +199,10 @@ export function antigravityRouter({
     if (indexedSides?.catalogue === snapshot.catalogue) return indexedSides;
     const sides = await readSides(snapshot.catalogue, root);
     if (snapshot === host) forgetNewlyHidden(sides.hiddenIds);
-    if (snapshot.catalogue.size) snapshot.hiddenIds = sides.hiddenIds;
+    // Union side-discovered hidden IDs instead of overwriting Butler/swarm hidden IDs.
+    if (snapshot.catalogue.size) {
+      for (const id of sides.hiddenIds) snapshot.hiddenIds.add(id);
+    }
     classified.clear();
     for (const [id, row] of snapshot.catalogue) {
       if (!row.title && (row.hasHistory || transcripts.get(id)?.size || sides.parentBySide.has(id))) classified.add(id);
@@ -283,7 +291,11 @@ export function antigravityRouter({
     const deliveryEnd = dispatched ? new Date(Date.parse(dispatched) + 60_000).toISOString() : expiresAt;
     sent.push({ mode: mode === 'queue' || mode === 'native' ? 'idle' : mode, opId, text,
       createdAt: dispatched ?? createdAt, expiresAt: deliveryEnd });
+    if (sent.length > 50) sent.splice(0, sent.length - 50);
     sentByConversation.set(conversationId, sent);
+    if (sentByConversation.size > 200) sentByConversation.delete(sentByConversation.keys().next().value!);
+    if (remembered.size > 1000) remembered.delete(remembered.values().next().value!);
+    if (confirmedByHistory.size > 1000) confirmedByHistory.delete(confirmedByHistory.values().next().value!);
     if (operation.status === 'accepted') awaitingHistory.set(opId, operation);
   }
 
@@ -383,7 +395,12 @@ export function antigravityRouter({
     probingApprovals = true;
     nextApprovalProbe = clock() + approvalProbeMs;
     try {
-      for (const { id } of running.sort(sortOrder).slice(0, 6)) {
+      const sorted = running.sort(sortOrder);
+      const batchSize = Math.min(6, sorted.length);
+      const start = sorted.length > batchSize ? approvalProbeCursor % sorted.length : 0;
+      const batch = Array.from({ length: batchSize }, (_, i) => sorted[(start + i) % sorted.length]!);
+      if (sorted.length > batchSize) approvalProbeCursor = (start + batchSize) % sorted.length;
+      for (const { id } of batch) {
         if (signal?.aborted || snapshot.store !== store || !host.transport?.nativeControls) break;
         const conversation = host.conversations.get(id);
         if (conversation?.status !== 'running' || host.hiddenIds.has(id)) continue;
@@ -403,22 +420,42 @@ export function antigravityRouter({
       if (head.status === 'dispatching' && head.opId) {
         const request = pending.get(head.opId) ?? await readRequest(config.directory, head.opId);
         if (!request) {
+          queueRetryState.delete(head.id);
           store.markFailed(id, head.id, '发送未确认，请检查原对话后重试或删除。');
         } else {
           const op = await currentOperation(config, request);
           if (op.status === 'accepted' || op.status === 'applied') {
             dispatched.set(id, request.revision);
+            queueRetryState.delete(head.id);
             store.complete(id, head.id);
-          } else if (op.status === 'state_changed') store.requeue(id, head.id);
-          else if ((op.status === 'failed' || op.status === 'unknown') && clock() >= Date.parse(request.expiresAt))
+          } else if (op.status === 'state_changed') {
+            const prev = queueRetryState.get(head.id);
+            const sameRev = prev?.revision === request.revision;
+            const count = sameRev ? prev.count + 1 : 1;
+            if (count > maxQueueRetries) {
+              queueRetryState.delete(head.id);
+              store.markFailed(id, head.id, '原对话状态连续变化，排队消息重试已停止，请核对后重试或删除。');
+            } else {
+              queueRetryState.set(head.id, {
+                revision: request.revision,
+                count,
+                nextAt: clock() + Math.min(16_000, 1000 * (2 ** (count - 1))),
+              });
+              store.requeue(id, head.id);
+            }
+          } else if ((op.status === 'failed' || op.status === 'unknown') && clock() >= Date.parse(request.expiresAt)) {
+            queueRetryState.delete(head.id);
             store.markFailed(id, head.id, '发送未确认，请检查原对话后重试或删除。');
-          else continue;
+          } else continue;
         }
       } else {
         if (!conversation || head.status !== 'queued' || snapshot.transport?.kind !== 'native') continue;
         const revision = conversation.status === 'idle' ? conversation.revision
           : nativeRevision(conversation, snapshot.transport, snapshot.catalogue.get(id));
         if (!revision || dispatched.get(id) === revision || !await installationEnabled(config)) continue;
+        // Back off only when retrying the SAME revision; a fresh revision dispatches immediately.
+        const retryInfo = queueRetryState.get(head.id);
+        if (retryInfo && retryInfo.revision === revision && clock() < retryInfo.nextAt) continue;
         const now = clock();
         const request: HostRequest = { conversationId: id, opId: randomUUID(), revision, text: head.text,
           mode: conversation.status === 'idle' ? 'idle' : 'native',
@@ -443,7 +480,10 @@ export function antigravityRouter({
       if (scope !== nextScope) {
         store = new QueueStore(config.directory, clock);
         nextApprovalProbe = 0;
+        approvalProbeCursor = 0;
         dispatched.clear();
+        queueRetryState.clear();
+        pendingControlDispatches.clear();
         scope = nextScope;
         classified.clear();
         indexedSides = undefined;
@@ -556,6 +596,24 @@ export function antigravityRouter({
       }
       const next = { store, conversations, hiddenIds, transport, pendingApprovals, catalogue: scanned.items, queues: pendingQueues(conversations),
         indexing: config.scope === 'global' && scanned.indexing };
+      // Release stale send_model locks autonomously without waiting for mobile GET polling.
+      for (const [convId, entry] of pendingControlDispatches) {
+        const conv = conversations.get(convId);
+        if (!conv || now >= entry.expiresAt) {
+          pendingControlDispatches.delete(convId);
+          if (dispatched.get(convId) === entry.revision) dispatched.delete(convId);
+          continue;
+        }
+        if (controlMock) continue;
+        const receipt = await nativeControls.operation({ config, conversation: conv }, entry.opId).catch(() => undefined);
+        if (!receipt) continue;
+        if (receipt.status === 'failed' || receipt.status === 'state_changed') {
+          pendingControlDispatches.delete(convId);
+          if (dispatched.get(convId) === entry.revision) dispatched.delete(convId);
+        } else if (receipt.status === 'applied') {
+          pendingControlDispatches.delete(convId);
+        }
+      }
       await dispatch(config, next);
       if (awaitingHistory.size) {
         for (const id of grown) {
@@ -607,8 +665,27 @@ export function antigravityRouter({
   }
 
   if (configPath && polling && !signal?.aborted) {
-    const timer = setInterval(() => { void configured().then(config => config && refresh(config)).catch(() => {}); }, pollMs).unref();
-    signal?.addEventListener('abort', () => clearInterval(timer), { once: true });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const nextPollDelay = () => {
+      if (pending.size || pendingControlDispatches.size || awaitingHistory.size || store?.ids().length) return pollMs;
+      for (const row of host.conversations.values()) {
+        if (row.status === 'running' && !host.hiddenIds.has(row.id)) return pollMs;
+      }
+      return idlePollMs;
+    };
+    const loop = async () => {
+      try {
+        const config = await configured();
+        if (config) await refresh(config);
+      } catch { /* retry next tick */ }
+      if (!signal?.aborted) {
+        timer = setTimeout(() => { void loop(); }, nextPollDelay());
+        timer.unref();
+      }
+    };
+    timer = setTimeout(() => { void loop(); }, pollMs);
+    timer.unref();
+    signal?.addEventListener('abort', () => { if (timer !== undefined) clearTimeout(timer); }, { once: true });
   }
 
   async function requireConfig(): Promise<ProviderConfig> {
@@ -833,7 +910,11 @@ export function antigravityRouter({
     // A replay of an earlier operation must not reserve a newer idle revision.
     if (receipt.action === 'send_model' && req.body.revision === (revision ?? id) &&
         (receipt.status === 'pending' || receipt.status === 'accepted' || receipt.status === 'applied')) {
-      dispatched.set(id, revision ?? id);
+      const rev = revision ?? id;
+      dispatched.set(id, rev);
+      if (receipt.status !== 'applied') {
+        pendingControlDispatches.set(id, { opId: receipt.opId, revision: rev, expiresAt: clock() + 60_000 });
+      }
     }
     res.status(202).json(receipt);
   });
@@ -844,6 +925,9 @@ export function antigravityRouter({
     if (receipt.action === 'send_model' && (receipt.status === 'failed' || receipt.status === 'state_changed') &&
         dispatched.get(id) === (revision ?? id)) {
       dispatched.delete(id);
+      pendingControlDispatches.delete(id);
+    } else if (receipt.action === 'send_model' && receipt.status === 'applied') {
+      pendingControlDispatches.delete(id);
     }
     res.json(receipt);
   });
@@ -860,7 +944,7 @@ export function antigravityRouter({
     let item;
     if (action === 'add') {
       if (current.transport?.kind !== 'native') return HttpError(503, 'provider_offline', '原生发送暂不可用。');
-      item = queue.enqueue(id, body.text);
+      item = queue.enqueue(id, body.text, body.clientId);
     } else if (action === 'edit') item = queue.update(id, parseId(req.params.itemId), body.text);
     else if (action === 'delete') queue.remove(id, parseId(req.params.itemId));
     else queue.reorder(id, body.ids);

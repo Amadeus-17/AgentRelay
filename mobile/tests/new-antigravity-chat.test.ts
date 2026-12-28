@@ -4,7 +4,7 @@ import { antigravityNewChatKey } from '../src/gateway';
 import { createCodexDrafts, openCodexDraft } from '../src/codex-drafts';
 import { antigravityNewChatId, readSelection, resetCreation } from '../src/ui/NewAntigravityConversation';
 
-test('expires old creation locks and resets both draft slots without losing the project', () => {
+test('expires old creation locks without deleting user drafts and explicit resetCreation clears both slots', () => {
   const origin = 'https://reset.test';
   const projectId = crypto.randomUUID();
   const opId = crypto.randomUUID();
@@ -24,11 +24,10 @@ test('expires old creation locks and resets both draft slots without losing the 
     assert.equal(expired.projectId, projectId);
     assert.equal(expired.pending, undefined);
     assert.equal(expired.previous, undefined);
-    assert.equal(draft(draftId).get().text, '');
-    assert.equal(draft().get().text, '');
-    assert.ok(expired.draftId && expired.draftId !== draftId);
+    // Expired lock must NOT auto-delete user's draft text.
+    assert.equal(draft(draftId).get().text, 'old');
+    assert.equal(expired.draftId, draftId);
     assert.equal(readSelection(origin).draftId, expired.draftId);
-    assert.equal(draft(expired.draftId).get().text, '');
     pending.startedAt = Date.now();
     stored = JSON.stringify({ projectId, pending });
     const recent = readSelection(origin);
@@ -48,6 +47,26 @@ test('expires old creation locks and resets both draft slots without losing the 
     if (saved) Object.defineProperty(globalThis, 'localStorage', saved);
     else Reflect.deleteProperty(globalThis, 'localStorage');
   }
+});
+
+test('codex-drafts tracks editRevision so typing A -> B -> A mid-flight does not wipe the newer draft', () => {
+  const store = new Map<string, string>();
+  const drafts = createCodexDrafts({
+    getItem: k => store.get(k) ?? null,
+    setItem: (k, v) => { store.set(k, v); },
+    removeItem: k => { store.delete(k); },
+  });
+  const d = drafts.open('https://draft-rev.test', 'thr-1', 'codex');
+  d.edit('A');
+  const op = d.begin('A');
+  assert.ok(op);
+  // User modifies draft mid-flight to B and then types A again
+  d.edit('B');
+  d.edit('A');
+  op.dispatched();
+  op.confirmed();
+  op.finish();
+  assert.equal(d.get().text, 'A');
 });
 
 test('codex-drafts clears draft on confirm even when prompt expanded or state updated mid-flight', () => {

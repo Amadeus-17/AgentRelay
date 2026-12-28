@@ -18,6 +18,13 @@ function subscribe(channel: CodexChannel, receive: (change: Change) => void) {
   }, 'claude');
 }
 const messageOf = (e: unknown) => (e as Error)?.message || 'Claude 请求失败。';
+function isDefiniteSendRejection(error: unknown): boolean {
+  const err = error as { code?: string; data?: { httpStatus?: number; definite?: boolean } } | null;
+  if (err?.data?.definite === true) return true;
+  const status = err?.data?.httpStatus;
+  if (typeof status === 'number' && status >= 400 && status < 500 && status !== 408 && status !== 429) return true;
+  return err?.code === 'OFFLINE' || err?.code === 'INVALID_REQUEST' || err?.code === 'SESSION_EXPIRED' || err?.code === 'GATEWAY_CHANGED';
+}
 
 export function useClaudeList(channel: CodexChannel, origin: string | undefined, connected: boolean) {
   const [source, setSource] = useState(origin);
@@ -147,23 +154,44 @@ export function useClaudeConversation(ref: ConversationRef, thread: ThreadSummar
   const draft = useMemo(() => openCodexDraft(origin, conversationId, 'claude'), [origin, conversationId]);
   const current = useSyncExternalStore(draft.subscribe, draft.get);
   const photos = providerImages(draft, origin, conversationId, 'claude');
+  const pendingOpRef = useRef<{ revision: number; opId: string; expectedRunId?: string } | undefined>(undefined);
   const working = current.working;
   const running = (session?.status ?? thread.state) === 'running';
   const canInterrupt = Boolean(running && status?.capabilities.interrupt === true && session?.runId);
   const { modelSettings } = useAgentModels('claude', origin, conversationId, status?.models, status?.efforts);
   const target = { gateway: origin, conversationId };
   const actions: ChatActions = {
-    loadOlder: () => read.current?.(true), refresh: () => read.current?.(), draftChanged: draft.edit, ...photos.actions,
+    loadOlder: () => read.current?.(true), refresh: () => read.current?.(), draftChanged: draft.edit,
+    acknowledgeDraft: clear => {
+      draft.acknowledge();
+      if (clear) {
+        draft.edit('');
+        draft.confirmImages(draft.get().images?.map(image => image.id));
+        pendingOpRef.current = undefined;
+      }
+    },
+    ...photos.actions,
     async send(text) {
-      if (!ready || !canRead || !status?.capabilities.send || (running && !canInterrupt) || working || (!text.trim() && !current.images?.length)) return false;
+      if (!ready || !canRead || !status?.capabilities.send || (running && !canInterrupt) || working || current.uncertain || (!text.trim() && !current.images?.length)) return false;
+      const rev = draft.revision();
+      const reused = pendingOpRef.current?.revision === rev ? pendingOpRef.current : undefined;
+      const opId = reused?.opId ?? crypto.randomUUID();
+      const expectedRunId = reused ? reused.expectedRunId : (running ? session!.runId : undefined);
+      pendingOpRef.current = { revision: rev, opId, expectedRunId };
       const action = draft.begin(draft.get().text || text);
       if (!action) return false;
       try {
-        const admitted = await gateway.sendClaudeMessage({ ...target, text: await photos.prompt(text),
-          ...modelSettings.turnOverrides, ...(running && { expectedRunId: session!.runId, opId: crypto.randomUUID() }) });
+        const prompt = await photos.prompt(text);
+        action.dispatched();
+        const admitted = await gateway.sendClaudeMessage({ ...target, text: prompt, opId,
+          ...modelSettings.turnOverrides, ...(expectedRunId ? { expectedRunId } : {}) });
         setSession(old => old === session ? admitted : old);
+        pendingOpRef.current = undefined;
         action.confirmed();
         return true;
+      } catch (err) {
+        if (!isDefiniteSendRejection(err)) action.uncertain();
+        throw err;
       } finally { action.finish(); read.current?.(); }
     },
     stop() { if (canInterrupt) void gateway.stopClaude({ ...target, expectedRunId: session?.runId }).catch(e => setError(messageOf(e))); },
@@ -172,10 +200,11 @@ export function useClaudeConversation(ref: ConversationRef, thread: ThreadSummar
   const chat: ChatModel = { commands: status?.commands, thread: { ...thread, state: session?.status ?? thread.state }, messages, model, modelSettings,
     running, runningSince: Date.parse(session?.startedAt ?? '') || undefined, requests: [], hasOlder: older,
     loadingOlder: loading && ready, loading: loading && !ready, ready: ready && canRead, showUsage: true, accountQuota: status?.quota ?? undefined, ...metrics,
-    working, stopLabel: '停止', capabilities: { send: Boolean(status?.capabilities.send && (!running || canInterrupt)),
+    working, uncertain: current.uncertain, stopLabel: '停止', capabilities: { send: Boolean(status?.capabilities.send && (!running || canInterrupt)),
       steer: false, queue: false, stop: canInterrupt, approve: false },
     draft: current.text, draftImages: current.images, imageOrigin: origin, error,
-    notice: canInterrupt ? 'Claude 正在运行，直接发送将终止当前轮次并开始新指令。'
+    notice: current.uncertain ? '上次 Claude 发送结果尚未确认，请刷新核对后再决定是否重发。'
+      : canInterrupt ? 'Claude 正在运行，直接发送将终止当前轮次并开始新指令。'
       : running ? '电脑端 Claude 正在运行，完成后会自动刷新并提醒。'
       : session?.completion?.status === 'failed' ? 'Claude 执行失败，请核对会话。' : undefined };
   return { chat, actions };

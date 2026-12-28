@@ -338,12 +338,19 @@ export function Live2dStage({
           document.removeEventListener('visibilitychange', onVisibility);
         };
       } catch {
+        if (appRef.current) {
+          try { appRef.current.destroy(true); } catch { /* ignore */ }
+          appRef.current = null;
+        }
         if (!cancelled) setPhase('fallback');
       }
     };
 
     let cleanupEvents: (() => void) | undefined;
-    void mount().then(fn => { cleanupEvents = fn; });
+    void mount().then(fn => {
+      if (cancelled) fn?.();
+      else cleanupEvents = fn;
+    });
 
     return () => {
       cancelled = true;

@@ -334,13 +334,15 @@ export function matchReadConversations(
     const titles = [state.codexActiveTitle, state.windowTitle].filter((v): v is string => Boolean(v && v.trim()));
     for (const item of unread) {
       if (item.provider === 'codex') {
-        if ((state.codexActiveThreadId && state.codexActiveThreadId === item.conversationId) ||
-            titles.some(activeTitle => matchesDesktopTitle(activeTitle, item.title))) {
+        if (state.codexActiveThreadId) {
+          if (state.codexActiveThreadId === item.conversationId) add('codex', item.conversationId);
+        } else if (titles.some(activeTitle => matchesDesktopTitle(activeTitle, item.title))) {
           add('codex', item.conversationId);
         }
       } else if (item.provider === 'chatgpt') {
-        if ((state.chatgptActiveId && state.chatgptActiveId === item.conversationId) ||
-            titles.some(activeTitle => matchesDesktopTitle(activeTitle, item.title))) {
+        if (state.chatgptActiveId) {
+          if (state.chatgptActiveId === item.conversationId) add('chatgpt', item.conversationId);
+        } else if (titles.some(activeTitle => matchesDesktopTitle(activeTitle, item.title))) {
           add('chatgpt', item.conversationId);
         }
       }
@@ -455,10 +457,10 @@ export function createPcReadWatcher(options: {
         lastFocusChangedAt = now;
       }
       // Guard against falsely clearing notifications when the user walked away from an unlocked PC:
-      // require real keyboard/mouse activity AFTER the notification arrived (or a genuine active focus switch).
+      // fail closed when idleMs is unavailable, and require real input AFTER the notification arrived.
       const lastInputAt = state.idleMs === undefined ? undefined : now - state.idleMs;
       const eligible = lastInputAt === undefined
-        ? unread
+        ? []
         : unread.filter(item =>
             lastInputAt >= item.at + 500 ||
             (lastFocusChangedAt >= item.at && state.idleMs! <= 15_000 && lastInputAt >= item.at - 1_000));

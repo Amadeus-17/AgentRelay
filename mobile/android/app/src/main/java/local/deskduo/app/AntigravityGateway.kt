@@ -50,7 +50,10 @@ internal class AntigravityRequest(
     private val itemId = if (action == AntigravityAction.QUEUE_UPDATE || action == AntigravityAction.QUEUE_DELETE)
         id(options, "itemId") else null
     private val body = when (action) {
-        AntigravityAction.QUEUE_ADD, AntigravityAction.QUEUE_UPDATE -> JSONObject().put("text", string(options, "text", 32767))
+        AntigravityAction.QUEUE_ADD -> JSONObject().put("text", string(options, "text", 32767)).apply {
+            (options.opt("clientId") as? String)?.takeIf { it.matches(antigravityId) }?.lowercase()?.let { put("clientId", it) }
+        }
+        AntigravityAction.QUEUE_UPDATE -> JSONObject().put("text", string(options, "text", 32767))
         AntigravityAction.QUEUE_REORDER -> {
             val ids = options.optJSONArray("ids") ?: invalid()
             for (i in 0 until ids.length()) if ((ids.opt(i) as? String)?.matches(antigravityId) != true) invalid()

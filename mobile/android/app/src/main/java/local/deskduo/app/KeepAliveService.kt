@@ -52,6 +52,7 @@ class KeepAliveService : Service() {
     private val reconcileExecutor = Executors.newSingleThreadExecutor()
     private var lastFetch: Long? = null
     private var fetching = 0
+    private var pendingReconcile = false
     private var probing = false
     private val sessions by lazy { SecureTokenStore(applicationContext) }
     private val connectivity by lazy { getSystemService(ConnectivityManager::class.java) }
@@ -146,6 +147,10 @@ class KeepAliveService : Service() {
 
     private fun reconcileRecentNotifications(force: Boolean = false) {
         if (!started || network == null || networkBlocked) return
+        if (fetching > 0) {
+            if (force) pendingReconcile = true
+            return
+        }
         val now = SystemClock.elapsedRealtime()
         if (!force && lastFetch?.let { now - it < 15_000L } == true) return
         val session = runCatching { sessions.session() }.getOrNull() ?: return
@@ -181,8 +186,11 @@ class KeepAliveService : Service() {
             } finally {
                 handler.post {
                     fetching--
+                    val followUp = pendingReconcile
+                    pendingReconcile = false
                     syncActiveWorkLock()
-                    releaseIfReady()
+                    if (followUp && started) reconcileRecentNotifications(force = true)
+                    else releaseIfReady()
                 }
             }
         }
@@ -223,7 +231,7 @@ class KeepAliveService : Service() {
             if (network == null || networkBlocked) return
             heartbeatLock?.release()
             heartbeatLock = wake("AgentRelay:heartbeat", 15_000L)
-            reconcileRecentNotifications(force = true)
+            reconcileRecentNotifications(force = !(activeSocket != null && synced))
             if (activeSocket != null && synced) {
                 probeSocket(12_000L)
             } else if (activeSocket == null) {
@@ -412,7 +420,7 @@ class KeepAliveService : Service() {
                 val item = message.optJSONObject("item") ?: return
                 BackgroundMonitor.deliverSingle(this, item)
                 syncActiveWorkLock()
-                if (synced && BackgroundMonitor.hasActiveWork()) reconcileRecentNotifications(force = true)
+                if (synced && BackgroundMonitor.hasActiveWork()) reconcileRecentNotifications(force = false)
             }
             "notification.dismiss" -> {
                 val provider = message.optString("provider")

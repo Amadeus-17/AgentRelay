@@ -73,8 +73,14 @@ function AntigravityQuota({ bars }: { bars: QuotaBar[] }) {
   </div>;
 }
 
+function activeQuotaBars(bars?: QuotaBar[], nowSec = Date.now() / 1000): QuotaBar[] {
+  if (!bars?.length) return [];
+  return bars.filter(bar => bar.resetsAt === undefined || bar.resetsAt > nowSec);
+}
+
 function AgentCard({ agent, usage, onOpen }: { agent: AgentCardModel; usage?: UsageCounts; onOpen?: () => void }) {
   const on = agent.available && agent.running > 0;
+  const quota = activeQuotaBars(agent.quota);
   return <button type="button" className="dd-card dd-agent" data-provider={agent.id} data-available={agent.available}
     disabled={!agent.available || !onOpen} onClick={onOpen}>
     <div className="dd-agent-top">
@@ -85,8 +91,8 @@ function AgentCard({ agent, usage, onOpen }: { agent: AgentCardModel; usage?: Us
         {agent.statusLabel ?? (agent.available ? (on ? '运行中' : '待命') : '暂未接入')}
       </div>
     </div>
-    {agent.quota?.length ? agent.id === 'antigravity' ? <AntigravityQuota bars={agent.quota} />
-      : <div className="dd-quota">{agent.quota.map(bar => <QuotaRow bar={bar} key={bar.label} />)}</div>
+    {quota.length ? agent.id === 'antigravity' ? <AntigravityQuota bars={quota} />
+      : <div className="dd-quota">{quota.map(bar => <QuotaRow bar={bar} key={bar.label} />)}</div>
       : agent.available && agent.note ? <div className="dd-quota"><small style={{ color: 'var(--dim)', fontSize: 12 }}>{agent.note}</small></div> : null}
     <div className="dd-agent-foot">
       {agent.available && <span>运行中对话</span>}
