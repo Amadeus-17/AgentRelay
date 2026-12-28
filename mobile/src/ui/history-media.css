@@ -37,6 +37,14 @@
 .dd-app .image-thumbnail-label { position: absolute; right: 4px; bottom: 4px; padding: 2px 5px; background: #101116; font-size: 11px; }
 .dd-app .image-unavailable { padding: 12px; }
 
+.dd-history-file-viewer[open] {
+  display: flex;
+  flex-direction: column;
+  width: min(calc(var(--dd-photo-width, 100vw) - 20px), 680px);
+  max-width: calc(var(--dd-photo-width, 100vw) - 20px);
+  max-height: calc(var(--dd-photo-height, 100dvh) - 24px);
+  overflow: hidden;
+}
 .dd-history-file-viewer {
   width: min(calc(100vw - 24px), 680px);
   max-width: calc(100vw - 24px);
@@ -49,7 +57,7 @@
   font: 14px/1.5 system-ui, sans-serif;
 }
 .dd-history-file-viewer::backdrop { background: #000b; }
-.dd-history-file-viewer > header { display: flex; align-items: center; gap: 5px; padding: 5px 8px 5px 14px; }
+.dd-history-file-viewer > header { flex: none; display: flex; align-items: center; gap: 5px; padding: 5px 8px 5px 14px; border-bottom: 1px solid #ffffff14; }
 .dd-history-file-viewer > header > strong, .dd-image-viewer > header > strong { flex: 1; min-width: 0;
   font-size: var(--dd-body-size); font-weight: 600; line-height: 1.3; overflow-wrap: anywhere; max-block-size: 3.9em; overflow-y: auto; }
 .dd-history-file-viewer > header > button, .dd-image-viewer > header > :is(button, a) {
@@ -63,7 +71,7 @@
   background: #202128;
   color: inherit;
 }
-.dd-history-file-stage { padding: 10px; overflow: auto; max-height: calc(100dvh - 104px); }
+.dd-history-file-stage { flex: 1; min-height: 0; padding: 10px; overflow: auto; }
 .dd-history-file-stage pre { margin: 0; white-space: pre; }
 
 .dd-image-viewer[open] {
@@ -129,3 +137,61 @@
 .dd-file-info { padding: 8px 16px 18px; }
 .dd-file-info code { display: block; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
 .dd-file-info button { padding: 8px 14px; border-radius: 8px; background: #2563eb; color: white; border: 0; }
+
+.dd-preview-bottom {
+  display: flex;
+  flex-direction: column;
+  background: #141519;
+}
+.dd-preview-composer {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-top: 1px solid #ffffff1a;
+  background: #141519;
+}
+.dd-preview-composer-status {
+  margin: 0;
+  padding: 0 4px;
+  font-size: 12.5px;
+  line-height: 1.35;
+  color: #a1a1aa;
+}
+.dd-preview-composer-status[data-tone=ok] { color: #86efac; }
+.dd-preview-composer-status[data-tone=error] { color: #fca5a5; }
+.dd-preview-composer-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+}
+.dd-preview-composer-row textarea {
+  flex: 1;
+  min-width: 0;
+  min-height: 38px;
+  max-height: 112px;
+  padding: 8px 11px;
+  border: 1px solid #34353d;
+  border-radius: 12px;
+  background: #1d1e25;
+  color: #f4f4f5;
+  font: var(--dd-body-size, 15px)/1.4 system-ui, sans-serif;
+  resize: none;
+  outline: none;
+}
+.dd-preview-composer-row textarea:focus {
+  border-color: rgba(59, 130, 246, .7);
+}
+.dd-preview-composer-row textarea:disabled {
+  opacity: .55;
+}
+.dd-preview-composer-row .dd-voice-mic,
+.dd-preview-composer-row .dd-preview-send {
+  flex: none;
+  width: 38px;
+  height: 38px;
+}
+.dd-preview-composer .dd-voice-bar {
+  margin: 0;
+}

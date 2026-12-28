@@ -1,6 +1,7 @@
-import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent, type ReactNode, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import { CloseIcon, DownloadIcon, FileIcon, RefreshIcon } from './icons';
+import { PreviewComposer, useHasPreviewComposer } from './PreviewComposer';
 
 type Point = { x: number; y: number };
 type View = Point & { scale: number };
@@ -171,16 +172,7 @@ function useImageGestures(onClose: () => void, src: string | undefined, fitWidth
     scrollBy(dy: number) { if (layout) move({ ...liveView.current, y: liveView.current.y + dy }, layout); } };
 }
 
-export function ImageViewer({ src, title, onClose, fallback, footer }: {
-  src?: string; title: string; onClose: () => void; fallback?: ReactNode; footer?: ReactNode;
-}) {
-  const dialog = useMediaDialog(onClose);
-  const g = useImageGestures(onClose, src, !!footer);
-  const [failed, setFailed] = useState(false);
-  const [attempt, setAttempt] = useState(0);
-  useLayoutEffect(() => { setFailed(false); }, [src]);
-  const zoom = Math.round(g.view.scale * 100);
-  const center = { x: (g.layout?.width ?? 0) / 2, y: (g.layout?.height ?? 0) / 2 };
+export function useVisualViewportSize(dialog: RefObject<HTMLDialogElement | null>) {
   useLayoutEffect(() => {
     const area = window.visualViewport;
     const element = dialog.current;
@@ -193,7 +185,22 @@ export function ImageViewer({ src, title, onClose, fallback, footer }: {
     area.addEventListener('resize', size);
     return () => area.removeEventListener('resize', size);
   }, [dialog]);
-  return createPortal(<dialog ref={dialog} className="dd-image-viewer" data-footer={!!footer || undefined} aria-label="图片预览"
+}
+
+export function ImageViewer({ src, title, onClose, fallback, footer }: {
+  src?: string; title: string; onClose: () => void; fallback?: ReactNode; footer?: ReactNode;
+}) {
+  const dialog = useMediaDialog(onClose);
+  const g = useImageGestures(onClose, src, !!footer);
+  const hasComposer = useHasPreviewComposer();
+  const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  useLayoutEffect(() => { setFailed(false); }, [src]);
+  const zoom = Math.round(g.view.scale * 100);
+  const center = { x: (g.layout?.width ?? 0) / 2, y: (g.layout?.height ?? 0) / 2 };
+  useVisualViewportSize(dialog);
+  const showFooter = Boolean(footer || hasComposer);
+  return createPortal(<dialog ref={dialog} className="dd-image-viewer" data-footer={showFooter || undefined} aria-label="图片预览"
     onCancel={event => { event.preventDefault(); onClose(); }}>
     <header>
       <strong>{title || '图片'}</strong>
@@ -215,7 +222,10 @@ export function ImageViewer({ src, title, onClose, fallback, footer }: {
           setFailed(false); setAttempt(value => value + 1);
         }}>图片暂不可用，重试</button> : fallback}</div>}
     </div>
-    {footer}
+    {showFooter && <div className="dd-preview-bottom">
+      {footer}
+      <PreviewComposer />
+    </div>}
   </dialog>, document.body);
 }
 

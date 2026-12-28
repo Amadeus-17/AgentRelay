@@ -10,6 +10,7 @@ import { ChatUsage } from './ChatUsage';
 import { useVoiceComposer } from './VoiceComposer';
 import { DraftImagePreview } from './DraftImages';
 import { isCompactCommand } from '../codex-commands';
+import { PreviewComposerProvider } from './PreviewComposer';
 import { imageLimit } from '../codex-images';
 import { conversationKey } from '../conversation-ref';
 import { buildReferencedConversationsPrompt, flattenReferableConversations } from '../conversation-refs-prompt';
@@ -345,9 +346,9 @@ function Conversation({ chat, onSwitchConversation, actions, link, agents, threa
     setLocalError(error instanceof Error ? error.message : '暂时无法完成此操作。');
   });
 
-  const submit = async (mode: SendMode | 'interrupt') => {
+  const submit = async (mode: SendMode | 'interrupt'): Promise<boolean> => {
     const rawText = draft.trim();
-    if (!canSubmit(mode)) return;
+    if (!canSubmit(mode)) return false;
     const refKeysSnapshot = [...selectedRefKeys];
     const readAllSnapshot = readAllRefs;
     const text = hasRefs
@@ -385,7 +386,7 @@ function Conversation({ chat, onSwitchConversation, actions, link, agents, threa
           setOptimisticQueue(items => items.filter(item => item.id !== id));
         }
       });
-      return;
+      return true;
     }
 
     setSending(mode);
@@ -402,12 +403,14 @@ function Conversation({ chat, onSwitchConversation, actions, link, agents, threa
       else { suppressedDraft.current = undefined; feedback?.confirm(); }
       const expires = Date.now() + 65_000;
       setOptimisticMessages(items => items.map(item => item.key === key ? { ...item, expires } : item));
+      return true;
     } catch (error) {
       suppressedDraft.current = undefined;
       feedback?.restore();
       setOptimisticMessages(items => items.filter(item => item.key !== key));
       restore(draft, imageIds, refKeysSnapshot, readAllSnapshot);
       report(error);
+      return false;
     } finally {
       setSending(null);
     }
@@ -446,9 +449,25 @@ function Conversation({ chat, onSwitchConversation, actions, link, agents, threa
     {pane?.isSide && <div className="dd-side-origin">侧边对话 · 来自 {pane.parentTitle || '主对话'}</div>}
     <GatewayRestartBanner phase={link.restarting} />
     {intro ?? (chat.error && !chat.ready && !chat.messages.length ? <div className="dd-chat-scroll" /> :
-      <ChatHistory conversationRef={chat.thread.ref} cwd={chat.thread.cwd} messages={displayMessages} agent={chat.thread.agent} agentName={agentName}
-      hasOlder={chat.hasOlder} loadingOlder={chat.loadingOlder} loading={chat.loading} ready={chat.ready ?? !chat.loading}
-      loadOlder={actions.loadOlder} loadDetails={actions.loadDetails} />)}
+      <PreviewComposerProvider value={{
+        draft,
+        onDraftChange: changeDraft,
+        onVoiceEdited: voice.edited,
+        onSend: () => submit(primaryMode),
+        canCompose,
+        sendDisabled: Boolean(sendDisabled),
+        primaryLabel,
+        placeholder,
+        running,
+        error: chat.error || localError || undefined,
+        notice: chat.uncertain ? (chat.notice || '上次操作尚未确认，草稿已保留。') : undefined,
+        voiceBar: voice.bar,
+        voiceMic: voice.mic,
+      }}>
+        <ChatHistory conversationRef={chat.thread.ref} cwd={chat.thread.cwd} messages={displayMessages} agent={chat.thread.agent} agentName={agentName}
+          hasOlder={chat.hasOlder} loadingOlder={chat.loadingOlder} loading={chat.loading} ready={chat.ready ?? !chat.loading}
+          loadOlder={actions.loadOlder} loadDetails={actions.loadDetails} />
+      </PreviewComposerProvider>)}
 
     <div className="dd-dock">
       {(chat.error || localError) && <p className="dd-notice" data-tone="error" role="alert">{chat.error || localError}</p>}

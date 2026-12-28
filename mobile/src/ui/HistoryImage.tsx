@@ -3,7 +3,8 @@ import { createPortal } from 'react-dom';
 import type { MarkdownLink } from '../../../gateway/src/client/components/MarkdownText';
 import { gateway } from '../gateway';
 import { documentPageLoader, historyFile, isInlineHistoryImage, type HistoryImageSource } from '../history-media';
-import { ImageThumbnail, ImageViewer, useMediaDialog } from './ImageViewer';
+import { ImageThumbnail, ImageViewer, useMediaDialog, useVisualViewportSize } from './ImageViewer';
+import { PreviewComposer } from './PreviewComposer';
 import './history-media.css';
 
 type HistoryFile = NonNullable<ReturnType<typeof historyFile>>;
@@ -59,6 +60,7 @@ function ImageFileViewer({ origin, target, title, onClose }: { origin: string; t
 
 function DocumentViewer({ origin, target, title, onClose }: { origin: string; target: HistoryFile; title: string; onClose: () => void }) {
   const dialog = useMediaDialog(onClose);
+  useVisualViewportSize(dialog);
   const { file, retry } = useHistoryFile(origin, target);
   return createPortal(<dialog ref={dialog} className="dd-history-file-viewer" aria-label="文件预览"
     onCancel={event => { event.preventDefault(); onClose(); }}
@@ -71,6 +73,7 @@ function DocumentViewer({ origin, target, title, onClose }: { origin: string; ta
       {file?.type === 'error' && <button type="button" className="dd-history-media-status" onClick={retry}>文件暂不可用，重试</button>}
       {!file && <span className="dd-history-media-status" role="status">正在读取文件…</span>}
     </div>
+    <PreviewComposer />
   </dialog>, document.body);
 }
 

@@ -1,6 +1,7 @@
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { HistoryFileLink } from '../src/ui/HistoryImage';
+import { PreviewComposer, PreviewComposerProvider } from '../src/ui/PreviewComposer';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { documentPageLoader, historyFile, markdownHistoryImage } from '../src/history-media';
@@ -66,4 +67,25 @@ test('unsupported links stay in the app and only web links can navigate', () => 
     assert.match(render(href), /^<button type="button" class="dd-history-file-link">link<\/button>$/);
   }
   assert.equal(render('https://example.com'), '<a href="https://example.com" target="_blank" rel="noopener noreferrer">link</a>');
+});
+
+test('PreviewComposer renders nothing outside chat context and mirrors chat draft inside provider', () => {
+  assert.equal(renderToStaticMarkup(createElement(PreviewComposer)), '');
+  const html = renderToStaticMarkup(createElement(PreviewComposerProvider, {
+    value: {
+      draft: '把第 3 页图表标题改大',
+      onDraftChange() {},
+      onVoiceEdited() {},
+      onSend: () => true,
+      canCompose: true,
+      sendDisabled: false,
+      primaryLabel: '发送',
+      placeholder: '发消息…',
+      running: false,
+    },
+    children: createElement(PreviewComposer),
+  }));
+  assert.match(html, /dd-preview-composer/);
+  assert.match(html, /把第 3 页图表标题改大/);
+  assert.match(html, /aria-label="发送"/);
 });
