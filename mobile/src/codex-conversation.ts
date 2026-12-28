@@ -317,14 +317,15 @@ export function useCodexConversation(
     }
     if (!textQueue && draft.get().working) return reject('这条对话还有操作等待确认，请稍后查看。');
     if (draft.get().uncertain) return reject('上次操作的结果未确认，请先核对原对话。');
+    const rawDraft = draft.get().text || textInput;
     // The composer already cleared queued text at tap time. Preserve later edits during FIFO dispatch.
-    if (mode !== 'stop' && !queueImageIds) draft.edit(mode === 'queue' ? '' : textInput);
+    if (mode !== 'stop' && !queueImageIds) draft.edit(mode === 'queue' ? '' : rawDraft);
     if (!connected || !state.loaded) return reject('连接或对话尚未同步，草稿已保留。');
     const expected = timeline.activeTurnId;
     if ((mode === 'idle') !== (expected === null) || (mode === 'interrupt' && expected !== visibleTurn)) {
       return reject('正在执行的轮次已变化，草稿已保留。');
     }
-    const operation = textQueue ? undefined : draft.begin(mode === 'stop' ? undefined : mode === 'queue' ? '' : textInput);
+    const operation = textQueue ? undefined : draft.begin(mode === 'stop' ? undefined : mode === 'queue' ? '' : rawDraft);
     if (!textQueue && !operation) return reject('请等待上次操作完成。');
     const connection = state.connection;
     state.actionError = '';

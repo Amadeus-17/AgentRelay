@@ -15,6 +15,7 @@ type PendingControl = {
   opId: string;
   action: AntigravityControlAction['action'];
   text?: string;
+  draftText?: string;
   imageIds?: string[];
   since: number;
   status: 'pending' | 'accepted' | 'unknown';
@@ -31,7 +32,8 @@ function restoreOperation(key: string): PendingControl | null {
     const op = JSON.parse(raw) as PendingControl;
     if (op && typeof op.opId === 'string' && opIdShape.test(op.opId) && actions.has(op.action) &&
         Number.isFinite(op.since) && ['pending', 'accepted', 'unknown'].includes(op.status) &&
-        (op.text === undefined || typeof op.text === 'string')) return op;
+        (op.text === undefined || typeof op.text === 'string') &&
+        (op.draftText === undefined || typeof op.draftText === 'string')) return op;
   } catch { /* The scoped draft remains available if this checkpoint cannot be read. */ }
   return null;
 }
@@ -45,7 +47,8 @@ function recordOperation(key: string, operation: PendingControl | null) {
 
 export function useAntigravityControl(origin: string, conversationId: string, revision: string | null,
   enabled: boolean, watch: boolean, confirmImages: (ids?: string[]) => void,
-  onResult: (operation: PendingControl, receipt: AntigravityControlReceipt) => void) {
+  onResult: (operation: PendingControl, receipt: AntigravityControlReceipt) => void,
+  onClearDraft?: (operation: PendingControl) => void) {
   const scope = enabled && revision ? JSON.stringify([origin, conversationId, revision]) : null;
   const operationKey = 'deskduo-antigravity-control:' + JSON.stringify([origin, conversationId]);
   const [sample, setSample] = useState<{ scope: string; value: AntigravityControlSnapshot }>();
@@ -55,6 +58,8 @@ export function useAntigravityControl(origin: string, conversationId: string, re
   const pendingRef = useRef(pending);
   const onResultRef = useRef(onResult);
   onResultRef.current = onResult;
+  const onClearDraftRef = useRef(onClearDraft);
+  onClearDraftRef.current = onClearDraft;
   const submitting = useRef(false);
   const mounted = useRef(false);
   const currentScope = useRef(scope);
@@ -176,7 +181,7 @@ export function useAntigravityControl(origin: string, conversationId: string, re
     return () => { active = false; window.clearTimeout(timer); };
   }, [enabled, origin, conversationId, pendingId, pending?.since, pending?.status, reconcile, remember]);
 
-  const submit = async (action: AntigravityControlAction, draft?: Pick<PendingControl, 'text' | 'imageIds'>) => {
+  const submit = async (action: AntigravityControlAction, draft?: Pick<PendingControl, 'text' | 'draftText' | 'imageIds'>) => {
     const allowOnDemandIdle = action.action === 'send_model';
     if (!scope || !revision || (!snapshot && !allowOnDemandIdle) || submitting.current || pendingRef.current || restoreOperation(operationKey)) {
       throw new Error('原对话状态尚未确认，请重新读取后再操作。');
@@ -221,7 +226,18 @@ export function useAntigravityControl(origin: string, conversationId: string, re
             ...resolvedAction, gateway: origin, conversationId, revision: activeRevision, opId: operation.opId,
             ...(activeStateVersion ? { stateVersion: activeStateVersion } : {}),
           });
-          if (!stillHere()) confirm(operation, receipt);
+          if (!stillHere()) {
+            if (confirm(operation, receipt)) {
+              if (receipt.status === 'applied' || receipt.status === 'state_changed' || receipt.status === 'failed') {
+                if (restoreOperation(operationKey)?.opId === operation.opId) recordOperation(operationKey, null);
+                if (receipt.status === 'applied') onClearDraftRef.current?.(operation);
+              } else if (receipt.status === 'accepted') {
+                if (restoreOperation(operationKey)?.opId === operation.opId) {
+                  recordOperation(operationKey, { ...operation, status: 'accepted' });
+                }
+              }
+            }
+          }
           else if (stillPending() && !reconcile(operation, receipt)) remember({ ...operation, status: 'unknown' });
           return;
         } catch (error) {

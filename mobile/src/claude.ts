@@ -156,7 +156,7 @@ export function useClaudeConversation(ref: ConversationRef, thread: ThreadSummar
     loadOlder: () => read.current?.(true), refresh: () => read.current?.(), draftChanged: draft.edit, ...photos.actions,
     async send(text) {
       if (!ready || !canRead || !status?.capabilities.send || (running && !canInterrupt) || working || (!text.trim() && !current.images?.length)) return false;
-      const action = draft.begin(text);
+      const action = draft.begin(draft.get().text || text);
       if (!action) return false;
       try {
         const admitted = await gateway.sendClaudeMessage({ ...target, text: await photos.prompt(text),

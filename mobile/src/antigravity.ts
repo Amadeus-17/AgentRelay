@@ -246,7 +246,7 @@ export function useAntigravityList(channel: CodexChannel, origin: string | undef
   };
 }
 
-type Pending = { imageIds?: string[]; id: string; text: string; mode: AntigravityOperation['mode']; status: AntigravityOperation['status']; since: number; submitted?: boolean };
+type Pending = { imageIds?: string[]; id: string; text: string; draftText?: string; mode: AntigravityOperation['mode']; status: AntigravityOperation['status']; since: number; submitted?: boolean };
 type OperationSlot = 'message' | 'queue' | 'stop';
 const operationSlots = ['message', 'queue', 'stop'] as const;
 const operationSlot = (mode: AntigravityOperation['mode']): OperationSlot => mode === 'stop_next' ? 'stop' : mode === 'queue' ? 'queue' : 'message';
@@ -444,6 +444,14 @@ export function useAntigravityConversation(ref: ConversationRef, thread: ThreadS
     }
   }, [canRead, origin, conversationId, readUsage]);
 
+  const clearSubmittedDraft = useCallback((expectedText?: string, expectedDraftText?: string) => {
+    const cur = draft.get().text.trim();
+    if (!cur) return;
+    if (cur === expectedText?.trim() || (expectedDraftText !== undefined && cur === expectedDraftText.trim())) {
+      draft.edit('');
+    }
+  }, [draft]);
+
   const stopResult = useRef<AntigravityOperation['status'] | undefined>(undefined);
   const idleSend = useRef<ChatActions['send'] | undefined>(undefined);
   const control = useAntigravityControl(origin, conversationId, session?.revision ?? session?.nativeRevision ?? conversationId,
@@ -457,27 +465,47 @@ export function useAntigravityConversation(ref: ConversationRef, thread: ThreadS
         setNotice({ text: receipt.status === 'state_changed' ? '原对话状态已变化，请核对后再操作。' : 'Antigravity 未能处理此操作。' });
       } else {
         if (operation.action === 'send_model') {
-          if (draft.get().text.trim() === operation.text) draft.edit('');
+          clearSubmittedDraft(operation.text, operation.draftText);
           setNextModelId('');
           usageTrigger.current = undefined;
         }
         setNotice(operation.action === 'send_model' ? undefined : { text: operation.action === 'stop' ? '原任务已停止。' : '原对话已处理此请求。', temporary: true });
       }
       void read();
+    }, operation => {
+      if (operation.action === 'send_model') {
+        clearSubmittedDraft(operation.text, operation.draftText);
+        draft.acknowledge();
+      }
     });
 
   const previousTail = useRef<ChatMessageModel[]>([]);
   useEffect(() => {
     const before = previousTail.current;
-    const tail = messages.slice(-12);
+    const recentUsers = messages.filter(m => m.kind === 'user').slice(-3);
+    const tail = [...new Set([...messages.slice(-12), ...recentUsers])];
     previousTail.current = tail;
     const modelSend = control.pending?.action === 'send_model' && control.pending.text ? control.pending : undefined;
     const send = modelSend ?? (pending.message?.mode !== 'stop_next' ? pending.message : undefined);
     const text = send?.text?.trim();
+    const rawDraftText = send?.draftText?.trim();
+    const matchesUserRow = (msg: ChatMessageModel) => {
+      if (msg.kind !== 'user' || before.includes(msg)) return false;
+      if (msg.at && msg.at < send!.since - 10_000) return false;
+      const body = msg.text.trim();
+      return body === text
+        || (Boolean(send?.imageIds?.length) && Boolean(text) && body.startsWith(text!))
+        || (Boolean(rawDraftText) && body === rawDraftText);
+    };
+    const startedMs = session?.status === 'running' && session.runtime?.startedAt
+      ? Date.parse(session.runtime.startedAt) : Number.NaN;
+    const confirmedByRunning = Boolean(
+      send && (send.status === 'accepted' || (send.status === 'pending' && Number.isFinite(startedMs) && startedMs >= send.since - 5_000)) &&
+      session?.status === 'running' && Number.isFinite(startedMs) && startedMs >= send.since - 15_000,
+    );
     // Unchanged history rows retain their identity. A recent, identical prompt
     // already visible before dispatch must not confirm a second send.
-    if (!send || !text || !tail.some(msg => msg.kind === 'user' && !before.includes(msg) &&
-      msg.text.trim() === text && (!msg.at || msg.at >= send.since - 10_000))) return;
+    if (!send || !text || (!tail.some(matchesUserRow) && !confirmedByRunning)) return;
     if (modelSend) {
       control.acknowledge();
       setNextModelId('');
@@ -485,12 +513,12 @@ export function useAntigravityConversation(ref: ConversationRef, thread: ThreadS
     } else {
       remember('message');
     }
-    if (draft.get().text.trim() === text) draft.edit('');
+    clearSubmittedDraft(text, rawDraftText);
     draft.confirmImages(send.imageIds);
     draft.acknowledge();
     setSendFailed(false);
     setNotice(undefined);
-  }, [messages, control.pending, control.acknowledge, pending.message, draft, remember]);
+  }, [messages, session?.status, session?.runtime?.startedAt, control.pending, control.acknowledge, pending.message, draft, remember, clearSubmittedDraft]);
 
   const reconcile = useCallback((op: AntigravityOperation) => {
     const slot = operationSlot(op.mode);
@@ -500,7 +528,7 @@ export function useAntigravityConversation(ref: ConversationRef, thread: ThreadS
     if (op.status === 'applied' || op.status === 'failed' || op.status === 'state_changed') {
       if (slot === 'message') setSendFailed(op.status !== 'applied');
       if (slot !== 'stop') {
-        if (op.status === 'applied' && draft.get().text.trim() === current.text) draft.edit('');
+        if (op.status === 'applied') clearSubmittedDraft(current.text, current.draftText);
         if (op.mode === 'queue' && op.status !== 'applied' && current.text && !draft.get().text.trim()) {
           draft.edit(current.text);
         }
@@ -515,7 +543,7 @@ export function useAntigravityConversation(ref: ConversationRef, thread: ThreadS
       && (!current.submitted || current.status !== op.status)) {
       remember(slot, { ...current, status: op.status, submitted: true });
     }
-  }, [conversationId, draft, read, remember]);
+  }, [conversationId, draft, read, remember, clearSubmittedDraft]);
 
   useEffect(() => {
     if (!notice?.temporary) return;
@@ -654,7 +682,9 @@ export function useAntigravityConversation(ref: ConversationRef, thread: ThreadS
         if (lifetime.current !== life) throw Error('对话已切换，草稿已保留。');
       } catch (error) { action.finish(); throw error; }
     }
-    const op: Pending = { id: crypto.randomUUID(), text, imageIds, mode, status: 'pending', since: Date.now() };
+    const rawDraftText = slot === 'stop' ? undefined : draft.get().text.trim();
+    const op: Pending = { id: crypto.randomUUID(), text, ...(rawDraftText !== undefined ? { draftText: rawDraftText } : {}),
+      imageIds, mode, status: 'pending', since: Date.now() };
     remember(slot, op);
     setNotice(undefined);
     try {
@@ -663,8 +693,24 @@ export function useAntigravityConversation(ref: ConversationRef, thread: ThreadS
         : await gateway.sendAntigravityMessage({ ...target, mode, text: prompt });
       if (lifetime.current === life) reconcile(receipt);
       else if (receipt.provider === 'antigravity' && receipt.opId === op.id && receipt.conversationId === conversationId &&
-          receipt.mode === mode && imagesAccepted(receipt)) {
-        draft.confirmImages(imageIds);
+          receipt.mode === mode) {
+        if (imagesAccepted(receipt)) draft.confirmImages(imageIds);
+        try {
+          const key = pendingKey(ref, slot);
+          const stored = localStorage.getItem(key);
+          const same = stored ? JSON.parse(stored)?.id === op.id : false;
+          if (receipt.status === 'applied') {
+            if (slot !== 'stop') {
+              clearSubmittedDraft(text, rawDraftText);
+              draft.acknowledge();
+            }
+            if (same) localStorage.removeItem(key);
+          } else if (receipt.status === 'failed' || receipt.status === 'state_changed') {
+            if (same) localStorage.removeItem(key);
+          } else if (receipt.status === 'accepted' && same) {
+            localStorage.setItem(key, JSON.stringify({ ...op, status: 'accepted', submitted: true }));
+          }
+        } catch { /* Ignore storage errors after unmount. */ }
       }
     } catch (failure) {
       const reason = failure as AntigravityGatewayError;
@@ -682,7 +728,7 @@ export function useAntigravityConversation(ref: ConversationRef, thread: ThreadS
       const clean = text.trim();
       if (!verified || !connected || stopBlocked || current.uncertain || pendingRef.current.message || queueBusy ||
           (!clean && !current.images?.length)) throw new Error('原对话暂时无法打断，草稿已保留。');
-      const lock = draft.begin(text);
+      const lock = draft.begin(draft.get().text || text);
       if (!lock) throw new Error('请等待上次操作完成。');
       const life = lifetime.current;
       stopResult.current = undefined;
@@ -778,6 +824,7 @@ export function useAntigravityConversation(ref: ConversationRef, thread: ThreadS
         if (waiting || (running && !canInterruptWait)) {
           throw new Error('原对话当前正在处理任务，草稿已保留。');
         }
+        const rawDraftText = draft.get().text.trim();
         const action = draft.begin();
         if (!action) return false;
         setNotice(undefined);
@@ -786,7 +833,7 @@ export function useAntigravityConversation(ref: ConversationRef, thread: ThreadS
           const prompt = await photos.prompt(clean);
           if (lifetime.current !== life) return false;
           await control.submit({ action: 'send_model', model: directModel, text: prompt },
-            { text: clean, imageIds: current.images?.map(image => image.id) });
+            { text: clean, draftText: rawDraftText, imageIds: current.images?.map(image => image.id) });
         }
         finally { action.finish(); }
         return false;

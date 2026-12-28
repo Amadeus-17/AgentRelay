@@ -881,6 +881,55 @@ test('only a new user row confirms an in-flight model send and a late receipt ca
   });
 });
 
+test('re-entering an existing Antigravity chat after send clears draft once running or applied after unmount', async () => {
+  const { Probe, status, page, draft, saved, ref, view, value } = antigravityFixture();
+  Object.assign(status.capabilities, { conversationControl: true, setModel: true });
+  const model = { id: 'current', label: 'Current' };
+  vi.mocked(gateway.getAntigravityControl).mockResolvedValue({
+    provider: 'antigravity', conversationId: page.conversationId, revision: 'r', runState: 'idle',
+    models: [model], currentModel: model, requests: [], canStop: false,
+  });
+
+  // Case 1: send_model applied arrives AFTER the user already exited the chat -> draft & localStorage are cleared before re-entry.
+  const delayed = Promise.withResolvers<void>();
+  vi.mocked(gateway.submitAntigravityControl).mockImplementation(async ({ opId, action, conversationId }) => {
+    await delayed.promise;
+    return { provider: 'antigravity', action, conversationId, opId, status: 'applied' };
+  });
+  draft.edit('总结一下');
+  let inflight: unknown;
+  await withProbe(Probe, async () => {
+    await act(async () => { inflight = view().actions.send('[引用历史对话]\n总结一下', 'idle'); });
+    assert.equal(saved.size, 1);
+  });
+  // Unmounted now; resolve applied receipt after leaving the conversation.
+  delayed.resolve();
+  await inflight;
+  assert.equal(draft.get().text, '');
+  assert.equal(saved.size, 0);
+
+  // Case 2: user exited while accepted, and re-enters after conversation is already running (even with >12 tool steps).
+  const since = Date.now() - 2_000;
+  draft.edit('继续执行');
+  saved.set('deskduo-antigravity-control:' + JSON.stringify([ref.gateway, ref.conversationId]), JSON.stringify({
+    opId: crypto.randomUUID(), action: 'send_model', text: '继续执行', draftText: '继续执行', since, status: 'accepted',
+  }));
+  page.status = 'running';
+  page.runtime = { startedAt: new Date(since + 500).toISOString(), lastEvent: { kind: 'tool', at: new Date(since + 1500).toISOString() } };
+  page.items = [
+    { id: 'u1', kind: 'user', text: '继续执行', createdAt: new Date(since + 400).toISOString() },
+    ...Array.from({ length: 16 }, (_, i) => ({ id: 't' + i, kind: 'activity' as const, text: 'tool ' + i, createdAt: new Date(since + 600 + i * 50).toISOString() })),
+  ];
+  vi.mocked(gateway.getAntigravityControlOperation).mockResolvedValue({
+    provider: 'antigravity', action: 'send_model', conversationId: page.conversationId, opId: 'noop', status: 'accepted',
+  });
+  await withProbe(Probe, async () => {
+    assert.equal(draft.get().text, '');
+    assert.equal(value(), '');
+    assert.equal(saved.size, 0);
+  });
+});
+
 test('queue header, row actions and focused editor explicitly replace WebView borders', () => {
   const { actions } = composerElement('codex', 'running').props;
   actions.editQueuedMessage = actions.deleteQueuedMessage = async () => {};
