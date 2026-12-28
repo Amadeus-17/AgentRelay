@@ -1,8 +1,10 @@
-# Codex Remote Guide
+# AgentRelay gateway guide
+
+For Windows and Android see the [AgentRelay quick start](../../README.md#install-and-pair). The browser and manager sections below refer to components inherited from Codex Remote.
 
 ## Computer webpages
 
-With AgentRelay 0.7.5 on both devices, tap a loopback link in an Android chat reply to open it in a separate viewer. The gateway reads the page from the paired computer. The server can keep listening on loopback. Desktop authorization is empty by default.
+With AgentRelay 0.7.5 or later on both devices, tap a loopback link in an Android chat reply to open it in a separate viewer. The gateway reads the page from the paired computer. The server can keep listening on loopback. Desktop authorization is empty by default.
 
 In the Windows tray, open **手机网页预览**. Add one exact address per line, then save. A bare origin such as `http://127.0.0.1:8080` permits all GET paths including API responses for **all paired phones**. To narrow access, list each required path instead, for example `http://127.0.0.1:8080/`, `http://127.0.0.1:8080/app.js` and `http://127.0.0.1:8080/api/status`. Paths match exactly and permit any query. Fragments stay on the phone. Remove entries and save to stop future reads.
 
@@ -13,6 +15,8 @@ HTTP and trusted HTTPS links must specify localhost, 127.0.0.1 or [::1] and an e
 ## AgentRelay butler
 
 In the Android workbench, open Butler beside the computer status. The first-use notice explains what gets sent to WorkBuddy through DeepSeek Harness. Model inputs may include your questions, persona, selected images and recent excerpts from matching conversations. Voice recognition runs locally on Android. Confirm the target and attachments before sending. The Windows gateway shares its paired phone HTTPS listener with this module. Set `AGENTRELAY_BUTLER=0` on the gateway process or create `butler.disabled` in its data directory to disable new requests. Other agent views work without DSH.
+
+RelayButler V3 supports project bindings, per-device memory and task watches. Windows maintains a local search index. External model requests may include relevant preferences and recent context. Pending approvals still require an explicit decision.
 
 ## Workspace
 
@@ -99,8 +103,7 @@ Detailed setup, everyday controls and operating limits. Screenshots use syntheti
 | Runtime | Node.js **22.19 or later**, with npm |
 | Codex | Installed and authenticated Codex Desktop / compatible bundled CLI |
 | Desktop sync | Loopback Desktop debug endpoint; Windows/macOS discover the current trusted process port, with `9229` as fallback |
-| Public access | Optional Cloudflare, or a Windows SSH reverse tunnel managed by Desktop Manager |
-| Windows tunnel helper | PowerShell 7 and an authenticated `cf` CLI |
+| Remote phone access | Optional Tailscale on both devices |
 
 This application uses internal desktop interfaces. Compatibility may change when Codex Desktop updates. Linux desktop integration is not validated.
 
@@ -109,8 +112,8 @@ This application uses internal desktop interfaces. Compatibility may change when
 ### 1. Clone
 
 ```bash
-git clone https://github.com/CoralFlower325/Codex-remote.git
-cd Codex-remote
+git clone https://github.com/QianLei31/AgentRelay.git
+cd AgentRelay/gateway
 ```
 
 ### 2. Enable Desktop Synchronization
@@ -202,14 +205,10 @@ For live desktop synchronization, expect `codex: ready` and `transport: desktop`
 ## How It Works
 
 ```text
-Phone / computer browser
-        |
-        | HTTPS + WebSocket / HTTP events
+Paired Android app
+        | HTTPS/WSS via LAN or Tailscale
         v
-Cloudflare Tunnel or self-hosted HTTPS reverse proxy (optional)
-        |
-        v
-Local Node.js server (127.0.0.1:4545)
+Windows gateway (administration on 127.0.0.1:4545)
         |
         | Private loopback-only CDP bridge
         v
@@ -225,11 +224,11 @@ After building and setting the password:
 | File | Behavior |
 | --- | --- |
 | `Start Remote.cmd` | Enables and starts scheduled tasks, checks local readiness, and opens the configured page |
-| `Stop Remote.cmd` | Stops server and tunnel, and disables their login tasks |
+| `Stop Remote.cmd` | Stops the local server and disables its login task |
 
 Stopping Remote leaves Codex Desktop running. The tasks stay disabled across sign-in until Start is used again. Repeated Start does not create another running instance.
 
-The first Start installs the current-user scheduled tasks when they are missing. If `data/cloudflared-token` exists, the tunnel task is included.
+The first Start installs the current-user server task if missing.
 Start also migrates older console-based tasks to a windowless launcher. Remote
 keeps running after the control window closes; no persistent terminal is needed.
 Backend output is in `data/server.out.log` and `data/server.err.log`.
@@ -271,87 +270,15 @@ npm run uninstall-service:macos
 
 The service lives at `~/Library/LaunchAgents/com.codex.remote.plist`. Logs go to `DATA_DIR` (default `data/`). Another checkout's existing service is left untouched. Changes to `.env` take effect after stopping and starting Remote.
 
-The macOS controls manage the Remote web server. An independently installed `cloudflared` service or reverse proxy is managed separately; stopping Remote closes its web endpoint. Windows controls also manage the project's configured tunnel task.
+The macOS controls manage the local web server only.
 
 ZIP downloads may lose executable permissions. Restore them with `chmod +x *.command`, or use the npm commands above. If Node was installed with a shell version manager and Finder cannot find it, run Start from an initialized terminal once to install the service with the resolved Node path.
 
 ## Public Access
 
-Local access does not require a domain. For a stable public URL, configure a hostname such as `codex.example.com`.
+The paired phone connects to your computer on LAN TCP 4547 or over Tailscale TCP 4546. No public listening address is required. Tailscale prefers direct routes and can fall back to [encrypted relays](https://tailscale.com/docs/reference/derp-servers). Relays cannot decrypt messages. The [coordination service](https://tailscale.com/docs/concepts/control-data-planes) processes network and device metadata. Keep the admin page on loopback.
 
-### Windows Cloudflare Helper
-
-Install `cloudflared` and PowerShell 7, install the Cloudflare `cf` CLI, and authenticate:
-
-```powershell
-npm install --global cf
-cf auth login
-cf auth whoami
-npm run tunnel:windows -- -PublicHost codex.example.com
-```
-
-The helper creates or reuses a remotely managed tunnel, sets its ingress, creates a matching DNS record when absent, saves the tunnel token locally, updates `.env`, and installs login tasks. An existing DNS record pointing elsewhere is not overwritten.
-
-The tunnel targets `http://127.0.0.1:4545`. A managed supervisor writes its
-owned metrics port to `data/tunnel-metrics.json` and exposes readiness below
-that loopback port; older installations may use the legacy port `20241`.
-Ordinary connection logs are written to `data/cloudflared.log`. These are local
-diagnostics.
-
-### macOS
-
-The included `scripts/cloudflared-tunnel.sh` is a legacy, interactive, locally managed setup. It writes `~/.cloudflared/config.yml` and installs a system service, requiring `sudo`. Review it before use if cloudflared is already configured. This path has not been revalidated on macOS in this release.
-
-### Non-Cloudflare HTTPS reverse proxy
-
-Another HTTPS reverse proxy is possible when it supports WebSocket upgrades and forwards to the local server. `deploy/caddy/Caddyfile.example` demonstrates Caddy terminating public TLS, serving static assets with Brotli, and proxying `/api`, `/ws` and `/health` to a loopback-only tunnel port.
-
-Build and generate the Brotli sidecars, then publish the complete `dist/client` tree as one immutable version:
-
-```bash
-npm run build
-npm run precompress:client
-```
-
-For example, Windows can reverse-forward a loopback port from the edge server:
-
-```powershell
-ssh -N -i C:\path\to\edge_key `
-  -o BatchMode=yes -o ExitOnForwardFailure=yes `
-  -o ServerAliveInterval=30 -o ServerAliveCountMax=3 `
-  -R 127.0.0.1:14545:127.0.0.1:4545 codexremote@edge.example.com
-```
-
-Desktop Manager 0.3.2 can manage that SSH process when the configuration is
-explicitly marked. It migrates a matching legacy task to a stable hidden
-supervisor under private `data`, restarts SSH after any exit, and includes the
-tunnel in Start/Stop, repair and manager updates. An unmarked SSH process remains
-external and is never adopted automatically. Restart Remote after configuring:
-
-```dotenv
-PUBLIC_ORIGIN=https://codex.example.com
-PUBLIC_ORIGINS=https://codex.example.com,https://backup.example.com
-ALLOWED_ORIGINS=https://codex.example.com,https://backup.example.com
-```
-
-For managed SSH, add:
-
-```dotenv
-SSH_TUNNEL_MANAGED=1
-SSH_TUNNEL_HOST=edge.example.com
-SSH_TUNNEL_USER=remote-user
-SSH_TUNNEL_KEY=C:/Users/example/.ssh/codex-remote
-SSH_TUNNEL_REMOTE_PORT=14545
-SSH_TUNNEL_LOCAL_PORT=4545
-SSH_TUNNEL_TASK=CodexRemoteDomesticTunnel
-```
-
-The private key must already exist and authenticate non-interactively. The
-manager stores only its path, never its contents. It checks each public origin
-independently; a static shell with a 502 health response means the reverse tunnel
-or upstream API forwarding is unavailable.
-
-The connection menu lists each configured public origin other than the current page. The reverse proxy must preserve WebSocket upgrades and forward the real `X-Forwarded-For` and `X-Forwarded-Proto`; configure `TRUST_PROXY` when the proxy is not loopback. Never proxy the desktop debug endpoint or App Server.
+The Windows tray does not create public routes. Review any previously installed network services with their original management tools.
 
 ## Configuration
 
@@ -375,11 +302,6 @@ cp .env.example .env
 | `PORT` | `4545` | Web server port |
 | `PUBLIC_ORIGIN` | Empty | Canonical public HTTPS origin |
 | `PUBLIC_ORIGINS` | Empty | Optional comma-separated public entries; `PUBLIC_ORIGIN` is first when set |
-| `SSH_TUNNEL_MANAGED` | Empty | Explicitly lets Desktop Manager manage a Windows SSH reverse tunnel |
-| `SSH_TUNNEL_HOST` / `SSH_TUNNEL_USER` | Empty | Managed SSH destination and login user |
-| `SSH_TUNNEL_KEY` | Empty | Existing private-key path only; key contents are never read by the manager |
-| `SSH_TUNNEL_REMOTE_PORT` / `SSH_TUNNEL_LOCAL_PORT` | `14545` / `PORT` | Managed reverse-forward remote and local ports |
-| `SSH_TUNNEL_TASK` | `CodexRemoteDomesticTunnel` | Managed Windows task name; must start with `CodexRemote` |
 | `ALLOWED_ORIGINS` | Empty | Additional trusted origins that need not appear in the connection menu |
 | `CODEX_BINARY` | Auto-detected | Explicit path to the bundled Codex CLI |
 | `CODEX_HOME` | `~/.codex` | Codex state and configuration directory |
@@ -393,7 +315,7 @@ cp .env.example .env
 | `SESSION_DAYS` | `7` | Browser session lifetime, maximum 30 days |
 | `SESSION_IDLE_HOURS` | `24` | Idle timeout, maximum 168 hours |
 
-Keep `HOST` on loopback when using a local tunnel or reverse proxy. The Windows tunnel helper assumes port `4545` unless you pass its `-LocalUrl` parameter.
+Keep `HOST` on loopback.
 Remote also probes the standard Desktop port `9229` when explicit and discovered endpoints are stale.
 
 Codex CLI detection checks Windows app packages, local standalone installations, and `PATH`. On macOS it checks supported app locations, the local standalone installation, and `PATH`. Set `CODEX_BINARY` if auto-detection does not find your installation.
@@ -405,7 +327,7 @@ This is a control surface for **one trusted operator's own machine**, not a mult
 - Set a strong access password and use HTTPS for remote access.
 - Passwords use salted `scrypt` hashes. Sessions use signed, HTTP-only cookies, with `Secure` enabled over HTTPS and `SameSite=Strict`.
 - Wrong-password attempts are rate-limited. Reset the password locally with `npm run set-password`.
-- Keep `.env`, `data/`, tunnel credentials, session secrets, logs, and browser authentication exports private.
+- Keep `.env`, `data/`, session secrets, logs, and browser authentication exports private.
 - Keep the Codex debug endpoint and the App Server transport on the host. Publish only the protected web origin.
 - Full access can execute host actions; review the permission profile before running a task.
 
@@ -439,13 +361,13 @@ and never triggers automatic resubmission; check the conversation before proceed
 - **Automations.** Manage Desktop's native tasks from the sidebar: create scheduled chats, edit, pause, delete, and open recent run links. Existing-chat heartbeats retain their native ownership; manual execution requires Desktop.
 - **Turn clock times.** Every turn shows its native start and end time (HH:MM:SS) beside the processed duration; running turns show only the start.
 - **Faster repeat entry.** Previously verified devices can open the empty workspace while login is checked in the background; tasks and chats still require server authentication.
-- **Self-hosted access.** Password login, signed HTTP-only sessions, local-only initial setup, and optional Cloudflare Tunnel or self-hosted HTTPS reverse proxy.
+- **Self-hosted access.** Password login, signed HTTP-only sessions and local-only initial setup.
 - **Windows and macOS controls.** Double-click `.cmd` files on Windows or `.command` files on macOS to start and stop Remote.
 
 ## Responsive Layout
 
 The overview uses a **1440 × 900** desktop capture and a **390 × 844 CSS pixel**
-phone capture. The [earlier workspace illustration](images/desktop.png) is
+phone capture. The earlier workspace illustration is
 2560 × 1440. These are capture sizes, not fixed rendering resolutions. The UI
 uses the browser's viewport and device pixel ratio, so a 390 × 844 CSS viewport
 on a 3× screen is rendered at 1170 × 2532 physical pixels.
@@ -514,7 +436,7 @@ item when expanded, with explicit loading/retry feedback in the timeline and com
 inspector. Loaded details and errors are scoped to their owning conversation;
 fresh live output supersedes stale read errors. History/timing and dock reads allow 15 seconds through the response body
 so a healthy slow public download is not abandoned at six seconds. This reduces
-unnecessary transfer/retries; it does not eliminate tunnel latency. The new detail
+unnecessary transfers. Network latency still affects load time. The new detail
 route requires a Desktop version supporting `thread/items/read`.
 
 Regression evidence, open-source assessment and verification scope are recorded in
@@ -555,8 +477,6 @@ Desktop: the system font stack, 14px text at weight 430, 22.75px paragraph line
 height, and 21px activity-header line height. Font rendering still depends on the
 operating system, browser, scaling, and available system fonts.
 
-![Collapsed command and file-edit records](images/activity.png)
-
 ## Conversation Navigation
 
 Selecting a task keeps its `?thread=...` URL, including `archived=1` for archived
@@ -576,8 +496,6 @@ The outline follows all native summary cursors independently of the latest
 same turn; these additional marks appear when their history pages are loaded.
 The outline therefore does not claim to index every raw steering message before
 that history has been read.
-
-![Conversation navigation and request preview](images/navigation.png)
 
 Goal and queued-message reads start over authenticated HTTP when a chat is selected, alongside history loading. They do not wait for realtime synchronization or thread resume; send/edit actions still require readiness. The Goal bar supports native pause/start, objective editing and deletion. Deletion requires a second click in the bar, and only explicit user actions submit goal mutations.
 
@@ -626,8 +544,6 @@ and the archived view offers restore.
 Completed replies expose copy and a menu with **Branch to new chat**. That branch
 includes the selected reply's turn and excludes later turns.
 
-![Temporary side chat beside the main conversation](images/side-chat.png)
-
 ### Subagent Conversations
 
 Delegated agents appear beneath the parent turn with their native name, role,
@@ -644,8 +560,6 @@ viewer only removes that tab and its Remote subscription: it does not interrupt,
 archive, or unsubscribe the native agent. The viewer is for reading; delegated
 instructions remain in the parent workflow. Temporary side chats keep their
 separate close-and-interrupt behavior.
-
-![Subagent conversation in the inspector](images/subagents.png)
 
 ## File and Web Previews
 
@@ -759,8 +673,6 @@ those copies. This directory is private runtime data, excluded from Git and
 public caches. Copies remain until the operator removes them. Remote cannot
 recover an older image whose original was deleted before it was retained; the
 thumbnail shows an unavailable/retry control instead of a blank image.
-
-![File preview beside the conversation](images/file-preview.png)
 
 ## Workspace Terminal
 
@@ -968,7 +880,6 @@ cannot load external resources or arbitrary HTML.
 - After a successful login, a boolean device hint allows repeat entry to display the empty workspace immediately while authentication runs in the background. The hint contains no credentials or chat data and never grants access. Tasks and the socket still wait for server verification; expiry and logout clear the hint. This shortens the full-screen wait, not the network authentication round trip.
 - Local browser User Timing marks (`remote:shell`, `remote:auth`, `remote:bootstrap`, `remote:tasks`, `remote:chat`, `remote:connected`) record the latest completion of each phase without message content or automatic telemetry. Controlled before/after measurements and real-device limits are documented in [startup acceptance](startup-acceptance.md).
 - For a fixed trusted device, sign in once in the browser or installed app you will use, then pin that entry to the home screen or taskbar. The HttpOnly session lasts seven days by default (`SESSION_DAYS`, maximum 30) and expires after 24 idle hours (`SESSION_IDLE_HOURS`, maximum 168); expiry, signing out, clearing site data, or resetting the server session secret requires signing in again. Keep the same HTTPS origin and browser profile. A home-screen installation may have separate browser storage.
-- The tunnel installers default to HTTP/2. Windows accepts `-TunnelProtocol auto|http2|quic` on `scripts/install-task-windows.ps1`; the macOS tunnel installer accepts `TUNNEL_PROTOCOL`. Compare protocols on the actual host before changing them; a slow route can still dominate dynamic requests.
 
 ### Updating a Home-Screen Installation
 
@@ -989,7 +900,7 @@ accepted by the controlled browser tests.
 
 ### Optional Static Edge Hosting
 
-Serve public frontend files from Cloudflare Workers Static Assets while keeping authenticated `/api/*`, `/ws`, and `/health` on the existing Tunnel. Install and authenticate the `cf` CLI, then set the hostname and zone for an existing deployment:
+Serve public frontend files from Cloudflare Workers Static Assets while keeping authenticated `/api/*`, `/ws`, and `/health` on the authenticated origin. Install and authenticate the `cf` CLI, then set the hostname and zone for an existing deployment:
 
 ```powershell
 $env:REMOTE_EDGE_HOST = "codex.example.com"
@@ -1010,59 +921,11 @@ npm run setup:lan -- --cert /path/to/lan-certificate.pem --key /path/to/lan-priv
 
 This enables a second HTTPS listener on port 4546 that shares authentication, chats, and terminal sessions with the existing server. Use certificate names or IP subject alternative names matching the LAN address. The command stores absolute `LAN_CERT_FILE` and `LAN_KEY_FILE` paths in `.env`; it also reuses certificate paths already configured there. An optional numeric port before the flags changes 4546. `LAN_ADDRESS` chooses the preferred local IPv4 address shown in the connection menu.
 
-If TLS is unavailable and you explicitly accept sending passwords and session data without encryption on a trusted private network, use `npm run setup:lan -- --allow-http`. This sets `LAN_ALLOW_HTTP=1`. A configured LAN port without TLS or this explicit consent remains disabled; the existing local/Tunnel entry stays available. Prefer HTTPS or an encrypted VPN. Plain HTTP LAN addresses do not support HTTPS-only features such as PWA installation.
+Use HTTPS for phone connections. The Windows tray disables cleartext access for phones.
 
 On Windows, the command creates or tightens the existing `Codex Remote LAN` firewall rule to TCP from `LocalSubnet` on Private and Domain network profiles. It excludes Public profiles. Firewall setup requires administrator rights; rerun the same command in an administrator terminal if it reports failure. Other devices and the router must allow peer connections. Set `LAN_PORT=0` and restart to disable the listener.
 
 Measure the current route with `node scripts/benchmark-network.mjs https://codex.example.com 10`. It reports median/P95 and failures for the shell and dynamic health request using reused connections. These host measurements do not replace tests on an actual phone, mobile network, or signed-in macOS desktop.
-
-If the Tunnel log shows edge addresses in a proxy's `198.18.*` fake-IP range
-instead of real Cloudflare addresses, add `+.argotunnel.com` to the existing
-`dns.fake-ip-filter` list in blacklist mode. In Clash Verge, edit the persistent
-DNS settings rather than only the generated runtime YAML, so a profile refresh
-does not remove the exclusion. Retain all other filters, reload the core and
-clear its fake-IP cache. Verify `region1.v2.argotunnel.com` and
-`region2.v2.argotunnel.com` through the proxy's actual DNS listener before
-restarting the Tunnel if its connections are still unavailable. A running
-process with zero ready connections is still offline. HTTP/2 alone cannot fix
-incorrect DNS answers.
-Disabling a DNS override can also be sufficient when the resulting system/proxy
-resolver returns real addresses. Check the effective resolver: a subscription
-may itself enable fake-IP even with the override disabled.
-
-If direct TCP `7844` works on the host, a TUN proxy can exclude the Tunnel's
-IPv4 edge networks, `198.41.192.0/24` and `198.41.200.0/24`, through its persistent
-`tun.route-exclude-address` list. Combine this with real DNS answers for
-`+.argotunnel.com`; preserve other filters and exclusions. This keeps Tunnel
-sockets on the physical uplink when TUN is toggled, without bypassing unrelated
-proxy traffic. Verify the effective Windows route, readiness and connection
-count before adopting it; some networks require the proxy instead. Do not pin
-one edge IP or a changing Wi-Fi address. In Clash Verge, keep the exclusions in
-its global profile script and persistent DNS settings, then verify after a
-profile reload.
-
-Windows `Status` checks the actual backend health, Desktop transport and
-Tunnel readiness/edge connection count, in addition to scheduled-task state.
-`Running` alone does not establish reachability. Request cancellation errors
-can accompany navigation; edge dial timeouts and zero ready connections indicate
-a different failure. Task crash recovery does not repair an unavailable uplink.
-
-From version 0.1.1, the Windows Tunnel task runs a lightweight Node supervisor.
-Re-run `npm run install-task:windows` after building to update an existing task.
-An exited cloudflared process restarts after one second, with repeated crashes
-backing off to five seconds. The supervisor polls local edge readiness every
-two seconds and wakes on Windows network address/availability events; polling
-also covers proxy changes that emit no event. It preserves every surviving
-edge connection. When all edges remain unavailable for 20 seconds, after an
-eight-second startup grace, it confirms outbound TCP 7844 reachability and
-rechecks readiness before rebuilding the Tunnel. Restarts have a 15-second
-cooldown, rechecked when the network changes. Stop disables the task and stops
-its owned children; it remains off until Start. Recovery does not change proxy
-settings or restart Desktop/the web backend. Logs stay in private
-`data/tunnel-supervisor.log`. The outbound check targets Cloudflare's two edge
-region hostnames; a network allowing only UDP may rely on cloudflared's own
-recovery instead. This supervisor is installed by the Windows controls; macOS
-continues to manage its independently installed tunnel separately.
 
 ## Known Limits
 
@@ -1073,7 +936,7 @@ continues to manage its independently installed tunnel separately.
 - Live command approval is verified. File-change, user-input, and persistent command/network-policy approvals have helpers and tests but still need dedicated live acceptance.
 - Heartbeats recover stale connections, but cannot guarantee network uptime. Uncertain model actions are not replayed automatically; selected read-only requests have bounded retries.
 - Physical iPhone Safari / Add to Home Screen behavior and real 5G/Wi-Fi tail latency still need device testing. Chromium and Windows WebKit emulation do not establish iOS performance.
-- Windows is the live-tested deployment. macOS has build, unit-test, shell, and LaunchAgent CI coverage, but live desktop sync, login persistence, and the legacy tunnel still require acceptance on a signed-in Mac.
+- This distribution provides Windows and Android installers. macOS integration requires separate validation.
 
 ## Troubleshooting
 
@@ -1083,7 +946,7 @@ continues to manage its independently installed tunnel separately.
 | History appears incomplete | Load older history pages; confirm that the app is using the owning Desktop backend |
 | A model or reasoning level is absent | Check the catalog returned by Codex; reconnect after changing the provider |
 | Windows Start cannot find build output | Run `npm ci` and `npm run build` first |
-| Public URL fails but localhost works | Check tunnel readiness, its login task, DNS, and `data/cloudflared.log` |
+| Phone cannot reach a working computer | Check LAN isolation, the active Tailscale network, device authorization and the paired routes. |
 | Connection stalls after sleep | Return to the foreground or restore the network; the client probes and reconnects |
 | Repeat entry still shows the full login check | Activate the waiting PWA update and complete one successful verification in the same browser/app; expired sessions or unavailable storage still require verification |
 | Workspace opens quickly but tasks or chats are slow | Shell readiness is separate from authenticated data; inspect the local `remote:auth`, `remote:tasks` and `remote:chat` timings and compare the actual network route |
@@ -1113,7 +976,7 @@ The suite covers history, transport recovery, native questions, summaries, updat
 src/client/       React workspace, composer, history, approvals, reconnect
 src/server/       Express, authentication, desktop bridge, native history
 src/shared/       Protocol and permission helpers
-scripts/          Setup, services, tunnel, and platform controls
+scripts/          Setup, services and platform controls
 public/           Application assets
 docs/images/      Sanitized documentation screenshots
 ```
@@ -1145,7 +1008,6 @@ Released under the [MIT License](../LICENSE).
 - Built with React, TypeScript, Vite, Express, WebSocket, and Lucide icons.
 
 Full upstream notices are preserved in [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md). Codex and related branding belong to OpenAI; the software license does not grant trademark rights.
-
 
 ## AgentRelay fork: Claude in WSL
 

@@ -1,9 +1,29 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { thinkingGroupLabel } from '../src/ui/chat-history.ts';
+import { thinkingGroupLabel, replyCopyKeys } from '../src/ui/chat-history.ts';
 import { activityGroupSummary, liveReplyUpdates, historyRows, replyPreview, typedReplyLength } from '../src/ui/chat-history.ts';
 
 const message = (key, kind, text, extra) => ({ key, kind, text, ...extra });
+
+test('reply actions keep only finished answers, never earlier steps or a live turn', () => {
+  const messages = [
+    message('user', 'user', 'prompt'),
+    message('thought', 'thinking', 'thinking'),
+    message('tool', 'activity', 'step'),
+    message('sys', 'system', 'status'),
+    message('progress', 'assistant', 'checking', { turnId: 'p', progressOnly: true }),
+    message('notes', 'assistant', 'earlier', { turnId: 'a' }),
+    message('answer', 'assistant', 'complete', { turnId: 'a' }),
+    message('active', 'assistant', 'unfinished', { turnId: 'b' }),
+    message('questions', 'assistant', 'ask', { questionHistory: { questions: [] } }),
+    message('claude', 'assistant', 'response one'),
+    message('anti', 'assistant', 'response two'),
+    message('stream', 'assistant', 'still typing', { streaming: true }),
+    message('empty', 'assistant', '  '),
+  ];
+  assert.deepEqual(replyCopyKeys(messages, 'b'), new Set(['answer', 'claude', 'anti']));
+  assert.deepEqual(replyCopyKeys(messages), new Set(['answer', 'active', 'claude', 'anti']));
+});
 const user = message('user', 'user', 'A synthetic prompt', { at: 600_000 });
 const reply = message('reply', 'assistant', 'reply '.repeat(55));
 const earlier = message('earlier', 'assistant', 'An old reply', { at: 300_000 });

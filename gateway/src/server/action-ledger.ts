@@ -4,6 +4,12 @@ import path from 'node:path';
 
 interface RecordEntry { fingerprint: string; state: 'pending' | 'done' | 'failed'; result?: unknown;
   error?: { message: string; code?: number }; }
+export interface ActionInspection {
+  state: 'accepted' | 'failed' | 'uncertain' | 'unknown';
+  fingerprint?: string;
+  result?: unknown;
+  error?: { message: string; code?: number };
+}
 const uncertain = '操作可能已经执行，但未收到确认。为避免重复执行，已阻止自动重发；请先在 Desktop 核对会话记录。';
 
 function canonical(value: unknown): unknown {
@@ -41,6 +47,63 @@ export class ActionLedger {
     const operation = Promise.resolve().then(() => this.perform(id, fingerprint, legacyFingerprint, dispatch));
     this.running.set(id, { fingerprint, operation });
     try { return await operation; } finally { if (this.running.get(id)?.operation === operation) this.running.delete(id); }
+  }
+
+  /**
+   * Strictly read-only inspection of an existing ledger entry.
+   * NEVER creates directories/files, acquires locks, archives, or retries dispatch.
+   */
+  async inspect(id: string): Promise<ActionInspection> {
+    if (typeof id !== 'string' || !/^[a-f0-9-]{36}$/i.test(id)) return { state: 'unknown' };
+    const normId = id.toLowerCase();
+    const inFlight = this.running.get(normId);
+    if (inFlight) {
+      return { state: 'uncertain', fingerprint: inFlight.fingerprint };
+    }
+
+    const readQuiet = async (file: string): Promise<{ kind: 'ok'; entry: RecordEntry } | { kind: 'missing' } | { kind: 'corrupt' }> => {
+      try {
+        const parsed = JSON.parse(await fs.readFile(file, 'utf8')) as RecordEntry;
+        if (!parsed || typeof parsed !== 'object' || typeof parsed.state !== 'string') return { kind: 'corrupt' };
+        return { kind: 'ok', entry: parsed };
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return { kind: 'missing' };
+        return { kind: 'corrupt' };
+      }
+    };
+
+    const projectEntry = (entry: RecordEntry): ActionInspection => {
+      if (entry.state === 'done') {
+        return { state: 'accepted', fingerprint: entry.fingerprint, result: entry.result };
+      }
+      if (entry.state === 'failed') {
+        return {
+          state: 'failed',
+          fingerprint: entry.fingerprint,
+          ...(entry.error ? { error: entry.error } : {}),
+        };
+      }
+      return { state: 'uncertain', ...(entry.fingerprint ? { fingerprint: entry.fingerprint } : {}) };
+    };
+
+    const archivedRes = await readQuiet(this.archived(normId));
+    if (archivedRes.kind === 'ok') return projectEntry(archivedRes.entry);
+    if (archivedRes.kind === 'corrupt') return { state: 'uncertain' };
+
+    let names: string[];
+    try {
+      names = await fs.readdir(this.directory);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return { state: 'unknown' };
+      return { state: 'uncertain' };
+    }
+    const matches = names.filter(name => name.toLowerCase() === `${normId}.json`);
+    if (matches.length === 0) return { state: 'unknown' };
+    if (matches.length > 1) return { state: 'uncertain' };
+    const rootRes = await readQuiet(path.join(this.directory, matches[0]!));
+    if (rootRes.kind === 'ok') return projectEntry(rootRes.entry);
+    if (rootRes.kind === 'corrupt') return { state: 'uncertain' };
+    return { state: 'unknown' };
   }
 
   private archived(id: string): string { return path.join(this.directory, 'completed', id.slice(0, 2), `${id}.json`); }

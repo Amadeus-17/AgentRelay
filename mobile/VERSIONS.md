@@ -1,6 +1,12 @@
 # AgentRelay 安卓版本基线
 
-当前源码 **0.7.5 / versionCode 103**。配套 Windows 0.7.5，支持在安卓对话中预览电脑允许的本机网页。[验证记录](../docs/validation/0.7.5.md)
+当前源码 **0.7.8 / versionCode 107**。配套 Windows 0.7.8。管家 V3 支持项目主会话、分设备记忆与任务盯办。局域网优先，异地使用 Tailscale，加密中继可回退。[验证记录](../docs/validation/0.7.8.md)
+
+**0.7.7 / versionCode 105**。配套 Windows 0.7.7，用户下一条正常输入结束旧的 Codex 异步提问，保留历史，不代填答案。[验证记录](../docs/validation/0.7.7.md)
+
+**0.7.6 / versionCode 104**。安卓端新增整条回复复制，支持 Codex、Claude、Antigravity 和管家。沿用 Windows 0.7.5。[验证记录](../docs/validation/0.7.6.md)
+
+**0.7.5 / versionCode 103**。配套 Windows 0.7.5，支持在安卓对话中预览电脑允许的本机网页。[验证记录](../docs/validation/0.7.5.md)
 
 **0.7.4 / versionCode 102**。配套 Windows 0.7.4，提供管家 V2 与 Codex 响应速度选择。[验证记录](../docs/validation/0.7.4.md)
 

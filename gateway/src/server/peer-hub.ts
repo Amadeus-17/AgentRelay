@@ -59,6 +59,11 @@ export interface PeerConnectionSummary {
   providerRpc: boolean;
 }
 
+export interface PeerClientIdentity {
+  sid?: string;
+  appKey?: string;
+}
+
 interface PeerServices {
   codexBridge: Pick<CodexBridge, 'getBinary' | 'getStatus' | 'ensureStarted' | 'getPendingServerRequests' | 'respondToServerRequest'>;
   eventJournal: EventJournal;
@@ -74,11 +79,12 @@ interface PeerServices {
   authorizeMobileDirectory?: (directory: string) => Promise<unknown>;
   providerRpc?: (method: ClientRpcMethod, params: unknown) => Promise<unknown>;
   capabilities?: GatewayCapabilities;
+  onMobileSyncReady?: (socket: RemotePeer, appKey: string) => void;
 }
 
 export function createPeerHub({ codexBridge, eventJournal, questionTracker, metadataReader,
   workspaceSnapshots, historyCache, ephemeralChats, pushNotifications, queueDispatcher, sessionConnections, actionLedger,
-  authorizeMobileDirectory, providerRpc, capabilities }: PeerServices) {
+  authorizeMobileDirectory, providerRpc, capabilities, onMobileSyncReady }: PeerServices) {
   const advertisedCapabilities: GatewayCapabilities | undefined = capabilities
     ?? (providerRpc ? { providerRpc: true, antigravityImageUpload: true } : undefined);
   const clients = new Set<RemotePeer>();
@@ -86,11 +92,25 @@ export function createPeerHub({ codexBridge, eventJournal, questionTracker, meta
   const backgroundClients = new WeakSet<RemotePeer>();
   const watchedThreads = new Map<RemotePeer, Set<string>>();
   const scopes = new WeakMap<RemotePeer, SessionScope>();
+  const identities = new WeakMap<RemotePeer, PeerClientIdentity>();
   const messageBudgets = new WeakMap<RemotePeer, { started: number; count: number }>();
   const approvalUnavailable = new WeakSet<RemotePeer>();
 
-  function connectClient(socket: RemotePeer, authorized?: () => boolean, scope: SessionScope = 'web'): void {
+  function connectClient(
+    socket: RemotePeer,
+    authorized?: () => boolean,
+    scope: SessionScope = 'web',
+    identity?: PeerClientIdentity,
+  ): void {
     scopes.set(socket, scope);
+    if (identity) {
+      identities.set(socket, {
+        ...(identity.sid ? { sid: identity.sid } : {}),
+        ...(identity.appKey ? { appKey: identity.appKey } : {}),
+      });
+    } else {
+      identities.delete(socket);
+    }
     if (authorized) sessionConnections.add(socket, authorized);
     clients.add(socket);
     watchedThreads.set(socket, new Set());
@@ -119,6 +139,7 @@ export function createPeerHub({ codexBridge, eventJournal, questionTracker, meta
     synchronizedClients.delete(socket);
     backgroundClients.delete(socket);
     watchedThreads.delete(socket);
+    identities.delete(socket);
     ephemeralChats.disconnect(socket);
   }
 
@@ -185,6 +206,12 @@ export function createPeerHub({ codexBridge, eventJournal, questionTracker, meta
         ...(advertisedCapabilities ? { capabilities: advertisedCapabilities } : {}),
       });
       synchronizedClients.add(socket);
+      if (mobile && onMobileSyncReady) {
+        const appKey = identities.get(socket)?.appKey;
+        if (typeof appKey === 'string' && /^[a-f0-9]{64}$/.test(appKey)) {
+          try { onMobileSyncReady(socket, appKey); } catch { /* Never break sync handshake. */ }
+        }
+      }
       if (mobile) logPhoneLink(overBudget ? 'history-refresh' : 'sync', replay.entries.length);
       // Do not block the phone's sync handshake or resubmit user actions.
       if (mobile && !background && codexBridge.getStatus() === 'offline') {
@@ -375,5 +402,48 @@ export function createPeerHub({ codexBridge, eventJournal, questionTracker, meta
     };
   }
 
-  return { clients, hasForegroundClients, getConnectionSummary, connectClient, disconnectClient, handleClientMessage, broadcast };
+  function sendToAppKey(
+    appKey: string,
+    message: unknown,
+    opts?: { foregroundOnly?: boolean },
+  ): number {
+    if (typeof appKey !== 'string' || !/^[a-f0-9]{64}$/.test(appKey)) return 0;
+    let raw: string;
+    try { raw = JSON.stringify(message); }
+    catch { return 0; }
+    if (Buffer.byteLength(raw) > MAX_SERVER_FRAME) return 0;
+    let delivered = 0;
+    for (const client of [...clients]) {
+      if (client.readyState !== WebSocket.OPEN) continue;
+      if (scopes.get(client) !== 'mobile') continue;
+      if (identities.get(client)?.appKey !== appKey) continue;
+      if (opts?.foregroundOnly && backgroundClients.has(client)) continue;
+      if (!sessionConnections.allowed(client, false)) continue;
+      if (safeSend(client, raw)) delivered += 1;
+    }
+    return delivered;
+  }
+
+  function sendToPeer(socket: RemotePeer, message: unknown): boolean {
+    if (!clients.has(socket) || socket.readyState !== WebSocket.OPEN) return false;
+    if (scopes.get(socket) !== 'mobile') return false;
+    if (!sessionConnections.allowed(socket, false)) return false;
+    let raw: string;
+    try { raw = JSON.stringify(message); }
+    catch { return false; }
+    if (Buffer.byteLength(raw) > MAX_SERVER_FRAME) return false;
+    return safeSend(socket, raw);
+  }
+
+  return {
+    clients,
+    hasForegroundClients,
+    getConnectionSummary,
+    connectClient,
+    disconnectClient,
+    handleClientMessage,
+    broadcast,
+    sendToAppKey,
+    sendToPeer,
+  };
 }

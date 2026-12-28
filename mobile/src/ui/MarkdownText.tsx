@@ -1,4 +1,5 @@
-import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { memo, useMemo, useRef, type ReactNode } from 'react';
+import { CopyButton } from './CopyButton';
 import { MarkdownText as GatewayMarkdownText, type MarkdownLink } from '../../../gateway/src/client/components/MarkdownText';
 import { createMarkdownBlocksCache, markdownBlocks, type MarkdownBlocksCache } from '../../../gateway/src/client/markdown-blocks';
 
@@ -47,62 +48,12 @@ function parseFencedCodeBlock(blockText: string): { lang: string; code: string }
 }
 
 function CodeBlock({ lang, code }: { lang: string; code: string }) {
-  const [copied, setCopied] = useState(false);
-  const timer = useRef<number | undefined>(undefined);
-  useEffect(() => () => window.clearTimeout(timer.current), []);
-
-  const copy = async () => {
-    let ok = false;
-    try {
-      if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(code);
-        ok = true;
-      }
-    } catch { /* Fallback below when Clipboard API is unavailable in WebView. */ }
-    if (!ok) {
-      try {
-        const helper = document.createElement('textarea');
-        helper.value = code;
-        helper.setAttribute('readonly', '');
-        helper.style.position = 'fixed';
-        helper.style.opacity = '0';
-        document.body.appendChild(helper);
-        helper.select();
-        ok = document.execCommand('copy');
-        helper.remove();
-      } catch { /* Ignore copy errors in restricted environments. */ }
-    }
-    if (ok) {
-      setCopied(true);
-      window.clearTimeout(timer.current);
-      timer.current = window.setTimeout(() => setCopied(false), 1500);
-    }
-  };
-
   const displayLang = lang ? lang.toLowerCase() : 'code';
   return (
     <div className="dd-code-block">
       <div className="dd-code-head">
         <span className="dd-code-lang">{displayLang}</span>
-        <button
-          type="button"
-          className="dd-code-copy"
-          data-copied={copied || undefined}
-          aria-label={copied ? '已复制代码' : '复制代码'}
-          onClick={() => void copy()}
-        >
-          {copied ? (
-            <svg width={13} height={13} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <path d="m5 12.5 4.2 4.2L19 7" />
-            </svg>
-          ) : (
-            <svg width={13} height={13} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <rect x="9" y="9" width="11" height="11" rx="2.5" />
-              <path d="M6 15H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v1" />
-            </svg>
-          )}
-          <span>{copied ? '已复制' : '复制'}</span>
-        </button>
+        <CopyButton kind="code" text={code} />
       </div>
       <pre><code className={lang ? `language-${lang}` : undefined}>{code}</code></pre>
     </div>

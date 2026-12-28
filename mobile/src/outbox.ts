@@ -257,7 +257,7 @@ async function prepareCodexPlan(item: OutboxItem, channel: CodexChannel, check?:
       const batch = await gateway.readHistory({ threadId, before, limit: before ? 100 : 40 });
       check?.();
       if (!before && batch.activeTurnId !== activeTurn) throw new Retry();
-      index.history(batch.items);
+      index.history(batch.items, Boolean(before));
       if (index.groups.has(intent.group.id)) break;
       if (!batch.nextCursor || seen.has(batch.nextCursor)) throw new AlreadyHandled();
       before = batch.nextCursor; seen.add(before);

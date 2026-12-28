@@ -9,11 +9,15 @@ internal data class NotificationConversation(
     val gateway: String,
     val provider: String,
     val conversationId: String,
+    val scope: String? = null,
 ) {
-    fun isValid(): Boolean = when (provider) {
-        "codex" -> conversationId.matches(codexId)
-        "antigravity", "claude" -> conversationId.matches(antigravityId)
-        else -> false
+    fun isValid(): Boolean {
+        if (scope != null && scope.length > 512) return false
+        return when (provider) {
+            "codex" -> conversationId.matches(codexId)
+            "antigravity", "claude" -> conversationId.matches(antigravityId)
+            else -> false
+        }
     }
 
     private companion object {
@@ -44,8 +48,9 @@ class NotificationEntryActivity : Activity() {
         val gateway = intent.getStringExtra("gateway")
         val provider = intent.getStringExtra("provider")
         val id = intent.getStringExtra("conversationId")
+        val scope = intent.getStringExtra("scope")?.takeIf { it.isNotEmpty() && it.length <= 512 }
         if (savedInstanceState == null && gateway != null && provider != null && id != null) {
-            NotificationTargets.offer(NotificationConversation(gateway, provider, id))
+            NotificationTargets.offer(NotificationConversation(gateway, provider, id, scope))
         }
         startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))
         finish()

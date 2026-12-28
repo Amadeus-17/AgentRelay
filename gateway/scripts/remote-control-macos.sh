@@ -23,7 +23,7 @@ if [[ -f "$PLIST" ]]; then
   OWNER="$(/usr/libexec/PlistBuddy -c 'Print :WorkingDirectory' "$PLIST")"
   if [[ "$OWNER" != "$ROOT_DIR" ]]; then
     if [[ "$ACTION" == "Status" && "${2:-}" == "--json" ]]; then
-      echo '{"installed":true,"running":false,"enabled":false,"conflict":true,"tunnelManaged":false}'
+      echo '{"installed":true,"running":false,"enabled":false,"conflict":true}'
       exit 0
     fi
     echo "The existing Codex Remote service belongs to another checkout: $OWNER" >&2
@@ -39,7 +39,7 @@ case "$ACTION" in
       if launchctl print "$SERVICE" 2>/dev/null | grep -q 'state = running'; then RUNNING=true; fi
       if [[ "$INSTALLED" == "true" ]] &&
         ! launchctl print-disabled "$DOMAIN" | grep -q "\"$LABEL\" => true"; then ENABLED=true; fi
-      printf '{"installed":%s,"running":%s,"enabled":%s,"conflict":false,"tunnelManaged":false}\n' "$INSTALLED" "$RUNNING" "$ENABLED"
+      printf '{"installed":%s,"running":%s,"enabled":%s,"conflict":false}\n' "$INSTALLED" "$RUNNING" "$ENABLED"
       exit 0
     fi
     if launchctl print "$SERVICE" >/dev/null 2>&1; then
@@ -60,7 +60,6 @@ case "$ACTION" in
       fi
     fi
     echo "Codex Remote is OFF. Login startup disabled. Codex Desktop is still running."
-    echo "An independently installed reverse proxy or cloudflared service is managed separately."
     exit 0
     ;;
 esac

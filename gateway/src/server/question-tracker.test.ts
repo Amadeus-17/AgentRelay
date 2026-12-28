@@ -42,6 +42,38 @@ describe('count-only native question summaries', () => {
     tracker.ingest('chat', [question(), { type: 'userMessage', content: [{ type: 'text', text: 'A' }] }]);
     expect(tracker.snapshot()).toEqual({ chat: 2 });
   });
+  const followUp = { type: 'userMessage', id: 'ordinary', content: [{ type: 'text', text: '继续下一个问题' }] };
+
+  it('retires earlier prompts on actual user input, even without a subsequent assistant answer', () => {
+    const tracker = new QuestionTracker();
+    tracker.ingest('other', [question()]);
+    tracker.ingest('chat', [question()]);
+    expect(tracker.event('item/started', { threadId: 'chat', item: followUp })).toBe(true);
+    expect(tracker.snapshot()).toEqual({ other: 2 });
+    expect(tracker.pendingIds('chat').size).toBe(0);
+    tracker.ingest('chat', [question()]);
+    expect(tracker.snapshot()).toEqual({ other: 2 });
+    tracker.ingest('chat', [followUp, question('second')]);
+    tracker.event('item/completed', { threadId: 'chat', item: followUp });
+    expect(tracker.snapshot()).toEqual({ other: 2, chat: 2 });
+    expect(tracker.pendingIds('chat').has(questionItemId('second', 0))).toBe(true);
+  });
+  it('keeps the latest question when an older page or a turn is replayed', () => {
+    const tracker = new QuestionTracker();
+    tracker.ingest('chat', [followUp, question('new')]);
+    tracker.ingest('chat', [question(), { ...followUp, id: 'old-input' }, question('old')], 'older');
+    tracker.ingest('chat', [question('old')], 'older');
+    tracker.event('turn/completed', { threadId: 'chat', turn: { items: [followUp, question('new')] } });
+    expect(tracker.pendingIds('chat')).toEqual(new Set([questionItemId('new', 0), questionItemId('new', 1)]));
+  });
+  it('does not let a heartbeat or a native partial answer close another question', () => {
+    const tracker = new QuestionTracker();
+    tracker.ingest('chat', [question(), question('other'), reply([0])]);
+    tracker.ingest('chat', [{...followUp, content:[{type:'text',text:'<heartbeat><current_time_iso>now</current_time_iso><instructions>hi</instructions></heartbeat>'}]}]);
+    expect(tracker.snapshot()).toEqual({ chat: 3 });
+    tracker.ingest('chat', [{...followUp, id:'photo', content:[{type:'image',url:'https://example.org/a.png'}]}]);
+    expect(tracker.snapshot()).toEqual({});
+  });
   it('removes reverted questions and rehydrates only retained history', () => {
     const tracker = new QuestionTracker();
     tracker.ingest('chat', [question('removed')]);

@@ -1,6 +1,18 @@
-import {randomBytes} from 'node:crypto'
-import {Library,key,agents,normal,pool,cut,keepRecent,sanitizeWorkspace,scrubForExternalModel,buildBlockerState,WAITING_DETAIL_UNAVAILABLE_TEXT} from './library.mjs'
+import {createHash,randomBytes} from 'node:crypto'
+import {Library,catalogue,key,agents,normal,pool,cut,keepRecent,sanitizeWorkspace,scrubForExternalModel,buildBlockerState,transcript,WAITING_DETAIL_UNAVAILABLE_TEXT} from './library.mjs'
 import {PassageIndex,cjkBigrams} from './passages.mjs'
+import {assertNotSensitive,messageFingerprint} from './store.mjs'
+import {computeSourceWatermark} from './crawler.mjs'
+import {
+  buildUnverifiedPrimaryNotice,
+  detectRootMemoryConfirm,
+  extractDossierMeta,
+  hybridRecall,
+  isStaleResearchRow,
+  isStrictPositiveReadIntent,
+  lookupConfirmedBinding,
+  verifyBindingAgainstBook,
+} from './recall.mjs'
 
 const bounded=(v,n=120)=>typeof v==='string'?v.trim().slice(0,n):''
 const agentLabel={codex:'Codex',claude:'Claude',antigravity:'Antigravity'}
@@ -13,6 +25,7 @@ const publicRow=r=>({
 const isConfirmedBackground=r=>r.backgroundRunning===true&&r.backgroundState!=='stale'
 const isStaleBackground=r=>!isConfirmedBackground(r)&&r.backgroundState==='stale'
 const time=ms=>ms?new Date(ms).toLocaleString('zh-CN',{hour12:false}):'时间未知'
+const sidHashOf=sid=>createHash('sha256').update(String(sid||'')).digest('hex')
 
 const progress=/(进展|进度|怎么样|如何了|到哪|做好了|做完|卡在哪|情况|有结果|搞定|什么结果|到哪一步|待处理|在等什么|等什么处理|how.*going|progress|status of)/i
 const send=/(发给|转给|发消息|告诉|交代|帮我问|问一下|通知|催一下|让.+[做去查跑]|send |tell |ask .+ to )/i
@@ -25,7 +38,50 @@ const AUTO_SELECT_REASONS=new Set([
   'named_exact',
   'verified_ordinal',
   'explicit_deictic',
+  'bound_task_followup',
 ])
+const STOP_EXACT_REASONS=new Set([
+  'explicit_pin',
+  'exact_id_suffix',
+  'named_exact',
+  'verified_ordinal',
+])
+const NEW_DELIVERABLE_RE=/(?:新建|新开|另起|另开|重新写一份|再写一篇|写个新的|写一份新|做一个新|起草一份新|新任务|另外做一个|从头写|create\s+a?\s*new|start\s+a?\s*new)/i
+const STOP_INTENT_RE=/(?:停掉|停止|中止|中断|终止|别跑了|取消运行|取消执行|\bstop\b|\babort\b)/i
+const WATCH_FINISH_RE=/(?:做完|跑完|完成|好了|搞定|结束|出结果|有结果)(?:了|后|之后|的时候)?(?:告诉我|通知我|叫我|提醒我|喊我|发给我|说一声)/
+const WATCH_PROBLEM_RE=/(?:有问题|卡住|卡了|报错|出错|失败|需要我|要我审批|断线|失联)(?:了|的话|时)?(?:再找我|找我|告诉我|通知我|提醒我|叫我)/
+const WATCH_EXPLICIT_RE=/(?:帮我)?(?:盯一下|盯住|盯着|监控|关注)(?:这个|这条|当前|它|他|她|直到完成|进展|任务|线程)?/
+const WATCH_SEND_EXCLUDE_RE=/(?:发给|转给|发消息|告诉\s*(?!我)|让.{1,16}(?:去|检查|改|写|跑|做)|叫.{1,16}(?:去|检查|改|写|跑|做))/
+const NEEDS_ME_BADGE={approval:'审批',missing_info:'缺信息',decision:'选方案',failed:'失败',disconnected:'失联'}
+
+function isNewDeliverableIntent(text){
+  return NEW_DELIVERABLE_RE.test(String(text||''))
+}
+
+function isStopIntent(text){
+  return STOP_INTENT_RE.test(String(text||''))
+}
+
+function detectWatchIntent(text){
+  const raw=String(text||'').trim()
+  if(!raw||raw.length>160)return null
+  if(WATCH_SEND_EXCLUDE_RE.test(raw))return null
+  const hasFinish=WATCH_FINISH_RE.test(raw)
+  const hasProblem=WATCH_PROBLEM_RE.test(raw)
+  const hasExplicit=WATCH_EXPLICIT_RE.test(raw)
+  if(!hasFinish&&!hasProblem&&!hasExplicit)return null
+  const triggers=[]
+  if(hasFinish||hasExplicit){
+    triggers.push('completed','background_finished')
+  }
+  if(hasProblem||hasExplicit){
+    triggers.push('waiting','failed','disconnected')
+  }
+  if(!triggers.length){
+    triggers.push('completed','background_finished','waiting','failed','disconnected')
+  }
+  return {triggers:[...new Set(triggers)]}
+}
 
 const MAX_VIEWS=16
 
@@ -86,14 +142,13 @@ function parseNegativeSend(text){
   return hasForbidSend&&!hasPositiveRedirect
 }
 
-const TASK_VERB_RE=/^(?:请|帮我|麻烦|顺便|先|再|那就)?(?:让|叫|要|请|催一下|催|找)\s*(.+?)\s*(?:去|来|先|再|继续|帮我|帮忙|马上|立刻|把)(?:检查|查一下|查|改一下|修改|改|写|跑一下|跑|执行|运行|测试|修复|修|整理|总结|分析|看看|看下|看|核对|确认|重新|停止|暂停|取消|导出|生成|编译|构建|部署|同步|提交|合并|审稿|评审|发|说|问|做|处理|排查|更新|补齐|加上|删掉|删除|.*)|^(?:请|帮我|麻烦|顺便|先|再|那就)?(?:让|叫|要|请|催一下|催|找)\s*(.+?)\s*(?:检查|查一下|查|改一下|修改|改|写|跑一下|跑|执行|运行|测试|修复|修|整理|总结|分析|看看|看下|看|核对|确认|重新|停止|暂停|取消|导出|生成|编译|构建|部署|同步|提交|合并|审稿|评审|回复|发消息|做|处理|排查|更新|补齐|加上|删掉|删除)/
+const TASK_VERB_RE=/^(?:请|帮我|麻烦|顺便|先|再|那就)?(?:让|叫|要|请|催一下|催|找)\s*(.+?)\s*(?:去|来|先|再|继续|帮我|帮忙|马上|立刻|把)(?:检查|查一下|查|改一下|修改|改|写|跑一下|跑|执行|运行|测试|修复|修|整理|总结|分析|看看|看下|看|核对|确认|重新|停止|暂停|取消|导出|生成|编译|构建|部署|同步|提交|合并|审稿|评审|对比|比较|验证|优化|复现|补充|重跑|解释|说明|发|说|问|做|处理|排查|更新|补齐|加上|删掉|删除|.*)|^(?:请|帮我|麻烦|顺便|先|再|那就)?(?:让|叫|要|请|催一下|催|找)\s*(.+?)\s*(?:检查|查一下|查|改一下|修改|改|写|跑一下|跑|执行|运行|测试|修复|修|整理|总结|分析|看看|看下|看|核对|确认|重新|停止|暂停|取消|导出|生成|编译|构建|部署|同步|提交|合并|审稿|评审|对比|比较|验证|优化|复现|补充|重跑|解释|说明|回复|发消息|做|处理|排查|更新|补齐|加上|删掉|删除)/
 
 function analyzeUtterance(text){
   const raw=String(text||'').trim()
   const noSend=parseNegativeSend(raw)
   const explicitAgent=extractExplicitAgent(raw)
 
-  // 1. Extract negated target clauses: e.g. "不要发给 A，转给 B" / "别发给「论文主会话」，转给 B"
   const excludedTerms=[]
   let positiveText=raw
   const negRe=/(?:不要|别|不是|不用|非)(?:发消息给|发给|转给|告诉|给|选|找|问|看|是)\s*(?:「([^」]{1,40})」|"([^"]{1,40})"|([^\s，,；;。.:：!?！？]{1,40}))[，,；;。.\s]*/g
@@ -107,18 +162,24 @@ function analyzeUtterance(text){
   }
   positiveText=positiveText.replace(/^[，,；;。.\s]+/,'').trim()
 
-  // 2. Clause splitting: isolate target clause from payload/task clause WITHOUT relying on plan.text!
   let targetPhrase=''
   let hasClauseSplit=false
 
-  // Pattern A: Explicit address + comma/colon payload: "告诉 B，第一条先不改", "改发第二条：请先修图", "发给图表排版：检查第六章"
   const delimMatch=positiveText.match(/^(?:请|帮我|麻烦|顺便|先|再|改|还是)?(?:发消息给|发给|转给|改发给?|改转给?|告诉|通知|交代|回复|联系|问一下|问|向|给)\s*([^，,：:；;。.\n]{1,60}?)(?:发消息|发个消息|发一句|传话|转达|说|问)?\s*[，,：:]/)
   if(delimMatch){
     targetPhrase=delimMatch[1].trim()
     hasClauseSplit=true
   }
 
-  // Pattern B: Causative / task verb clause: "让第一个检查第六章", "请让图表排版检查第六章", "让做xxx的那个把yyy导成表格"
+  // Space-delimited address + payload without comma: e.g. "告诉 A 记住测 corner"
+  if(!targetPhrase){
+    const spaceTell=positiveText.match(/^(?:请|帮我|麻烦|顺便|先|再|改|还是)?(?:告诉|通知|交代)\s+([^\s，,：:；;。.\n]{1,32})\s+(.+)$/)
+    if(spaceTell){
+      targetPhrase=spaceTell[1].trim()
+      hasClauseSplit=true
+    }
+  }
+
   if(!targetPhrase){
     const taskMatch=positiveText.match(TASK_VERB_RE)
     if(taskMatch){
@@ -127,7 +188,6 @@ function analyzeUtterance(text){
     }
   }
 
-  // Pattern C: "给 <target> 发消息/传话..." without comma
   if(!targetPhrase){
     const giveMatch=positiveText.match(/^(?:请|帮我|麻烦|顺便|先|再|改|还是)?(?:给|向)\s*(.+?)\s*(?:发消息|发个消息|发一句|传话|转达)/)
     if(giveMatch){
@@ -136,7 +196,6 @@ function analyzeUtterance(text){
     }
   }
 
-  // Pattern D: Simple target-at-end address: "转给 B", "改发第二条", "把xxx发给采样精度", "问一下它"
   if(!targetPhrase){
     const tailMatch=positiveText.match(/(?:发消息给|改发给?|改转给?|转给|发给|告诉|问一下|通知|催一下)\s*(?:「([^」]{1,60})」|([^，,：:；;。.\n]{1,60}))$/)
     if(tailMatch){
@@ -145,7 +204,6 @@ function analyzeUtterance(text){
     }
   }
 
-  // Pattern E: Subject ordinal at start for read queries: "第 2 条卡在哪？", "看看第一个的进展"
   if(!targetPhrase){
     const subjOrd=positiveText.match(/^(?:帮我|请)?(?:看看|查一下|查查|看下|查看)?\s*(第\s*[1-9]\d?\s*(?:个|条|项|位|号)|第\s*[一二三四五六七八九十两]{1,3}\s*(?:个|条|项|位|号)|最后(?:一|1)?(?:个|条|项|位)?|倒数第\s*[一二两三四五六七八九\d]\s*(?:个|条|项|位)|#\s*[1-9]\d?)/)
     if(subjOrd){
@@ -159,13 +217,11 @@ function analyzeUtterance(text){
     .replace(/^(?:codex|claude|antigravity)\s*(?:的|里|中)?\s*/i,'')
     .trim()
 
-  // 3. Parse ordinal ONLY within targetPhrase (or positiveText when no clause split AND no payload delimiter before ordinal)
   const ordinalScope=hasClauseSplit
     ? cleanTargetPhrase
     : positiveText.split(/[，,：:]/)[0]
   const ordinal=parseOrdinalFromPhrase(ordinalScope)
 
-  // 4. Parse deictics and bare pronouns
   const deicticScope=hasClauseSplit?cleanTargetPhrase:positiveText
   let deictic=null
   if(/(?:这里|当前(?:这个)?(?:对话|会话|线程|任务|页面|窗口)|本(?:对话|会话|线程)|这个页面|当前打开的)/.test(deicticScope)){
@@ -193,11 +249,13 @@ function analyzeUtterance(text){
   }
 }
 
-// Anchored whole-utterance zero-LLM fast-path for pure status/list queries.
-// Strictly rejects compound/send/brief/topic utterances.
 function matchLocalFastPath(text,intentHint,hasImages){
   if(intentHint?.kind==='status'){
-    return {kind:'status',agent:agents.includes(intentHint.agent)?intentHint.agent:'',filter:bounded(intentHint.filter,32)}
+    const filter=bounded(intentHint.filter,32)
+    if(filter==='needs_me'||filter==='today_decisions'||filter==='radar'){
+      return {kind:'needs_me',todayOnly:filter!=='radar',agent:agents.includes(intentHint.agent)?intentHint.agent:'',filter}
+    }
+    return {kind:'status',agent:agents.includes(intentHint.agent)?intentHint.agent:'',filter}
   }
   if(hasImages)return null
   const raw=String(text||'').trim()
@@ -206,9 +264,15 @@ function matchLocalFastPath(text,intentHint,hasImages){
     return null
   }
   const explicitAgent=extractExplicitAgent(raw)
-  let s=raw
+  const strippedPunct=raw
     .replace(/[？?。.!！\s]+$/g,'')
     .replace(/[，,\s]*(?:别发|不要发|不发|不用发|别转|不要转|不发送)$/,'')
+    .trim()
+  if(/^(?:请问|帮我|麻烦)?(?:只|光|就)?(?:看|查看|看看|查一下|列出|打开)?(?:今天|今日)?(?:需要我|要我|待我|等我)(?:决定|审批|拍板|确认|处理)的?(?:事|事项|任务|列表)?$/i.test(strippedPunct)
+    ||/^(?:请问|帮我|麻烦)?(?:只|光|就)?(?:看|查看|看看|查一下|列出|打开)?(?:今天|今日)?(?:待决定(?:事项|列表)?|决策收件箱|任务雷达|雷达)$/i.test(strippedPunct)){
+    return {kind:'needs_me',todayOnly:/今天|今日|只看/.test(strippedPunct),agent:explicitAgent,filter:'needs_me'}
+  }
+  let s=strippedPunct
     .replace(/^(?:请问|帮我|麻烦|能帮我|给我|现在|目前|当前|只|光|就|查一下|看一下|看看|查查|看下)+/g,'')
     .replace(/\b(?:codex|claude|antigravity)\b/gi,'')
     .replace(/^的/,'')
@@ -257,7 +321,6 @@ function rankNamesDetailed(book,query,raw,agent,{targetPhrase=''}={}){
   const qBigrams=cjkBigrams(effectiveQuery)
   const candidates=book.filter(r=>!agent||r.agent===agent)
 
-  // Check exact ID or >=6 char ID suffix match first
   const idTokens=[...(String(effectiveQuery+' '+raw).match(/\b[a-zA-Z0-9_-]{6,180}\b/g)||[])]
   if(idTokens.length){
     const idHits=candidates.filter(r=>idTokens.some(tok=>r.id===tok||(tok.length>=6&&r.id.endsWith(tok))))
@@ -286,7 +349,6 @@ function rankNamesDetailed(book,query,raw,agent,{targetPhrase=''}={}){
       if(title.includes(t))score+=24+Math.min(16,t.length)
       else if(project.includes(t))score+=16
     }
-    // Longest contiguous match for unsegmented Chinese, excluding filler words.
     let best=0
     for(const t of searchTerms){
       for(let i=0;i<t.length;i++)for(let n=Math.min(12,t.length-i);n>Math.max(best,1);n--){
@@ -309,7 +371,6 @@ function rankNamesDetailed(book,query,raw,agent,{targetPhrase=''}={}){
 
   if(!scored.length)return {rows:[],matchReason:'none'}
 
-  // Prefer exactComposite (workspace/project + title) when user disambiguated by workspace/project
   const composite=scored.filter(v=>v.exactComposite&&v.wsHit)
   if(composite.length){
     return {rows:composite.map(v=>v.r),matchReason:composite.length===1?'named_exact':'multi_exact'}
@@ -371,7 +432,6 @@ function recordView(mem,sourceKind,rows){
   }
   mem.latestViewId=viewId
   if(sourceKind==='status'||sourceKind==='list'||sourceKind==='brief'||sourceKind==='disambiguate'){
-    // Update focus cleanly: single card sets focus, otherwise clears stale earlier focus A!
     mem.focus=rows.length===1?[key(rows[0])]:[]
   }else if(sourceKind==='read'){
     mem.focus=rows.map(key)
@@ -392,7 +452,6 @@ function findMatchingRefStrict(ref,rows){
   return hit&&(hit.workspace||'')===(ref.workspace||'')?hit:undefined
 }
 
-// Only inspect the address, never the task payload or the planner's rewritten query.
 function ordinalConflicts(utterance,ref,rows){
   if(utterance.explicitAgent&&utterance.explicitAgent!==ref.agent)return true
   const address=utterance.targetPhrase
@@ -411,18 +470,70 @@ function dedupeRows(rows){
   return [...new Map(rows.map(r=>[key(r),r])).values()]
 }
 
-export function createOrchestra(flash){
+function aroundLive(s,needle){
+  if(s.length<=360)return s
+  const pos=s.normalize('NFKC').toLowerCase().indexOf(String(needle||'').toLowerCase())
+  const offset=pos>=0?pos:0
+  const start=Math.max(0,Math.min(s.length-360,offset-118))
+  return (start?'…':'')+s.slice(start,start+360)+(start+360<s.length?'…':'')
+}
+
+async function fetchLiveChunkEvidence(read,row,ev,signal){
+  if(!ev||signal?.aborted)return null
+  try{
+    const page=await read.history(row.agent,row.id,ev.beforeCursor,100)
+    if(signal?.aborted)return null
+    const visible=transcript(row,page,true).reverse()
+    if(!visible.length)return null
+    if(ev.msgFp){
+      const exact=visible.find(m=>messageFingerprint(m)===ev.msgFp)
+      if(exact)return {...exact,text:aroundLive(exact.text,ev.query)}
+    }
+    const qNorm=normal(ev.query||'')
+    const qBigrams=cjkBigrams(ev.query||'')
+    const matched=visible.find(m=>{
+      const mn=normal(m.text)
+      if(qNorm.length>=2&&mn.includes(qNorm))return true
+      if(qBigrams.length>=2){
+        let hits=0
+        for(const bg of qBigrams)if(mn.includes(bg))hits++
+        if(hits>=2)return true
+      }
+      return false
+    })||visible[0]
+    return matched?{...matched,text:aroundLive(matched.text,ev.query)}:null
+  }catch{
+    return null
+  }
+}
+
+function suggestAliasFromTopic(topic,text){
+  const raw=(topic||parts(text).join(' ')||'').trim()
+  if(!raw||raw.length<2||raw.length>48)return ''
+  try{
+    return assertNotSensitive(raw)
+  }catch{
+    return ''
+  }
+}
+
+/**
+ * @param {any} flash
+ * @param {{ store: any; crawler: any; watchHub?: any; isDisabled: () => boolean; getActiveAppKeys: () => Set<string> } | null} [v3]
+ */
+export function createOrchestra(flash,v3=null){
   const sessions=new Map()
   const cleanup=setInterval(()=>{
     for(const [id,s] of sessions)if(Date.now()-s.used>30*60e3)sessions.delete(id)
   },60000).unref()
 
-  const getSession=sid=>{
+  const getSession=(sid,appKey=null)=>{
     let mem=sessions.get(sid)
     if(!mem){
-      mem={library:new Library(),passages:new PassageIndex(),focus:[],views:new Map(),latestViewId:null,used:Date.now()}
+      mem={library:new Library(),passages:new PassageIndex(),focus:[],views:new Map(),latestViewId:null,used:Date.now(),sidHash:sidHashOf(sid),appKey}
       sessions.set(sid,mem)
     }
+    if(appKey)mem.appKey=appKey
     mem.used=Date.now()
     return mem
   }
@@ -436,10 +547,26 @@ export function createOrchestra(flash){
   const safeFlash=(payload,signal,task,images)=>flash(scrubForExternalModel(payload),signal,task,images)
 
   async function verify(target,read,sid,signal){
-    const mem=getSession(sid)
-    const book=await mem.library.index(read,{fresh:true})
+    getSession(sid)
+    // Fetch ONLY target.agent so unrelated offline providers never delay or interfere with explicit verification!
+    let book=await catalogue(read,{agents:[target.agent]})
     if(signal.aborted)throw Error('cancelled')
-    mem.passages.prune(book.rows)
+    let issue=book.agentIssues?.[target.agent]||(book.missing.includes(target.agent)?'incomplete':null)
+    if(issue==='stale'||issue==='indexing'){
+      // Re-read target.agent ONCE cleanly (e.g. WorkspaceSnapshots mid-read workspace mutation).
+      book=await catalogue(read,{agents:[target.agent]})
+      if(signal.aborted)throw Error('cancelled')
+      issue=book.agentIssues?.[target.agent]||(book.missing.includes(target.agent)?'incomplete':null)
+    }
+    if(issue){
+      return {
+        ok:false,
+        reason:'directory_unverifiable',
+        transient:true,
+        issue,
+        missing:book.missing,
+      }
+    }
     const byId=book.rows.filter(r=>r.agent===target.agent&&r.id===target.id)
     if(!byId.length){
       return {ok:false,reason:'not_found',missing:book.missing}
@@ -487,11 +614,26 @@ export function createOrchestra(flash){
     return cardReply(mem,'status',summaryText+partial,rows.slice(0,12))
   }
 
-  async function readAndSummarize(mem,read,signal,input,plan,selectedRows,evidenceMap,sourceKind,{totalActive=0,totalHits=0}={}){
+  async function readAndSummarize(mem,read,signal,input,plan,selectedRows,evidenceMap,sourceKind,{
+    totalActive=0,
+    totalHits=0,
+    ctx=null,
+    singlePageFastPath=false,
+    secondarySources=null,
+    unverifiedPrimaryNotice='',
+    unsyncedScope='',
+    bindingSuggestion=null,
+    resolvedVia=null,
+    userMemory=undefined,
+  }={}){
     const {text,style,previous,images}=input
-    const data=new Map(),blockersMap=new Map(),waitingStatusMap=new Map()
+    const emit=ctx?.onProgress
+    const data=new Map(),blockersMap=new Map(),waitingStatusMap=new Map(),watermarksMap=new Map(),reusableDossierMap=new Map()
     const picked=[]
     const maxRead=sourceKind==='brief'?6:8
+
+    emit?.({stage:'reading',label:`正在读取 ${Math.min(selectedRows.length,maxRead)} 条相关记录…`,count:selectedRows.length})
+
     for(let offset=0;offset<selectedRows.length&&offset<12&&data.size<maxRead;){
       const batch=selectedRows.slice(offset,offset+Math.min(maxRead-data.size,12-offset))
       offset+=batch.length
@@ -500,25 +642,57 @@ export function createOrchestra(flash){
         try{
           signal.throwIfAborted()
           const id=key(r)
-          const [blockerSnapshot,refreshed]=await Promise.all([
-            read.blockers?read.blockers(r.agent,r.id,{scope:r.scope,state:r.state}).catch(()=>null):Promise.resolve(null),
-            mem.library.refreshWithBlockers(read,r,null).catch(()=>null),
-          ])
+          let blockerSnapshot,refreshed
+          if(singlePageFastPath){
+            // Confirmed primary binding: STRICTLY 1 history fetch + live blockers()!
+            const [bs,page]=await Promise.all([
+              read.blockers?read.blockers(r.agent,r.id,{scope:r.scope,state:r.state}).catch(()=>null):Promise.resolve(null),
+              read.history(r.agent,r.id,undefined,36),
+            ])
+            blockerSnapshot=bs
+            const msgs=keepRecent(transcript(r,page,false),8)
+            const bsState=buildBlockerState(r,page,blockerSnapshot)
+            refreshed={messages:msgs,blockers:bsState.blockers,waitingDetailStatus:bsState.waitingDetailStatus,newestPage:page}
+          }else{
+            const [bs,rf]=await Promise.all([
+              read.blockers?read.blockers(r.agent,r.id,{scope:r.scope,state:r.state}).catch(()=>null):Promise.resolve(null),
+              mem.library.refreshWithBlockers(read,r,null).catch(()=>null),
+            ])
+            blockerSnapshot=bs
+            refreshed=rf
+          }
           if(!refreshed)return
-          const {blockers,waitingDetailStatus}=blockerSnapshot
+          const {blockers,waitingDetailStatus}=blockerSnapshot&&!singlePageFastPath
             ?buildBlockerState(r,refreshed.newestPage,blockerSnapshot)
             :refreshed
           const turns=refreshed.messages
           const match=evidenceMap?.get(id)
           if(match){
-            const excerpt=await mem.passages.evidence(read,r,match.topic,match.block,signal)
-            if(!excerpt)return
-            match.excerpt=excerpt
+            let excerpt=null
+            if(match.chunkEvidence){
+              excerpt=await fetchLiveChunkEvidence(read,r,match.chunkEvidence,signal)
+            }else if(match.block){
+              excerpt=await mem.passages.evidence(read,r,match.topic,match.block,signal)
+            }
+            if(!excerpt&&!match.chunkEvidence)return
+            if(excerpt)match.excerpt=excerpt
           }
           if(turns.length||match?.excerpt||blockers.length||r.state==='waiting'){
             data.set(id,turns)
             blockersMap.set(id,blockers)
             if(waitingDetailStatus)waitingStatusMap.set(id,waitingDetailStatus)
+            const newestMsg=turns[turns.length-1]
+            const wm=computeSourceWatermark(r,newestMsg?messageFingerprint(newestMsg):'')
+            watermarksMap.set(id,wm)
+            if(v3?.store&&!v3.store.isClosed()&&ctx?.appKey){
+              const dossier=v3.store.getDeviceDossier(ctx.appKey,id)
+              if(v3.store.isTierBReusable(dossier,r,wm,blockers,Date.now())){
+                reusableDossierMap.set(id,{
+                  currentStage:dossier.current_stage,
+                  latestMilestone:dossier.latest_milestone,
+                })
+              }
+            }
           }
         }catch{ /* A failed read cannot authorize cached text. */ }
       })
@@ -530,37 +704,52 @@ export function createOrchestra(flash){
     }
     const perTurn=Math.min(1600,Math.floor(30000/rows.length/5))
     let hasUnavailableWaiting=false
+    const now=Date.now()
     const sources=rows.map((r,i)=>{
       const id=key(r)
       const excerpt=evidenceMap?.get(id)?.excerpt
       const messages=keepRecent(data.get(id),5).map(m=>({...m,text:cut(m.text,perTurn)}))
       const blockers=blockersMap.get(id)||[]
       const waitingDetailStatus=waitingStatusMap.get(id)
+      const reusableDossier=reusableDossierMap.get(id)
       if(r.state==='waiting'&&waitingDetailStatus==='unavailable')hasUnavailableWaiting=true
+      const ageDays=r.updatedAt?Math.max(0,Math.floor((now-r.updatedAt)/86400_000)):0
       return {
         source:i+1,agent:r.agent,project:r.project,
         ...(r.workspace?{workspace:r.workspace}:{}),
         title:r.title,updated:time(r.updatedAt),state:r.state,
+        ...(v3?{ageDays,isStaleResearch:isStaleResearchRow(r,now)}:{}),
         ...(isConfirmedBackground(r)?{backgroundRunning:true,backgroundState:'active'}:isStaleBackground(r)?{backgroundRunning:false,backgroundState:'stale'}:{}),
         ...(r.backgroundUpdatedAt?{backgroundUpdatedAt:time(r.backgroundUpdatedAt)}:{}),
+        ...(reusableDossier?{cachedDossier:reusableDossier}:{}),
         messages,
         blockers,
         ...(waitingDetailStatus?{waitingDetailStatus}:{}),
         ...(excerpt&&!messages.some(m=>m.text.includes(excerpt.text))?{topicEvidence:excerpt}:{}),
       }
     })
+
+    emit?.({stage:'summarizing',label:'正在整理回复…',matchedTitle:rows[0]?.title})
+
+    // Capture a lease BEFORE the external model call so any /memory/clear or device revocation
+    // occurring mid-flight fences the optional Tier-B write cleanly to 0 committed rows.
+    const ownedDossierLease=!ctx?.lease&&v3?.store&&!v3.store.isClosed()&&ctx?.appKey
+      ?v3.store.acquireLease({appKey:ctx.appKey,kind:'request'})
+      :null
+
     let reply
     try{
       reply=await safeFlash({
         text:text||(sourceKind==='brief'?'请概览当前活跃线程的进展':'请总结进展'),
         style,
         previous,
+        ...(userMemory?{userMemory}:{}),
         asOf:time(Date.now()),
         sources,
         ...(images?.length?{imageObservation:bounded(plan?.visual,1200)}:{})
       },signal,'summarize')
     }catch(err){
-      // Propagate dsh_missing when summarize is required for brief/read and DSH isn't installed
+      ownedDossierLease?.release?.()
       if(err?.code==='dsh_missing')throw err
       const excerpt=sources.flatMap(s=>{
         const last=s.messages.findLast(m=>m.role==='assistant')
@@ -568,8 +757,47 @@ export function createOrchestra(flash){
       })
       reply=excerpt.length?'总结暂不可用。最近的回复摘录如下。\n'+excerpt.join('\n'):'暂未读到助手回复。'
     }
+
+    // Parse & strip optional end-anchored <dossier_meta> (per-device Tier B lazy piggyback ONLY)
+    try{
+      if(v3?.store&&!v3.store.isClosed()){
+        const extracted=extractDossierMeta(reply)
+        reply=extracted.cleanReply||reply
+        if(extracted.meta&&rows.length>0&&ctx?.appKey){
+          const primaryRow=rows[0]
+          const primaryKey=key(primaryRow)
+          const wm=watermarksMap.get(primaryKey)||computeSourceWatermark(primaryRow,'')
+          const lease=ctx?.lease||ownedDossierLease
+          if(lease){
+            try{
+              v3.store.commitWithLease(
+                lease,
+                {isDisabled:v3.isDisabled,getActiveAppKeys:v3.getActiveAppKeys},
+                ()=>{
+                  v3.store.upsertThreadRow(primaryRow)
+                  v3.store.upsertDeviceDossier(ctx.appKey,primaryKey,{
+                    currentStage:extracted.meta.currentStage,
+                    latestMilestone:extracted.meta.latestMilestone,
+                    llmDigestWatermark:wm,
+                    terms:extracted.meta.terms,
+                    projectNorm:normal(primaryRow.project||''),
+                    now:Date.now(),
+                  })
+                },
+              )
+            }catch{ /* Never fail user reply on optional Tier B cache write. */ }
+          }
+        }
+      }
+    }finally{
+      ownedDossierLease?.release?.()
+    }
+
     if(hasUnavailableWaiting&&!reply.includes(WAITING_DETAIL_UNAVAILABLE_TEXT)){
       reply+='\n'+WAITING_DETAIL_UNAVAILABLE_TEXT
+    }
+    if(unverifiedPrimaryNotice&&!reply.includes(unverifiedPrimaryNotice)){
+      reply+='\n'+unverifiedPrimaryNotice
     }
     if(sourceKind==='brief'){
       if(totalActive>6){
@@ -580,15 +808,44 @@ export function createOrchestra(flash){
       if(rows.length<picked.length)reply+='\n另有 '+(picked.length-rows.length)+' 条相关会话未读到正文。'
       if(totalHits>picked.length)reply+='\n找到 '+totalHits+' 条相关会话，本次核对了其中 '+rows.length+' 条。'
     }
-    return cardReply(mem,sourceKind,reply+formatMissing(mem.library.book?.missing||[]),rows)
+
+    const baseCard=cardReply(mem,sourceKind,reply+formatMissing(mem.library.book?.missing||[]),rows)
+    if(resolvedVia==='confirmed_binding'&&baseCard.sources.length){
+      baseCard.sources[0]={...baseCard.sources[0],bindingRole:'primary',verified:true}
+    }
+    emit?.({stage:'done',label:'已完成',count:rows.length,matchedTitle:rows[0]?.title})
+    return {
+      ...baseCard,
+      ...(secondarySources?.length?{secondarySources}:{}),
+      ...(unverifiedPrimaryNotice?{unverifiedPrimaryNotice,verificationStatus:'unverified_primary_only_old_research'}:{}),
+      ...(unsyncedScope?{unsyncedScope}:{}),
+      ...(bindingSuggestion?{bindingSuggestion}:{}),
+      ...(resolvedVia?{resolvedVia}:{}),
+    }
   }
 
-  async function run(input,read,sid,signal){
-    const mem=getSession(sid)
+  async function run(input,read,sid,signal,ctx=null){
+    const mem=getSession(sid,ctx?.appKey||null)
     const lib=mem.library
+    const emit=ctx?.onProgress
+    const hasV3=Boolean(v3?.store&&!v3.store.isClosed())
+    const userMemory=hasV3&&ctx?.appKey?v3.store.serializeUserMemory(ctx.appKey):undefined
+
     if(input.mode==='sync'){
-      const book=await lib.index(read)
+      emit?.({stage:'indexing',label:'正在同步会话索引…'})
+      const book=await lib.index(read,{fresh:hasV3})
       mem.passages.prune(book.rows)
+      if(hasV3&&v3.crawler){
+        v3.crawler.syncCatalogue(book,signal)
+        await v3.crawler.runBackfill(read,book,signal,{maxThreads:6,maxPagesPerThread:4,yieldToForeground:false})
+        emit?.({stage:'done',label:'同步完成',count:book.rows.length})
+        return {
+          kind:'sync',
+          count:book.rows.length,
+          missing:book.missing,
+          indexStats:v3.store.getIndexStats(book.rows.length),
+        }
+      }
       await mem.passages.warm(read,book.rows,signal)
       return {kind:'sync',count:book.rows.length,missing:book.missing}
     }
@@ -597,17 +854,394 @@ export function createOrchestra(flash){
     const legacyPinned=!openedFrom&&!explicitPin?legacyPinnedRaw:undefined
     const utterance=analyzeUtterance(text)
 
-    // 1. Zero-LLM local fast-path for pure status/list or explicit status intentHint
+    // 0. Root-anchored memory confirmation ("记住...") — NEVER auto-writes, NEVER hijacks "告诉 A 记住..."!
+    if(hasV3&&!images?.length&&!intentHint){
+      const memCapture=detectRootMemoryConfirm(text)
+      if(memCapture){
+        if(memCapture.sensitiveRejected){
+          return {
+            kind:'reply',
+            reply:'为保护隐私，管家不会保存凭据、令牌或敏感路径。',
+            sources:[],
+            code:'memory_rejected_sensitive',
+          }
+        }
+        return {
+          kind:'reply',
+          reply:`要记住这条信息吗？「${memCapture.memoryConfirm.summary}」`,
+          sources:[],
+          memoryConfirm:memCapture.memoryConfirm,
+        }
+      }
+    }
+
+    // 1. Zero-LLM local fast-path for pure status/list, "今天要我决定的事" decision inbox, or explicit status intentHint
     const fastPath=matchLocalFastPath(text,intentHint,!!images?.length)
     if(fastPath){
+      if(fastPath.kind==='needs_me'){
+        if(hasV3&&v3.watchHub&&ctx?.appKey){
+          const radar=await v3.watchHub.buildRadarSnapshot(ctx.appKey,read,signal)
+          if(signal.aborted)throw Error('cancelled')
+          const midnight=new Date()
+          midnight.setHours(0,0,0,0)
+          const midnightMs=midnight.getTime()
+          const filtered=(radar.groups.needs_me||[]).filter(item=>{
+            if(fastPath.agent&&item.agent!==fastPath.agent)return false
+            if(!fastPath.todayOnly)return true
+            // Live pending blockers are ALWAYS included in "today" even when `at` is missing!
+            if(item.isLivePending===true)return true
+            return Number(item.updatedAt||0)>=midnightMs
+          })
+          const lines=filtered.slice(0,6).map((item,i)=>{
+            const badge=NEEDS_ME_BADGE[item.needsMeCategory]||'待决定'
+            return `${i+1}. [${badge}] ${cut(item.title,36)}`
+          })
+          const header=fastPath.todayOnly
+            ?(filtered.length?`今天需要你决定的事共 ${filtered.length} 项：`:'今天暂时没有需要你决定的事项。')
+            :(filtered.length?`当前需要你处理的事项共 ${filtered.length} 项：`:'当前没有需要你处理的事项。')
+          const replyText=(lines.length?`${header}\n${lines.join('\n')}`:header)+formatMissing(radar.missing||[])
+          const viewId=recordView(mem,'status',filtered.slice(0,12))
+          return {
+            kind:'reply',
+            reply:replyText,
+            sources:filtered.slice(0,12),
+            viewId,
+            radar,
+            radarGroup:'needs_me',
+            todayOnly:Boolean(fastPath.todayOnly),
+          }
+        }
+        const book=await lib.index(read,{fresh:true})
+        if(signal.aborted)throw Error('cancelled')
+        mem.passages.prune(book.rows)
+        const waiting=book.rows.filter(r=>(!fastPath.agent||r.agent===fastPath.agent)&&(r.state==='waiting'||r.state==='error'))
+        const replyText=waiting.length
+          ?`需要你处理的事项共 ${waiting.length} 项：`+waiting.slice(0,5).map(briefRow).join('、')
+          :'当前没有需要你处理的事项。'
+        return cardReply(mem,'status',replyText+formatMissing(book.missing),waiting.slice(0,12))
+      }
       const book=await lib.index(read)
       if(signal.aborted)throw Error('cancelled')
       mem.passages.prune(book.rows)
+      if(hasV3&&v3.crawler)v3.crawler.syncCatalogue(book,signal)
       const all=book.rows.filter(r=>!fastPath.agent||r.agent===fastPath.agent)
       if(fastPath.kind==='list'){
         return cardReply(mem,'list','查到 '+all.length+' 条会话。'+formatMissing(book.missing),all.slice(0,12))
       }
       return renderStatus(mem,all,book.missing)
+    }
+
+    // 1.2 Watch intent ("做完告诉我，有问题再找我") — 0-LLM, strictly read-only suggestion (0 unintended writes!)
+    if(hasV3&&!images?.length&&!intentHint&&!utterance.noSend){
+      const watchIntent=detectWatchIntent(text)
+      if(watchIntent){
+        const book=await lib.index(read,{fresh:true})
+        if(signal.aborted)throw Error('cancelled')
+        mem.passages.prune(book.rows)
+        v3.crawler?.syncCatalogue(book,signal)
+        const poolAll=book.rows.filter(r=>!utterance.explicitAgent||r.agent===utterance.explicitAgent)
+
+        let candidates=[]
+        let matchedTaskId=null
+        const pinRow=explicitPin?findExactRef(explicitPin,poolAll):undefined
+        if(pinRow){
+          candidates=[pinRow]
+        }else if(ctx?.appKey&&v3.store.getAuthority().memoryAllowed){
+          const bHit=lookupConfirmedBinding(v3.store,ctx.appKey,utterance,text,utterance.explicitAgent)
+          if(bHit?.primaryMatches?.length===1){
+            const vc=verifyBindingAgainstBook(bHit.primaryMatches[0],book)
+            if(vc.ok)candidates=[vc.row]
+          }
+        }
+        if(!candidates.length&&activeViewId){
+          const view=mem.views.get(activeViewId)
+          if(view&&view.refs.length===1){
+            const single=findMatchingRefStrict(view.refs[0],poolAll)
+            if(single)candidates=[single]
+          }
+        }
+        if(!candidates.length&&ctx?.appKey){
+          const recent=v3.store.findRecentConfirmedTasks(ctx.appKey,{withinMs:30*60*1000,now:Date.now()})
+            .filter(t=>!utterance.explicitAgent||t.agent===utterance.explicitAgent)
+          if(recent.length===1){
+            const ref={agent:recent[0].agent,id:recent[0].thread_id,...(recent[0].scope?{scope:recent[0].scope}:{}),...(recent[0].workspace?{workspace:recent[0].workspace}:{})}
+            const verified=findMatchingRefStrict(ref,poolAll)
+            if(verified){
+              candidates=[verified]
+              matchedTaskId=recent[0].task_id
+            }
+          }
+        }
+        if(!candidates.length&&openedFrom){
+          const opened=findExactRef(openedFrom,poolAll)
+          if(opened)candidates=[opened]
+        }
+        if(!candidates.length){
+          const activeLive=poolAll.filter(r=>r.state==='running'||r.state==='waiting'||isConfirmedBackground(r))
+          candidates=activeLive.slice(0,5)
+        }
+
+        const primary=candidates.length===1?candidates[0]:null
+        if(primary&&!matchedTaskId&&ctx?.appKey){
+          const existingTask=v3.store.findTaskByThread(ctx.appKey,primary.agent,primary.id,primary.scope||'')
+          if(existingTask&&existingTask.cancelled_at_ms==null)matchedTaskId=existingTask.task_id
+        }
+        const replyText=primary
+          ?`可以帮你盯住「${cut(primary.title,40)}」，完成后或需要你处理时通知你。请点击确认开启盯办：`
+          :candidates.length>1
+            ?'当前有多个候选任务，请选择要盯办哪一条：'
+            :'当前没有可自动关联的运行中任务，请先指定要盯办的会话。'
+        const card=cardReply(mem,'read',replyText+formatMissing(book.missing),candidates)
+        return {
+          ...card,
+          watchSuggestion:{
+            target:primary?publicRow(primary):null,
+            candidates:candidates.map(publicRow),
+            triggers:watchIntent.triggers,
+            note:cut(text.trim(),120),
+            ...(matchedTaskId?{taskId:matchedTaskId}:{}),
+          },
+        }
+      }
+    }
+
+    const positiveReadFastLane=hasV3&&isStrictPositiveReadIntent(text,utterance,{
+      hasImages:!!images?.length,
+      hasIntentHint:!!intentHint,
+      hasExplicitPin:!!explicitPin,
+      hasLegacyPin:!!legacyPinned,
+    })
+
+    // 1.5 Fast Path 0 — Confirmed Primary-Thread Binding (per-app_key, 0 plan LLM, 1 history fetch!)
+    if(positiveReadFastLane&&ctx?.appKey&&v3.store.getAuthority().memoryAllowed){
+      const bindingHit=lookupConfirmedBinding(v3.store,ctx.appKey,utterance,text,utterance.explicitAgent)
+      if(bindingHit){
+        const book=await lib.index(read,{fresh:true})
+        if(signal.aborted)throw Error('cancelled')
+        mem.passages.prune(book.rows)
+        v3.crawler?.syncCatalogue(book,signal)
+        emit?.({stage:'searching',label:`已检索 ${book.rows.length} 条线程`,count:book.rows.length})
+
+        // Duplicate primary bindings -> disambiguate with 0 history reads & 0 LLM calls!
+        // A temporarily offline or unverifiable competing provider MUST remain viable and NEVER
+        // cause auto-selection of the remaining online provider!
+        if(bindingHit.primaryMatches.length>1){
+          const live=[]
+          const transient=[]
+          const invalid=[]
+          for(const b of bindingHit.primaryMatches){
+            const check=verifyBindingAgainstBook(b,book)
+            if(check.ok)live.push({binding:b,row:check.row})
+            else if(check.transient)transient.push({binding:b,reason:check.reason})
+            else invalid.push({binding:b,reason:check.reason})
+          }
+          const viableCount=live.length+transient.length
+          if(viableCount>1){
+            const orderedLiveRows=dedupeRows(live.map(x=>x.row)).sort((a,b)=>b.updatedAt-a.updatedAt)
+            const allViableSummaries=[
+              ...live.map(x=>({
+                bindingId:x.binding.binding_id,
+                alias:x.binding.alias_display,
+                project:x.binding.project_display||x.row.project||'',
+                agent:x.row.agent,
+                id:x.row.id,
+                threadId:x.row.id,
+                ...(x.row.scope?{scope:x.row.scope}:{}),
+                ...(x.row.workspace?{workspace:x.row.workspace}:{}),
+                title:x.row.title,
+                status:'online',
+                available:true,
+              })),
+              ...transient.map(x=>({
+                bindingId:x.binding.binding_id,
+                alias:x.binding.alias_display,
+                project:x.binding.project_display||'',
+                agent:x.binding.agent,
+                id:x.binding.thread_id,
+                threadId:x.binding.thread_id,
+                ...(x.binding.scope?{scope:x.binding.scope}:{}),
+                ...(x.binding.workspace?{workspace:x.binding.workspace}:{}),
+                status:x.reason==='directory_unverifiable'?'unverifiable':'offline',
+                reason:x.reason||'provider_unavailable',
+                available:false,
+                unavailableReason:x.reason||'provider_unavailable',
+              })),
+            ]
+            const candidateDesc=allViableSummaries.map(c=>{
+              const label=agentLabel[c.agent]||c.agent
+              const proj=c.project?`${c.project}（${label}）`:label
+              return c.available?`${proj}（在线）`:`${proj}（暂时离线/暂不可核实）`
+            })
+            const replyText=transient.length
+              ?`别名「${bindingHit.alias}」对应多个主线程（${candidateDesc.join('、')}），其中部分来源暂时离线或未完整同步，未自动切换，请明确指定项目后再查：`
+              :`别名「${bindingHit.alias}」对应多个主线程，请明确选择要查看哪一条：`
+            const disambig=cardReply(mem,'disambiguate',replyText,orderedLiveRows)
+            emit?.({stage:'done',label:'需要选择目标',count:viableCount})
+            return {...disambig,code:'ambiguous_alias',ambiguousCandidates:allViableSummaries}
+          }
+          if(viableCount===0){
+            return {
+              kind:'reply',
+              reply:`别名「${bindingHit.alias}」绑定的主线程均无法在当前列表中核实，未读取正文。`,
+              sources:[],
+              code:'ambiguous_alias',
+            }
+          }
+          if(live.length===0&&transient.length===1){
+            const onlyTransient=transient[0]
+            return {
+              kind:'reply',
+              reply:`已绑定的主线程「${onlyTransient.binding.alias_display}」所在来源（${agentLabel[onlyTransient.binding.agent]||onlyTransient.binding.agent}）当前离线或目录未完整同步，未读取正文，原绑定已保留。`,
+              sources:[],
+              bindingRefusal:{
+                bindingId:onlyTransient.binding.binding_id,
+                alias:onlyTransient.binding.alias_display,
+                reason:onlyTransient.reason||'provider_unavailable',
+                transient:true,
+              },
+            }
+          }
+          // Exactly 1 live primary survived AND 0 transient competing primaries (all others verified truly missing/mismatched).
+          bindingHit.primaryMatches=[live[0].binding]
+        }
+
+        const primaryBinding=bindingHit.primaryMatches[0]
+        const check=verifyBindingAgainstBook(primaryBinding,book)
+        if(!check.ok){
+          if(check.transient){
+            // Transient offline/unverifiable provider MUST NOT poison stale_reason!
+            const reason=check.reason||'provider_unavailable'
+            const stateDesc=reason==='directory_unverifiable'?'目录暂未完整同步':'当前离线'
+            return {
+              kind:'reply',
+              reply:`已绑定的主线程「${primaryBinding.alias_display}」所在来源（${agentLabel[primaryBinding.agent]||primaryBinding.agent}）${stateDesc}，未读取正文，原绑定已保留。`,
+              sources:[],
+              bindingRefusal:{
+                bindingId:primaryBinding.binding_id,
+                alias:primaryBinding.alias_display,
+                reason,
+                transient:true,
+              },
+            }
+          }
+          v3.store.markBindingStale(ctx.appKey,primaryBinding.binding_id,check.reason)
+          return {
+            kind:'reply',
+            reply:`已绑定的主线程「${primaryBinding.alias_display}」校验未通过（${check.reason}），未读取正文。可重新检索或更新绑定。`,
+            sources:[],
+            bindingRefusal:{
+              bindingId:primaryBinding.binding_id,
+              alias:primaryBinding.alias_display,
+              reason:check.reason,
+              transient:false,
+            },
+          }
+        }
+
+        // Verified primary! Update last_verified_ms, 1 live history fetch + live blockers(), separate secondarySources!
+        v3.store.touchBindingVerified(ctx.appKey,primaryBinding.binding_id)
+        const verifiedRow=check.row
+        const primaryKey=key(verifiedRow)
+        emit?.({stage:'matched',label:`命中已确认主线程「${cut(verifiedRow.title,28)}」`,matchedTitle:verifiedRow.title})
+
+        const secondaryRows=[]
+        const seenSecondary=new Set([primaryKey])
+        for(const sb of bindingHit.secondaryBindings){
+          const sc=verifyBindingAgainstBook(sb,book)
+          if(sc.ok&&!seenSecondary.has(key(sc.row))){
+            seenSecondary.add(key(sc.row))
+            secondaryRows.push({...publicRow(sc.row),bindingRole:'secondary'})
+          }
+        }
+        // Also collect related unconfirmed secondary peers (metadata-only, 0 body fetches!).
+        const peerRecall=hybridRecall({
+          store:v3.store,
+          book,
+          query:primaryBinding.alias_display,
+          rawText:text,
+          extraTerms:primaryBinding.project_display?[primaryBinding.project_display]:[],
+          agent:'',
+          excludedKeys:seenSecondary,
+          allowLlmConcepts:true,
+          appKey:ctx?.appKey||null,
+        })
+        for(const peer of peerRecall.hits){
+          if(secondaryRows.length>=4)break
+          const pk=key(peer)
+          if(seenSecondary.has(pk))continue
+          seenSecondary.add(pk)
+          secondaryRows.push({...publicRow(peer),bindingRole:'secondary'})
+        }
+
+        return readAndSummarize(
+          mem,
+          read,
+          signal,
+          input,
+          {kind:'read',query:primaryBinding.alias_display,agent:verifiedRow.agent,follow:false},
+          [verifiedRow],
+          null,
+          'read',
+          {
+            totalHits:1,
+            ctx,
+            singlePageFastPath:true,
+            secondarySources:secondaryRows,
+            resolvedVia:'confirmed_binding',
+            userMemory,
+          },
+        )
+      }
+
+      // 1.6 Strict positive-intent 1-Call Fast-Lane for strong L1+L2 SQLite hits (skips plan!)
+      const fastBook=await lib.index(read)
+      if(signal.aborted)throw Error('cancelled')
+      mem.passages.prune(fastBook.rows)
+      emit?.({stage:'searching',label:`已检索 ${fastBook.rows.length} 条线程`,count:fastBook.rows.length})
+      if(v3.crawler){
+        await v3.crawler.ingestDirtyPeers(read,fastBook,signal,{maxThreads:2,budgetMs:1200})
+      }
+      const fastTopic=parts(text).join(' ')||strip(text).trim()
+      if(normal(fastTopic).length>=2){
+        const l1l2=hybridRecall({
+          store:v3.store,
+          book:fastBook,
+          query:fastTopic,
+          rawText:text,
+          agent:utterance.explicitAgent,
+          excludedKeys:new Set(),
+          allowLlmConcepts:true,
+          appKey:ctx?.appKey||null,
+        })
+        if(l1l2.strongHit&&!l1l2.needsL3Expansion){
+          const evidenceMap=new Map()
+          for(const [k,ev] of l1l2.chunkEvidence)evidenceMap.set(k,{chunkEvidence:ev})
+          const unsyncedScope=v3.crawler?v3.crawler.getUnsyncedScope(fastBook):''
+          const suggestedAlias=suggestAliasFromTopic(fastTopic,text)
+          const bindingSuggestion=suggestedAlias&&l1l2.hits.length
+            ?{alias:suggestedAlias,project:l1l2.hits[0].project||'',candidates:l1l2.hits.slice(0,3).map(publicRow)}
+            :null
+          emit?.({stage:'matched',label:`命中「${cut(l1l2.hits[0].title,28)}」`,matchedTitle:l1l2.hits[0].title,count:l1l2.hits.length})
+          return readAndSummarize(
+            mem,
+            read,
+            signal,
+            input,
+            {kind:'read',query:fastTopic,agent:utterance.explicitAgent,follow:false},
+            l1l2.hits,
+            evidenceMap,
+            'read',
+            {
+              totalHits:l1l2.hits.length,
+              ctx,
+              unsyncedScope,
+              bindingSuggestion,
+              resolvedVia:'fast_lane_l1_l2',
+              userMemory,
+            },
+          )
+        }
+      }
     }
 
     // 2. Explicit intentHint for brief or read bypasses planner LLM
@@ -621,7 +1255,12 @@ export function createOrchestra(flash){
       if(signal.aborted)throw Error('cancelled')
       plan={kind:'read',query:'',agent:intentHint.target.agent,follow:false}
     }else{
-      const task=safeFlash({text,style,previous,selected:!!(explicitPin||legacyPinned)},signal,'plan',images).catch(e=>{
+      const task=safeFlash({
+        text,style,previous,
+        ...(userMemory?{userMemory}:{}),
+        ...(hasV3?{plannerGuards:{newDeliverableIsNotFollowUp:true,stopOnlyExactMatchedTask:true}}:{}),
+        selected:!!(explicitPin||legacyPinned),
+      },signal,'plan',images).catch(e=>{
         if(images?.length||e?.code==='dsh_missing')throw e
         if(progress.test(text)&&!send.test(text))return {kind:'read',query:strip(text)}
         throw e
@@ -630,16 +1269,17 @@ export function createOrchestra(flash){
       if(signal.aborted)throw Error('cancelled')
     }
 
+    if(hasV3&&v3.crawler){
+      v3.crawler.syncCatalogue(book,signal)
+    }
+
     let kind=plan.kind
-    // Guard: explicit negative send ("只查状态，别发") MUST NEVER produce draft!
     if(utterance.noSend&&kind==='draft'){
       kind=/(状态|在跑|运行|待处理)/.test(text)?'status':'read'
     }
-    // Exclude brief/status/list from progress.test hijack
     if(!images?.length&&progress.test(text)&&!send.test(text)&&kind!=='status'&&kind!=='list'&&kind!=='brief'&&(kind!=='reply'||parts(text).length)){
       kind='read'
     }
-    // Casual cardless reply preserves activeViewId / mem.views untouched!
     if(kind==='reply'){
       return plainReply(bounded(plan.reply,2000)||'可以再说具体一点吗？')
     }
@@ -647,6 +1287,9 @@ export function createOrchestra(flash){
     mem.passages.prune(book.rows)
     const agent=utterance.explicitAgent||(agents.includes(plan.agent)?plan.agent:'')
     const query=bounded(plan.query)
+    const planQueryTerms=Array.isArray(plan.queryTerms)
+      ?plan.queryTerms.filter(v=>typeof v==='string'&&v.trim().length>=2).map(v=>v.trim().slice(0,40)).slice(0,6)
+      :[]
     let all=book.rows.filter(r=>!agent||r.agent===agent)
     let partial=formatMissing(book.missing)
 
@@ -665,7 +1308,7 @@ export function createOrchestra(flash){
       const activeRows=dedupeRows([...waiting,...fgRunning,...bgOnly,...staleBg])
       const briefPool=activeRows.length?activeRows:all
       if(!briefPool.length)return cardReply(mem,'brief','当前没有可概览的会话。'+partial,[])
-      return readAndSummarize(mem,read,signal,input,plan,briefPool.slice(0,6),null,'brief',{totalActive:briefPool.length})
+      return readAndSummarize(mem,read,signal,input,plan,briefPool.slice(0,6),null,'brief',{totalActive:briefPool.length,ctx,userMemory})
     }
 
     // 5. Direct intentHint read target
@@ -678,7 +1321,7 @@ export function createOrchestra(flash){
         found=findExactRef(intentHint.target,book.rows)
       }
       if(!found)return plainReply('指定的会话已不在当前网关列表，请重新选择。'+formatMissing(book.missing))
-      return readAndSummarize(mem,read,signal,input,plan,[found],null,'read',{totalHits:1})
+      return readAndSummarize(mem,read,signal,input,plan,[found],null,'read',{totalHits:1,ctx,userMemory})
     }
 
     // 6. Resolve explicitPin, legacyPinned, openedFrom
@@ -712,8 +1355,7 @@ export function createOrchestra(flash){
     const poolRows=all.filter(permitted)
     const openedRow=openedFrom?findExactRef(openedFrom,poolRows):undefined
 
-    // Deterministic target resolution
-    let resolved=null // { candidates, matchReason, conflict, hardStopReply?, disambiguateReply?, freshVerified? }
+    let resolved=null
 
     // 6A. Ordinal resolution against server-minted viewId
     if(utterance.ordinal!==null){
@@ -726,7 +1368,6 @@ export function createOrchestra(flash){
         return plainReply(`序号超出当前列表范围（共 ${view.refs.length} 条），请重新确认。`)
       }
       const ref=view.refs[idx]
-      // ALWAYS verify ordinal ref against a FRESH catalog!
       const freshBook=await lib.index(read,{fresh:true})
       if(signal.aborted)throw Error('cancelled')
       book=freshBook
@@ -749,7 +1390,7 @@ export function createOrchestra(flash){
       }
     }
 
-    // 6B. Explicit deictics ("这里"/"当前对话", "这条"/"刚才这个")
+    // 6B. Explicit deictics
     if(!resolved&&utterance.deictic){
       if(utterance.deictic==='opened'){
         const base=openedRow||activeLegacyPin
@@ -791,7 +1432,7 @@ export function createOrchestra(flash){
       }
     }
 
-    // 6C. Ambiguous bare pronoun ("问一下它" / "它现在卡在哪")
+    // 6C. Ambiguous bare pronoun
     if(!resolved&&utterance.barePronoun){
       if(explicitPinRow&&(!agent||explicitPinRow.agent===agent)){
         resolved={candidates:[explicitPinRow],matchReason:'explicit_pin',conflict:null}
@@ -816,14 +1457,13 @@ export function createOrchestra(flash){
             return cardReply(mem,'disambiguate','不太确定「它」指哪条会话，请先指定名称或按序号选择。',opts)
           }
         }else{
-          // For draft, bare pronoun MUST NEVER auto-select index: 0!
           const opts=dedupeRows([...viewRows,...(openedRow?[openedRow]:[])]).slice(0,8)
           resolved={candidates:opts.length?opts:poolRows.slice(0,8),matchReason:'bare_pronoun',conflict:null}
         }
       }
     }
 
-    // 6D. Explicit named target lookup (beats openedFrom, detects explicitPin & legacyPinned conflicts)
+    // 6D. Explicit named target lookup
     if(!resolved){
       const hasNamedQuery=!!(utterance.targetPhrase||(query&&normal(query).length>=2))
       const namedSearch=hasNamedQuery
@@ -832,7 +1472,6 @@ export function createOrchestra(flash){
       const isStrongNamed=namedSearch.matchReason==='named_exact'||namedSearch.matchReason==='exact_id_suffix'||namedSearch.matchReason==='multi_exact'
 
       if(namedSearch.rows.length){
-        // Check explicitPin conflict
         if(explicitPinRow&&!namedSearch.rows.some(r=>key(r)===key(explicitPinRow))){
           resolved={
             candidates:dedupeRows([...namedSearch.rows,explicitPinRow]),
@@ -840,9 +1479,6 @@ export function createOrchestra(flash){
             conflict:'pin_vs_named',
           }
         }else if(activeLegacyPin&&isStrongNamed&&!namedSearch.rows.some(r=>key(r)===key(activeLegacyPin))){
-          // Legacy pinned vs explicit named B:
-          // On draft -> NEVER force-select A, return [B, A] with index -1 and conflict 'legacy_pin_vs_named'
-          // On read -> follow named B cleanly!
           if(kind==='draft'){
             resolved={
               candidates:dedupeRows([...namedSearch.rows,activeLegacyPin]),
@@ -853,7 +1489,6 @@ export function createOrchestra(flash){
             resolved={candidates:namedSearch.rows,matchReason:namedSearch.matchReason,conflict:null}
           }
         }else if(activeLegacyPin&&!isStrongNamed&&!utterance.targetPhrase){
-          // Non-exact query when legacy pinned is set (e.g. "采样精度那边进展如何" pinned to duplicate) -> honor legacy pin
           resolved={candidates:[activeLegacyPin],matchReason:'explicit_pin',conflict:null}
         }else{
           resolved={candidates:namedSearch.rows,matchReason:namedSearch.matchReason,conflict:null}
@@ -861,7 +1496,6 @@ export function createOrchestra(flash){
       }
     }
 
-    // Never fall back to a pinned thread when a different addressee was requested.
     const addressed=!!utterance.targetPhrase&&!utterance.barePronoun
     if(!resolved&&!addressed){
       if(explicitPinRow&&(!agent||explicitPinRow.agent===agent)){
@@ -871,17 +1505,86 @@ export function createOrchestra(flash){
       }
     }
 
-    // 7. Handle DRAFT path with fresh pre-confirm re-verification & strict index:0 allowlist
+    // 7. Handle DRAFT path (thread_bindings & llm_dossier concepts NEVER enter AUTO_SELECT_REASONS!)
     if(kind==='draft'){
       const message=bounded(plan.text,2001)
       if(!message||message.length>2000)return plainReply('请再说明要转达的原文。')
 
+      const newDeliverable=isNewDeliverableIntent(text)
+      const stopIntent=isStopIntent(text)
+      const effectiveFollow=!newDeliverable&&plan.follow===true
+
       let candidates=resolved?.candidates||[]
       let matchReason=resolved?.matchReason||'none'
       let conflict=resolved?.conflict||null
+      let boundTaskId=null
+
+      // Tightened bound_task_followup (Phase 2 #198):
+      // ONLY auto-select index 0 (still returning manual .bl-draft-card!) when:
+      // - no exclusion/named/ordinal/deictic/explicitPin/legacyPin conflict, !openedFrom?.fresh
+      // - not a new deliverable, not an unaddressed stop command, delivery_phase !== 'uncertain'
+      // - AND either (a) activeViewId has 1 verified card matching bound task or confirmed primary read,
+      //   OR (b) previous.length > 0 with an unambiguous confirmed task within 30 min and no multi-card activeViewId!
+      const canTryBoundFollowup=hasV3&&ctx?.appKey&&!conflict&&!newDeliverable&&!stopIntent
+        &&!utterance.excludedTerms.length&&utterance.ordinal===null&&!utterance.deictic
+        &&!explicitPin&&!legacyPinned&&openedFrom?.fresh!==true
+        &&!addressed
+        &&(matchReason==='bare_pronoun'||(!AUTO_SELECT_REASONS.has(matchReason)&&(effectiveFollow||utterance.barePronoun)))
+
+      let preFetchedFreshBook=null
+      if(canTryBoundFollowup){
+        const view=activeViewId?mem.views.get(activeViewId):undefined
+        const hasMultiCardView=Boolean(view&&view.refs.length>1)
+        const directNamedInRawText=rankNamesDetailed(poolRows,text,text,agent).matchReason==='named_exact'
+        if(!hasMultiCardView&&!directNamedInRawText){
+          preFetchedFreshBook=resolved?.freshVerified?book:await lib.index(read,{fresh:true})
+          if(signal.aborted)throw Error('cancelled')
+          mem.passages.prune(preFetchedFreshBook.rows)
+
+          let boundCandidate=null
+          const nowMs=Date.now()
+          if(view&&view.refs.length===1){
+            const ref=view.refs[0]
+            if(!agent||ref.agent===agent){
+              const taskRow=v3.store.findTaskByThread(ctx.appKey,ref.agent,ref.id,ref.scope||'')
+              const taskOk=taskRow
+                ?(taskRow.cancelled_at_ms==null&&taskRow.delivery_phase!=='uncertain')
+                :(view.sourceKind==='read')
+              if(taskOk){
+                const verifiedRef=findMatchingRefStrict(ref,preFetchedFreshBook.rows)
+                if(verifiedRef){
+                  boundCandidate={row:verifiedRef,taskId:taskRow?.task_id||null}
+                }
+              }
+            }
+          }else if(previous.length>0){
+            const recentConfirmed=v3.store.findRecentConfirmedTasks(ctx.appKey,{withinMs:30*60*1000,now:nowMs})
+              .filter(t=>!agent||t.agent===agent)
+            if(recentConfirmed.length===1){
+              const taskRow=recentConfirmed[0]
+              const ref={
+                agent:taskRow.agent,
+                id:taskRow.thread_id,
+                ...(taskRow.scope?{scope:taskRow.scope}:{}),
+                ...(taskRow.workspace?{workspace:taskRow.workspace}:{}),
+              }
+              const verifiedRef=findMatchingRefStrict(ref,preFetchedFreshBook.rows)
+              if(verifiedRef){
+                boundCandidate={row:verifiedRef,taskId:taskRow.task_id}
+              }
+            }
+          }
+
+          if(boundCandidate){
+            candidates=[boundCandidate.row]
+            matchReason='bound_task_followup'
+            boundTaskId=boundCandidate.taskId
+          }
+        }
+      }
 
       if(!candidates.length){
-        const follow=!addressed&&previous.length&&plan.follow===true
+        const follow=!addressed&&previous.length&&effectiveFollow
         const focused=follow?mem.focus.map(k=>poolRows.find(r=>key(r)===k)).filter(Boolean):[]
         if(focused.length){
           candidates=focused
@@ -889,19 +1592,35 @@ export function createOrchestra(flash){
         }else{
           const draftTopic=utterance.targetPhrase||query||parts(text).join(' ')
           if(normal(draftTopic).length>=2){
-            const found=await mem.passages.search(read,poolRows,draftTopic,text,signal,book.rows)
-            candidates=found.hits
-            matchReason=candidates.length&&found.tier2Keys?.has(key(candidates[0]))?'cjk_bigram':'body_fallback'
+            if(hasV3){
+              // Never allow llm_dossier concepts in draft lookup, and NEVER auto-select index 0.
+              const found=hybridRecall({
+                store:v3.store,
+                book,
+                query:draftTopic,
+                rawText:text,
+                agent,
+                excludedKeys,
+                allowLlmConcepts:false,
+                appKey:null,
+              })
+              candidates=found.hits
+              matchReason='body_fallback'
+            }
+            if(!candidates.length){
+              const found=await mem.passages.search(read,poolRows,draftTopic,text,signal,book.rows)
+              candidates=found.hits
+              matchReason=candidates.length&&found.tier2Keys?.has(key(candidates[0]))?'cjk_bigram':'body_fallback'
+            }
           }
         }
-        if(!candidates.length&&openedRow&&!excludedKeys.has(key(openedRow))&&!utterance.targetPhrase&&!query){
+        if(!candidates.length&&openedRow&&!excludedKeys.has(key(openedRow))&&!utterance.targetPhrase&&!query&&!stopIntent&&!newDeliverable){
           candidates=[openedRow]
           matchReason='opened_from_fallback'
         }
       }
 
-      // Fresh pre-confirm re-verification: ALWAYS bypass 15s cache before returning draft!
-      const freshBook=resolved?.freshVerified?book:await lib.index(read,{fresh:true})
+      const freshBook=preFetchedFreshBook||(resolved?.freshVerified?book:await lib.index(read,{fresh:true}))
       if(signal.aborted)throw Error('cancelled')
       mem.passages.prune(freshBook.rows)
       const freshExcluded=matchExcludedKeys(freshBook.rows,utterance.excludedTerms)
@@ -909,18 +1628,24 @@ export function createOrchestra(flash){
         .filter(r=>r&&!excludedKeys.has(key(r))&&!freshExcluded.has(key(r)))
       const hadDropped=verified.length<candidates.length
 
+      // OpenBot planner guard: "stop only exact matched task, else stop nothing"!
+      if(stopIntent&&!(!conflict&&!hadDropped&&verified.length===1&&STOP_EXACT_REASONS.has(matchReason))){
+        return plainReply('未找到精确匹配的任务，未执行停止操作。请先明确指定目标会话名称或序号。')
+      }
+
       if(!verified.length){
         return plainReply('目标会话已不在当前网关列表或未匹配到候选，请重新选择。'+formatMissing(freshBook.missing))
       }
 
       const autoSelect=!conflict&&!hadDropped&&verified.length===1&&AUTO_SELECT_REASONS.has(matchReason)
         &&(!utterance.explicitAgent||verified[0].agent===utterance.explicitAgent)
-      // CRITICAL: draft NEVER mints or overwrites viewId / mem.views!
       return {
         kind:'draft',
         text:message,
         index:autoSelect?0:-1,
         options:verified.slice(0,8).map(publicRow),
+        ...(autoSelect&&boundTaskId?{taskId:boundTaskId}:{}),
+        ...(autoSelect&&matchReason==='bound_task_followup'?{resolvedVia:'bound_task_followup'}:{}),
         ...(conflict?{conflict}:{}),
         ...(images?.length?{attach:plan.attach,why:bounded(plan.why)}:{}),
       }
@@ -936,16 +1661,53 @@ export function createOrchestra(flash){
       )
     }
 
-    // 9. Handle READ & filtered LIST path
+    // 9. Handle READ & filtered LIST path (V3 Deep Path L1+L2+L3 Hybrid RRF when store is present!)
     const topic=utterance.targetPhrase||query||parts(text).join(' ')
     const evidenceMap=new Map()
     let hits=[]
+    let onlyStaleResearch=false
     const follow=previous.length&&plan.follow===true
     const focused=follow?mem.focus.map(k=>poolRows.find(r=>key(r)===k)).filter(Boolean):[]
 
-    if(resolved?.candidates?.length){
+    if(hasV3&&!['explicit_pin','verified_ordinal','explicit_deictic'].includes(resolved?.matchReason)){
+      emit?.({stage:'searching',label:`已检索 ${book.rows.length} 条线程`,count:book.rows.length})
+      if(v3.crawler){
+        await v3.crawler.ingestDirtyPeers(read,book,signal,{maxThreads:2,budgetMs:1200})
+      }
+      const deep=hybridRecall({
+        store:v3.store,
+        book,
+        query:topic,
+        rawText:text,
+        extraTerms:planQueryTerms,
+        agent,
+        excludedKeys,
+        allowLlmConcepts:true,
+        appKey:ctx?.appKey||null,
+      })
+      for(const [k,ev] of deep.chunkEvidence)evidenceMap.set(k,{chunkEvidence:ev})
+      onlyStaleResearch=deep.onlyStaleResearch
+      hits=dedupeRows([
+        ...deep.hits,
+        ...(resolved?.candidates||[]),
+        ...(focused.length?focused:[]),
+      ])
+      if(!hits.length&&normal(topic).length>=2){
+        const found=await mem.passages.search(read,poolRows,topic,text,signal,book.rows)
+        for(const [k,blk] of found.matches)evidenceMap.set(k,{topic,block:blk})
+        hits=found.hits
+      }
+      if(!hits.length)hits=rankNames(poolRows,topic,text,agent)
+      if(!hits.length&&follow){
+        const prev=lastUserTurn(previous)
+        if(prev)hits=rankNames(poolRows,prev,prev,agent)
+      }
+      if(!hits.length&&openedRow&&!topic)hits=[openedRow]
+      if(hits.length){
+        onlyStaleResearch=hits.slice(0,3).every(r=>isStaleResearchRow(r))
+      }
+    }else if(resolved?.candidates?.length){
       hits=resolved.candidates
-      // If a read query matched by title/project (not explicit pin/ordinal/deictic), still run passage search to include deep peer hits like passages.test.ts!
       if(!['explicit_pin','verified_ordinal','explicit_deictic'].includes(resolved.matchReason)&&normal(topic).length>=2){
         const found=await mem.passages.search(read,poolRows,topic,text,signal,book.rows)
         for(const [k,blk] of found.matches)evidenceMap.set(k,{topic,block:blk})
@@ -971,12 +1733,53 @@ export function createOrchestra(flash){
       return cardReply(mem,'list','找到 '+hits.length+' 条相关会话。'+partial,hits.slice(0,12))
     }
 
-    return readAndSummarize(mem,read,signal,input,plan,hits,evidenceMap,'read',{totalHits:hits.length})
+    let unverifiedPrimaryNotice=''
+    let unsyncedScope=''
+    let bindingSuggestion=null
+    if(hasV3){
+      unsyncedScope=v3.crawler?v3.crawler.getUnsyncedScope(book):''
+      const hitKeys=new Set(hits.slice(0,3).map(key))
+      const hasNewerUncheckedPeer=poolRows.some(r=>!hitKeys.has(key(r))&&!isStaleResearchRow(r))
+      if(onlyStaleResearch&&(hasNewerUncheckedPeer||unsyncedScope)){
+        unverifiedPrimaryNotice=buildUnverifiedPrimaryNotice(unsyncedScope)
+      }
+      const suggestedAlias=suggestAliasFromTopic(topic,text)
+      if(suggestedAlias&&hits.length){
+        bindingSuggestion={
+          alias:suggestedAlias,
+          project:hits[0].project||'',
+          candidates:hits.slice(0,3).map(publicRow),
+        }
+      }
+      emit?.({stage:'matched',label:`命中「${cut(hits[0].title,28)}」`,matchedTitle:hits[0].title,count:hits.length})
+    }
+
+    return readAndSummarize(mem,read,signal,input,plan,hits,evidenceMap,'read',{
+      totalHits:hits.length,
+      ctx,
+      unverifiedPrimaryNotice,
+      unsyncedScope,
+      bindingSuggestion,
+      resolvedVia:hasV3?(planQueryTerms.length?'deep_l3_expansion':'deep_l1_l2'):null,
+      userMemory,
+    })
   }
 
   return Object.assign(run,{
     verify,
     close(){clearInterval(cleanup);sessions.clear()},
     forget(sid){sessions.delete(sid)},
+    forgetByHashes(hashes){
+      const set=new Set(hashes||[])
+      for(const [sid,mem] of sessions){
+        if(set.has(mem.sidHash))sessions.delete(sid)
+      }
+    },
+    forgetByAppKey(appKey){
+      for(const [sid,mem] of sessions){
+        if(mem.appKey===appKey)sessions.delete(sid)
+      }
+    },
+    forgetAll(){sessions.clear()},
   })
 }

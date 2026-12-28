@@ -58,7 +58,7 @@ bash scripts/remote-control-macos.sh Start --no-browser
 [[ "$(grep -c '^bootstrap ' "$LAUNCHCTL_TEST_LOG")" == "1" ]]
 bash scripts/remote-control-macos.sh Status
 STATUS_JSON="$(bash scripts/remote-control-macos.sh Status --json)"
-node -e 'const s=JSON.parse(process.argv[1]);if(!s.installed||!s.running||s.conflict||s.tunnelManaged)process.exit(1)' "$STATUS_JSON"
+node -e 'const s=JSON.parse(process.argv[1]);if(!s.installed||!s.running||s.conflict)process.exit(1)' "$STATUS_JSON"
 FALLBACK_JSON="$(bash desktop/status-macos.sh "$ROOT_DIR")"
 node -e 'const s=JSON.parse(process.argv[1]);if(!s.installed||!s.running||s.conflict)process.exit(1)' "$FALLBACK_JSON"
 bash scripts/remote-control-macos.sh Stop

@@ -1,26 +1,10 @@
-<div align="center">
+# AgentRelay Windows 网关
 
-# Codex Remote
+[English](README.md) · [简体中文](README.zh-CN.md) · [安卓与 Windows 下载](https://github.com/QianLei31/AgentRelay/releases/tag/v0.7.8)
 
-**在浏览器里，继续你的 Codex Desktop 工作。**
+这里是 [AgentRelay](../README_CN.md) 基于 Codex Remote 开发的网关。Windows 托盘连接已配对手机和 Codex、Antigravity、Claude。[管家 V3](docs/guide.zh-CN.md#agentrelay-管家)可选，支持任务盯办和通过 WorkBuddy 汇总相关会话。[电脑网页预览](docs/guide.zh-CN.md#电脑网页预览)默认不放行任何地址。
 
-通过手机或另一台电脑继续会话、审阅变更，并回答原生提问。
-
-[电脑网页预览](docs/guide.zh-CN.md#电脑网页预览)通过配对连接读取 Windows 允许的本机网页。
-
-AgentRelay 安卓版可选用[管家](docs/guide.zh-CN.md#agentrelay-管家)，沿用手机配对。WorkBuddy 会处理提问及匹配的会话片段。
-
-[English](README.md) · [简体中文](README.zh-CN.md)
-
-[![CI](https://github.com/CoralFlower325/Codex-remote/actions/workflows/ci.yml/badge.svg)](https://github.com/CoralFlower325/Codex-remote/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/CoralFlower325/Codex-remote?color=24292f)](https://github.com/CoralFlower325/Codex-remote/releases) ![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.19-43853d) [![MIT](https://img.shields.io/badge/license-MIT-0969da)](LICENSE)
-
-[下载](#下载) · [快速开始](#快速开始) · [使用指南](docs/guide.zh-CN.md) · [文档索引](docs/README.md) · [版本记录](https://github.com/CoralFlower325/Codex-remote/releases)
-
-</div>
-
-![Codex Remote 桌面工作区，包含对话及 PR、输出和来源摘要](docs/images/workspace.png)
-
-<p align="center"><sub>实际前端，虚构演示数据。桌面截图为 1440 × 900，手机为 390 × 844 CSS 像素。</sub></p>
+常规使用按[安装与配对](../README_CN.md#安装与配对)操作。下方浏览器与独立管理器属于上游沿用的开发组件。
 
 ## 同一个工作区，适应不同屏幕
 
@@ -43,8 +27,7 @@ Remote 连接 **Codex Desktop 自己的 App Server**，让浏览器与桌面共�
 <summary><strong>手机工作区与代码审阅</strong></summary>
 
 <p align="center">
-  <img src="docs/images/phone.png" alt="带紧凑输入框的手机工作区" width="240">
-  <img src="docs/images/review.png" alt="包含行号和统一 diff 的文件变更审阅" width="300">
+  <img src="../docs/assets/02_mobile_chat.png" alt="安卓会话" width="240">
 </p>
 
 手机附件和回合索引控件采用 24px，模型控件保持 36px。输入区始终只有一个主操作：运行中的任务在输入为空时显示停止，添加文字、文件或技能后切换为发送。运行中发送会立即显示在输入框上方的原生待发/引导条，可编辑、引导或关闭排队；会话历史入口紧靠发送按钮左侧。桌面附件和索引也采用紧凑尺寸。视口规则和设备验收边界见[布局指南](docs/guide.zh-CN.md#响应式布局)。
@@ -53,15 +36,7 @@ Remote 连接 **Codex Desktop 自己的 App Server**，让浏览器与桌面共�
 
 ## 下载
 
-| 组件 | 正式版本 | 用途 |
-| --- | --- | --- |
-| Remote | [Remote **0.3.2** 正式版](https://github.com/CoralFlower325/Codex-remote/releases/tag/v0.3.2) | Windows x64 和 macOS Apple Silicon 签名运行包，用于升级已安装的 Remote |
-| 本机管理器（可选） | [管理器 **0.3.2** 独立发布](https://github.com/CoralFlower325/Codex-remote/releases/tag/manager-v0.3.2) | Windows x64 安装程序、macOS Apple Silicon DMG 和 ZIP |
-
-Windows 主机和管理器的稳定版均已回退到 **0.3.2**，0.3.3 已撤回。仍开着 0.3.3 网页时，点 **设置 → 刷新版本**，看到回退说明后，点 **更新至 0.3.2** 确认。
-
-首次从源码安装见下方。已有安装请查阅[更新与下载指南](docs/update-downloads.md)。
-两者独立更新；更新 Remote 不会替换已安装的管理器。0.3.0 已因影响 Desktop 启动而撤回，请勿安装。
+请从 [AgentRelay 发行页](https://github.com/QianLei31/AgentRelay/releases)下载两端安装包。Windows 托盘使用 x64 安装包。
 
 ## 快速开始
 
@@ -103,8 +78,8 @@ Windows 与 macOS 上，Remote 还会从当前已安装、正在运行的 Codex/
 ### 2. 安装并启动
 
 ```bash
-git clone https://github.com/CoralFlower325/Codex-remote.git
-cd Codex-remote
+git clone https://github.com/QianLei31/AgentRelay.git
+cd AgentRelay/gateway
 ```
 
 根据主机系统执行安装命令，再启动 Remote：
@@ -120,16 +95,9 @@ cd Codex-remote
 
 ### 3. 从另一台设备访问
 
-通过 **HTTPS 隧道或反向代理**公开受保护的网页入口。除 Windows Cloudflare 助手外，也可直接使用 Caddy 等国内 HTTPS 反向代理，并配置多个公网来源；macOS 隧道有独立的安装要求。
+手机连接自己的电脑，局域网使用 TCP 4547，异地使用 Tailscale 的 TCP 4546。无需创建公网入口。Tailscale 优先直连，必要时可用[加密中继](https://tailscale.com/docs/reference/derp-servers)。中继不能解密消息，[协调服务](https://tailscale.com/docs/concepts/control-data-planes)会处理设备和网络元数据。电脑管理页只在本机回环地址开放。
 
-[公网访问配置](docs/guide.zh-CN.md#公网访问) · [Windows 开关](docs/guide.zh-CN.md#windows-开启与关闭) · [macOS 开关](docs/guide.zh-CN.md#macos-开启与关闭)
-
-安装完成后，主机上的 `Start Remote.cmd` / `Stop Remote.cmd` 或 `.command` 文件管理后台运行，Windows 无需常驻终端。关闭 Remote 会保留 Codex Desktop；Windows 开关也管理已配置的 Tunnel 任务，macOS 的独立隧道需单独管理。
-
-可选的[本机管理器](docs/desktop-manager.zh-CN.md)可启动、停止和诊断现有安装，
-管理密码和设备，并显示更新进度。常规安装优先使用校验后的运行包，有源码定制时使用隔离构建。
-已显式配置的 Windows SSH 反向隧道可以由管理器维护。检测到可用的 Codex++ 调试端点时会在后台重连；
-普通启动的 Codex 只有在用户点击“重启 Codex 并恢复”后才会重启。
+手机使用方法见[安装与配对](../README_CN.md#安装与配对)。可选的[本机管理器](docs/desktop-manager.zh-CN.md)仅管理自身的本地服务。
 
 ## 为持续工作的会话准备
 
@@ -158,7 +126,7 @@ Codex 原生运行错误会保留在对应轮次，展示已有的 HTTP 状态�
 | 范围 | 验证状态 |
 | --- | --- |
 | Windows | 已登录 Desktop 的实机验收 |
-| macOS | 构建、测试、shell 语法与 LaunchAgent CI；登录后集成、登录自启及旧隧道仍待实机验收 |
+| macOS | 仅提供源代码，需另行实机验收 |
 | 手机浏览器 | Chromium / Windows WebKit 响应式检查；真实 iPhone Safari、主屏幕应用、键盘及 Wi-Fi/5G 验收待完成 |
 | Linux | CI 构建与测试；桌面集成未验证 |
 

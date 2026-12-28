@@ -20,13 +20,175 @@ internal enum class ServiceLink(val wire: String, val notice: String) {
     BLOCKED("blocked", "当前网络受限，恢复后将自动重试"),
 }
 
+internal sealed class BackgroundAlertAction {
+    data class PostRaw(
+        val gateway: String,
+        val provider: String,
+        val event: BackgroundEvent,
+        val title: String,
+        val slotTag: String,
+        val onlyAlertOnce: Boolean,
+    ) : BackgroundAlertAction()
+
+    data class PostButlerWatch(
+        val gateway: String,
+        val notification: ButlerWatchNotification,
+        val slotTag: String,
+        val onlyAlertOnce: Boolean,
+    ) : BackgroundAlertAction()
+
+    data class CancelSlot(
+        val gateway: String,
+        val provider: String,
+        val threadId: String,
+        val slotTag: String,
+    ) : BackgroundAlertAction()
+}
+
+/**
+ * Pure-Kotlin coordinator backing BackgroundMonitor so single-buzz suppression,
+ * expired-watch fallthrough, 60s coalesce, mute slot cancellation, and session cleanup
+ * are unit-testable on the JVM without mocked Android Looper/Context internals.
+ */
+internal class BackgroundAlertCoordinator(
+    val work: CodexWork = CodexWork(),
+    val claude: ClaudeWork = ClaudeWork(),
+    val butlerWatch: ButlerWatchWork = ButlerWatchWork(),
+    val alertCoalescer: NotificationAlertCoalescer = NotificationAlertCoalescer(),
+    private val clock: () -> Long = System::currentTimeMillis,
+) {
+    private val postedEvents = linkedSetOf<String>()
+    var origin: String? = null
+        private set
+
+    fun switchSession(newOrigin: String?): Pair<Boolean, List<BackgroundAlertAction.CancelSlot>> {
+        if (origin == newOrigin) return false to emptyList()
+        val previousOrigin = origin
+        val cancellations = if (previousOrigin != null) {
+            butlerWatch.trackedSlots().map { slot ->
+                val tag = taskSlotTag(previousOrigin, slot.provider, slot.threadId)
+                alertCoalescer.resetSlot(tag)
+                BackgroundAlertAction.CancelSlot(previousOrigin, slot.provider, slot.threadId, tag)
+            }
+        } else {
+            emptyList()
+        }
+        origin = newOrigin
+        work.clear()
+        claude.clear()
+        butlerWatch.clear()
+        postedEvents.clear()
+        alertCoalescer.clear()
+        return true to cancellations
+    }
+
+    fun hasActiveMonitorWork(now: Long = clock()): Boolean =
+        work.activeCount > 0 ||
+            work.approvalCount > 0 ||
+            claude.activeCount > 0 ||
+            claude.approvalCount > 0 ||
+            butlerWatch.hasActiveWatches(now)
+
+    fun shouldSuppressRaw(provider: String, threadId: String, eventKind: String, now: Long = clock()): Boolean =
+        butlerWatch.isMuted(provider, threadId, now) ||
+            butlerWatch.covers(provider, threadId, eventKind, now)
+
+    fun planRawDelivery(
+        provider: String,
+        events: List<BackgroundEvent>,
+        notificationsAllowed: Boolean,
+        isThreadVisible: (String, String) -> Boolean,
+        now: Long = clock(),
+    ): List<BackgroundAlertAction.PostRaw> {
+        val gateway = origin ?: return emptyList()
+        val out = mutableListOf<BackgroundAlertAction.PostRaw>()
+        for (event in events) {
+            if (!claimRaw(event, provider) || !notificationsAllowed) continue
+            if (shouldSuppressRaw(provider, event.threadId, event.kind, now)) continue
+            if (isThreadVisible(provider, event.threadId)) continue
+            val slotTag = taskSlotTag(gateway, provider, event.threadId)
+            val onlyAlertOnce = alertCoalescer.shouldAlertOnlyOnce(slotTag, now)
+            val title = if (provider == "claude") claude.title(event.threadId) else work.title(event.threadId)
+            out.add(BackgroundAlertAction.PostRaw(gateway, provider, event, title, slotTag, onlyAlertOnce))
+        }
+        return out
+    }
+
+    fun handleButlerWatchFrame(
+        frame: JSONObject,
+        notificationsAllowed: Boolean,
+        isThreadVisible: (String, String) -> Boolean,
+        now: Long = clock(),
+    ): Pair<Boolean, List<BackgroundAlertAction>> {
+        val gateway = origin ?: return false to emptyList()
+        return when (frame.optString("type")) {
+            "butler.watch.snapshot" -> {
+                val notifications = butlerWatch.applySnapshot(frame, now)
+                val actions = buildButlerWatchPosts(gateway, notifications, notificationsAllowed, isThreadVisible, now)
+                true to actions
+            }
+            "butler.watch.event" -> {
+                val notification = butlerWatch.handleWatchEvent(frame, now)
+                val actions = if (notification != null) {
+                    buildButlerWatchPosts(gateway, listOf(notification), notificationsAllowed, isThreadVisible, now)
+                } else {
+                    emptyList()
+                }
+                true to actions
+            }
+            "butler.watch.muted" -> {
+                val result = butlerWatch.applyMuted(frame, now)
+                val actions = if (result != null && result.shouldCancelSlot) {
+                    val slotTag = taskSlotTag(gateway, result.provider, result.threadId)
+                    alertCoalescer.resetSlot(slotTag)
+                    listOf(BackgroundAlertAction.CancelSlot(gateway, result.provider, result.threadId, slotTag))
+                } else {
+                    emptyList()
+                }
+                true to actions
+            }
+            else -> false to emptyList()
+        }
+    }
+
+    private fun buildButlerWatchPosts(
+        gateway: String,
+        notifications: List<ButlerWatchNotification>,
+        notificationsAllowed: Boolean,
+        isThreadVisible: (String, String) -> Boolean,
+        now: Long,
+    ): List<BackgroundAlertAction.PostButlerWatch> {
+        if (!notificationsAllowed) return emptyList()
+        val out = mutableListOf<BackgroundAlertAction.PostButlerWatch>()
+        for (notif in notifications) {
+            if (isThreadVisible(notif.provider, notif.threadId)) continue
+            val slotTag = taskSlotTag(gateway, notif.provider, notif.threadId)
+            val onlyAlertOnce = alertCoalescer.shouldAlertOnlyOnce(slotTag, now)
+            out.add(BackgroundAlertAction.PostButlerWatch(gateway, notif, slotTag, onlyAlertOnce))
+        }
+        return out
+    }
+
+    private fun claimRaw(event: BackgroundEvent, provider: String = "codex"): Boolean {
+        val key = provider + ":" + event.kind + ":" + event.threadId + ":" + event.identity
+        val added = postedEvents.add(key)
+        if (postedEvents.size > 256) postedEvents.remove(postedEvents.first())
+        return added
+    }
+}
+
 internal object BackgroundMonitor {
-    private val main = Handler(Looper.getMainLooper())
+    private val main by lazy { Handler(Looper.getMainLooper()) }
     private val work = CodexWork()
     private val claude = ClaudeWork()
+    private val butlerWatch = ButlerWatchWork()
+    private val coordinator = BackgroundAlertCoordinator(
+        work = work,
+        claude = claude,
+        butlerWatch = butlerWatch,
+        alertCoalescer = TaskNotifications.alertCoalescer,
+    )
     private val listeners = CopyOnWriteArraySet<() -> Unit>()
-    private val postedEvents = linkedSetOf<String>()
-    private var origin: String? = null
     private var visibleThread: String? = null
     private var visibleProvider = "codex"
     private val keepAlive = KeepAliveStartState()
@@ -136,18 +298,16 @@ internal object BackgroundMonitor {
     }
 
     fun session(context: Context, newOrigin: String?) {
-        val changed = synchronized(this) {
-            if (origin == newOrigin) false
-            else {
-                origin = newOrigin
-                visibleThread = null
-                work.clear()
-                claude.clear()
-                postedEvents.clear()
-                true
-            }
+        val (changed, cancellations) = synchronized(this) {
+            val result = coordinator.switchSession(newOrigin)
+            if (result.first) visibleThread = null
+            result
         }
         if (changed) {
+            for (cancel in cancellations) {
+                TaskNotifications.cancelTaskSlot(context, cancel.gateway, cancel.provider, cancel.threadId)
+            }
+            TaskNotifications.clearAlertCoalescer()
             if (newOrigin == null) stopKeepAlive(context)
             reevaluate(context, allowStart = foreground && newOrigin != null && persistentConnection(context))
         }
@@ -156,6 +316,7 @@ internal object BackgroundMonitor {
     @Synchronized fun visibleThread(id: String?) { visibleThread = id; visibleProvider = "codex" }
     @Synchronized fun visibleConversation(provider: String, id: String?) { visibleProvider = provider; visibleThread = id }
     @Synchronized fun claudeTargets(): Set<String> = claude.targets
+    @Synchronized fun hasActiveButlerWatches(): Boolean = butlerWatch.hasActiveWatches()
 
     fun readClaudePayload(context: Context, payload: JSONObject) {
         updateWork(context) { deliverClaude(context, claude.applyPayload(payload)) }
@@ -192,13 +353,51 @@ internal object BackgroundMonitor {
         updateWork(context) { deliver(context, listOfNotNull(work.applyTurns(id, rows, observed))) }
     }
 
+    fun readButlerWatchFrame(context: Context, frame: JSONObject): Boolean {
+        val notificationsAllowed = enabled(context) && hasPermission(context)
+        val (handled, actions) = updateWork(context) {
+            coordinator.handleButlerWatchFrame(
+                frame = frame,
+                notificationsAllowed = notificationsAllowed,
+                isThreadVisible = { provider, threadId -> isThreadVisible(context, provider, threadId) },
+            )
+        }
+        for (action in actions) {
+            when (action) {
+                is BackgroundAlertAction.PostButlerWatch ->
+                    TaskNotifications.notifyButlerWatch(
+                        context,
+                        action.gateway,
+                        action.notification,
+                        onlyAlertOnceOverride = action.onlyAlertOnce,
+                    )
+                is BackgroundAlertAction.CancelSlot ->
+                    TaskNotifications.cancelTaskSlot(context, action.gateway, action.provider, action.threadId)
+                is BackgroundAlertAction.PostRaw ->
+                    TaskNotifications.post(
+                        context,
+                        action.event,
+                        action.title,
+                        action.gateway,
+                        action.provider,
+                        onlyAlertOnceOverride = action.onlyAlertOnce,
+                    )
+            }
+        }
+        return handled
+    }
+
     fun readFrame(context: Context, frame: JSONObject): Boolean {
+        val type = frame.optString("type")
+        if (type == "butler.watch.event" || type == "butler.watch.snapshot" || type == "butler.watch.muted") {
+            return readButlerWatchFrame(context, frame)
+        }
         if (frame.optString("provider") == "claude") {
-            if (frame.optString("type") != "event" || frame.optString("method") != "provider/claude/conversation/changed") return false
+            if (type != "event" || frame.optString("method") != "provider/claude/conversation/changed") return false
             frame.optJSONObject("params")?.let { readClaudePayload(context, it) }
             return true
         }
-        when (frame.optString("type")) {
+        when (type) {
             "event" -> if (frame.optString("method") !in notificationMethods) return false
             "server.request", "server.request.resolved", "server.request.snapshot", "sync.ready", "bridge.status" -> Unit
             else -> return false
@@ -210,33 +409,56 @@ internal object BackgroundMonitor {
     private val notificationMethods = setOf("thread/started", "thread/status/changed", "thread/archived",
         "thread/deleted", "turn/started", "turn/completed")
 
+    private fun isThreadVisible(context: Context, provider: String, threadId: String): Boolean =
+        foreground && visibleProvider == provider && visibleThread == threadId && TaskNotifications.visible(context)
+
     private fun deliver(context: Context, events: List<BackgroundEvent>) {
-        val gateway = origin ?: return
-        for (event in events) {
-            if (!claim(event) || !enabled(context) || !hasPermission(context)) continue
-            if (foreground && visibleProvider == "codex" && visibleThread == event.threadId && TaskNotifications.visible(context)) continue
-            TaskNotifications.post(context, event, work.title(event.threadId), gateway)
+        val actions = coordinator.planRawDelivery(
+            provider = "codex",
+            events = events,
+            notificationsAllowed = enabled(context) && hasPermission(context),
+            isThreadVisible = { provider, threadId -> isThreadVisible(context, provider, threadId) },
+        )
+        for (action in actions) {
+            TaskNotifications.post(
+                context,
+                action.event,
+                action.title,
+                action.gateway,
+                onlyAlertOnceOverride = action.onlyAlertOnce,
+            )
         }
     }
 
     private fun deliverClaude(context: Context, events: List<BackgroundEvent>) {
-        val gateway = origin ?: return
-        for (event in events) {
-            if (!claim(event, "claude") || !enabled(context) || !hasPermission(context)) continue
-            if (foreground && visibleProvider == "claude" && visibleThread == event.threadId && TaskNotifications.visible(context)) continue
-            TaskNotifications.post(context, event, claude.title(event.threadId), gateway, "claude")
+        val actions = coordinator.planRawDelivery(
+            provider = "claude",
+            events = events,
+            notificationsAllowed = enabled(context) && hasPermission(context),
+            isThreadVisible = { provider, threadId -> isThreadVisible(context, provider, threadId) },
+        )
+        for (action in actions) {
+            TaskNotifications.post(
+                context,
+                action.event,
+                action.title,
+                action.gateway,
+                "claude",
+                onlyAlertOnceOverride = action.onlyAlertOnce,
+            )
         }
     }
 
     @Synchronized fun unknownThreads(): Set<String> = work.unknown
-    @Synchronized fun isCurrentOrigin(value: String?): Boolean = value != null && value == origin
+    @Synchronized fun isCurrentOrigin(value: String?): Boolean = value != null && value == coordinator.origin
     @Synchronized fun settlingThreads(): Set<String> = work.settling
 
     private fun <T> updateWork(context: Context, update: () -> T): T {
         val (result, changed) = synchronized(this) {
-            val before = Triple(counts(), work.targets, work.settling)
+            val before = listOf(counts(), work.targets, work.settling, butlerWatch.hasActiveWatches())
             val value = update()
-            value to (before != Triple(counts(), work.targets, work.settling))
+            val after = listOf(counts(), work.targets, work.settling, butlerWatch.hasActiveWatches())
+            value to (before != after)
         }
         if (changed) reevaluate(context)
         return result
@@ -247,16 +469,9 @@ internal object BackgroundMonitor {
     @Synchronized fun counts(): Pair<Int, Int> = (work.activeCount + claude.activeCount) to (work.approvalCount + claude.approvalCount)
 
     @Synchronized fun needsService(context: Context): Boolean =
-        !blockedUntilForeground && origin != null && (persistentConnection(context) ||
+        !blockedUntilForeground && coordinator.origin != null && (persistentConnection(context) ||
             !foreground && enabled(context) && hasPermission(context) &&
-            (work.activeCount > 0 || work.approvalCount > 0 || claude.activeCount > 0 || claude.approvalCount > 0))
-
-    private fun claim(event: BackgroundEvent, provider: String = "codex"): Boolean {
-        val key = provider + ":" + event.kind + ":" + event.threadId + ":" + event.identity
-        val added = postedEvents.add(key)
-        if (postedEvents.size > 256) postedEvents.remove(postedEvents.first())
-        return added
-    }
+            coordinator.hasActiveMonitorWork())
 
     fun pausedReason(context: Context): String? = preferences(context).getString("pausedReason", null)
 

@@ -533,6 +533,7 @@ function Conversation({ chat, actions, link, agents, onOpenDrawer, onHome, onNew
         conversationRef={chat.thread.ref}
         cwd={chat.thread.cwd}
         messages={chat.messages}
+        activeTurnId={chat.running ? chat.targetTurnId : undefined}
         agent={chat.thread.agent}
         agentName={agentName}
         hasOlder={chat.hasOlder}

@@ -9,8 +9,6 @@ import { updateError, createUpdateProgress } from './update-progress.mjs';
 import { pendingUpdate, recoverPendingUpdate } from './update-transaction.mjs';
 import { manageAuthentication } from './security.mjs';
 import { repairControl } from './diagnostics.mjs';
-import { discoverMacTunnels } from './macos-tunnel.mjs';
-import { controlSshTunnel } from './ssh-tunnel.mjs';
 import { run } from './process.mjs';
 import { listDesktopProcesses, restartDesktopForRemote } from './desktop-recovery.mjs';
 // Installation state and serialized operations; the Electron shell owns windows.
@@ -55,7 +53,7 @@ export function createManagerSession({ app, dialog, shell, fetchRelease, getWind
     polling = (async () => {
       try {
         state.status = await health(settings.root, undefined, process.platform, fetchRelease,
-          { includePublic: false, serviceCacheMs: fresh ? 0 : 4000, sshCacheMs: fresh ? 0 : 4000 });
+          { includePublic: false, serviceCacheMs: fresh ? 0 : 4000 });
         healthError = '';
       } catch (error) {
         healthError = error.message;
@@ -92,18 +90,12 @@ export function createManagerSession({ app, dialog, shell, fetchRelease, getWind
   }
   async function start() {
     await control(settings.root, 'Start');
-    const info = await installation(settings.root);
-    if (info.sshTunnel?.managed) await controlSshTunnel(info, 'Start');
   }
   async function stop() {
     let primaryError;
     try {
       await control(settings.root, 'Stop');
     } catch (error) { primaryError = error; }
-    try {
-      const info = await installation(settings.root);
-      if (info.sshTunnel?.managed) await controlSshTunnel(info, 'Stop');
-    } catch (error) { primaryError ??= error; }
     if (!primaryError) {
       await waitStopped();
       return;
@@ -169,7 +161,7 @@ export function createManagerSession({ app, dialog, shell, fetchRelease, getWind
     });
   }
   async function repair(target) {
-    if (!['Server', 'Desktop', 'Tunnel', 'SshTunnel'].includes(target)) throw new Error('未知修复目标。');
+    if (!['Server', 'Desktop'].includes(target)) throw new Error('未知修复目标。');
     const selectedRoot = settings.root;
     return exclusive('正在修复连接', async () => {
       await requireCompletedUpdate();
@@ -206,73 +198,22 @@ export function createManagerSession({ app, dialog, shell, fetchRelease, getWind
           ? 'Desktop 调试页面可达，但会话桥尚未连接。请稍候重试；Remote 服务无需重启。'
           : '当前 Codex 是普通启动，没有开放 Remote 所需的调试端点。请点击“Desktop 同步”右侧的重启按钮，由 Remote 重启 Codex；Remote 服务无需重启。');
       }
-      let selectedTunnel;
-      if (target === 'SshTunnel') {
-        if (process.platform !== 'win32' || !status.sshTunnel?.managed) {
-          throw new Error('未配置可管理的 Windows SSH 反向隧道。');
-        }
-      }
-      if (target === 'Tunnel' && process.platform === 'darwin') {
-        const tunnels = await discoverMacTunnels();
-        if (!tunnels.length) throw new Error('未找到可修复的 Cloudflare 系统服务。请先使用 cloudflared service install 或 Homebrew 注册已有隧道，再重试。');
-        if (tunnels.length > 1) {
-          const { response } = await dialog.showMessageBox(getWindow(), {
-            type: 'question', title: '选择 Cloudflare 服务', message: '要修复哪个隧道服务？',
-            buttons: ['取消', ...tunnels.map(service => `${service.label}（${service.domain === 'system' ? '系统' : '当前用户'}）`)],
-            defaultId: 0, cancelId: 0
-          });
-          if (response === 0) return;
-          selectedTunnel = tunnels[response - 1];
-          if (!selectedTunnel) throw new Error('请选择有效的 Cloudflare 服务。');
-        } else selectedTunnel = tunnels[0];
-      }
       const { response } = await dialog.showMessageBox(getWindow(), {
-        type: 'question', title: target === 'Tunnel' ? '修复公网连接'
-          : target === 'SshTunnel' ? '修复国内入口' : '修复 Remote 服务',
-        message: selectedTunnel ? `启用并启动或重启 ${selectedTunnel.label}？`
-          : target === 'Tunnel' ? '重启当前安装的受管隧道？'
-            : target === 'SshTunnel' ? '重启受管的 SSH 反向隧道？' : '重启当前安装的 Remote 服务？',
-        detail: selectedTunnel?.domain === 'system' ? '系统将请求管理员授权，随后自动复检公网入口。'
-          : target === 'Tunnel' ? '随后自动复检公网入口。'
-            : target === 'SshTunnel' ? '随后自动复检国内入口；Codex Desktop 与 Remote 后端保持运行。'
-              : 'Remote 会短暂离线，Codex Desktop 保持运行。',
+        type: 'question', title: '修复 Remote 服务',
+        message: '重启当前安装的 Remote 服务？',
+        detail: 'Remote 会短暂离线，Codex Desktop 保持运行。',
         buttons: ['取消', '开始修复'], defaultId: 0, cancelId: 0
       });
       if (response !== 1) return;
       if (settings.root !== selectedRoot) throw new Error('安装目录已改变，请重新确认修复。');
       state.connectionReport = null;
-      await repairControl(status, target, undefined, process.platform, selectedTunnel);
-      if (target === 'Server') {
-        const checked = await verify({ requireDesktop: false });
-        state.status = checked;
-        state.result = checked.desktop ? 'Remote 已重新启动，Desktop 同步已恢复。'
-          : 'Remote 已重新启动，但 Desktop 仍未提供调试连接。请在“Desktop 同步”右侧点击“重启 Codex 并恢复”。';
-        event(state.result);
-        void refreshPublic(checked);
-        return;
-      }
-      const info = await installation(settings.root);
-      let checked;
-      for (let attempt = 0; attempt < (target === 'Tunnel' ? 4 : target === 'SshTunnel' ? 5 : 1); attempt++) {
-        const [local, publicEntries] = await Promise.all([
-          health(settings.root, undefined, process.platform, fetchRelease, { includePublic: false }),
-          probePublicEntries(info, fetchRelease, 1500)
-        ]);
-        checked = mergePublicEntries(local, publicEntries);
-        if (checked.publicEntry.reachable) break;
-        if (target === 'Tunnel' && attempt < 3) await new Promise(resolve => setTimeout(resolve, 1000));
-        if (target === 'SshTunnel' && attempt < 4) await new Promise(resolve => setTimeout(resolve, 1000));
-      }
+      await repairControl(status, target);
+      const checked = await verify({ requireDesktop: false });
       state.status = checked;
-      state.connectionReport = { checkedAt: checked.checkedAt, ...checked.publicEntry };
-      state.result = target === 'Tunnel' ? checked.publicEntry.reachable
-        ? 'Cloudflare 已重新启动，公网入口复检通过。'
-        : `Cloudflare 已重新启动，公网入口尚未确认恢复：${checked.publicEntry.detail}`
-        : target === 'SshTunnel' ? checked.publicEntry.reachable
-          ? 'SSH 反向隧道已重新启动，主入口复检通过。'
-          : `SSH 反向隧道已重新启动，主入口尚未确认恢复：${checked.publicEntry.detail}`
-          : 'Remote 已重新启动，请查看健康状态。';
+      state.result = checked.desktop ? 'Remote 已重新启动，Desktop 同步已恢复。'
+        : 'Remote 已重新启动，但 Desktop 仍未提供调试连接。请在“Desktop 同步”右侧点击“重启 Codex 并恢复”。';
       event(state.result);
+      void refreshPublic(checked);
     });
   }
   async function security(request) {

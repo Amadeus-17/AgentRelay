@@ -1,26 +1,10 @@
-<div align="center">
+# AgentRelay Windows gateway
 
-# Codex Remote
+[English](README.md) · [简体中文](README.zh-CN.md) · [Android and Windows downloads](https://github.com/QianLei31/AgentRelay/releases/tag/v0.7.8)
 
-**Your Codex Desktop workspace, in a browser.**
+This folder contains the gateway for [AgentRelay](../README.md), based on Codex Remote. The Windows tray connects your paired Android phone to Codex, Antigravity and Claude. The optional [RelayButler V3](docs/guide.md#agentrelay-butler) can track tasks and summarize relevant conversations through WorkBuddy. [Computer webpages](docs/guide.md#computer-webpages) are opt-in.
 
-Continue chats, review changes and answer native questions from your phone or another computer.
-
-[English](README.md) · [简体中文](README.zh-CN.md)
-
-The [computer webpage viewer](docs/guide.md#computer-webpages) uses the paired Android connection for desktop-approved loopback pages.
-
-The AgentRelay Android app offers an optional [butler](docs/guide.md#agentrelay-butler) using the existing paired connection. WorkBuddy processes the questions and matching conversation excerpts.
-
-[![CI](https://github.com/CoralFlower325/Codex-remote/actions/workflows/ci.yml/badge.svg)](https://github.com/CoralFlower325/Codex-remote/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/CoralFlower325/Codex-remote?color=24292f)](https://github.com/CoralFlower325/Codex-remote/releases) ![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.19-43853d) [![MIT](https://img.shields.io/badge/license-MIT-0969da)](LICENSE)
-
-[Downloads](#downloads) · [Quick start](#quick-start) · [User guide](docs/guide.md) · [Documentation](docs/README.md) · [Releases](https://github.com/CoralFlower325/Codex-remote/releases)
-
-</div>
-
-![Codex Remote desktop workspace with a conversation and its PR, output and source summary](docs/images/workspace.png)
-
-<p align="center"><sub>Actual frontend with synthetic demo data. Desktop capture: 1440 × 900; phone: 390 × 844 CSS pixels.</sub></p>
+For normal use follow the [Windows installation and pairing instructions](../README.md#install-and-pair). The browser and separate manager described below are inherited development components.
 
 ## One Workspace, Across Screens
 
@@ -46,8 +30,7 @@ PDF and Office updates retain page and zoom. Hidden previews stop watching.
 <summary><strong>Phone workspace and change review</strong></summary>
 
 <p align="center">
-  <img src="docs/images/phone.png" alt="Phone workspace with a compact composer" width="240">
-  <img src="docs/images/review.png" alt="Changed files with line numbers and a unified diff" width="300">
+  <img src="../docs/assets/02_mobile_chat.png" alt="AgentRelay on Android" width="240">
 </p>
 
 Mobile attachment and conversation-index controls use 24px sizing; model controls remain 36px. The composer keeps one primary action: stop while a running turn has an empty input, then send once text, files or skills are present. Active-turn sends appear immediately in the native queued/Guide strip above the composer, where they can be edited, steered or disabled. The conversation-history trigger sits immediately left of the primary action. Desktop attachment/index controls also use compact sizes. See the [layout guide](docs/guide.md#responsive-layout) for viewport rules and device acceptance limits.
@@ -56,17 +39,7 @@ Mobile attachment and conversation-index controls use 24px sizing; model control
 
 ## Downloads
 
-| Component | Stable release | Use |
-| --- | --- | --- |
-| Remote | [Remote **0.3.2**](https://github.com/CoralFlower325/Codex-remote/releases/tag/v0.3.2) | Signed Windows x64 and macOS Apple Silicon runtime packages for updating an existing Remote installation |
-| Desktop Manager (optional) | [Desktop manager **0.3.2**](https://github.com/CoralFlower325/Codex-remote/releases/tag/manager-v0.3.2) | Windows x64 installer and macOS Apple Silicon DMG and ZIP |
-
-The stable Windows host and manager are both **0.3.2**. Version 0.3.3 was withdrawn. On a 0.3.3 webpage, open **Settings → Refresh version**, review the rollback notice, then confirm **Update to 0.3.2**.
-
-For a first-time source installation, follow the steps below. For an existing installation,
-see [downloads and updates](docs/update-downloads.md). The two components update
-separately; updating Remote does not replace the installed manager.
-Version 0.3.0 was withdrawn because it could break Desktop startup. Do not install it.
+Download both packages from [AgentRelay Releases](https://github.com/QianLei31/AgentRelay/releases). For the desktop tray, use the Windows x64 installer.
 
 ## Quick Start
 
@@ -110,8 +83,8 @@ port does not require matching it in `.env`.
 ### 2. Install And Run
 
 ```bash
-git clone https://github.com/CoralFlower325/Codex-remote.git
-cd Codex-remote
+git clone https://github.com/QianLei31/AgentRelay.git
+cd AgentRelay/gateway
 ```
 
 Run the setup command for your host, then start Remote:
@@ -127,19 +100,9 @@ Open **http://127.0.0.1:4545** and sign in. `/health` must report `codex: ready`
 
 ### 3. Use It From Another Device
 
-Publish the protected web origin through an **HTTPS tunnel or reverse proxy**. Besides the Windows Cloudflare helper, a direct Caddy-style HTTPS proxy can be used with multiple public origins; macOS tunnel setup has separate requirements.
+The paired phone connects to your computer on LAN TCP 4547 or over Tailscale TCP 4546. No public listening address is required. Tailscale prefers direct routes and can fall back to [encrypted relays](https://tailscale.com/docs/reference/derp-servers). Relays cannot decrypt messages. The [coordination service](https://tailscale.com/docs/concepts/control-data-planes) processes network and device metadata. Keep the admin page on loopback.
 
-[Public access setup](docs/guide.md#public-access) · [Windows start/stop](docs/guide.md#windows-start--stop) · [macOS start/stop](docs/guide.md#macos-start--stop)
-
-After setup, the host's `Start Remote.cmd` / `Stop Remote.cmd` or `.command` files manage background operation. Windows needs no persistent console window. Stopping Remote leaves Codex Desktop open. Windows controls also manage the configured Tunnel task; macOS manages an independent tunnel separately.
-
-The optional [Desktop Manager](docs/desktop-manager.md) starts, stops and diagnoses
-an existing installation, manages passwords and devices, and reports update
-progress. Standard installations prefer verified runtimes; customized installs
-use isolated source builds. The manager can supervise an explicitly configured
-Windows SSH reverse tunnel and reconnect in the background to an available Codex++
-debug endpoint. A normally launched Codex only restarts when the user chooses
-**Restart Codex and recover**.
+Use the [pairing guide](../README.md#install-and-pair) for Android. The optional [Desktop Manager](docs/desktop-manager.md) controls its own local service.
 
 ## Built For Ongoing Sessions
 
@@ -168,7 +131,7 @@ The table describes platform coverage. See the [0.3.2 release checks](docs/remot
 | Surface | Verification status |
 | --- | --- |
 | Windows | Signed-in Desktop live acceptance |
-| macOS | Build, tests, shell syntax and LaunchAgent CI; signed-in integration, login persistence and legacy tunnel acceptance pending |
+| macOS | Source only. Separate live acceptance required. |
 | Phone browsers | Responsive Chromium/Windows WebKit checks; physical iPhone Safari/Home Screen, keyboard and Wi-Fi/5G acceptance pending |
 | Linux | CI build and tests; Desktop integration unvalidated |
 

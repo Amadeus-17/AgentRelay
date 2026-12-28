@@ -15,5 +15,5 @@ if [[ "$CONFLICT" == false ]]; then
   if [[ "$INSTALLED" == true ]] &&
     ! launchctl print-disabled "$DOMAIN" | grep -q "\"$LABEL\" => true"; then ENABLED=true; fi
 fi
-printf '{"installed":%s,"running":%s,"enabled":%s,"conflict":%s,"tunnelManaged":false}\n' \
+printf '{"installed":%s,"running":%s,"enabled":%s,"conflict":%s}\n' \
   "$INSTALLED" "$RUNNING" "$ENABLED" "$CONFLICT"

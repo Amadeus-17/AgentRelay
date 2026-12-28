@@ -4,32 +4,36 @@
 
 # AgentRelay · 接力
 
-**Mobile Command Center for Your Desktop AI Coding Agents**
+**Continue your Windows coding sessions from Android.**
 
-*Pick up your **Codex Desktop**, **Antigravity Desktop**, and **Claude Desktop / Claude Code CLI** sessions right from your Android phone — live streaming, mid-run steering, `∞` Continuous Mode, interactive approvals, native PDF & Markdown preview, optional RelayButler companion, quota telemetry, and encrypted LAN / Tailscale direct handoff.*
+Follow Codex, Antigravity and Claude as they work. Open an existing conversation, steer a running task or review an approval. RelayButler V3 brings progress and pending decisions from multiple projects into one view. Connect over your LAN or Tailscale without hosting a public server.
 
-[![Release](https://img.shields.io/badge/Release-v0.7.5-6D5BD0?style=for-the-badge&logo=github)](https://github.com/QianLei31/AgentRelay/releases/tag/v0.7.5)
-[![Platform](https://img.shields.io/badge/Windows%20%E2%86%94%20Android-Direct%20HTTPS-2563EB?style=for-the-badge)](#architecture--security)
+[![Release](https://img.shields.io/badge/Release-v0.7.8-6D5BD0?style=for-the-badge&logo=github)](https://github.com/QianLei31/AgentRelay/releases/tag/v0.7.8)
+[![Platform](https://img.shields.io/badge/Windows%20%E2%86%94%20Android-LAN%20%2F%20Tailscale-2563EB?style=for-the-badge)](#architecture--security)
 [![Agents](https://img.shields.io/badge/Codex%20%7C%20Antigravity%20%7C%20Claude-Unified-10B981?style=for-the-badge)](#multi-agent-capability-matrix)
 [![License: MIT](https://img.shields.io/badge/License-MIT-F59E0B?style=for-the-badge)](LICENSE)
 
-[**English**](README.md) · [**简体中文**](README_CN.md) · [**Download Android and Windows 0.7.5**](https://github.com/QianLei31/AgentRelay/releases/tag/v0.7.5) · [**Claude CLI Guide**](docs/CLAUDE-CLI.md)
+[**English**](README.md) · [**简体中文**](README_CN.md) · [**Download Android and Windows 0.7.8**](https://github.com/QianLei31/AgentRelay/releases/tag/v0.7.8) · [**Claude CLI Guide**](docs/CLAUDE-CLI.md)
 
 </div>
 
----
+## What's new in 0.7.8
 
-## Why AgentRelay?
+[Android APK](https://github.com/QianLei31/AgentRelay/releases/download/v0.7.8/AgentRelay-Android-0.7.8.apk) · [Windows x64 installer](https://github.com/QianLei31/AgentRelay/releases/download/v0.7.8/AgentRelay-Windows-0.7.8-x64.exe) · [Checksums](https://github.com/QianLei31/AgentRelay/releases/tag/v0.7.8) · [Validation](docs/validation/0.7.8.md)
 
-Long-running AI coding agents don't finish in 10 seconds—they run builds, execute tests, refactor modules, and pause for shell approvals while you step away from your desk.
+Update both devices for the complete feature set. These changes cover everything since the previous public release, 0.7.5.
 
-**AgentRelay** turns your Android phone into a **zero-cloud, end-to-end encrypted pocket cockpit** for all three major desktop coding agents running on your Windows workstation:
+| Goal | How it works |
+| --- | --- |
+| Check project progress | Ask RelayButler by text, push-to-talk or image. Follow the source cards back to the conversations behind an answer. |
+| Find the right thread | Set a primary conversation for a project and manage per-device preferences. When two projects share a name, you still get a choice if one is offline. |
+| Follow a long task | Review tasks that need input, are in progress or have finished. Turn on notifications for selected tasks. A queue or delivery receipt doesn't mark the work complete. |
+| Copy a whole answer | Tap the copy button below a reply. Individual code blocks still have their own copy buttons. |
+| Continue on your computer | A new ordinary message in a Codex conversation retires earlier questions from the pending list. Their history stays intact. Command approvals still require a decision. |
 
-- **Zero Third-Party Cloud Relay** — Direct encrypted HTTPS/WSS over your local Wi-Fi (`TCP 4547`) or your private [Tailscale](https://tailscale.com/) Tailnet (`TCP 4546`), with one-time QR pairing, **SHA-256 TLS certificate pinning**, and **Android Keystore** credential storage.
-- **One App, Three Frontier Agents** — Manage **OpenAI Codex Desktop**, **Google Antigravity Desktop**, and **Anthropic Claude Desktop / Claude Code CLI** (Desktop Direct & Windows/WSL CLI) from a unified glassmorphic workbench with live quota bars, a 17-week local token usage heatmap, and an optional **RelayButler** pocket companion.
-- **Act Without Returning to Your Desk** — Approve or reject shell commands & file writes, answer interactive single/multi-choice prompts, steer running turns mid-flight, trigger **Codex `∞` Continuous Mode**, attach screenshots, inspect diffs, Markdown & native PDF files with resumable transfer, and receive background completion notifications.
+**RelayButler is optional.** Model features such as summaries require DeepSeek Harness (DSH) and a signed-in WorkBuddy plugin on Windows. Review the destination, message and attachments before forwarding. See [how to disable RelayButler](gateway/docs/guide.md#agentrelay-butler).
 
----
+**Network paths**　On a LAN, devices can connect directly. Remote access over Tailscale can use encrypted relays. See [how connections and data are handled](#architecture--security).
 
 ## Live Mobile Interface Showcase
 
@@ -48,47 +52,11 @@ Long-running AI coding agents don't finish in 10 seconds—they run builds, exec
       <br /><b>One-Tap Approvals</b><br /><sub>Review shell commands &amp; permission requests securely on mobile</sub>
     </td>
     <td width="25%" align="center">
-      <img src="docs/assets/04_mobile_pairing.png" alt="Zero-Cloud QR Pairing Onboarding" width="100%" />
-      <br /><b>10-Second QR Pairing</b><br /><sub>One-time QR with SHA-256 TLS cert pinning over LAN / Tailscale</sub>
+      <img src="docs/assets/04_mobile_pairing.png" alt="Pair a phone with a one-time QR code" width="100%" />
+      <br /><b>QR pairing</b><br /><sub>One-time QR with SHA-256 TLS cert pinning over LAN / Tailscale</sub>
     </td>
   </tr>
 </table>
-
----
-
-## Android and Windows 0.7.5
-
-Update the Windows gateway first, then install the Android app over the previous version.
-
-- **Computer webpages** open inside Android when you tap a loopback link in a reply. Opt in using the Windows tray menu **手机网页预览**. Only enable trusted read-only pages. [Setup and limitations](gateway/docs/guide.md#computer-webpages).
-- **RelayButler V2** remains accessible during tasks. It checks thread selections, tracks delivery receipts, and revalidates the destination when an offline message is ready to send.
-- **Codex speed** is available in the model picker. Follow the desktop, or choose Standard or Fast for new turns. Fast requires a supported model and increases usage.
-- **Optional external models** process your questions, selected images and relevant conversation excerpts. Review sensitive content before sending.
-
-[0.7.5 validation notes](docs/validation/0.7.5.md)
-
-### Earlier changes in 0.7.3
-
-- **Codex messages appear immediately.** In an existing chat, the phone shows your message while it sends, then marks it as queued or received. The desktop copy replaces the local bubble when it arrives. An unconfirmed receipt prompts you to check the conversation before sending again.
-- **Background connection diagnostics.** This build includes the 0.7.2 changes to check idle connections and report delayed checks when Android pauses background work.
-
-[Android 0.7.3 validation](docs/validation/0.7.3.md) · [Connection checks in 0.7.2](docs/validation/0.7.2.md)
-
-## Previous releases (v0.6.65 – v0.7.1)
-
-- **v0.7.1 / v0.7.0 — Flagship Mobile UI, Reliable Media & Antigravity Precision**:
-  - **Glassmorphism UI Refresh**: Split top chrome, single-row composer capsule, 7-swatch theme picker, and luminous breathing-glass active cards.
-  - **Android 15/16 Edge-to-Edge Soft-Keyboard Fix**: Accurate `ImeInsets` handling so the composer and messages stay cleanly anchored above the keyboard.
-  - **Safe Markdown Preview & Resumable Media Transfer**: Isolated-NUL safe Markdown preview with structured error taxonomy, plus resumable PDF & image downloads (`HTTP Range 206`) with stage diagnostics and stall watchdogs.
-  - **Antigravity Foreground / Background Separation**: Accurate session state separation via `activityVersion` sync, legacy gateway compatibility, and stale-session stop/approval guards.
-- **v0.6.83 – v0.6.86 — RelayButler Companion & Native PDF Viewer**:
-  - **Optional RelayButler Pocket Companion**: Cross-session progress queries over your existing paired gateway, offline voice transcription, confirmation-before-relay forwarding, and customizable companion skins.
-  - **Native Android PDF Viewer**: Open desktop PDFs directly from Codex and Antigravity chats with smooth zoom, page jump, and `#page=N` deep links.
-- **v0.6.65 – v0.6.82 — Claude Desktop Direct, Unified History & Resilient Reconnect**:
-  - **Claude Desktop Direct + WSL CLI Mode Switcher**: Seamlessly switch between live Claude Desktop direct connect and WSL/Windows CLI with shared 5-hour / weekly subscription quota tracking, mid-run steering, interactive approvals, and choice prompts.
-  - **Unified Multi-Agent History & Orchestrator Flow**: Consistent multi-agent history pagination, Antigravity follow-desktop / orchestrator mode with background send queue, and resilient LAN / Tailscale reconnection across network transitions.
-
----
 
 ## Multi-Agent Capability Matrix
 
@@ -104,31 +72,33 @@ Update the Windows gateway first, then install the Android app over the previous
 | **Background Tracking & Notifications** | ✓ | ✓ *(foreground/background separation)* | ✓ *(gateway-managed sessions)* |
 | **RelayButler Pocket Companion** | ✓ *(optional cross-session status & voice)* | ✓ *(optional cross-session status & voice)* | ✓ *(optional cross-session status & voice)* |
 
----
-
 ## Architecture & Security
 
 ```mermaid
 flowchart LR
-    Phone["Android App<br/>(Capacitor + React 19)<br/>Android Keystore + SHA-256 Pin"]
-    -->|"LAN HTTPS :4547<br/>or Tailscale HTTPS/WSS :4546"| GW["Windows Gateway & Tray<br/>(Node.js 24 · Local Admin 127.0.0.1:4545)"]
-
+    Phone["Android"] -->|"LAN HTTPS/WSS · 4547"| GW["Your Windows gateway"]
+    Phone -->|"Remote HTTPS/WSS · 4546"| TS["Tailscale direct or encrypted relay"]
+    TS --> GW
+    GW -->|"Optional"| AI["RelayButler model provider"]
     GW -->|"Local CDP :9229"| Codex["Codex Desktop Bridge"]
     GW -->|"Official Sidecar / Hooks"| AG["Antigravity Sidecar Bridge"]
     GW -->|"Desktop Direct / Native & WSL PTY"| Claude["Claude Desktop & CLI<br/>(Windows / WSL)"]
 ```
 
-- **Strict Network Separation**: LAN (`TCP 4547`) and Tailscale (`TCP 4546`) listeners expose **only** authenticated mobile APIs; pairing QR generation and device management are strictly bound to `127.0.0.1:4545` with a local admin password.
-- **Cryptographic Identity Pinning**: Auto-generated self-signed TLS certificates are pinned via SHA-256 fingerprint during 10-minute one-time QR pairing. Subsequent LAN/Tailnet route auto-discovery can update verified host addresses but can **never** replace the pinned certificate fingerprint.
-- **Zero-LLM Usage Telemetry**: Local token statistics and the 17-week activity heatmap are computed purely from local desktop conversation logs—only aggregated numbers are sent to your phone.
-- **Audit Trail**: Release verification reports and security validation artifacts are documented under [`docs/validation/`](docs/validation/).
+| Connection or feature | Who can see what |
+| --- | --- |
+| LAN | Android connects to your Windows gateway over HTTPS/WSS on TCP 4547. No public port forwarding or project-operated message server is required. |
+| Remote access | Tailscale reaches the same gateway on TCP 4546. [Direct links are preferred](https://tailscale.com/docs/reference/connection-types). If needed, a DERP relay forwards [WireGuard-encrypted traffic](https://tailscale.com/docs/reference/derp-servers) and cannot decrypt it. The [coordination service](https://tailscale.com/docs/concepts/control-data-planes) processes device and network metadata. |
+| Pairing | The [admin interface](windows/DeskDuoTray.cs) listens on `127.0.0.1:4545`. Android uses a [one-time pairing code](gateway/src/server/desktop-pairing.ts) and [verifies the certificate fingerprint](mobile/android/app/src/main/java/local/deskduo/app/PhoneRoutes.kt). A paired phone can read conversations, give instructions and review approvals. Keep the QR code private and revoke lost devices. |
+| RelayButler and models | The gateway keeps the conversation index and device memories locally. Android transcribes audio locally. Model requests can include questions, persona, recent context, relevant memories and conversation excerpts. Selected images go to an external vision model. Coding agents still use their own model providers. |
+| Computer webpages | The allowlist starts empty. All paired phones can read approved URLs. Grant only needed paths and exclude administration, debug and credential endpoints. [Scope of access](gateway/docs/guide.md#computer-webpages) |
 
----
+Version 0.7.8 removes the inherited Cloudflare Tunnel and reverse SSH management scripts. Upgrading leaves separately installed proxies, system services and Tailscale settings alone.
 
-## Quick Start (Prebuilt Installers)
+## Install and pair
 
 ### 1. Prerequisites
-- **Windows 10/11** workstation + **Android** phone on the same Wi-Fi LAN (or in the same [Tailscale](https://tailscale.com/) network for remote access anywhere).
+- **Windows 10/11 x64 and an Android phone**. Pair on the same LAN. For remote access, join the same [Tailscale network](https://tailscale.com/) and allow the phone to reach TCP 4546 on the computer.
 - **Codex Desktop** *(optional, Microsoft Store)*: Launch with the local-only debug port enabled (or use the AgentRelay tray action **"Restart Codex & Attach"**):
   ```powershell
   $pkg = Get-AppxPackage -Name "OpenAI.Codex"
@@ -137,16 +107,23 @@ flowchart LR
 - **Antigravity Desktop** *(optional)*: Toggle **"Allow mobile control of Antigravity"** in the Windows tray—installs user-level hooks & official Sidecar config cleanly and reverts when disabled.
 - **Claude Desktop / Claude Code CLI** *(optional)*: Supports Claude Desktop direct connect as well as Windows native or WSL CLI mode (bundled Linux Node runtime; uses your existing CLI login). See [`docs/CLAUDE-CLI.md`](docs/CLAUDE-CLI.md).
 
-### 2. Install & Pair in 60 Seconds
-1. Download both installers from [**GitHub Releases (v0.7.5)**](https://github.com/QianLei31/AgentRelay/releases/tag/v0.7.5):
-   - Windows Gateway & Tray: `AgentRelay-Windows-0.7.5-x64.exe`
-   - Android Client: `AgentRelay-Android-0.7.5.apk`
+### 2. Install both apps
+1. Download both installers from [**GitHub Releases (v0.7.8)**](https://github.com/QianLei31/AgentRelay/releases/tag/v0.7.8):
+   - Windows Gateway & Tray: `AgentRelay-Windows-0.7.8-x64.exe`
+   - Android Client: `AgentRelay-Android-0.7.8.apk`
 2. Run the Windows installer. Open `http://127.0.0.1:4545/deskduo`, set your local admin password, and click **Generate Pairing QR**.
-3. Open **AgentRelay** on Android → tap **Scan QR Code** → done! Your phone remembers both LAN and Tailscale routes and switches seamlessly as you move between Wi-Fi and cellular VPN.
+3. Tap **Scan QR Code** in AgentRelay on Android. The app remembers the paired routes. A network change may cause a brief reconnection.
 
 > **Firewall note**: If LAN direct connection fails on the same Wi-Fi, allow inbound **TCP 4547** for your local subnet in Windows Defender Firewall (Private profile) and ensure router AP/client isolation is off.
 
----
+**Verify downloads**　Download both matching `.sha256` files from the release. Run these commands in the download directory and compare each hash with the first field in its checksum file.
+
+```powershell
+Get-FileHash -Algorithm SHA256 .\AgentRelay-Android-0.7.8.apk
+Get-FileHash -Algorithm SHA256 .\AgentRelay-Windows-0.7.8-x64.exe
+```
+
+[Previous changes and validation](docs/validation/) · [All releases](https://github.com/QianLei31/AgentRelay/releases)
 
 ## Building from Source
 

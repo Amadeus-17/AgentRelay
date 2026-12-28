@@ -119,7 +119,7 @@ export function useCodexConversation(
       }
       const keys = timeline.history(page.items, page.turns, page.activeTurnId, Boolean(before) || initial,
         before ? state.history.anchor : undefined);
-      state.questions.history(page.items);
+      state.questions.history(page.items, Boolean(before));
       if (!before && revision === timeline.turnRevision) timeline.setActiveTurn(page.activeTurnId);
       state.history.accept(keys, before, typeof page.nextCursor === 'string' ? page.nextCursor : null, initial);
       state.loaded = true;
@@ -258,7 +258,7 @@ export function useCodexConversation(
         seen.add(before);
         const page = await gateway.readHistory({ threadId, before, limit: 100 });
         if (!alive || latest.current.state !== state) return;
-        state.questions.history(page.items);
+        state.questions.history(page.items, true);
         const total = [...state.questions.groups.values()].reduce((n, group) => n + state.questions.pending(group).length, 0);
         if (total >= (latest.current.questionCount ?? 0)) break;
         before = page.nextCursor;
@@ -413,8 +413,8 @@ export function useCodexConversation(
         const page = await gateway.readHistory({ threadId, before, limit: before ? 100 : 40 });
         verify();
         if (!before && page.activeTurnId !== visibleTurn) throw new ChatActionError('当前轮次已变化，请核对后再答。');
-        fresh.history(page.items);
-        state.questions.history(page.items);
+        fresh.history(page.items, Boolean(before));
+        state.questions.history(page.items, Boolean(before));
         if (fresh.groups.has(group.id)) break;
         if (!page.nextCursor || seen.has(page.nextCursor)) break;
         before = page.nextCursor;

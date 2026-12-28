@@ -46,7 +46,7 @@ Remote update summaries remain on the version page. The native confirmation
 shows only the target version and a short downtime/data-preservation notice.
 
 - Start, stop and restart reuse existing platform controls and preserve Desktop.
-- Windows runs server/tunnel tasks without persistent console windows. Start
+- Windows runs the server task without a persistent console window. Start
   migrates older console tasks once; backend output goes to `data/server.out.log`
   and `data/server.err.log`. `npm start` remains a foreground developer command.
 - Close/minimize keeps the manager in the Windows notification area or macOS
@@ -65,23 +65,15 @@ shows only the target version and a short downtime/data-preservation notice.
 - Installed builds offer manager login startup, separately from Remote service
   startup. Start/Stop continue enabling/disabling Remote's own login startup.
 - Health refreshes every five seconds without overlapping reads: owned backend,
-  Desktop transport, password, managed Cloudflare tunnel, explicitly managed
-  Windows SSH reverse tunnel and every configured public origin. Running alone is
+  Desktop transport, password and configured origins. Running alone is
   not healthy. Readings older than twenty seconds become stale.
 - Local status and repair controls do not wait for public-origin requests.
   Public origins refresh independently in the background with a short timeout;
   an explicit refresh or diagnosis still performs a fresh read.
 - `PUBLIC_ORIGIN` is the canonical entry and `PUBLIC_ORIGINS` lists additional
   entries. Each `/health` route is checked independently. An HTTP 502 while the
-  static shell remains available is reported as a reverse-tunnel or upstream API
+  static shell remains available is reported as an upstream API
   forwarding fault instead of a password or DNS failure.
-- Windows SSH reverse-tunnel management requires explicit
-  `SSH_TUNNEL_MANAGED=1` plus `SSH_TUNNEL_HOST`, `SSH_TUNNEL_USER` and
-  `SSH_TUNNEL_KEY`. Remote and backup ports default to 4545 and 14545. The manager
-  stores only host, user and private-key path; it never reads or returns key
-  contents. Repair migrates a matching legacy SSH task to a hidden supervisor that
-  restarts SSH after any exit. Configurations without the explicit marker remain
-  external and are never adopted automatically.
 - Manager 0.2.8 recognizes managed runtime names such as
   `node-22.19.0-127.exe` in Windows status and repair checks instead of accepting
   only `node.exe`, preventing a healthy backend from being reported as an
@@ -98,12 +90,7 @@ shows only the target version and a short downtime/data-preservation notice.
   Diagnostics clear on recovery.
   Start can succeed with Desktop sync still pending; the overall health remains
   degraded until Desktop connects.
-- macOS LaunchAgent/daemon tunnels keep their existing configuration and management.
-  **Tunnel management** distinguishes managed tasks,
-  external access and no managed configuration. **Public entry** independently
-  checks the configured origin's `/health`, without cookies or redirects.
-  Public reachability does not prove tunnel ownership or a particular route.
-  A failed public check does not stop a healthy local service.
+- Public origin checks are independent. A failed public check does not stop the local service.
 - Bounded operation records contain manager actions only and stay in memory.
   Installation files open locally; diagnostics are not uploaded.
 
@@ -113,18 +100,7 @@ Version 0.1.15 organizes controls into Overview, Devices and Password, and Updat
 Network failures/timeouts show an unknown public-entry state; HTTP errors and
 unexpected health responses remain distinct. Recheck uses a longer bounded probe
 through the system network stack. Open the entry or inspect bounded, redacted local
-logs. **One-click repair** appears beside an abnormal/unknown public entry and
-the external macOS tunnel. The manager discovers existing official cloudflared or
-Homebrew LaunchAgents/Daemons, including standard jobs without `tunnel run`.
-One service needs a short confirmation; multiple services require a selection.
-Repair enables and starts/restarts only that existing job, preserving its plist,
-credentials and configuration. System jobs request macOS administrator authorization.
-Definition changes or a conflicting loaded job stop repair. A running/PID check
-and at most four public probes distinguish restart success from public recovery.
-No discoverable job gives a concrete registration instruction; repair does not
-create a tunnel. Ordinary Remote Start/Stop still leaves external tunnels alone.
-Confirmed repair also supports the selected owned Remote service or Windows
-managed tunnel, preserving Desktop.
+logs. After confirmation the manager can repair its own local service. It does not change external network services.
 Repair does not fix DNS, proxy settings or a disabled Desktop debug endpoint.
 
 Devices and Password uses local IPC and a stdin-only administration command, with
@@ -243,7 +219,7 @@ leave the manager and its version unchanged. Every Release lists both component
 versions and their changes; unchanged manager installers remain in their original
 Release rather than being rebuilt.
 Install a newer manager from its Release. Independent static-edge/CDN assets and
-external tunnels are not deployed here. Public-origin installations receive a
+external network services are managed separately. Public-origin installations receive a
 reminder to synchronize externally hosted frontend assets through the hosting guide.
 If a 0.1.10 manager is blocked by Markdown conflicts, install the 0.1.11 or newer
 manager first, select the same host directory and retry. The old executable cannot

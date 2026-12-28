@@ -3,8 +3,51 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { config } from './config.js';
-import { appKeyForDevice, listDeviceSessions, registeredAppKey, registerSession, revokeDeviceSession, sessionId, sessionRegistered } from './session-store.js';
+import {
+  activeMobileAppKeys,
+  appKeyForDevice,
+  listDeviceSessions,
+  registeredAppKey,
+  registerSession,
+  revokeDeviceSession,
+  sessionId,
+  sessionRegistered,
+} from './session-store.js';
 import type { SessionScope } from './access-policy.js';
+
+export type AuthRevocationEvent =
+  | {
+      kind: 'device_revoked';
+      appKey?: string;
+      revokedSessionHashes: string[];
+      remainingMobileAppKeys: number;
+    }
+  | {
+      kind: 'sessions_replaced';
+      appKey: string;
+      revokedSessionHashes: string[];
+      remainingMobileAppKeys: number;
+    }
+  | {
+      kind: 'all_revoked';
+      reason: 'revoke_all' | 'password_changed';
+      remainingMobileAppKeys: 0;
+    };
+
+export type AuthRevocationListener = (event: AuthRevocationEvent) => void;
+
+const revocationListeners = new Set<AuthRevocationListener>();
+
+export function onAuthRevocation(cb: AuthRevocationListener): () => void {
+  revocationListeners.add(cb);
+  return () => { revocationListeners.delete(cb); };
+}
+
+function emitAuthRevocation(event: AuthRevocationEvent): void {
+  for (const listener of [...revocationListeners]) {
+    try { listener(event); } catch { /* Listener failures must never block revocation. */ }
+  }
+}
 
 interface AuthRecord {
   version: 1;
@@ -111,6 +154,11 @@ export async function setPassword(password: string): Promise<void> {
     updatedAt: new Date().toISOString(),
     generation: crypto.randomUUID(), scryptN: SCRYPT_N, normalization: 'exact'
   } satisfies AuthRecord);
+  emitAuthRevocation({
+    kind: 'all_revoked',
+    reason: 'password_changed',
+    remainingMobileAppKeys: 0,
+  });
 }
 
 export async function verifyPassword(password: string): Promise<boolean> {
@@ -156,18 +204,41 @@ export function authenticatedDevices() {
   return { devices, deviceCount: devices.length, legacyDevicesPossible: generation === 'legacy' };
 }
 
+export function getActiveMobileAppKeys(): Set<string> {
+  try {
+    return activeMobileAppKeys(config.dataDir, sessionGeneration());
+  } catch {
+    return new Set<string>();
+  }
+}
+
 export function revokeDevice(id: string): void {
   const appKey = appKeyForDevice(config.dataDir, id);
+  const revoked = new Set<string>([id]);
   if (appKey) {
-    for (const device of listDeviceSessions(config.dataDir, sessionGeneration(), appKey)) revokeDeviceSession(config.dataDir, device.id);
+    for (const device of listDeviceSessions(config.dataDir, sessionGeneration(), appKey)) {
+      revokeDeviceSession(config.dataDir, device.id);
+      revoked.add(device.id);
+    }
   }
   revokeDeviceSession(config.dataDir, id);
+  emitAuthRevocation({
+    kind: 'device_revoked',
+    ...(appKey ? { appKey } : {}),
+    revokedSessionHashes: [...revoked],
+    remainingMobileAppKeys: getActiveMobileAppKeys().size,
+  });
 }
 
 export function revokeAllDevices(): void {
   const record = readJson<AuthRecord>(config.authFile);
   if (!record?.hash) throw new Error('尚未设置访问密码。');
   writeJsonPrivate(config.authFile, { ...record, generation: crypto.randomUUID() });
+  emitAuthRevocation({
+    kind: 'all_revoked',
+    reason: 'revoke_all',
+    remainingMobileAppKeys: 0,
+  });
 }
 
 export function issueSession(agent?: string, appKey?: string): string {
@@ -238,6 +309,12 @@ export function replaceAppSession(appKey: string): string {
     revokeSessionCookie(sessionCookie(token, true));
     throw error;
   }
+  emitAuthRevocation({
+    kind: 'sessions_replaced',
+    appKey,
+    revokedSessionHashes: prior.map(({ id }) => id),
+    remainingMobileAppKeys: getActiveMobileAppKeys().size,
+  });
   return token;
 }
 

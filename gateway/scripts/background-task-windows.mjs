@@ -6,9 +6,8 @@ import { boundedLogWriter } from './rotating-log.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const [role, ...args] = process.argv.slice(2);
-if (process.platform !== 'win32' || !['server', 'tunnel'].includes(role)) process.exit(2);
-const entry = path.join(root, 'dist-server/server',
-  role === 'server' ? 'index.js' : 'cli/tunnel-supervisor.js');
+if (process.platform !== 'win32' || role !== 'server') process.exit(2);
+const entry = path.join(root, 'dist-server/server/index.js');
 const data = path.join(root, 'data');
 try { fs.mkdirSync(data, { recursive: true }); } catch { /* Keep the owned child running if logging is unavailable. */ }
 const out = boundedLogWriter(path.join(data, `${role}.out.log`));

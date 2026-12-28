@@ -38,6 +38,37 @@ test('only native items in the correct thread create a form; a zero snapshot clo
   assert.equal(questionIntro('请阅读原说明。', questions), '请阅读原说明。');
 });
 
+test('a normal follow-up closes the earlier prompt without manufacturing a selection', () => {
+  const index = new AsyncQuestionIndex('chat');
+  const ordinary = { type: 'userMessage', id: 'new-input', content: [{ type: 'text', text: '不用限制了' }] };
+  index.history([entry(prompt)]);
+  const old = questionStates(index, 2).pending[0]!;
+  index.event({ type: 'event', method: 'item/started', params: {threadId:'other',turnId:'B',item:ordinary} });
+  assert.equal(questionStates(index, 2).pending.length, 1);
+  index.event({ type: 'event', method: 'item/started', params: {threadId:'chat',turnId:'B',item:ordinary} });
+  assert.deepEqual(questionStates(index, 2).pending, []);
+  assert.deepEqual(questionStates(index, 2).history.get('turn-A/call-1')?.map(q => [q.open, q.answer]),
+    [[false, undefined], [false, undefined]]);
+  assert.throws(() => index.validate(old, serializeQuestionReplies([primary, secondary])));
+  index.history([entry(prompt)], true);
+  assert.deepEqual(questionStates(index, 2).pending, []);
+  index.recordAnswers([primary]);
+  assert.equal(questionStates(index, 2).history.get('turn-A/call-1')?.[0]?.answer, primary.answer);
+});
+
+test('new pending prompt survives paging and duplicate input, old offline answer is rejected', () => {
+  const input = { type:'userMessage', id:'next', content:[{type:'text',text:'继续'}] };
+  const latest = [entry(input), entry({...prompt, id:'call-2'})];
+  const index = new AsyncQuestionIndex('chat');
+  index.history(latest);
+  index.history([entry(prompt)], true);
+  index.history(latest);
+  index.event({type:'event',method:'item/completed',params:{threadId:'chat',turnId:'turn-A',item:input}});
+  assert.deepEqual(questionStates(index, 4).pending.map(g=>g.messageId), ['call-2']);
+  assert.throws(() => index.validate([...index.groups.values()].find(g=>g.messageId==='call-1')!,
+    serializeQuestionReplies([primary,secondary])));
+});
+
 test('late question history cannot proceed past the verification deadline', async () => {
   let release = () => {};
   const page = new Promise<void>(resolve => { release = resolve; });

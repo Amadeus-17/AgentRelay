@@ -94,6 +94,15 @@ runtime_ready:
   MessageBox MB_OK|MB_ICONSTOP "安装文件写入失败。原配对数据仍保留，请关闭占用程序后重新运行安装器。" /SD IDOK
   SetErrorLevel 2
   Abort
+  ; Upgrades overlay the previous build. Retire only the compiled gateway
+  ; modules shipped before 0.7.8, leaving data and external services alone.
+  Delete "$INSTDIR\gateway\dist-server\server\cli\tunnel-supervisor.js"
+  Delete "$INSTDIR\gateway\dist-server\server\cli\tunnel-supervisor.js.map"
+  Delete "$INSTDIR\gateway\dist-server\server\tunnel-supervisor.js"
+  Delete "$INSTDIR\gateway\dist-server\server\tunnel-supervisor.js.map"
+  Delete "$INSTDIR\gateway\dist-server\server\tunnel-metrics-state.js"
+  Delete "$INSTDIR\gateway\dist-server\server\tunnel-metrics-state.js.map"
+  ClearErrors
   Call SaveGatewayProfile
   WriteRegStr HKCU "Software\AgentRelay" "UpdateDirectory" "$LOCALAPPDATA\AgentRelay\Updates"
   WriteUninstaller "$INSTDIR\Uninstall.exe"

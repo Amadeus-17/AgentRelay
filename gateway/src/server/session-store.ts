@@ -99,3 +99,32 @@ export function revokeDeviceSession(dataDir: string, id: string): void {
   try { fs.writeFileSync(file, 'revoked\n'); fs.fsyncSync(file); }
   finally { fs.closeSync(file); }
 }
+
+export function activeMobileAppKeys(dataDir: string, generation: string): Set<string> {
+  const keys = new Set<string>();
+  const folder = directory(dataDir);
+  let names: string[];
+  try { names = fs.readdirSync(folder); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return keys; throw error; }
+  const now = Date.now();
+  const maxIdleMs = config.sessionIdleHours * 60 * 60_000;
+  for (const name of names) {
+    if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
+    const id = name.slice(0, -5);
+    const record = readRecord(dataDir, id);
+    if (!record || record.generation !== generation || record.expiresAt <= now) continue;
+    if (typeof record.appKey !== 'string' || !/^[a-f0-9]{64}$/.test(record.appKey)) continue;
+    if (fs.existsSync(path.join(folder, `${id}.revoked`))) continue;
+    try {
+      const lastSeenAt = fs.statSync(path.join(folder, name)).mtimeMs;
+      if (now - lastSeenAt > maxIdleMs) continue;
+      keys.add(record.appKey);
+    } catch { /* Ignore concurrently removed session files. */ }
+  }
+  return keys;
+}
+
+export function sessionIdsForAppKey(dataDir: string, generation: string, appKey: string): string[] {
+  if (!/^[a-f0-9]{64}$/.test(appKey)) return [];
+  return listDeviceSessions(dataDir, generation, appKey).map(device => device.id);
+}

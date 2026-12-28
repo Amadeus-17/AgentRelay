@@ -2,34 +2,26 @@
 param(
   [switch]$Unregister,
   [switch]$NoStart,
-  [ValidateSet("auto", "http2", "quic")]
-  [string]$TunnelProtocol = "http2",
   [string]$NodePath
 )
 
 $ErrorActionPreference = "Stop"
 $ServerTaskName = "CodexRemote"
-$TunnelTaskName = "CodexRemoteTunnel"
 
 if ($env:OS -ne "Windows_NT") {
   throw "This script is only supported on Windows."
 }
 
-if ($Unregister) {
-  foreach ($taskName in @($ServerTaskName, $TunnelTaskName)) {
-    Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
-  }
-  Write-Host "Removed Codex Remote scheduled tasks."
-  return
-}
-
 $Root = Split-Path -Parent $PSScriptRoot
 Set-Location $Root
-foreach ($taskName in @($ServerTaskName, $TunnelTaskName)) {
-  $existing = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
-  if ($existing -and $existing.Actions.WorkingDirectory -ne $Root) {
-    throw "Scheduled task $taskName belongs to another checkout."
-  }
+$existing = Get-ScheduledTask -TaskName $ServerTaskName -ErrorAction SilentlyContinue
+if ($existing -and $existing.Actions.WorkingDirectory -ne $Root) {
+  throw "Scheduled task $ServerTaskName belongs to another checkout."
+}
+if ($Unregister) {
+  if ($existing) { Unregister-ScheduledTask -TaskName $ServerTaskName -Confirm:$false }
+  Write-Host "Removed the local server task."
+  return
 }
 $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
 $principal = New-ScheduledTaskPrincipal `
@@ -78,10 +70,6 @@ $entryPoint = Join-Path $Root "dist-server\server\index.js"
 if (-not (Test-Path $entryPoint)) {
   throw "Build output is missing. Run npm run build first."
 }
-if ((Test-Path (Join-Path $Root "data\cloudflared-token")) -and
-    -not (Test-Path (Join-Path $Root "dist-server\server\cli\tunnel-supervisor.js"))) {
-  throw "Tunnel supervisor build is missing. Run npm run build first."
-}
 
 function Resolve-NodeRuntime {
   $runtimeRoot = Join-Path $env:ProgramData "CodexRemoteNode"
@@ -120,27 +108,6 @@ Register-CodexRemoteTask `
   -Executable $node `
   -Arguments @("server") `
   -Description "Codex Remote local server"
-
-$tokenFile = Join-Path $Root "data\cloudflared-token"
-if (Test-Path $tokenFile) {
-  $cloudflaredPath = Join-Path $env:ProgramFiles "cloudflared\cloudflared.exe"
-  if (-not (Test-Path $cloudflaredPath)) {
-    $cloudflaredPath = Join-Path ${env:ProgramFiles(x86)} "cloudflared\cloudflared.exe"
-  }
-  if (-not (Test-Path $cloudflaredPath)) {
-    $cloudflaredCommand = Get-Command cloudflared -ErrorAction SilentlyContinue
-    if (-not $cloudflaredCommand) {
-      throw "cloudflared is required for the tunnel task."
-    }
-    $cloudflaredPath = $cloudflaredCommand.Source
-  }
-
-  Register-CodexRemoteTask `
-    -TaskName $TunnelTaskName `
-    -Executable $node `
-    -Arguments @("tunnel", $cloudflaredPath, $TunnelProtocol) `
-    -Description "Codex Remote Cloudflare Tunnel"
-}
 
 $port = if ($env:PORT) { $env:PORT } else { "4545" }
 Write-Host "Open: http://127.0.0.1:$port"

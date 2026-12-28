@@ -1,5 +1,6 @@
 import type { RequestHandler } from 'express';
 import type { ClientRpcMethod } from '../shared/rpc-methods.js';
+import { butlerApiAllowed } from './butler/route-policy.js';
 
 export type SessionScope = 'web' | 'mobile';
 
@@ -7,8 +8,7 @@ export type SessionScope = 'web' | 'mobile';
 // Keep the allowlist explicit so new APIs cannot silently acquire phone access.
 export function mobileApiAllowed(path: string, method = 'GET'): boolean {
   if (path === '/api/phone/web-preview') return method === 'POST';
-  if (path === '/api/butler/status') return method === 'GET';
-  if (['/api/butler/ask','/api/butler/vision','/api/butler/sync','/api/butler/clear'].includes(path)) return method === 'POST';
+  if (path === '/api/butler' || path.startsWith('/api/butler/')) return butlerApiAllowed(path, method);
   if (method === 'POST' && ['/api/app/pair', '/api/app/renew', '/api/auth/logout', '/api/connection'].includes(path)) return true;
   if (method === 'GET' && ['/health', '/api/auth/status', '/api/bootstrap', '/api/app/routes',
     '/api/connection', '/api/status', '/api/connections', '/api/desktop/status', '/api/side-chat', '/api/local-image', '/api/permissions'].includes(path)) return true;

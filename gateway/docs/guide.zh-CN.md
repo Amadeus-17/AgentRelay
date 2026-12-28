@@ -1,8 +1,10 @@
-# Codex Remote 使用指南
+# AgentRelay 网关指南
+
+当前 Windows 与安卓安装包请看[安装与配对](../../README_CN.md#安装与配对)。下方浏览器和独立管理器部分记录了从 Codex Remote 继承的组件。
 
 ## 电脑网页预览
 
-将 Windows 和安卓都更新至 AgentRelay 0.7.5 后，点击聊天回复中的本机网页链接即可在应用内预览。电脑通过原配对连接读取网页，网页服务可以继续只监听本机。默认允许列表为空。
+将 Windows 和安卓都更新至 AgentRelay 0.7.5 或更高版本后，点击聊天回复中的本机网页链接即可在应用内预览。电脑通过原配对连接读取网页，网页服务可以继续只监听本机。默认允许列表为空。
 
 在 Windows 托盘中打开「手机网页预览」，每行填一个地址，保存后生效。填写 `http://127.0.0.1:8080` 将允许**所有已配对手机**读取这个站点的全部 GET 路径，包括接口数据。若只开放部分路径，请把页面、脚本、样式和数据接口分别列出，例如 `http://127.0.0.1:8080/`、`http://127.0.0.1:8080/app.js` 和 `http://127.0.0.1:8080/api/status`。路径须精确匹配，允许该路径上的所有查询参数。井号后的页面位置留在手机上。删除条目并保存即可阻止后续请求。
 
@@ -13,6 +15,8 @@
 ## AgentRelay 管家
 
 在安卓工作台的电脑状态旁打开「管家」。首次启用时会说明通过 DeepSeek Harness 交给 WorkBuddy 的内容，可能包含提问、角色、所选图片和匹配会话的近期片段。语音在安卓本机转写。发送前请确认目标与附图。Windows 网关复用手机配对和 HTTPS 入口。可为网关进程设置 `AGENTRELAY_BUTLER=0` 或在数据目录创建 `butler.disabled` 停用新请求。未安装 DSH 时仍可使用其他智能体。
+
+管家 V3 支持绑定项目主会话、分设备管理记忆和盯办任务。Windows 网关在本地建立检索索引。调用外部模型时可能包含相关偏好和近期上下文。操作审批仍需用户明确决定。
 
 ## 工作区
 
@@ -89,8 +93,7 @@ Remote 0.3.2 配套管理器 0.3.2；运行包与管理器安装包分别发布�
 | 运行环境 | Node.js **22.19 及以上**，包含 npm |
 | Codex | 已安装并登录的 Codex Desktop / 兼容的内置 CLI |
 | 桌面同步 | 回环地址上的 Desktop 调试端点；Windows/macOS 自动发现当前可信进程端口，并回退到 `9229` |
-| 公网访问 | 可选安装 `cloudflared`；Windows 助手需要 Cloudflare 管理的域名 |
-| Windows 隧道助手 | PowerShell 7，以及已登录的 `cf` CLI |
+| 异地手机访问 | 可选，两端安装并连接 Tailscale |
 
 项目使用桌面端内部接口，Codex Desktop 更新可能影响兼容性。Linux 桌面集成尚未验证。
 
@@ -99,8 +102,8 @@ Remote 0.3.2 配套管理器 0.3.2；运行包与管理器安装包分别发布�
 ### 1. 克隆项目
 
 ```bash
-git clone https://github.com/CoralFlower325/Codex-remote.git
-cd Codex-remote
+git clone https://github.com/QianLei31/AgentRelay.git
+cd AgentRelay/gateway
 ```
 
 ### 2. 开启桌面同步
@@ -189,14 +192,10 @@ curl --fail http://127.0.0.1:4545/health
 ## 工作原理
 
 ```text
-手机 / 电脑浏览器
-        |
-        | HTTPS + WebSocket / HTTP events
+已配对的安卓手机
+        | 局域网或 Tailscale 上的 HTTPS/WSS
         v
-Cloudflare Tunnel 或自托管 HTTPS 反向代理（可选）
-        |
-        v
-本地 Node.js 服务（127.0.0.1:4545）
+Windows 网关（管理页仅限 127.0.0.1:4545）
         |
         | 仅回环访问的私有 CDP 桥接
         v
@@ -212,11 +211,11 @@ Codex Desktop -> 桌面端所属的 App Server
 | 文件 | 行为 |
 | --- | --- |
 | `Start Remote.cmd` | 启用并启动计划任务，检查本地就绪状态，然后打开配置的页面 |
-| `Stop Remote.cmd` | 停止服务和隧道，并禁用其登录自启任务 |
+| `Stop Remote.cmd` | 停止本机服务并禁用登录自启 |
 
 关闭远控不会关闭 Codex Desktop。关闭后重新登录系统也不会自动开启，直到再次运行 Start。重复开启不会重复创建运行实例。
 
-若计划任务不存在，首次开启会安装当前用户的任务。存在 `data/cloudflared-token` 时会同时管理隧道。
+若计划任务不存在，首次开启会为当前用户安装本地服务任务。
 开启时也会将旧控制台任务迁移到无窗口启动器，控制窗口关闭后 Remote 继续运行，
 无需常驻终端。后端日志位于 `data/server.out.log`、`data/server.err.log`。
 日常后台运行使用管理器或 Start/Stop 开关；`npm start` 是前台命令。
@@ -256,83 +255,15 @@ npm run uninstall-service:macos
 
 服务配置位于 `~/Library/LaunchAgents/com.codex.remote.plist`，日志位于 `DATA_DIR`（默认 `data/`）。已有服务若属于其他项目副本，助手会拒绝覆盖。修改 `.env` 后需要先关闭再开启远控。
 
-macOS 开关管理远控网页服务；独立安装的 `cloudflared` 服务或反向代理需单独管理，关闭远控会使其网页端点停止提供服务。Windows 开关还会管理项目配置的隧道任务。
+macOS 开关仅管理本地网页服务。
 
 ZIP 下载可能丢失执行权限，可运行 `chmod +x *.command` 恢复，或使用上述 npm 命令。如果 Node 由 shell 版本管理器安装而 Finder 找不到它，请先在初始化过的终端运行一次 Start，以实际 Node 路径安装服务。
 
 ## 公网访问
 
-仅在本机使用不需要域名。需要固定公网地址时，可配置 `codex.example.com` 等主机名。
+手机连接自己的电脑，局域网使用 TCP 4547，异地使用 Tailscale 的 TCP 4546。无需创建公网入口。Tailscale 优先直连，必要时可用[加密中继](https://tailscale.com/docs/reference/derp-servers)。中继不能解密消息，[协调服务](https://tailscale.com/docs/concepts/control-data-planes)会处理设备和网络元数据。电脑管理页只在本机回环地址开放。
 
-### Windows Cloudflare 助手
-
-安装 `cloudflared`、PowerShell 7 和 Cloudflare `cf` CLI，并完成登录：
-
-```powershell
-npm install --global cf
-cf auth login
-cf auth whoami
-npm run tunnel:windows -- -PublicHost codex.example.com
-```
-
-助手会创建或复用远程管理隧道、设置入口、在记录不存在时创建 DNS、本地保存隧道令牌、更新 `.env`，并安装登录任务。已有 DNS 若指向其他目标，不会被覆盖。
-
-默认隧道目标为 `http://127.0.0.1:4545`。受管监督器把本次拥有的指标端口写入
-`data/tunnel-metrics.json`，就绪地址使用该回环端口；旧安装可能仍使用
-`20241`。普通连接日志位于 `data/cloudflared.log`。
-
-### macOS
-
-`scripts/cloudflared-tunnel.sh` 是保留的交互式本地管理方案，会写入 `~/.cloudflared/config.yml` 并安装系统服务，需要 `sudo`。已有 cloudflared 配置时请先检查脚本。本次发布未重新完成该 macOS 路径的实机验收。
-
-### 非 Cloudflare HTTPS 反向代理
-
-也可使用支持 WebSocket 升级的 HTTPS 反向代理，将请求转发到本地服务。`deploy/caddy/Caddyfile.example` 提供 Caddy 示例：Caddy 负责公网 TLS、静态资源和 Brotli，`/api`、`/ws`、`/health` 转发到仅回环可达的隧道端口。
-
-构建后生成 Brotli 附属文件，再把整个 `dist/client` 目录作为同一版本静态资源发布：
-
-```bash
-npm run build
-npm run precompress:client
-```
-
-例如 Windows 可以通过反向 SSH 把边缘服务器的回环端口接到本机：
-
-```powershell
-ssh -N -i C:\path\to\edge_key `
-  -o BatchMode=yes -o ExitOnForwardFailure=yes `
-  -o ServerAliveInterval=30 -o ServerAliveCountMax=3 `
-  -R 127.0.0.1:14545:127.0.0.1:4545 codexremote@edge.example.com
-```
-
-管理器 0.3.2 可以在配置显式标记后管理该 SSH 进程。它会把匹配的旧任务迁移为
-私有 `data` 下的稳定隐藏监管任务，SSH 退出后自动重连，并在启停、修复和本机更新
-时一起处理；没有标记的 SSH 进程仍由外部工具管理，不会被自动接管。
-修改 `.env` 后重启 Remote：
-
-```dotenv
-PUBLIC_ORIGIN=https://codex.example.com
-PUBLIC_ORIGINS=https://codex.example.com,https://backup.example.com
-ALLOWED_ORIGINS=https://codex.example.com,https://backup.example.com
-```
-
-受管 SSH 还需设置：
-
-```dotenv
-SSH_TUNNEL_MANAGED=1
-SSH_TUNNEL_HOST=edge.example.com
-SSH_TUNNEL_USER=remote-user
-SSH_TUNNEL_KEY=C:/Users/example/.ssh/codex-remote
-SSH_TUNNEL_REMOTE_PORT=14545
-SSH_TUNNEL_LOCAL_PORT=4545
-SSH_TUNNEL_TASK=CodexRemoteDomesticTunnel
-```
-
-私钥必须已经存在并可非交互认证。管理器只保存私钥路径，不读取或输出私钥内容。
-它会逐项检查所有公网入口；静态页面可打开但 `/health` 返回 502，表示反向隧道
-或上游 API 转发不可用。
-
-连接菜单会列出当前来源之外的公网入口。反向代理必须保留 WebSocket 升级并传入真实的 `X-Forwarded-For` 与 `X-Forwarded-Proto`；代理不在回环地址时还要配置 `TRUST_PROXY`。不要让代理访问桌面调试端口或 App Server。
+Windows 托盘不会自动建立公网入口。自行安装的对外服务仍需在原工具中管理。
 
 ## 配置
 
@@ -356,11 +287,6 @@ cp .env.example .env
 | `PORT` | `4545` | 网页服务端口 |
 | `PUBLIC_ORIGIN` | 空 | 规范公网 HTTPS 来源 |
 | `PUBLIC_ORIGINS` | 空 | 可选的多公网入口，逗号分隔；空时以 `PUBLIC_ORIGIN` 为首项 |
-| `SSH_TUNNEL_MANAGED` | 空 | 显式允许本机管理器管理 Windows SSH 反向隧道 |
-| `SSH_TUNNEL_HOST` / `SSH_TUNNEL_USER` | 空 | 受管 SSH 的目标主机与登录用户 |
-| `SSH_TUNNEL_KEY` | 空 | 已存在的私钥路径；管理器不会读取私钥内容 |
-| `SSH_TUNNEL_REMOTE_PORT` / `SSH_TUNNEL_LOCAL_PORT` | `14545` / `PORT` | 受管反向转发的远端与本机端口 |
-| `SSH_TUNNEL_TASK` | `CodexRemoteDomesticTunnel` | 受管 Windows 任务名，必须以 `CodexRemote` 开头 |
 | `ALLOWED_ORIGINS` | 空 | 额外信任但不一定展示的浏览器来源，逗号分隔 |
 | `CODEX_BINARY` | 自动发现 | 显式指定内置 Codex CLI 路径 |
 | `CODEX_HOME` | `~/.codex` | Codex 状态和配置目录 |
@@ -374,8 +300,7 @@ cp .env.example .env
 | `SESSION_DAYS` | `7` | 浏览器会话有效天数，最多 30 天 |
 | `SESSION_IDLE_HOURS` | `24` | 闲置失效小时数，最多 168 小时 |
 
-使用本地隧道或反向代理时，应保持回环监听。管理器 SSH 隧道默认转发到 `4545`；
-如修改 `PORT`，应同步设置 `SSH_TUNNEL_LOCAL_PORT`。
+请让 `HOST` 保持回环监听。
 显式配置和自动发现的桌面调试端口都失效时，Remote 还会探测标准端口 `9229`。
 
 Windows 会依次探测应用包、独立安装目录和 `PATH` 中的 CLI；macOS 会探测支持的应用位置、独立安装目录及 `PATH`。发现失败时可设置 `CODEX_BINARY`。
@@ -387,7 +312,7 @@ Windows 会依次探测应用包、独立安装目录和 `PATH` 中的 CLI；mac
 - 使用强访问密码，公网访问采用 HTTPS。
 - 密码以加盐 `scrypt` 哈希保存。会话 Cookie 经过签名，使用 HTTP-only、`SameSite=Strict`，HTTPS 下启用 `Secure`。
 - 错误密码尝试受到限流，可在主机运行 `npm run set-password` 重置密码。
-- 不要公开 `.env`、`data/`、隧道凭据、会话密钥、日志或浏览器认证导出文件。
+- 不要公开 `.env`、`data/`、会话密钥、日志或浏览器认证导出文件。
 - 桌面调试端口和 App Server 连接保留在本机，只公开受保护的网页入口。
 - 完全访问可以执行主机操作，运行任务前应确认权限档位。
 
@@ -419,12 +344,12 @@ Windows 会依次探测应用包、独立安装目录和 `PATH` 中的 CLI；mac
 - **自动任务**：侧栏管理 Desktop 原生任务，可新建定时聊天、编辑、暂停、删除并查看最近运行会话；继续现有聊天的任务保留原生归属，手动立即运行需在 Desktop 操作。
 - **回合时刻**：每轮对话在用时旁显示原生的开始与结束时刻（时:分:秒），运行中只显示开始时刻。
 - **快速再次进入**：已成功验证的设备可先打开空白工作区，后台检查登录；任务和聊天仍需服务端鉴权。
-- **自托管访问**：密码登录、签名 HTTP-only 会话、本机初始化，以及可选的 Cloudflare Tunnel 或自托管 HTTPS 反向代理。
+- **自托管访问**支持密码登录、签名 HTTP-only 会话和本机初始化。
 - **Windows 与 macOS 双击开关**：Windows 使用 `.cmd`，macOS 使用 `.command` 开启或关闭远控。
 
 ## 响应式布局
 
-首页桌面截图为 **1440 × 900**，手机为 **390 × 844 CSS 像素**。[早期工作区示意图](images/desktop.png)为 2560 × 1440。这些是截图尺寸，不是网页固定渲染分辨率。页面跟随浏览器视口及设备像素比渲染，例如 3 倍屏幕上的 390 × 844 CSS 视口对应 1170 × 2532 物理像素。
+首页桌面截图为 **1440 × 900**，手机为 **390 × 844 CSS 像素**。早期工作区示意图为 2560 × 1440。这些是截图尺寸，不是网页固定渲染分辨率。页面跟随浏览器视口及设备像素比渲染，例如 3 倍屏幕上的 390 × 844 CSS 视口对应 1170 × 2532 物理像素。
 
 宽度小于 720 CSS 像素，或宽度小于 980 且宽高比小于 1.18 时，启用手机布局。触屏宽度小于 1024、高度小于 540 时，横屏也保留手机布局；支持动态视口高度和屏幕安全区域。`scripts/acceptance-viewports.json` 包含 2560×1440、1920×1080、1440×900、1024×768、DPR 3 的 402×874（物理像素 1206×2622）与横屏 874×402（2622×1206）、390×844、320×568。浏览器工具栏可能缩小实际可用视口；模拟尺寸验收不等于手机网络实测。
 
@@ -463,7 +388,7 @@ Remote 0.3.2 优先使用项目自有分发，失败后尝试官方 GitHub；管
 
 手机与电脑的会话选择栏会为已接收的待答问题显示“待回答”，包含未选中会话的实时提问和原生阻塞式询问。摘要只包含数量，通过现有认证连接广播并在重连时同步；现有有界历史读取也会补充摘要，不增加全历史扫描或包含私密内容的公共缓存。内存索引最多保留 1,000 个会话，每个会话各 1,000 个待答／已答 ID。服务重启后，尚未接收、且位于已加载历史以外的旧问题，需等原生事件或有界历史读取发现后才有标识。真实 iOS 与原生答案提交仍需单独验收。
 
-历史分页保留完整对话正文、提问、审阅使用的文件 diff、记录身份和原生游标。折叠的命令与工具正文在展开时读取原生记录，时间线和命令检查器都有加载与重试提示。已加载的详情和错误状态绑定所属会话，实时完整输出会替代旧的读取错误。历史、计时及底栏读取允许完整响应体在 15 秒内完成，避免健康但较慢的公网下载在 6 秒时被中断重试。这能减少不必要的传输和重试，不能消除隧道网络延迟。新的详情接口需要 Desktop 支持 `thread/items/read`。
+历史分页保留完整对话正文、提问、审阅使用的文件 diff、记录身份和原生游标。折叠的命令与工具正文在展开时读取原生记录，时间线和命令检查器都有加载与重试提示。已加载的详情和错误状态绑定所属会话，实时完整输出会替代旧的读取错误。历史、计时及底栏读取允许完整响应体在 15 秒内完成，避免健康但较慢的公网下载在 6 秒时被中断重试。这能减少不必要的传输和重试，不能消除网络延迟。新的详情接口需要 Desktop 支持 `thread/items/read`。
 
 回归证据、开源调研与验收范围见[历史与提问排查记录](history-questions-investigation.md)。
 
@@ -479,8 +404,6 @@ Remote 0.3.2 优先使用项目自有分发，失败后尝试官方 GitHub；管
 
 对话和操作行字体按 Windows Codex Desktop 实测参数对齐：使用系统字体栈，字号 14px、字重 430，正文行高 22.75px，折叠标题行高 21px。最终字体渲染仍取决于操作系统、浏览器、缩放设置和可用系统字体。
 
-![命令和文件编辑折叠行](images/activity.png)
-
 ## 回合导航
 
 选择任务后，地址保留 `?thread=...`，归档视图同时保留 `archived=1`。复制地址可在认证后直达该任务，刷新恢复相同任务，浏览器前进、后退可切换已访问的任务；原生新建或分支任务也会更新地址。链接仅适用于同一主机，分享链接不会授予登录或文件访问权限。
@@ -488,8 +411,6 @@ Remote 0.3.2 优先使用项目自有分发，失败后尝试官方 GitHub；管
 聊天区左侧的横线跟随原生回合摘要。悬停或键盘聚焦可预览提问与最终回复，点击或按 Enter 跳转。上下方向键及 Home/End 移动焦点，Escape 关闭预览；当前阅读位置会突出显示。较窄的聊天区和触屏设备使用模型选择器右侧的紧凑列表按钮与可点选面板（手机布局为 24px）。
 
 导航独立遍历原生摘要分页，不受首屏最新 40 条记录限制。原生支持可反向使用的游标时，跳转通过一次读取取得目标回合最多 100 条记录；向前、向后滚动时自动续接附近上下文，无需点击显示按钮，跳转窗口内的用户长消息直接展开。内存最多复用五个跳转窗口、有效期 30 秒，原生变更会使缓存失效。历史仍按有限页加载，也可返回最新消息；新活动不会打断旧窗口的阅读。原生摘要可能省略同一回合内的补充用户消息，这些额外横线会在加载对应历史页后补入，因此不会声称未读历史中的每条原始补充消息都已完整建立索引。
-
-![回合导航与提问预览](images/navigation.png)
 
 选择聊天时，Goal 和待发引导消息通过已鉴权 HTTP 与历史并行读取，不再等待实时连接同步及会话恢复；发送和修改操作仍需连接就绪。Goal 栏支持原生暂停、开始、编辑目标内容及删除，删除需在栏内再次确认，只有用户主动操作才会提交目标变更。
 
@@ -507,15 +428,11 @@ Remote 0.3.2 优先使用项目自有分发，失败后尝试官方 GitHub；管
 
 点击 **项目** 旁的文件夹加号，或从项目选择菜单进入，即可浏览宿主目录、新建文件夹并添加为工作区。这些是手动宿主文件操作，独立于模型的会话权限。悬停或聚焦侧栏聊天可归档，十秒内可在提示条撤销，也可在归档视图恢复。已完成回复下方提供复制和 **分支到新聊天** 菜单；分支包含所选回复对应的回合，不包含之后的回合。
 
-![主聊天旁的临时侧边聊天](images/side-chat.png)
-
 ### 子智能体会话
 
 主聊天中部署的子智能体显示原生名称、角色和已知状态。同一回复中的部署、等待和活动记录合并为每个子智能体一个入口，执行过程折叠后仍可点击。在右侧检查器的 **子智能体** 标签中，还会分页查询当前聊天的直属子智能体，包括当前历史片段未加载到的记录和已归档子会话。
 
 点击子智能体后，右侧打开其独立会话，复用原生事件通道，先加载最近消息，再按需加载更早历史。运行中的子智能体会重新加入原生订阅；已结束和已归档会话只读取历史。关闭查看标签仅移除该标签及其 Remote 订阅，不会中断、归档或取消原生子智能体订阅。此面板用于阅读，委派指令仍通过父会话工作流发送；临时侧边聊天保留其独立的关闭并中断行为。
-
-![检查器中的子智能体会话](images/subagents.png)
 
 ## 文件与网页预览
 
@@ -571,8 +488,6 @@ worker 有界队列和进程超时，错误输出不返回调用方，后续转�
 仅活动预览加载内容，隐藏后释放文档渲染器。本地 HTML 先获取正文再放入隔离框架，读取失败会明确显示；重新打开时更新资源权限链接。预览元数据及 HTML 读取超过 15 秒会超时，可用刷新按钮重试。预览模块加载失败时保留聊天并显示重新加载入口。PDF 绘图缓冲限制为 800 万像素、单边最多 8192 像素，限制高像素密度设备缩放时的内存占用。文件内容不进入公开静态缓存。读取主机文件属于手动操作，独立于模型权限配置。向上插入历史时，以当前可见消息为锚点，在绘制前及后续布局变化时保持阅读位置。
 
 用户发出的图片以小缩略图排列在文字气泡上方，桌面为 96px、手机为 84px，点击可查看原图。Remote 收到或读取本地附件时，会在主机私有目录 `data/image-attachments/` 保留副本，避免临时文件清理后无法显示。此目录属于私有运行数据，不进入 Git 或公开缓存，副本保留至操作者手动清理。若旧图在保留前原文件就已被删除，Remote 无法恢复，会显示不可用与重试图标。
-
-![聊天旁的文件预览](images/file-preview.png)
 
 ## 工作区终端
 
@@ -695,7 +610,6 @@ Remote 通过 Desktop 原生 `localAutomations` 主机服务访问自动任务�
 - 成功登录后仅保存一个布尔型设备标记：再次进入时先显示空白工作区，后台验证登录。标记不含凭据或聊天数据，不代表访问权限；任务和 WebSocket 仍等待服务端确认。登录过期或退出时清除标记。这缩短的是整页等待，不代表网络鉴权往返已变快。
 - 浏览器本地 User Timing 标记 `remote:shell`、`remote:auth`、`remote:bootstrap`、`remote:tasks`、`remote:chat`、`remote:connected` 分别记录各阶段最近一次完成时间，不含消息内容，也不会自动上传。受控优化前后对照及真机验收限制见[启动验收记录](startup-acceptance.md)。
 - 固定可信设备可在日常使用的浏览器或已安装应用中登录一次，再将入口固定到主屏幕或任务栏。HttpOnly 会话默认有效 7 天（`SESSION_DAYS`，最多 30 天），闲置 24 小时后失效（`SESSION_IDLE_HOURS`，最多 168 小时）；过期、退出登录、清理站点数据或重置服务端会话密钥后需要重新登录。保持使用同一 HTTPS 域名和浏览器配置；主屏幕应用可能使用独立的浏览器存储。
-- 隧道安装脚本默认 HTTP/2。Windows 的 `scripts/install-task-windows.ps1` 接受 `-TunnelProtocol auto|http2|quic`；macOS 隧道安装脚本接受 `TUNNEL_PROTOCOL`。切换前应在实际主机比较，动态请求仍可能受网络路由影响。
 
 手机历史加载会保留 Safari 到顶回弹前的上滑意图，并累计连续的小幅手指移动。主动向下滑仍会停止连续加载；新记录会等待手指离开且滚动停稳后再插入。
 
@@ -711,7 +625,7 @@ Remote 通过 Desktop 原生 `localAutomations` 主机服务访问自动任务�
 
 ### 可选边缘静态托管
 
-使用 Cloudflare Workers Static Assets 提供公开前端文件，已认证的 `/api/*`、`/ws`、`/health` 继续走现有 Tunnel。安装并登录 `cf` CLI，为已有部署设置域名和区域：
+使用 Cloudflare Workers Static Assets 提供公开前端文件，已认证的 `/api/*`、`/ws`、`/health` 留在已认证的源站。安装并登录 `cf` CLI，为已有部署设置域名和区域：
 
 ```powershell
 $env:REMOTE_EDGE_HOST = "codex.example.com"
@@ -732,23 +646,11 @@ npm run setup:lan -- --cert /path/to/lan-certificate.pem --key /path/to/lan-priv
 
 默认开启 4546 端口的第二个 HTTPS 监听，与原服务共享认证、会话和终端。证书的域名或 IP SAN 必须匹配实际使用的局域网地址。命令将 `LAN_CERT_FILE` 与 `LAN_KEY_FILE` 的绝对路径写入 `.env`，也可沿用该文件已有的证书路径。在参数前加数字可指定其他端口；`LAN_ADDRESS` 可指定连接菜单优先显示的本机 IPv4 地址。
 
-没有证书时，只有明确接受密码及会话数据在此连接上未经加密传输，才执行 `npm run setup:lan -- --allow-http`，写入 `LAN_ALLOW_HTTP=1`。已有 `LAN_PORT` 但没有 TLS 或明确同意的配置会停用局域网监听，原有本机及 Tunnel 入口继续可用。优先使用 HTTPS 或加密 VPN；普通局域网 HTTP 不支持 PWA 安装等要求安全上下文的功能。
+手机配对请使用 HTTPS。Windows 托盘禁用手机明文连接。
 
 Windows 命令会新建或收紧现有 `Codex Remote LAN` 防火墙规则：只允许专用/域网络中的 `LocalSubnet` 访问对应 TCP 端口，不允许公用网络。设置防火墙需要管理员权限；提示失败时，在管理员终端以相同参数重新执行。设备和路由器也须允许互访。将 `LAN_PORT=0` 并重启可关闭备用入口。
 
 执行 `node scripts/benchmark-network.mjs https://codex.example.com 10` 可复用连接测量首页与动态健康请求的中位耗时、P95 和失败数。主机测量不能替代真实手机、移动网络或已登录 macOS 桌面端的验收。
-
-若 Tunnel 日志中的边缘地址落入代理的 `198.18.*` Fake-IP 范围，而非真实 Cloudflare 地址，需要在黑名单模式的 `dns.fake-ip-filter` 现有列表中追加 `+.argotunnel.com`。Clash Verge 应修改持久化 DNS 设置，不能只改运行时生成的 YAML，否则刷新配置后会丢失。保留其他过滤项，热加载内核并清除 Fake-IP 缓存，通过代理实际 DNS 监听器确认 `region1.v2.argotunnel.com`、`region2.v2.argotunnel.com` 返回真实地址；若隧道连接仍不可用，再重启 Tunnel。进程运行但就绪连接为零时，公网依然不可用。仅改用 HTTP/2 无法修复错误的 DNS 应答。
-
-关闭 DNS 覆写后，如果实际系统／代理解析已经返回真实地址，也可以直接保持关闭。需以当前生效的解析器为准：订阅本身仍可能启用 Fake-IP，不能仅凭开关状态判断。
-
-如果本机直连 TCP `7844` 可用，可以在 TUN 代理的持久化 `tun.route-exclude-address` 列表中追加 Tunnel 的 IPv4 边缘网段 `198.41.192.0/24`、`198.41.200.0/24`，配合 `+.argotunnel.com` 返回真实 DNS 地址，保留其他过滤项和排除项。这样切换 TUN 时，隧道连接仍走物理网络，不影响其他代理流量。采用前应检查 Windows 实际路由、隧道就绪状态和连接数量；某些网络仍需通过代理。不要固定单个边缘 IP 或会变化的 Wi-Fi 地址。Clash Verge 应将排除项保存在全局配置脚本与持久化 DNS 设置中，并在刷新配置后验证。
-
-Windows `Status` 除了查看计划任务，还会检查后端健康、Desktop 桥接、隧道就绪状态和边缘连接数量。进程显示 `Running` 不代表公网可用。切换页面可能产生请求取消日志；边缘拨号超时、就绪连接为零属于另一类故障。计划任务的崩溃重启不能修复不可用的网络出口。
-
-从 0.1.1 起，Windows 隧道任务通过轻量 Node 看护运行。已有安装在构建后重新执行 `npm run install-task:windows` 即可更新任务。cloudflared 退出后 1 秒拉起，连续崩溃时退避到最多 5 秒。看护每 2 秒检查本地边缘连接，并监听 Windows 网络地址和可用性变化；未产生系统事件的代理切换由轮询覆盖。只要仍有可用边缘连接就保留进程。全部连接持续不可用 20 秒、且经过启动后的 8 秒宽限后，确认 TCP 7844 出口可达，再次检查连接仍未恢复才重建隧道。重建保留 15 秒冷却，网络变化时重新检查。关闭远控会禁用任务并结束其所属子进程，直到手动开启才恢复。看护不会修改代理设置或重启 Desktop、网页后端，日志保存在私有 `data/tunnel-supervisor.log`。出口检查使用 Cloudflare 两个边缘区域域名；只允许 UDP 的网络可能仍依赖 cloudflared 自身恢复。此看护由 Windows 控制脚本安装；macOS 的独立隧道服务仍单独管理。
-
-网页前台心跳改为每 5 秒一次，仍允许慢速手机回复等待 12 秒。主会话心跳 2 秒未回复时，并行验证一个新的鉴权 HTTP 通道；新通道确认有响应后才接管，旧通道先回复则取消候选。已记住或正在使用的 HTTP 回退连接随后失败时，下一次重试会回到 WebSocket 并清除回退标记，避免一次临时故障让标签页长期停留在较慢通道。Desktop 所属桥接断开不足 1.5 秒时只在后台探测，不广播离线状态，也不会让所有页面重新加载目录和历史；只有持续不可用才进入完整恢复。原生响应会拆成有界 CDP 小帧，再由主机以单响应 100 MiB、合计 128 MiB 的上限重组，大历史记录不再挤断调试连接。接管后正常同步并补齐事件，保留界面、草稿和已加载记录，状态不确定的模型操作不会重发。页面隐藏时暂停探测，重新进入前台时立即检查。
 
 ## 已知限制
 
@@ -759,7 +661,7 @@ Windows `Status` 除了查看计划任务，还会检查后端健康、Desktop �
 - 命令审批已完成实机验证。文件修改、用户输入、持久命令和网络策略审批有辅助逻辑与测试，但仍需分别完成实机验收。
 - 心跳重连不能保证网络永不掉线，结果不确定的模型操作不会自动重放；部分只读请求有次数限制的重试。
 - 真实 iPhone Safari／添加到主屏幕应用，以及 5G／Wi-Fi 长尾延迟仍需真机测试。Chromium 和 Windows WebKit 模拟不能证明 iOS 性能。
-- Windows 已完成在线实测。macOS 已纳入构建、单元测试、shell 与 LaunchAgent CI；桌面实时同步、登录自启和旧隧道方案仍需在已登录的 Mac 上验收。
+- 本发行版提供 Windows 和 Android 成品包，macOS 的实际集成仍需单独验证。
 
 ## 常见问题
 
@@ -769,7 +671,7 @@ Windows `Status` 除了查看计划任务，还会检查后端健康、Desktop �
 | 聊天记录看起来不完整 | 加载更早历史，检查是否连接到桌面端所属后端 |
 | 缺少某个模型或推理档位 | 查看 Codex 提供的目录，修改供应商后重新连接 |
 | 开启时提示缺少构建 | 先运行 `npm ci` 和 `npm run build` |
-| 本机正常但公网打不开 | 检查隧道就绪状态、计划任务、DNS 和 `data/cloudflared.log` |
+| 电脑正常但手机连不上 | 检查局域网隔离、Tailscale 连接和权限，以及已配对的电脑地址 |
 | 休眠后连接停滞 | 回到前台或恢复网络，客户端会检测并重连 |
 | 再次打开仍显示完整登录检查 | 启用等待中的 PWA 更新，并在同一浏览器或应用中成功验证一次；过期会话或存储不可用时仍需验证 |
 | 主界面很快打开，任务或聊天仍慢 | 外壳和已认证数据分别就绪；查看本地 `remote:auth`、`remote:tasks`、`remote:chat` 标记，并比较实际网络路径 |
@@ -799,7 +701,7 @@ npm run build
 src/client/       React 工作区、输入框、历史、审批与重连
 src/server/       Express、认证、桌面桥接与原生历史
 src/shared/       协议与权限辅助逻辑
-scripts/          安装、自启、隧道与平台开关
+scripts/          安装、自启与平台开关
 public/           应用资源
 docs/images/      脱敏文档截图
 ```
@@ -829,7 +731,6 @@ docs/images/      脱敏文档截图
 - 使用 React、TypeScript、Vite、Express、WebSocket 和 Lucide 图标构建。
 
 完整上游声明保留于 [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)。Codex 及相关品牌属于 OpenAI，软件许可证不授予商标使用权。
-
 
 ## AgentRelay 分支：WSL Claude
 

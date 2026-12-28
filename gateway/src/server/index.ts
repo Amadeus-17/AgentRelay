@@ -17,14 +17,18 @@ import { WebSocketServer } from 'ws';
 import {
   authFilePath,
   clearSessionCookie,
+  getActiveMobileAppKeys,
   isPasswordConfigured,
   issueSession,
+  onAuthRevocation,
   readSessionCookie,
   revokeSessionCookie,
   sessionCookie,
   setPassword,
   verifyPassword
 } from './auth.js';
+import { registeredAppKey } from './session-store.js';
+import { readConversationHistoryPage, readThreadHistoryPage } from './thread-history.js';
 import { codexBridge } from './codex-bridge.js';
 import { config } from './config.js';
 import { desktopBridge } from './desktop-bridge.js';
@@ -158,13 +162,16 @@ const automations = new Automations(
 const terminalWss = new WebSocketServer({ noServer: true, maxPayload: 128 * 1024 });
 const terminals = new TerminalManager(config.codexWorkdir);
 const sessionConnections = new SessionConnections();
+const actionLedger = new ActionLedger(path.join(config.dataDir, 'action-ledger'));
 let antigravityRpc: ((method: string, params: unknown) => Promise<unknown>) | undefined;
 let claudeRpc: ((method: string, params: unknown) => Promise<unknown>) | undefined;
-const { clients, hasForegroundClients, getConnectionSummary, connectClient, disconnectClient, handleClientMessage, broadcast } = createPeerHub({
+let butler: ReturnType<typeof butlerRouter> | undefined;
+const { clients, hasForegroundClients, getConnectionSummary, connectClient, disconnectClient, handleClientMessage, broadcast, sendToAppKey, sendToPeer } = createPeerHub({
   codexBridge, eventJournal, questionTracker, metadataReader, workspaceSnapshots, historyCache,
   ephemeralChats, pushNotifications, queueDispatcher, sessionConnections,
   authorizeMobileDirectory: directory => fileAccess.authorizeDirectory(directory),
-  actionLedger: new ActionLedger(path.join(config.dataDir, 'action-ledger')),
+  actionLedger,
+  onMobileSyncReady: (socket, appKey) => butler?.onMobileSyncReady(socket, appKey),
   providerRpc: async (method, params) => {
     if (method.startsWith('provider/antigravity/')) {
       if (!antigravityRpc) {
@@ -181,6 +188,10 @@ const { clients, hasForegroundClients, getConnectionSummary, connectClient, disc
     throw new NativeRpcError({ code: -32601, message: '当前网关不支持该代理操作方法。' });
   },
 });
+const dispatchBroadcast = (message: import('../shared/protocol.js').ServerMessage) => {
+  broadcast(message);
+  butler?.handleProviderEvent(message);
+};
 const restartNotices = process.platform === 'win32'
   ? watchGatewayRestartNotice(config.dataDir, broadcast)
   : undefined;
@@ -197,21 +208,44 @@ app.use(compression({
     String(res.getHeader('X-Relay-Preview-Type') ?? '')) || compression.filter(req, res),
 }));
 app.use('/api', apiBoundary(requireAuth));
+const peerIdentity = (req: http.IncomingMessage) => {
+  const session = readSessionCookie(req.headers.cookie, req.headers['user-agent']);
+  if (!session) return { scope: 'mobile' as const, identity: undefined };
+  const appKey = session.scope === 'mobile' ? registeredAppKey(config.dataDir, session.sid) : undefined;
+  return {
+    scope: session.scope ?? ('mobile' as const),
+    identity: { sid: session.sid, ...(appKey ? { appKey } : {}) },
+  };
+};
+const unsubRevocationRecheck = onAuthRevocation(event => {
+  if (event.kind === 'device_revoked' || event.kind === 'all_revoked') {
+    sessionConnections.recheck();
+  }
+});
+lifetime.signal.addEventListener('abort', () => unsubRevocationRecheck(), { once: true });
+
 app.use('/api/connection', requireAuth, (req, _res, next) => {
   assertTrustedOrigin(req.get('origin'), allowedOrigins());
   next();
 }, express.json({ limit: '16mb' }), httpConnections({
   session: req => readSessionCookie(req.headers.cookie)?.sid ?? null,
-  connect: (peer, req) => connectClient(peer, () => Boolean(readSessionCookie(req.headers.cookie, req.headers['user-agent'])),
-    readSessionCookie(req.headers.cookie, req.headers['user-agent'])?.scope ?? 'mobile'),
+  connect: (peer, req) => {
+    const { scope, identity } = peerIdentity(req);
+    connectClient(peer, () => Boolean(readSessionCookie(req.headers.cookie, req.headers['user-agent'])), scope, identity);
+  },
   disconnect: disconnectClient,
   message: handleClientMessage, messageObject: handleClientMessage
 }));
-const antigravity = (await import('./providers/antigravity/index.js')).antigravityRouter({ publish: broadcast,
-  signal: lifetime.signal, hasClients: () => hasForegroundClients(), checkWriteOrigin: origin => assertTrustedOrigin(origin, allowedOrigins()) });
+const antigravity = (await import('./providers/antigravity/index.js')).antigravityRouter({
+  publish: dispatchBroadcast,
+  signal: lifetime.signal,
+  hasClients: () => hasForegroundClients(),
+  hasBackgroundWatch: () => butler?.hasActiveWatchForAgent('antigravity') ?? false,
+  checkWriteOrigin: origin => assertTrustedOrigin(origin, allowedOrigins()),
+});
 antigravityRpc = antigravity.rpc;
 app.use('/api/providers/antigravity', express.json({ limit: '2mb' }), antigravity);
-const claude = claudeProvider({ dataDir: config.dataDir, publish: broadcast,
+const claude = claudeProvider({ dataDir: config.dataDir, publish: dispatchBroadcast,
   checkWriteOrigin: origin => assertTrustedOrigin(origin, allowedOrigins()) });
 claudeRpc = claude.rpc;
 const ownsPhoneSocket = (req: Request) => phoneEntry?.owns(req.socket) === true || privateLan?.owns(req.socket) === true;
@@ -229,15 +263,69 @@ const readClaudeHead = (id: string, limit: number): Promise<unknown> => {
   claudeHeadReads.set(id, entry);
   return entry.promise;
 };
-app.use('/api/butler', butlerRouter({
+butler = butlerRouter({
   lifetime: lifetime.signal, dataDir: config.dataDir, ownsPhoneSocket,
   session: req => readSessionCookie(req.headers.cookie, req.headers['user-agent']),
+  appKey: sid => registeredAppKey(config.dataDir, sid),
+  activeAppKeys: () => getActiveMobileAppKeys(),
+  onAuthRevocation,
+  sendToAppKey,
+  sendToPeer,
+  reconcileOp: async (agent, opId) => {
+    if (agent === 'codex') {
+      const inspected = await actionLedger.inspect(opId);
+      const turnId = (inspected.result as { turn?: { id?: unknown } } | undefined)?.turn?.id;
+      return {
+        state: inspected.state,
+        ...(typeof turnId === 'string' ? { turnId } : {}),
+        ...(inspected.error?.code !== undefined ? { code: String(inspected.error.code) } : {}),
+      };
+    }
+    if (agent === 'antigravity') {
+      const op = await antigravity.reads.operation?.(opId);
+      if (!op) return { state: 'unknown' };
+      if (op.status === 'applied' || op.status === 'accepted') {
+        return { state: 'accepted', status: op.status, conversationId: op.conversationId, mode: op.mode };
+      }
+      if (op.status === 'failed' || op.status === 'state_changed') {
+        return { state: 'failed', status: op.status, ...(op.code ? { code: op.code } : {}) };
+      }
+      return { state: 'uncertain', status: op.status, ...(op.code ? { code: op.code } : {}) };
+    }
+    if (agent === 'claude') {
+      try {
+        const readOp = (claude.reads as { operation?: (id: string) => Promise<unknown> }).operation;
+        const raw = readOp
+          ? await readOp(opId)
+          : await claude.rpc('provider/claude/operation/get', { opId });
+        const op = raw as { status?: string; conversationId?: string | null; error?: { code?: string } } | null;
+        if (!op || typeof op.status !== 'string') return { state: 'unknown' };
+        if (op.status === 'applied' || op.status === 'accepted') {
+          return { state: 'accepted', status: op.status, conversationId: op.conversationId ?? null };
+        }
+        if (op.status === 'failed') {
+          return { state: 'failed', status: op.status, ...(op.error?.code ? { code: op.error.code } : {}) };
+        }
+        return { state: 'uncertain', status: op.status };
+      } catch (error) {
+        if (error instanceof ProviderRpcError && error.httpStatus === 404) {
+          return { state: 'unknown' };
+        }
+        return { state: 'uncertain' };
+      }
+    }
+    return { state: 'unknown' };
+  },
   sources: {
     codex: {
       list: (_limit, cursor) => workspaceSnapshots.list(cursor ?? null, false, !cursor),
       history: (id, limit, before) => before
         ? historyCache.historyPage(readCodex, id, before, limit, true)
         : historyCache.headPage(readCodex, id, limit),
+      // Cache-bypassing direct channel so cold backfill never thrashes the 16-thread ThreadHistoryCache.
+      crawlerHistory: (id, limit, before) => before
+        ? readConversationHistoryPage(readCodex, id, before, limit)
+        : readThreadHistoryPage(readCodex, id, null, limit, 'desc'),
       blockers: async (id, hint) => buildCodexBlockerSnapshot(
         id,
         codexBridge.getPendingServerRequests(),
@@ -271,7 +359,8 @@ app.use('/api/butler', butlerRouter({
       blockers: (id, hint) => antigravity.peekBlockers(id, hint),
     },
   },
-}));
+});
+app.use('/api/butler', butler);
 app.post('/api/phone/web-preview', express.json({ limit: '16kb' }), phoneWebPreview({
   dataDir: config.dataDir,
   blockedPorts: [config.port, config.lanPort, config.phoneHttpsPort],
@@ -707,8 +796,8 @@ if (config.phoneHttpsPort && phoneIdentity) {
 }
 
 wss.on('connection', (socket, req) => {
-  connectClient(socket, () => Boolean(readSessionCookie(req.headers.cookie, req.headers['user-agent'])),
-    readSessionCookie(req.headers.cookie, req.headers['user-agent'])?.scope ?? 'mobile');
+  const { scope, identity } = peerIdentity(req);
+  connectClient(socket, () => Boolean(readSessionCookie(req.headers.cookie, req.headers['user-agent'])), scope, identity);
   socket.on('message', (data) => {
     void handleClientMessage(socket, data.toString()).catch(() => socket.close(1011, 'Message handling failed'));
   });
@@ -716,9 +805,9 @@ wss.on('connection', (socket, req) => {
   socket.on('close', () => disconnectClient(socket));
 });
 
-function recordQuestions(threadId: string, items: unknown[]): void {
-  if (questionTracker.ingest(threadId, items)) {
-    broadcast({ type: 'questions.snapshot', counts: questionTracker.snapshot() });
+function recordQuestions(threadId: string, items: unknown[], position?: import('../shared/question-continuation.js').QuestionPage): void {
+  if (questionTracker.ingest(threadId, items, position)) {
+    dispatchBroadcast({ type: 'questions.snapshot', counts: questionTracker.snapshot() });
   }
 }
 
@@ -737,7 +826,7 @@ codexBridge.on('event', ({ method, params }) => {
   const questionThreadId = typeof params?.threadId === 'string' ? params.threadId : '';
   const previousQuestions = questionEvent ? questionTracker.pendingIds(questionThreadId) : new Set<string>();
   if (questionTracker.event(method, params ?? {})) {
-    broadcast({ type: 'questions.snapshot', counts: questionTracker.snapshot() });
+    dispatchBroadcast({ type: 'questions.snapshot', counts: questionTracker.snapshot() });
   }
   if (questionEvent) {
     const added = [...questionTracker.pendingIds(questionThreadId)].filter(id => !previousQuestions.has(id));
@@ -753,7 +842,7 @@ codexBridge.on('event', ({ method, params }) => {
     void pushNotifications.notifyTurn(params ?? {});
   }
   ephemeralChats.record(method, params ?? {});
-  broadcast({ type: 'event', method, params });
+  dispatchBroadcast({ type: 'event', method, params });
   if (method === 'turn/completed' && params?.threadId) void queueDispatcher.drain(params.threadId);
 });
 
@@ -761,7 +850,7 @@ function reportImageFailure(): void {
   console.warn('Could not retain a local image attachment.');
 }
 codexBridge.on('server-request', ({ requestId, method, params }) => {
-  broadcast({ type: 'server.request', requestId, method, params });
+  dispatchBroadcast({ type: 'server.request', requestId, method, params });
   void pushNotifications.notifyApproval(params ?? {}, method);
 });
 let bridgeWasReady = codexBridge.getStatus() === 'ready';
@@ -775,9 +864,9 @@ codexBridge.on('status', (status) => {
     historyCache.clear();
   }
   bridgeWasReady = status === 'ready';
-  broadcast({ type: 'bridge.status', status });
+  dispatchBroadcast({ type: 'bridge.status', status });
 });
-codexBridge.on('resolved', (requestId) => broadcast({ type: 'server.request.resolved', requestId }));
+codexBridge.on('resolved', (requestId) => dispatchBroadcast({ type: 'server.request.resolved', requestId }));
 codexBridge.on('stderr', (message: string) => {
   console.warn('[codex app-server]', message);
 });

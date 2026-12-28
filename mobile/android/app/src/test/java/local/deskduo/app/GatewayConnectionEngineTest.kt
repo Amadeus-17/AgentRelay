@@ -882,4 +882,130 @@ class GatewayConnectionEngineTest {
             client.connectionPool.evictAll()
         }
     }
+
+    @Test fun butlerProgressForwardsOnlyInForegroundWithoutTouchingSyncGateOrCursor() {
+        val gate = SyncWatchGate()
+        gate.sent(JSONObject("""{"type":"rpc","id":"rpc-keep"}"""))
+        assertFalse(gate.needsForegroundSync)
+        assertFalse(gate.holdJournal())
+
+        val progressInBackground = JSONObject(
+            """{"type":"butler.progress","requestId":"req_12345678","stage":"recall","label":"已检索 8 条线程","count":8,"elapsedMs":42}""",
+        )
+        assertEquals(
+            DirectButlerFrameDisposition.DROP,
+            routeDirectButlerSocketFrame(progressInBackground, uiForeground = false),
+        )
+        // Dropped before routeGatedSocketFrame -> SyncWatchGate stays completely untouched.
+        assertFalse(gate.needsForegroundSync)
+        assertFalse(gate.holdJournal())
+
+        // Even while the gate is parked/holding journal after returning to foreground,
+        // butler.progress forwards immediately when uiForeground == true without modifying cursor or gate.
+        gate.park()
+        assertTrue(gate.needsForegroundSync)
+        assertTrue(gate.holdJournal())
+
+        val progressWithStrayCursor = JSONObject(
+            """{"type":"butler.progress","requestId":"req_87654321","stage":"summarize","label":"正在整理…","matchedTitle":"IB_NSAR","elapsedMs":310,"epoch":"e-stray","sequence":99}""",
+        )
+        assertEquals(
+            DirectButlerFrameDisposition.FORWARD_FOREGROUND_ONLY,
+            routeDirectButlerSocketFrame(progressWithStrayCursor, uiForeground = true),
+        )
+        val forwarded = JSONObject(stripJournalCursor(progressWithStrayCursor))
+        assertFalse(forwarded.has("epoch"))
+        assertFalse(forwarded.has("sequence"))
+        assertEquals("butler.progress", forwarded.getString("type"))
+        assertEquals("req_87654321", forwarded.getString("requestId"))
+        assertEquals("summarize", forwarded.getString("stage"))
+        assertEquals("正在整理…", forwarded.getString("label"))
+        assertEquals("IB_NSAR", forwarded.getString("matchedTitle"))
+        assertEquals(310, forwarded.getInt("elapsedMs"))
+
+        // Gate state and pending RPC receipts remain completely unchanged.
+        assertTrue(gate.needsForegroundSync)
+        assertTrue(gate.holdJournal())
+        assertTrue(gate.consumeReceipt(JSONObject("""{"type":"rpc.result","id":"rpc-keep","result":{}}""")))
+
+        // Non-progress frames are NOT intercepted and continue to routeGatedSocketFrame as before.
+        val ordinaryEvent = JSONObject("""{"type":"event","method":"item/agentMessage/delta","epoch":"e1","sequence":1}""")
+        assertEquals(
+            DirectButlerFrameDisposition.NOT_APPLICABLE,
+            routeDirectButlerSocketFrame(ordinaryEvent, uiForeground = true),
+        )
+        assertEquals(
+            DirectButlerFrameDisposition.NOT_APPLICABLE,
+            routeDirectButlerSocketFrame(ordinaryEvent, uiForeground = false),
+        )
+        assertEquals(
+            DirectButlerFrameDisposition.NOT_APPLICABLE,
+            routeDirectButlerSocketFrame(JSONObject("""{"type":"sync.ready","epoch":"e1","sequence":1}"""), uiForeground = true),
+        )
+    }
+
+    @Test fun setVisibleThreadSanitizerAcceptsAntigravityAndSuppressesForegroundWatchAlerts() {
+        val agId = "30000000-0000-4000-8000-0000000000ab"
+        val otherAgId = "30000000-0000-4000-8000-0000000000cd"
+        val claudeUuid = "20000000-0000-4000-8000-0000000000ef"
+
+        assertEquals(agId, sanitizeVisibleThreadId("antigravity", agId))
+        assertEquals(claudeUuid, sanitizeVisibleThreadId("claude", claudeUuid))
+        assertEquals("codex_thread-1", sanitizeVisibleThreadId("codex", "codex_thread-1"))
+
+        assertNull(sanitizeVisibleThreadId("antigravity", null))
+        assertNull(sanitizeVisibleThreadId("antigravity", "../bad"))
+        assertNull(sanitizeVisibleThreadId("antigravity", "not-a-uuid"))
+        assertNull(sanitizeVisibleThreadId("claude", "not-a-uuid"))
+        assertNull(sanitizeVisibleThreadId("codex", "bad/id"))
+        assertNull(sanitizeVisibleThreadId("unknown", agId))
+
+        // Foreground Antigravity chat suppresses Butler watch notifications for the visible thread only.
+        var now = 10_000_000L
+        val coordinator = BackgroundAlertCoordinator(clock = { now })
+        coordinator.switchSession("https://test.ts.net:4546/")
+        val visibleId = sanitizeVisibleThreadId("antigravity", agId)
+        assertNotNull(visibleId)
+
+        val isVisible: (String, String) -> Boolean = { provider, threadId ->
+            provider == "antigravity" && threadId == visibleId
+        }
+
+        val visibleEvent = JSONObject()
+            .put("type", "butler.watch.event")
+            .put("watchId", "w-ag-visible")
+            .put("agent", "antigravity")
+            .put("threadId", agId)
+            .put("title", "Active Foreground AG Chat")
+            .put("reportKind", "result")
+            .put("alertKey", "w-ag-visible:result:1")
+            .put("notify", true)
+        val (handledVisible, actionsVisible) = coordinator.handleButlerWatchFrame(
+            frame = visibleEvent,
+            notificationsAllowed = true,
+            isThreadVisible = isVisible,
+            now = now,
+        )
+        assertTrue(handledVisible)
+        assertTrue("Visible foreground Antigravity chat must not buzz", actionsVisible.isEmpty())
+
+        val backgroundEvent = JSONObject()
+            .put("type", "butler.watch.event")
+            .put("watchId", "w-ag-bg")
+            .put("agent", "antigravity")
+            .put("threadId", otherAgId)
+            .put("title", "Other Background AG Chat")
+            .put("reportKind", "result")
+            .put("alertKey", "w-ag-bg:result:1")
+            .put("notify", true)
+        val (handledBg, actionsBg) = coordinator.handleButlerWatchFrame(
+            frame = backgroundEvent,
+            notificationsAllowed = true,
+            isThreadVisible = isVisible,
+            now = now,
+        )
+        assertTrue(handledBg)
+        assertEquals(1, actionsBg.size)
+        assertTrue(actionsBg[0] is BackgroundAlertAction.PostButlerWatch)
+    }
 }

@@ -9,14 +9,6 @@ export type Status = {
   service: { running: boolean; enabled: boolean; installed: boolean };
   backend: { reachable: boolean; ready: boolean; ms: number }; desktop: boolean; passwordConfigured: boolean;
   diagnostics: string[];
-  tunnel: { managed: boolean; ready: boolean };
-  sshTunnel: {
-    configured: boolean; managed: boolean; supported?: boolean; installed?: boolean; enabled?: boolean;
-    taskState?: string; running?: boolean; sshRunning?: boolean; supervisorRunning?: boolean;
-    ready?: boolean; supervised?: boolean; legacy?: boolean; conflict?: boolean;
-    error?: string;
-    host?: string; user?: string; taskName?: string; remotePort?: number; localPort?: number;
-  };
   publicEntry: PublicEntry; publicEntries?: PublicEntry[];
 };
 export type State = {

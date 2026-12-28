@@ -31,6 +31,7 @@ export interface CodexActivity {
 }
 
 export interface CodexMessage {
+  progressOnly?: boolean;
   clientUserMessageId?: string;
   liveBody?: boolean;
   images?: HistoryImageSource[];
@@ -153,7 +154,8 @@ function projectItem(key: string, entry: ItemEntry): CodexMessage | undefined {
   }
   if (data.type === 'agentMessage') {
     const text = streamText(entry, 'text', data.text);
-    return text || asyncQuestions(data.questions).length ? { ...identity, kind: 'assistant', label: 'Codex', text, liveBody: entry.liveBody } : undefined;
+    return text || asyncQuestions(data.questions).length ? { ...identity, kind: 'assistant', label: 'Codex', text, liveBody: entry.liveBody,
+      ...(data.phase === 'commentary' || data.phase === 'partial_answer' ? { progressOnly: true } : {}) } : undefined;
   }
   if (typeof data.type !== 'string' || !Object.hasOwn(activityLabels, data.type)) return;
   const type = data.type as CodexActivity['type'];

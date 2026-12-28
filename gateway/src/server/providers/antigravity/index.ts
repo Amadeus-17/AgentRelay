@@ -238,6 +238,7 @@ interface RouterOptions {
   polling?: boolean;
   signal?: AbortSignal;
   hasClients?: () => boolean;
+  hasBackgroundWatch?: () => boolean;
   readQuota?: (config: ProviderConfig) => Promise<AntigravityQuota | null>;
   controlMock?: AntigravityControlMock;
 }
@@ -252,6 +253,7 @@ interface HostView {
 export function antigravityRouter({
   publish, checkWriteOrigin, configPath = defaultConfigPath(),
   clock = Date.now, polling = true, signal, hasClients = () => true,
+  hasBackgroundWatch,
   readQuota = createAntigravityQuotaReader({ clock }),
   controlMock,
 }: RouterOptions) {
@@ -490,8 +492,15 @@ export function antigravityRouter({
   }
 
   if (configPath && polling && !signal?.aborted) {
+    let lastWatchPollAt = 0;
     const timer = setInterval(() => {
-      if (!hasClients() && !pending.size && !awaitingHistory.size && !pendingControlOps.size) return;
+      const hasInteractiveWork = hasClients() || pending.size > 0 || awaitingHistory.size > 0 || pendingControlOps.size > 0;
+      if (!hasInteractiveWork) {
+        if (!hasBackgroundWatch?.()) return;
+        const now = clock();
+        if (lastWatchPollAt > 0 && now >= lastWatchPollAt && now - lastWatchPollAt < 5_000) return;
+        lastWatchPollAt = now;
+      }
       void configured().then(config => config && refresh(config)).catch(() => {});
     }, pollMs).unref();
     signal?.addEventListener('abort', () => clearInterval(timer), { once: true });
@@ -900,6 +909,18 @@ export function antigravityRouter({
     return currentOperation(config, request);
   }
 
+  /** Strictly read-only inspection of an existing operation receipt without touching disk or mutating state. */
+  async function inspectOperation(rawOpId: unknown): Promise<Operation | null> {
+    if (typeof rawOpId !== 'string' || !uuid.test(rawOpId)) return null;
+    const id = rawOpId.toLowerCase();
+    const config = await configured();
+    if (!config) return null;
+    const request = await readRequest(config.directory, id).catch(() => undefined);
+    if (!request) return null;
+    const operation = await readOperation(config.directory, request, clock());
+    return confirmedByHistory.has(id) ? { ...operation, status: 'applied' } : operation;
+  }
+
   router.get('/operations/:id', async (req, res) => {
     res.json(await handleOperation(req.params.id));
   });
@@ -1126,6 +1147,6 @@ export function antigravityRouter({
     rpc,
     statusSnapshot,
     peekBlockers,
-    reads: { list: listConversations, history: conversationHistory, blockers: peekBlockers },
+    reads: { list: listConversations, history: conversationHistory, blockers: peekBlockers, operation: inspectOperation },
   });
 }

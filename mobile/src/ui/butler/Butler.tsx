@@ -1,22 +1,40 @@
 import { Fragment, type ReactNode, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { CopyButton } from '../CopyButton'
 import { COMPANION_SKINS } from '../../assets/companions'
 import { COMPANION_SKIN_META } from '../../assets/companions/skins'
 import { conversationKey, sameConversation } from '../../conversation-ref'
 import {
   butlerAsk,
   butlerClear,
+  butlerMemory,
+  butlerMemoryAlias,
+  butlerMemoryClear,
+  butlerMemoryFact,
+  butlerRadar,
   butlerStatus,
   butlerSync,
+  butlerWatch,
+  butlerWatchAck,
+  butlerWatchMute,
+  butlerWatchRemove,
   relayButler as bridge,
+  subscribeButlerProgress,
+  subscribeButlerWatch,
   verifyButlerTarget,
   type ButlerBridgeSource as Source,
+  type ButlerMemoryClearScope,
+  type ButlerMemoryFactCategory,
+  type ButlerMemorySnapshot,
+  type ButlerRadarItem,
+  type ButlerRadarSnapshot,
+  type ButlerVerifyTarget,
 } from '../../gateway'
 import { getOutboxDeliveryState } from '../../outbox'
 import { getAntigravityDeliveryState } from '../../antigravity'
 import { getClaudeDeliveryState } from '../../claude-operations'
 import type { SendMode, ThreadSummaryModel as Row } from '../types'
 import type { DeskDuoUIProps } from '../DeskDuoUI'
-import { AgentGlyph, ChevronLeft, ChevronRight, CloseIcon, FolderIcon, SearchIcon, SendIcon, SparkIcon } from '../icons'
+import { AgentGlyph, BrainIcon, ChevronLeft, ChevronRight, CloseIcon, FolderIcon, RefreshIcon, SearchIcon, SendIcon, SparkIcon } from '../icons'
 import { blockReason, label, names } from './routing'
 import './butler.css'
 import { Pictures, preparePhotos, photoBlocks, pictureLimit, type Photo, pictureReason, usePictureImport } from './ButlerImages'
@@ -63,13 +81,32 @@ import {
   useReducedMotion,
 } from './companion-settings'
 import {
+  applyButlerWatchFrameToRadar,
+  BUTLER_LIFECYCLE_LABELS,
+  BUTLER_NEEDS_ME_CATEGORY_LABELS,
   buildButlerAskPayload,
+  createButlerRequestId,
+  DEFAULT_BUTLER_WATCH_TRIGGERS,
+  filterTodayDecisions,
   formatButlerError,
+  formatButlerProgressStep,
+  matchesActiveButlerProgress,
   negotiateButlerCapabilities,
+  normalizeButlerAmbiguousCandidates,
+  normalizeButlerBindingSuggestion,
+  normalizeButlerMemoryConfirm,
+  normalizeButlerUnsyncedScope,
+  normalizeButlerUnverifiedNotice,
+  normalizeButlerWatchSuggestion,
   shouldApplyActiveViewId,
+  type ButlerAmbiguousCandidate,
   type ButlerIntentHint,
   type ButlerOpenedFromState,
+  type ButlerSourceLike,
   type NegotiatedButlerCapabilities,
+  type NormalizedButlerBindingSuggestion,
+  type NormalizedButlerMemoryConfirm,
+  type NormalizedButlerWatchSuggestion,
 } from './protocol'
 import { ButlerDeliveryTracker, DELIVERY_PHASE_LABELS } from './delivery-tracker'
 import {
@@ -81,11 +118,57 @@ import {
 } from './ButlerStage'
 import { OPEN_BUTLER_SETTINGS_EVENT } from './ComposerPet'
 
+type SavedBindingState = {
+  alias: string
+  project?: string
+  target: ButlerVerifyTarget
+  targetTitle: string
+  bindingId?: string
+}
+
+type LiveProgressState = {
+  requestId: string
+  startedAt: number
+  stage: string
+  label: string
+  steps: string[]
+  count?: number
+  matchedTitle?: string
+}
+
+const FACT_CATEGORY_LABELS: Record<ButlerMemoryFactCategory, string> = {
+  preference: '偏好',
+  focus: '关注',
+  fact: '事实',
+}
+
+const FACT_CATEGORY_OPTIONS: ReadonlyArray<{ id: ButlerMemoryFactCategory; label: string }> = [
+  { id: 'preference', label: '偏好' },
+  { id: 'focus', label: '关注' },
+  { id: 'fact', label: '事实' },
+]
+
 type Line = {
   kind?: ButlerLineKind
   mine?: boolean
   text: string
+  replyCode?: string
   sources?: Row[]
+  secondarySources?: Row[]
+  ambiguousCandidates?: ButlerAmbiguousCandidate[]
+  unverifiedPrimaryNotice?: string
+  unsyncedScope?: string
+  bindingSuggestion?: NormalizedButlerBindingSuggestion
+  bindingSaved?: SavedBindingState
+  bindingError?: string
+  memoryConfirm?: NormalizedButlerMemoryConfirm
+  memoryConfirmState?: 'pending' | 'saving' | 'saved' | 'dismissed'
+  memoryConfirmError?: string
+  watchSuggestion?: NormalizedButlerWatchSuggestion
+  watchConfirmState?: 'pending' | 'saving' | 'saved' | 'dismissed'
+  watchConfirmError?: string
+  watchSavedId?: string
+  watchSavedTarget?: ButlerSourceLike
   viewId?: string
   photos?: Photo[]
   error?: boolean
@@ -110,6 +193,8 @@ export type ButlerState = {
   explicitPin?: Row
   activeViewId?: string
   draft?: string
+  draftTaskId?: string
+  draftBindingReason?: string
   options?: Row[]
   picker?: boolean
   hint?: string
@@ -166,12 +251,14 @@ export function useButler(origin?:string){
   useEffect(()=>{
     epoch.current++
     trackerRef.current!.setGateway(origin)
+    publishSharedNeedsMe(origin,0)
     set({origin,...resetButlerState(false)})
   },[origin])
   useEffect(()=>{
     const onForget=()=>{
       epoch.current++
       trackerRef.current!.clear()
+      publishSharedNeedsMe(origin,0)
       set({origin,...resetButlerState(false)})
     }
     window.addEventListener('agentrelay-forget',onForget)
@@ -192,6 +279,46 @@ function MicIcon({size=15}:{size?:number}){
     <rect x="9" y="3.5" width="6" height="11" rx="3"/>
     <path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3M9 21h6"/>
   </svg>
+}
+
+function RadarIcon({size=18}:{size?:number}){
+  return <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <circle cx="12" cy="12" r="8.5"/>
+    <circle cx="12" cy="12" r="4.5"/>
+    <path d="M12 12l5.2-5.2"/>
+    <circle cx="12" cy="12" r="1.2" fill="currentColor" stroke="none"/>
+  </svg>
+}
+
+let sharedNeedsMeCount=0
+let sharedNeedsMeOrigin:string|undefined
+const needsMeListeners=new Set<()=>void>()
+function publishSharedNeedsMe(origin:string|undefined,count:number){
+  const clean=Math.max(0,Math.floor(Number.isFinite(count)?count:0))
+  if(sharedNeedsMeOrigin===origin&&sharedNeedsMeCount===clean)return
+  sharedNeedsMeOrigin=origin
+  sharedNeedsMeCount=clean
+  for(const cb of needsMeListeners){
+    try{cb()}catch{/* ignore */}
+  }
+}
+function subscribeSharedNeedsMe(cb:()=>void){
+  needsMeListeners.add(cb)
+  return ()=>{needsMeListeners.delete(cb)}
+}
+function getSharedNeedsMeCount(){return sharedNeedsMeCount}
+
+function formatClockTime(ts?:number){
+  if(!ts||!Number.isFinite(ts)||ts<946684800000)return ''
+  const d=new Date(ts)
+  const pad=(n:number)=>String(n).padStart(2,'0')
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}`
+}
+
+function msUntilEndOfLocalDay(now=Date.now()){
+  const end=new Date(now)
+  end.setHours(23,59,59,999)
+  return Math.max(60_000,end.getTime()-now)
 }
 
 function SwitchRow({label,desc,checked,onToggle}:{label:string;desc?:string;checked:boolean;onToggle:(next:boolean)=>void}){
@@ -242,7 +369,7 @@ function stripMarkdownForSpeech(text:string):string{
 
 // Keep the identifier outside any truncated label. In the rare case where two
 // different IDs share their suffix, show enough of each to tell them apart.
-function sessionNumbers(rows: Row[]){
+function sessionNumbers(rows: ReadonlyArray<{ id: string }>){
   const groups=new Map<string,Set<string>>()
   for(const row of rows){
     const suffix=row.id.slice(-6)
@@ -280,15 +407,18 @@ function formatSourceTime(ts?:number){
   return `${d.getMonth()+1}/${d.getDate()} ${pad(d.getHours())}:${pad(d.getMinutes())}`
 }
 
-export function ButlerButton({onOpen,online=true,hasActive=false}:{onOpen:()=>void;online?:boolean;hasActive?:boolean}){
+export function ButlerButton({onOpen,online=true,hasActive=false,needsMeCount}:{onOpen:()=>void;online?:boolean;hasActive?:boolean;needsMeCount?:number}){
   const [style]=useButlerStyle()
   const [companion]=useCompanionSettings()
   const portraitUrl=useCustomAsset('portrait')
   const hidden=useDocumentHidden()
   const reducedMotion=useReducedMotion()
+  const storeNeedsMe=useSyncExternalStore(subscribeSharedNeedsMe,getSharedNeedsMeCount,()=>0)
+  const effectiveNeedsMe=needsMeCount!==undefined?needsMeCount:storeNeedsMe
+  const hasNeedsMe=online&&effectiveNeedsMe>0
   const pro=isProStyle(style)
   const avatar=resolveButlerAvatar(companion,pro)
-  return <button type="button" className="bl-fab" data-online={online} data-active={hasActive?'true':undefined} onClick={onOpen}>
+  return <button type="button" className="bl-fab" data-online={online} data-active={hasActive||hasNeedsMe?'true':undefined} data-needs-me={hasNeedsMe?'true':undefined} onClick={onOpen}>
     <span className="bl-fab-icon">
       <ButlerMascot
         size={26}
@@ -300,7 +430,7 @@ export function ButlerButton({onOpen,online=true,hasActive=false}:{onOpen:()=>vo
         paused={hidden||companion.lowPower||reducedMotion}
         breathingBlink={companion.motionBreathingBlink}
       />
-      {online&&hasActive&&<span className="bl-fab-live" aria-hidden="true"/>}
+      {online&&(hasActive||hasNeedsMe)&&<span className="bl-fab-live" data-needs-me={hasNeedsMe?'true':undefined} aria-hidden="true"/>}
     </span>
     <span className="bl-fab-label">管家</span>
   </button>
@@ -317,6 +447,34 @@ export function Butler({controller,app}:{controller:ReturnType<typeof useButler>
   const hidden=useDocumentHidden()
   const reducedMotion=useReducedMotion()
   const [settings,toggle]=useState(false)
+  const [memoryOpen,setMemoryOpen]=useState(false)
+  const [radarOpen,setRadarOpen]=useState(false)
+  const [radarTodayOnly,setRadarTodayOnly]=useState(false)
+  const [radarData,setRadarData]=useState<ButlerRadarSnapshot|null>(null)
+  const [radarLoading,setRadarLoading]=useState(false)
+  const [radarBusyKey,setRadarBusyKey]=useState<string|null>(null)
+  const [radarError,setRadarError]=useState('')
+  const [radarNotice,setRadarNotice]=useState('')
+  const [watchingOpKey,setWatchingOpKey]=useState<string|null>(null)
+  const [liveProgress,setLiveProgress]=useState<LiveProgressState|null>(null)
+  const [elapsedMs,setElapsedMs]=useState(0)
+  const activeRequestIdRef=useRef<string|undefined>(undefined)
+  const [savingBindingKey,setSavingBindingKey]=useState<string|null>(null)
+  const [savingWatchCandidateKey,setSavingWatchCandidateKey]=useState<string|null>(null)
+  const [memoryData,setMemoryData]=useState<ButlerMemorySnapshot|null>(null)
+  const [memoryLoading,setMemoryLoading]=useState(false)
+  const [memoryBusy,setMemoryBusy]=useState(false)
+  const [memoryError,setMemoryError]=useState('')
+  const [memoryNotice,setMemoryNotice]=useState('')
+  const [clearConfirmScope,setClearConfirmScope]=useState<ButlerMemoryClearScope|null>(null)
+  const [addingBinding,setAddingBinding]=useState(false)
+  const [bindAlias,setBindAlias]=useState('')
+  const [bindProject,setBindProject]=useState('')
+  const [bindThreadKey,setBindThreadKey]=useState('')
+  const [editingFactId,setEditingFactId]=useState<string|null>(null)
+  const [factCategory,setFactCategory]=useState<ButlerMemoryFactCategory>('preference')
+  const [factKey,setFactKey]=useState('')
+  const [factValue,setFactValue]=useState('')
   const [search,filter]=useState('')
   const [limit,expand]=useState(60)
   const [index,report]=useState<{count:number;missing?:string[]}>()
@@ -427,6 +585,8 @@ export function Butler({controller,app}:{controller:ReturnType<typeof useButler>
       if(s.open&&enabled&&probed&&!unavailable){
         pendingSettingsOpen.current=false
         patch({picker:false})
+        setMemoryOpen(false)
+        setRadarOpen(false)
         toggle(true)
       }
     }
@@ -438,9 +598,30 @@ export function Butler({controller,app}:{controller:ReturnType<typeof useButler>
     if(pendingSettingsOpen.current&&s.open&&enabled&&probed&&!unavailable){
       pendingSettingsOpen.current=false
       patch({picker:false})
+      setMemoryOpen(false)
+      setRadarOpen(false)
       toggle(true)
     }
   },[s.open,enabled,probed,unavailable])
+
+  useEffect(()=>{
+    activeRequestIdRef.current=undefined
+    setLiveProgress(null)
+    setElapsedMs(0)
+    setMemoryOpen(false)
+    setRadarOpen(false)
+    setRadarTodayOnly(false)
+    setRadarData(null)
+    setRadarError('')
+    setRadarNotice('')
+    if(sharedNeedsMeOrigin&&sharedNeedsMeOrigin!==origin)publishSharedNeedsMe(origin,0)
+    setMemoryData(null)
+    setMemoryError('')
+    setMemoryNotice('')
+    setClearConfirmScope(null)
+    setAddingBinding(false)
+    setEditingFactId(null)
+  },[origin])
 
   useEffect(()=>{
     const count=s.lines.length
@@ -473,9 +654,25 @@ export function Butler({controller,app}:{controller:ReturnType<typeof useButler>
     prevLineCount.current=0
     prevHint.current=undefined
     epoch.current++
+    activeRequestIdRef.current=undefined
+    setLiveProgress(null)
+    setElapsedMs(0)
     tracker.clear()
     patch(resetButlerState(true))
     toggle(false)
+    setMemoryOpen(false)
+    setRadarOpen(false)
+    setRadarTodayOnly(false)
+    setRadarData(null)
+    setRadarError('')
+    setRadarNotice('')
+    if(sharedNeedsMeOrigin&&sharedNeedsMeOrigin!==origin)publishSharedNeedsMe(origin,0)
+    setMemoryData(null)
+    setMemoryError('')
+    setMemoryNotice('')
+    setClearConfirmScope(null)
+    setAddingBinding(false)
+    setEditingFactId(null)
     filter('')
     expand(60)
     report(undefined)
@@ -515,13 +712,16 @@ export function Butler({controller,app}:{controller:ReturnType<typeof useButler>
       return undefined
     })
   },[s.open,origin,app.link.phase,tracker])
+  const negotiatedCanProgressRef=useRef(false)
+  negotiatedCanProgressRef.current=negotiated.canProgress
   useEffect(()=>{
     if(!enabled||!probed||!origin||!s.open||app.link.phase!=='connected')return
     let live=true
     async function sync(){
       if(document.hidden)return
       try{
-        const result=await butlerSync(origin!)
+        const reqId=negotiatedCanProgressRef.current?createButlerRequestId():undefined
+        const result=await butlerSync(origin!,reqId)
         if(live&&result.kind==='sync')report(result)
       }catch{ /* foreground queries retry independently */ }
     }
@@ -529,6 +729,107 @@ export function Butler({controller,app}:{controller:ReturnType<typeof useButler>
     const timer=setInterval(sync,60000)
     return ()=>{live=false;clearInterval(timer)}
   },[s.open,origin,app.link.phase,enabled,probed,attempt])
+  useEffect(()=>{
+    if(!s.open||!enabled||!origin||app.link.phase!=='connected')return
+    return subscribeButlerProgress(frame=>{
+      if(!matchesActiveButlerProgress(frame,activeRequestIdRef.current))return
+      const step=formatButlerProgressStep(frame)
+      setLiveProgress(prev=>{
+        if(!prev||prev.requestId!==frame.requestId){
+          return {
+            requestId:frame.requestId,
+            startedAt:Date.now()-(frame.elapsedMs??0),
+            stage:frame.stage,
+            label:step,
+            steps:step?[step]:[],
+            ...(frame.count!==undefined?{count:frame.count}:{}),
+            ...(frame.matchedTitle?{matchedTitle:frame.matchedTitle}:{}),
+          }
+        }
+        const nextSteps=step&&prev.steps[prev.steps.length-1]!==step
+          ?[...prev.steps,step].slice(-3)
+          :prev.steps
+        return {
+          ...prev,
+          stage:frame.stage,
+          label:step||prev.label,
+          steps:nextSteps,
+          ...(frame.count!==undefined?{count:frame.count}:{}),
+          ...(frame.matchedTitle?{matchedTitle:frame.matchedTitle}:{}),
+        }
+      })
+    })
+  },[s.open,enabled,origin,app.link.phase])
+  useEffect(()=>{
+    if(!s.busy||!liveProgress||!s.open){
+      setElapsedMs(0)
+      return
+    }
+    setElapsedMs(Math.max(0,Date.now()-liveProgress.startedAt))
+    const timer=window.setInterval(()=>{
+      setElapsedMs(Math.max(0,Date.now()-liveProgress.startedAt))
+    },200)
+    return ()=>window.clearInterval(timer)
+  },[s.busy,liveProgress?.requestId,liveProgress?.startedAt,s.open])
+  async function loadRadar(showSpinner=false){
+    if(!enabled||!probed||!origin||app.link.phase!=='connected'||!negotiated.canRadar)return
+    const requestOrigin=origin
+    if(showSpinner)setRadarLoading(true)
+    setRadarError('')
+    try{
+      const snap=await butlerRadar(requestOrigin)
+      if(mountedRef.current&&latestOriginRef.current===requestOrigin){
+        setRadarData(snap)
+        publishSharedNeedsMe(requestOrigin,snap.digest.needsMeCount)
+      }
+    }catch(err){
+      if(mountedRef.current&&latestOriginRef.current===requestOrigin){
+        setRadarError(formatButlerError(err,'无法读取工作雷达，请稍后重试。'))
+      }
+    }finally{
+      if(mountedRef.current&&showSpinner)setRadarLoading(false)
+    }
+  }
+  useEffect(()=>{
+    if(!enabled||!probed||!origin||app.link.phase!=='connected'||!negotiated.canRadar)return
+    if(!s.open&&!radarOpen)return
+    void loadRadar(radarOpen)
+  },[s.open,radarOpen,enabled,probed,origin,app.link.phase,negotiated.canRadar])
+  useEffect(()=>{
+    if(!enabled||!probed||!origin||app.link.phase!=='connected'||(!negotiated.canRadar&&!negotiated.canWatch))return
+    const subOrigin=origin
+    return subscribeButlerWatch(frame=>{
+      if(!mountedRef.current||latestOriginRef.current!==subOrigin)return
+      tracker.applyWatchFrame(frame)
+      setRadarData(prev=>{
+        const next=applyButlerWatchFrameToRadar(prev,frame)
+        if(next)publishSharedNeedsMe(subOrigin,next.digest.needsMeCount)
+        return next
+      })
+    })
+  },[enabled,probed,origin,app.link.phase,negotiated.canRadar,negotiated.canWatch,tracker])
+  async function loadMemory(showSpinner=true){
+    if(!enabled||!probed||!origin||app.link.phase!=='connected'||!negotiated.canMemory)return
+    const requestOrigin=origin
+    if(showSpinner)setMemoryLoading(true)
+    setMemoryError('')
+    try{
+      const snap=await butlerMemory(requestOrigin)
+      if(mountedRef.current&&latestOriginRef.current===requestOrigin){
+        setMemoryData(snap)
+      }
+    }catch(err){
+      if(mountedRef.current&&latestOriginRef.current===requestOrigin){
+        setMemoryError(formatButlerError(err,'无法读取管家记忆，请稍后重试。'))
+      }
+    }finally{
+      if(mountedRef.current&&showSpinner)setMemoryLoading(false)
+    }
+  }
+  useEffect(()=>{
+    if(!memoryOpen||!s.open||!enabled||!probed||!origin||app.link.phase!=='connected'||!negotiated.canMemory)return
+    void loadMemory(true)
+  },[memoryOpen,s.open,enabled,probed,origin,app.link.phase,negotiated.canMemory])
   const [voice,setVoice]=useState('准备中')
   const pressed=useRef<{id:string;y:number;cancel:boolean}|undefined>(undefined)
   const [cancel,setCancel]=useState(false)
@@ -542,7 +843,12 @@ export function Butler({controller,app}:{controller:ReturnType<typeof useButler>
   const explicitPin=s.explicitPin??s.pinned
   const openedFrom=s.openedFrom
   const numberFor=useMemo(()=>sessionNumbers([
-    ...threads,...(s.options??[]),...s.lines.flatMap(line=>line.sources??[]),
+    ...threads,...(s.options??[]),
+    ...s.lines.flatMap(line=>[
+      ...(line.sources??[]),
+      ...(line.secondarySources??[]),
+      ...(line.watchSuggestion?.candidates??[]),
+    ]),
     ...(explicitPin?[explicitPin]:[]),...(openedFrom?[openedFrom.row]:[]),...(s.target?[s.target]:[]),
   ]),[threads,s.options,s.lines,explicitPin,openedFrom,s.target])
   const online=app.link.phase==='connected' && !!origin
@@ -579,7 +885,27 @@ export function Butler({controller,app}:{controller:ReturnType<typeof useButler>
     hold.cancel ||= abort
     void bridge.finish({id:hold.id,cancel:hold.cancel}).catch(()=>{})
   }
-  function close(){if(sending.current)return;cancelSpeech();stop(true);patch({open:false,picker:false});toggle(false)}
+  function close(){if(sending.current)return;cancelSpeech();stop(true);patch({open:false,picker:false});toggle(false);setMemoryOpen(false);setRadarOpen(false)}
+  function openMemoryView(){
+    if(!negotiated.canMemory)return
+    patch({picker:false})
+    toggle(false)
+    setRadarOpen(false)
+    setClearConfirmScope(null)
+    setMemoryNotice('')
+    setMemoryError('')
+    setMemoryOpen(true)
+  }
+  function openRadarView(todayOnly=false){
+    if(!negotiated.canRadar)return
+    patch({picker:false})
+    toggle(false)
+    setMemoryOpen(false)
+    setRadarTodayOnly(todayOnly)
+    setRadarNotice('')
+    setRadarError('')
+    setRadarOpen(true)
+  }
   useEffect(()=>{
     if(!s.open)return
     let live=true
@@ -594,7 +920,9 @@ export function Butler({controller,app}:{controller:ReturnType<typeof useButler>
     function back(e:Event){
       const d=(e as CustomEvent).detail
       if(d)d.handled=true
-      if(settings)toggle(false)
+      if(radarOpen)setRadarOpen(false)
+      else if(memoryOpen)setMemoryOpen(false)
+      else if(settings)toggle(false)
       else if(s.picker)patch({picker:false})
       else close()
     }
@@ -602,7 +930,7 @@ export function Butler({controller,app}:{controller:ReturnType<typeof useButler>
     window.addEventListener('dd-back',back,true)
     document.addEventListener('visibilitychange',pause)
     return ()=>{stop(true);window.removeEventListener('dd-back',back,true);document.removeEventListener('visibilitychange',pause)}
-  },[s.open,settings,s.picker])
+  },[s.open,settings,memoryOpen,radarOpen,s.picker])
   useEffect(()=>{if(feed.current)feed.current.scrollTop=feed.current.scrollHeight},[s.lines,s.busy,s.target,s.hint,s.open])
   if(!s.open)return null
   const selected=s.target && sameConversation(app.selected,s.target.ref)
@@ -712,6 +1040,20 @@ export function Butler({controller,app}:{controller:ReturnType<typeof useButler>
     cancelSpeech()
     const ticket=++epoch.current
     const requestOrigin=origin!
+    const requestId=createButlerRequestId()
+    activeRequestIdRef.current=requestId
+    const optimisticStep=photos.length
+      ?`${companionName}正在看图…`
+      :effectivePro
+        ?'正在检索会话与进度…'
+        :`${companionName}正在理解问题、核对会话…`
+    setLiveProgress({
+      requestId,
+      startedAt:Date.now(),
+      stage:'start',
+      label:optimisticStep,
+      steps:[],
+    })
     const next:Line[]=[...lines,{kind:'user' as const,mine:true,text,photos}].slice(-40)
     const nextOpenedFrom=requestOpenedFrom?.fresh?{...requestOpenedFrom,fresh:false}:requestOpenedFrom
     const optimistic:Partial<ButlerState>={
@@ -743,6 +1085,7 @@ export function Butler({controller,app}:{controller:ReturnType<typeof useButler>
         explicitPin:requestPin,
         activeViewId:useView?list.viewId:undefined,
         intentHint:options?.intentHint,
+        requestId,
         negotiated,
       })
       const result=await butlerAsk(payload)
@@ -750,9 +1093,16 @@ export function Butler({controller,app}:{controller:ReturnType<typeof useButler>
       if(result.kind==='draft'){
         const rows=result.options.map(source)
         const target=rows.length===1&&result.index===0?rows[0]:undefined
+        const rawResolvedVia=typeof result.resolvedVia==='string'&&result.resolvedVia.trim()
+          ?result.resolvedVia.trim()
+          :typeof result.bindingReason==='string'&&result.bindingReason.trim()
+            ?result.bindingReason.trim()
+            :undefined
         patch({
           busy:false,
           draft:result.text,
+          draftTaskId:typeof result.taskId==='string'&&result.taskId.trim()?result.taskId.trim():undefined,
+          draftBindingReason:rawResolvedVia,
           options:rows,
           target,
           choices:photos,
@@ -762,14 +1112,47 @@ export function Butler({controller,app}:{controller:ReturnType<typeof useButler>
         })
       }else if(result.kind==='reply'){
         const mappedSources=result.sources?.map(source)
+        const mappedSecondary=result.secondarySources?.length
+          ?result.secondarySources.map(r=>{
+            try{return source(r)}catch{return null}
+          }).filter((row):row is Row=>row!==null)
+          :undefined
+        const ambiguousCandidates=normalizeButlerAmbiguousCandidates(result.ambiguousCandidates)
+        const replyCode=typeof result.code==='string'&&result.code.trim()?result.code.trim().toLowerCase():undefined
+        const unverifiedPrimaryNotice=normalizeButlerUnverifiedNotice(result.unverifiedPrimaryNotice)
+        const unsyncedScope=normalizeButlerUnsyncedScope(result.unsyncedScope)
+        const bindingSuggestion=negotiated.canMemory
+          ?normalizeButlerBindingSuggestion(result.bindingSuggestion,result.sources)
+          :undefined
+        const memoryConfirm=negotiated.canMemory
+          ?normalizeButlerMemoryConfirm(result.memoryConfirm)
+          :undefined
+        const watchSuggestion=negotiated.canWatch
+          ?normalizeButlerWatchSuggestion(result.watchSuggestion,result.sources)
+          :undefined
         const lineKind:ButlerLineKind=options?.intentHint?.kind==='status'
           ?'status_list'
-          :mappedSources&&mappedSources.length>1
-            ?(/请选择/.test(result.reply)?'disambiguation':'status_list')
-            :'assistant'
+          :replyCode==='ambiguous_alias'||ambiguousCandidates.length>0
+            ?'disambiguation'
+            :mappedSources&&mappedSources.length>1
+              ?(/请选择/.test(result.reply)?'disambiguation':'status_list')
+              :'assistant'
         patch({
           busy:false,
-          lines:[...next,{kind:lineKind,text:result.reply,sources:mappedSources,viewId:result.viewId}],
+          lines:[...next,{
+            kind:lineKind,
+            text:result.reply,
+            ...(replyCode?{replyCode}:{}),
+            sources:mappedSources,
+            ...(mappedSecondary?.length?{secondarySources:mappedSecondary}:{}),
+            ...(ambiguousCandidates.length?{ambiguousCandidates}:{}),
+            ...(unverifiedPrimaryNotice?{unverifiedPrimaryNotice}:{}),
+            ...(unsyncedScope?{unsyncedScope}:{}),
+            ...(bindingSuggestion?{bindingSuggestion}:{}),
+            ...(memoryConfirm?{memoryConfirm,memoryConfirmState:'pending' as const}:{}),
+            ...(watchSuggestion?{watchSuggestion,watchConfirmState:'pending' as const}:{}),
+            viewId:result.viewId,
+          }],
         })
         const liveCompanion=latestCompanionRef.current
         if(shouldSpeakButlerReply({
@@ -796,6 +1179,704 @@ export function Butler({controller,app}:{controller:ReturnType<typeof useButler>
           ...(options?.explicitPin?{explicitPin:prevPin,pinned:prevPin}:{}),
         })
       }
+    }finally{
+      if(activeRequestIdRef.current===requestId){
+        activeRequestIdRef.current=undefined
+        setLiveProgress(null)
+      }
+    }
+  }
+  async function bindPrimaryCandidate(
+    lineIndex:number,
+    alias:string,
+    project:string|undefined,
+    candidate:ButlerSourceLike,
+  ){
+    if(!origin||!online||!negotiated.canMemory||savingBindingKey)return
+    const requestOrigin=origin
+    const saveKey=`${lineIndex}:${candidate.agent}:${candidate.id}`
+    setSavingBindingKey(saveKey)
+    patch(old=>({
+      lines:old.lines.map((item,idx)=>idx===lineIndex?{...item,bindingError:undefined}:item),
+    }))
+    try{
+      const target:ButlerVerifyTarget={
+        agent:candidate.agent,
+        id:candidate.id,
+        ...(candidate.scope!==undefined?{scope:candidate.scope}:{}),
+        ...(candidate.workspace?{workspace:candidate.workspace}:{}),
+      }
+      const res=await butlerMemoryAlias(requestOrigin,{
+        action:'set_primary',
+        alias,
+        ...(project?{project}:{}),
+        target,
+      })
+      if(!mountedRef.current||latestOriginRef.current!==requestOrigin)return
+      if(!res||res.ok===false){
+        patch(old=>({
+          lines:old.lines.map((item,idx)=>idx===lineIndex
+            ?{...item,bindingError:formatButlerError({code:res?.reason||'unavailable'},'保存主线程失败，请重试。')}
+            :item),
+        }))
+        return
+      }
+      const savedObj=res?.binding&&typeof res.binding==='object'?(res.binding as Record<string,unknown>):undefined
+      const rawId=savedObj?.id??savedObj?.bindingId??savedObj?.binding_id
+      const bindingId=typeof rawId==='string'&&rawId.trim()?rawId.trim():undefined
+      patch(old=>({
+        lines:old.lines.map((item,idx)=>idx===lineIndex
+          ?{
+              ...item,
+              bindingSaved:{
+                alias,
+                ...(project?{project}:{}),
+                target,
+                targetTitle:candidate.title,
+                ...(bindingId?{bindingId}:{}),
+              },
+              bindingError:undefined,
+            }
+          :item),
+      }))
+    }catch(err){
+      if(!mountedRef.current||latestOriginRef.current!==requestOrigin)return
+      patch(old=>({
+        lines:old.lines.map((item,idx)=>idx===lineIndex
+          ?{...item,bindingError:formatButlerError(err,'保存主线程失败，请重试。')}
+          :item),
+      }))
+    }finally{
+      if(mountedRef.current)setSavingBindingKey(null)
+    }
+  }
+  async function undoPrimaryBinding(lineIndex:number,saved:SavedBindingState){
+    if(!origin||!online||!negotiated.canMemory||savingBindingKey)return
+    const requestOrigin=origin
+    const saveKey=`undo:${lineIndex}:${saved.target.id}`
+    setSavingBindingKey(saveKey)
+    try{
+      const res=await butlerMemoryAlias(requestOrigin,{
+        action:'remove',
+        ...(saved.bindingId?{id:saved.bindingId}:{}),
+        alias:saved.alias,
+        ...(saved.project?{project:saved.project}:{}),
+        target:saved.target,
+      })
+      if(!mountedRef.current||latestOriginRef.current!==requestOrigin)return
+      if(!res||res.ok===false){
+        patch(old=>({
+          lines:old.lines.map((item,idx)=>idx===lineIndex
+            ?{...item,bindingError:formatButlerError({code:res?.reason||'unavailable'},'撤销主线程绑定失败，请稍后再试。')}
+            :item),
+        }))
+        return
+      }
+      patch(old=>({
+        lines:old.lines.map((item,idx)=>idx===lineIndex?{...item,bindingSaved:undefined,bindingError:undefined}:item),
+      }))
+    }catch(err){
+      if(!mountedRef.current||latestOriginRef.current!==requestOrigin)return
+      patch(old=>({
+        lines:old.lines.map((item,idx)=>idx===lineIndex
+          ?{...item,bindingError:formatButlerError(err,'撤销主线程绑定失败，请稍后再试。')}
+          :item),
+      }))
+    }finally{
+      if(mountedRef.current)setSavingBindingKey(null)
+    }
+  }
+  async function confirmMemoryCard(lineIndex:number,card:NormalizedButlerMemoryConfirm){
+    if(!origin||!online||!negotiated.canMemory)return
+    const requestOrigin=origin
+    patch(old=>({
+      lines:old.lines.map((item,idx)=>idx===lineIndex
+        ?{...item,memoryConfirmState:'saving',memoryConfirmError:undefined}
+        :item),
+    }))
+    try{
+      const res=card.kind==='alias'
+        ?await butlerMemoryAlias(requestOrigin,{
+          action:card.action,
+          alias:card.alias,
+          ...(card.project?{project:card.project}:{}),
+          target:card.target,
+        })
+        :await butlerMemoryFact(requestOrigin,{
+          action:'add',
+          category:card.category,
+          key:card.key,
+          value:card.value,
+        })
+      if(!mountedRef.current||latestOriginRef.current!==requestOrigin)return
+      if(!res||res.ok===false){
+        patch(old=>({
+          lines:old.lines.map((item,idx)=>idx===lineIndex
+            ?{
+                ...item,
+                memoryConfirmState:'pending',
+                memoryConfirmError:formatButlerError({code:res?.reason||'unavailable'},'保存记忆失败，请检查内容后重试。'),
+              }
+            :item),
+        }))
+        return
+      }
+      patch(old=>({
+        lines:old.lines.map((item,idx)=>idx===lineIndex
+          ?{...item,memoryConfirmState:'saved',memoryConfirmError:undefined}
+          :item),
+      }))
+    }catch(err){
+      if(!mountedRef.current||latestOriginRef.current!==requestOrigin)return
+      patch(old=>({
+        lines:old.lines.map((item,idx)=>idx===lineIndex
+          ?{
+              ...item,
+              memoryConfirmState:'pending',
+              memoryConfirmError:formatButlerError(err,'保存记忆失败，请检查内容后重试。'),
+            }
+          :item),
+      }))
+    }
+  }
+  function dismissMemoryCard(lineIndex:number){
+    patch(old=>({
+      lines:old.lines.map((item,idx)=>idx===lineIndex
+        ?{...item,memoryConfirmState:'dismissed',memoryConfirmError:undefined}
+        :item),
+    }))
+  }
+  async function confirmWatchSuggestion(
+    lineIndex:number,
+    card:NormalizedButlerWatchSuggestion,
+    chosenTarget?:ButlerSourceLike,
+    candidateKey?:string,
+  ){
+    const resolvedTarget=chosenTarget??card.target
+    if(!origin||!online||!negotiated.canWatch||!resolvedTarget)return
+    const requestOrigin=origin
+    if(candidateKey)setSavingWatchCandidateKey(candidateKey)
+    patch(old=>({
+      lines:old.lines.map((item,idx)=>idx===lineIndex
+        ?{...item,watchConfirmState:'saving',watchConfirmError:undefined}
+        :item),
+    }))
+    try{
+      const target:ButlerVerifyTarget={
+        agent:resolvedTarget.agent,
+        id:resolvedTarget.id,
+        ...(resolvedTarget.scope!==undefined?{scope:resolvedTarget.scope}:{}),
+        ...(resolvedTarget.workspace?{workspace:resolvedTarget.workspace}:{}),
+      }
+      const res=await butlerWatch(requestOrigin,{
+        target,
+        ...(card.target&&card.taskId?{taskId:card.taskId}:{}),
+        ...(card.target&&card.opId?{opId:card.opId}:{}),
+        triggers:card.triggers.length?card.triggers:[...DEFAULT_BUTLER_WATCH_TRIGGERS],
+        ...(card.note?{note:card.note}:{}),
+      })
+      if(!mountedRef.current||latestOriginRef.current!==requestOrigin)return
+      if(!res||res.ok===false){
+        patch(old=>({
+          lines:old.lines.map((item,idx)=>idx===lineIndex
+            ?{
+                ...item,
+                watchConfirmState:'pending',
+                watchConfirmError:formatButlerError({code:res?.reason||'unavailable'},'开启盯办失败，请稍后重试。'),
+              }
+            :item),
+        }))
+        return
+      }
+      const savedId=typeof res?.watchId==='string'&&res.watchId.trim()
+        ?res.watchId.trim()
+        :typeof res?.taskId==='string'&&res.taskId.trim()
+          ?res.taskId.trim()
+          :(card.target?card.taskId:undefined)
+      patch(old=>({
+        lines:old.lines.map((item,idx)=>idx===lineIndex
+          ?{...item,watchConfirmState:'saved',watchSavedId:savedId,watchSavedTarget:resolvedTarget,watchConfirmError:undefined}
+          :item),
+      }))
+      if(card.target&&card.opId){
+        tracker.attachWatch(card.opId,{
+          ...(savedId?{watchId:savedId,taskId:savedId}:{}),
+          watchEnabled:true,
+        })
+      }
+      if(negotiated.canRadar)void loadRadar(false)
+    }catch(err){
+      if(!mountedRef.current||latestOriginRef.current!==requestOrigin)return
+      patch(old=>({
+        lines:old.lines.map((item,idx)=>idx===lineIndex
+          ?{
+              ...item,
+              watchConfirmState:'pending',
+              watchConfirmError:formatButlerError(err,'开启盯办失败，请稍后重试。'),
+            }
+          :item),
+      }))
+    }finally{
+      if(mountedRef.current&&candidateKey)setSavingWatchCandidateKey(null)
+    }
+  }
+  async function cancelWatchSuggestion(
+    lineIndex:number,
+    card:NormalizedButlerWatchSuggestion,
+    savedId?:string,
+    savedTarget?:ButlerSourceLike,
+  ){
+    const resolvedTarget=savedTarget??card.target
+    if(!origin||!online||!negotiated.canWatch||(!savedId&&!resolvedTarget))return
+    const requestOrigin=origin
+    patch(old=>({
+      lines:old.lines.map((item,idx)=>idx===lineIndex
+        ?{...item,watchConfirmState:'saving',watchConfirmError:undefined}
+        :item),
+    }))
+    try{
+      const res=await butlerWatchRemove(requestOrigin,{
+        ...(savedId?{watchId:savedId}:{}),
+        ...(resolvedTarget?{
+          target:{
+            agent:resolvedTarget.agent,
+            id:resolvedTarget.id,
+            ...(resolvedTarget.scope!==undefined?{scope:resolvedTarget.scope}:{}),
+          },
+        }:{}),
+      })
+      if(!mountedRef.current||latestOriginRef.current!==requestOrigin)return
+      if(!res||res.ok===false){
+        patch(old=>({
+          lines:old.lines.map((item,idx)=>idx===lineIndex
+            ?{
+                ...item,
+                watchConfirmState:'saved',
+                watchConfirmError:formatButlerError({code:res?.reason||'unavailable'},'取消盯办失败，请稍后重试。'),
+              }
+            :item),
+        }))
+        return
+      }
+      patch(old=>({
+        lines:old.lines.map((item,idx)=>idx===lineIndex
+          ?{...item,watchConfirmState:'pending',watchSavedId:undefined,watchSavedTarget:undefined,watchConfirmError:undefined}
+          :item),
+      }))
+      if(card.target&&card.opId)tracker.attachWatch(card.opId,{watchEnabled:false})
+      if(negotiated.canRadar)void loadRadar(false)
+    }catch(err){
+      if(!mountedRef.current||latestOriginRef.current!==requestOrigin)return
+      patch(old=>({
+        lines:old.lines.map((item,idx)=>idx===lineIndex
+          ?{
+              ...item,
+              watchConfirmState:'saved',
+              watchConfirmError:formatButlerError(err,'取消盯办失败，请稍后重试。'),
+            }
+          :item),
+      }))
+    }
+  }
+  function dismissWatchSuggestion(lineIndex:number){
+    patch(old=>({
+      lines:old.lines.map((item,idx)=>idx===lineIndex
+        ?{...item,watchConfirmState:'dismissed',watchConfirmError:undefined}
+        :item),
+    }))
+  }
+  async function toggleReceiptWatch(opId:string){
+    if(!origin||!online||!negotiated.canWatch||watchingOpKey)return
+    const rec=tracker.get(opId)
+    if(!rec)return
+    const requestOrigin=origin
+    setWatchingOpKey(opId)
+    patch({hint:''})
+    try{
+      const target:ButlerVerifyTarget={
+        agent:rec.agent,
+        id:rec.threadId,
+        ...(rec.scope!==undefined?{scope:rec.scope}:{}),
+      }
+      if(rec.watchEnabled){
+        const res=await butlerWatchRemove(requestOrigin,{
+          ...(rec.watchId||rec.taskId?{watchId:rec.watchId??rec.taskId}:{}),
+          target,
+        })
+        if(!mountedRef.current||latestOriginRef.current!==requestOrigin)return
+        if(!res||res.ok===false){
+          patch({hint:formatButlerError({code:res?.reason||'unavailable'},'更新盯办状态失败，请稍后重试。')})
+          return
+        }
+        tracker.attachWatch(opId,{watchEnabled:false})
+      }else{
+        const res=await butlerWatch(requestOrigin,{
+          target,
+          ...(rec.taskId?{taskId:rec.taskId}:{}),
+          opId:rec.opId,
+          triggers:[...DEFAULT_BUTLER_WATCH_TRIGGERS],
+        })
+        if(!mountedRef.current||latestOriginRef.current!==requestOrigin)return
+        if(!res||res.ok===false){
+          patch({hint:formatButlerError({code:res?.reason||'unavailable'},'更新盯办状态失败，请稍后重试。')})
+          return
+        }
+        const taskId=typeof res?.taskId==='string'&&res.taskId.trim()
+          ?res.taskId.trim()
+          :typeof res?.watchId==='string'&&res.watchId.trim()
+            ?res.watchId.trim()
+            :rec.taskId
+        tracker.attachWatch(opId,{
+          ...(taskId?{taskId,watchId:taskId}:{}),
+          watchEnabled:true,
+          lifecycleState:rec.lifecycleState??(rec.phase==='queued_remote'?'queued_remote':'accepted'),
+        })
+      }
+      if(negotiated.canRadar)void loadRadar(false)
+    }catch(err){
+      if(mountedRef.current&&latestOriginRef.current===requestOrigin){
+        patch({hint:formatButlerError(err,'更新盯办状态失败，请稍后重试。')})
+      }
+    }finally{
+      if(mountedRef.current)setWatchingOpKey(null)
+    }
+  }
+  async function handleRadarMute(item:ButlerRadarItem){
+    if(!origin||!online||!negotiated.canWatch||radarBusyKey)return
+    const requestOrigin=origin
+    const nextMuted=!item.muted
+    setRadarBusyKey(`mute:${item.id}`)
+    setRadarError('')
+    setRadarNotice('')
+    try{
+      const res=await butlerWatchMute(requestOrigin,{
+        ...(item.watchId||item.taskId?{watchId:item.watchId??item.taskId}:{}),
+        target:{
+          agent:item.agent,
+          id:item.threadId,
+          ...(item.scope!==undefined?{scope:item.scope}:{}),
+        },
+        muted:nextMuted,
+        ...(nextMuted?{ttlMs:msUntilEndOfLocalDay()}:{}),
+      })
+      if(!mountedRef.current||latestOriginRef.current!==requestOrigin)return
+      if(!res||res.ok===false){
+        setRadarError(formatButlerError({code:res?.reason||'unavailable'},'更新静音状态失败，请重试。'))
+        return
+      }
+      setRadarData(prev=>applyButlerWatchFrameToRadar(prev,{
+        type:'butler.watch.muted',
+        ...(item.watchId?{watchId:item.watchId}:{}),
+        ...(item.taskId?{taskId:item.taskId}:{}),
+        agent:item.agent,
+        threadId:item.threadId,
+        ...(item.scope!==undefined?{scope:item.scope}:{}),
+        muted:nextMuted,
+        mutedUntilMs:nextMuted?Date.now()+msUntilEndOfLocalDay():0,
+      }))
+      setRadarNotice(nextMuted?`已将「${item.title}」静音至今日结束。`:`已取消「${item.title}」静音。`)
+      void loadRadar(false)
+    }catch(err){
+      if(mountedRef.current&&latestOriginRef.current===requestOrigin){
+        setRadarError(formatButlerError(err,'更新静音状态失败，请重试。'))
+      }
+    }finally{
+      if(mountedRef.current)setRadarBusyKey(null)
+    }
+  }
+  async function handleRadarRemove(item:ButlerRadarItem){
+    if(!origin||!online||!negotiated.canWatch||radarBusyKey)return
+    const requestOrigin=origin
+    setRadarBusyKey(`remove:${item.id}`)
+    setRadarError('')
+    setRadarNotice('')
+    try{
+      const res=await butlerWatchRemove(requestOrigin,{
+        ...(item.watchId||item.taskId?{watchId:item.watchId??item.taskId}:{}),
+        target:{
+          agent:item.agent,
+          id:item.threadId,
+          ...(item.scope!==undefined?{scope:item.scope}:{}),
+        },
+      })
+      if(!mountedRef.current||latestOriginRef.current!==requestOrigin)return
+      if(!res||res.ok===false){
+        setRadarError(formatButlerError({code:res?.reason||'unavailable'},'取消关注失败，请重试。'))
+        return
+      }
+      tracker.applyWatchFrame({
+        type:'butler.watch.muted',
+        ...(item.watchId?{watchId:item.watchId}:{}),
+        ...(item.taskId?{taskId:item.taskId}:{}),
+        agent:item.agent,
+        threadId:item.threadId,
+        ...(item.scope!==undefined?{scope:item.scope}:{}),
+        muted:false,
+        watchEnabled:false,
+        removed:true,
+      })
+      setRadarData(prev=>applyButlerWatchFrameToRadar(prev,{
+        type:'butler.watch.muted',
+        ...(item.watchId?{watchId:item.watchId}:{}),
+        ...(item.taskId?{taskId:item.taskId}:{}),
+        agent:item.agent,
+        threadId:item.threadId,
+        ...(item.scope!==undefined?{scope:item.scope}:{}),
+        muted:false,
+        watchEnabled:false,
+        removed:true,
+      }))
+      setRadarNotice(`已取消关注「${item.title}」。`)
+      void loadRadar(false)
+    }catch(err){
+      if(mountedRef.current&&latestOriginRef.current===requestOrigin){
+        setRadarError(formatButlerError(err,'取消关注失败，请重试。'))
+      }
+    }finally{
+      if(mountedRef.current)setRadarBusyKey(null)
+    }
+  }
+  async function handleRadarAck(item:ButlerRadarItem){
+    if(!origin||!online||!negotiated.canWatch||radarBusyKey)return
+    const requestOrigin=origin
+    setRadarBusyKey(`ack:${item.id}`)
+    setRadarError('')
+    setRadarNotice('')
+    try{
+      const res=await butlerWatchAck(requestOrigin,{
+        ...(item.watchId||item.taskId?{watchId:item.watchId??item.taskId}:{}),
+        target:{
+          agent:item.agent,
+          id:item.threadId,
+          ...(item.scope!==undefined?{scope:item.scope}:{}),
+        },
+        ...(item.alertKey?{alertKey:item.alertKey}:{}),
+      })
+      if(!mountedRef.current||latestOriginRef.current!==requestOrigin)return
+      if(!res||res.ok===false){
+        setRadarError(formatButlerError({code:res?.reason||'unavailable'},'标记已读失败，请重试。'))
+        return
+      }
+      setRadarData(prev=>{
+        if(!prev)return prev
+        const mark=(list:ButlerRadarItem[])=>list.map(x=>x.id===item.id?{...x,acked:true}:x)
+        return {
+          ...prev,
+          groups:{
+            needs_me:mark(prev.groups.needs_me),
+            in_progress:mark(prev.groups.in_progress),
+            completed:mark(prev.groups.completed),
+          },
+        }
+      })
+      setRadarNotice(`已标记「${item.title}」为已读。`)
+      void loadRadar(false)
+    }catch(err){
+      if(mountedRef.current&&latestOriginRef.current===requestOrigin){
+        setRadarError(formatButlerError(err,'标记已读失败，请重试。'))
+      }
+    }finally{
+      if(mountedRef.current)setRadarBusyKey(null)
+    }
+  }
+  function handleSummarizeThread(target:{agent:Row['agent'];id:string;scope?:string},title:string){
+    if(!online||locked||localOnly)return
+    setRadarOpen(false)
+    setMemoryOpen(false)
+    toggle(false)
+    void ask(`请总结「${title}」的最新结果与结论`,{
+      preserveInput:true,
+      intentHint:{kind:'read',target},
+    })
+  }
+  async function handleAddBinding(){
+    if(!origin||!online||!negotiated.canMemory||memoryBusy)return
+    const alias=bindAlias.trim()
+    const chosen=threads.find(t=>conversationKey(t.ref)===bindThreadKey)
+    if(!alias||!chosen){
+      setMemoryError('请填写别名并选择要绑定的会话。')
+      return
+    }
+    const requestOrigin=origin
+    setMemoryBusy(true)
+    setMemoryError('')
+    setMemoryNotice('')
+    try{
+      const target:ButlerVerifyTarget={
+        agent:chosen.agent,
+        id:chosen.id,
+        ...(chosen.ref.scope!==undefined?{scope:chosen.ref.scope}:{}),
+        ...(chosen.cwd?{workspace:chosen.cwd}:{}),
+      }
+      const res=await butlerMemoryAlias(requestOrigin,{
+        action:'set_primary',
+        alias,
+        ...(bindProject.trim()?{project:bindProject.trim()}:chosen.project?{project:chosen.project}:{}),
+        target,
+      })
+      if(!mountedRef.current||latestOriginRef.current!==requestOrigin)return
+      if(!res||res.ok===false){
+        setMemoryError(formatButlerError({code:res?.reason||'unavailable'},'保存主线程绑定失败，请检查后重试。'))
+        return
+      }
+      setAddingBinding(false)
+      setBindAlias('')
+      setBindProject('')
+      setBindThreadKey('')
+      setMemoryNotice(`已将「${alias}」设为主线程绑定。`)
+      await loadMemory(false)
+    }catch(err){
+      setMemoryError(formatButlerError(err,'保存主线程绑定失败，请检查后重试。'))
+    }finally{
+      if(mountedRef.current)setMemoryBusy(false)
+    }
+  }
+  async function handlePromoteBinding(b:ButlerMemorySnapshot['bindings'][number]){
+    if(!origin||!online||!negotiated.canMemory||memoryBusy)return
+    const requestOrigin=origin
+    setMemoryBusy(true)
+    setMemoryError('')
+    setMemoryNotice('')
+    try{
+      const res=await butlerMemoryAlias(requestOrigin,{
+        action:'set_primary',
+        alias:b.alias,
+        ...(b.project?{project:b.project}:{}),
+        target:{
+          agent:b.agent,
+          id:b.threadId,
+          ...(b.scope!==undefined?{scope:b.scope}:{}),
+          ...(b.workspace?{workspace:b.workspace}:{}),
+        },
+      })
+      if(!mountedRef.current||latestOriginRef.current!==requestOrigin)return
+      if(!res||res.ok===false){
+        setMemoryError(formatButlerError({code:res?.reason||'unavailable'},'更新主线程绑定失败。'))
+        return
+      }
+      setMemoryNotice(`已将「${b.alias}」更新为主线程。`)
+      await loadMemory(false)
+    }catch(err){
+      setMemoryError(formatButlerError(err,'更新主线程绑定失败。'))
+    }finally{
+      if(mountedRef.current)setMemoryBusy(false)
+    }
+  }
+  async function handleRemoveBinding(b:ButlerMemorySnapshot['bindings'][number]){
+    if(!origin||!online||!negotiated.canMemory||memoryBusy)return
+    setMemoryBusy(true)
+    setMemoryError('')
+    setMemoryNotice('')
+    try{
+      const res=await butlerMemoryAlias(origin,{
+        action:'remove',
+        id:b.id,
+        alias:b.alias,
+        ...(b.project?{project:b.project}:{}),
+        target:{
+          agent:b.agent,
+          id:b.threadId,
+          ...(b.scope!==undefined?{scope:b.scope}:{}),
+          ...(b.workspace?{workspace:b.workspace}:{}),
+        },
+      })
+      if(!res||res.ok===false){
+        setMemoryError(formatButlerError({code:res?.reason||'unavailable'},'删除绑定失败，请重试。'))
+        return
+      }
+      setMemoryNotice(`已删除「${b.alias}」绑定。`)
+      await loadMemory(false)
+    }catch(err){
+      setMemoryError(formatButlerError(err,'删除绑定失败，请重试。'))
+    }finally{
+      if(mountedRef.current)setMemoryBusy(false)
+    }
+  }
+  async function handleSaveFact(){
+    if(!origin||!online||!negotiated.canMemory||memoryBusy||!editingFactId)return
+    const key=factKey.trim()
+    const value=factValue.trim()
+    if(!key||!value){
+      setMemoryError('请填写完整的标题和内容。')
+      return
+    }
+    setMemoryBusy(true)
+    setMemoryError('')
+    setMemoryNotice('')
+    try{
+      if(editingFactId==='new'){
+        await butlerMemoryFact(origin,{action:'add',category:factCategory,key,value})
+        setMemoryNotice('已保存新记忆。')
+      }else{
+        await butlerMemoryFact(origin,{action:'update',id:editingFactId,category:factCategory,key,value})
+        setMemoryNotice('已更新记忆。')
+      }
+      setEditingFactId(null)
+      setFactKey('')
+      setFactValue('')
+      await loadMemory(false)
+    }catch(err){
+      setMemoryError(formatButlerError(err,'保存记忆失败，请检查内容后重试。'))
+    }finally{
+      if(mountedRef.current)setMemoryBusy(false)
+    }
+  }
+  async function handleRemoveFact(f:ButlerMemorySnapshot['facts'][number]){
+    if(!origin||!online||!negotiated.canMemory||memoryBusy)return
+    setMemoryBusy(true)
+    setMemoryError('')
+    setMemoryNotice('')
+    try{
+      await butlerMemoryFact(origin,{action:'remove',id:f.id,category:f.category,key:f.key})
+      setMemoryNotice(`已删除「${f.key}」。`)
+      await loadMemory(false)
+    }catch(err){
+      setMemoryError(formatButlerError(err,'删除记忆失败，请重试。'))
+    }finally{
+      if(mountedRef.current)setMemoryBusy(false)
+    }
+  }
+  async function handleClearMemoryScope(scope:ButlerMemoryClearScope){
+    if(!origin||!online||!negotiated.canMemory||memoryBusy)return
+    if(scope!=='dossiers'&&clearConfirmScope!==scope){
+      setClearConfirmScope(scope)
+      return
+    }
+    setMemoryBusy(true)
+    setMemoryError('')
+    setMemoryNotice('')
+    setClearConfirmScope(null)
+    try{
+      await butlerMemoryClear(origin,scope)
+      const labelMap:Record<ButlerMemoryClearScope,string>={
+        dossiers:'已清空档案缓存，下次查询将重新核对最新记录。',
+        aliases:'已清空全部主线程绑定。',
+        facts:'已清空全部偏好与长期记忆。',
+        all:'已清空全部记忆、绑定与档案缓存。',
+      }
+      setMemoryNotice(labelMap[scope])
+      await loadMemory(false)
+    }catch(err){
+      setMemoryError(formatButlerError(err,'清理失败，请稍后重试。'))
+    }finally{
+      if(mountedRef.current)setMemoryBusy(false)
+    }
+  }
+  async function handleSyncFromMemory(){
+    if(!origin||!online||!negotiated.canMemory||memoryBusy)return
+    setMemoryBusy(true)
+    setMemoryError('')
+    setMemoryNotice('')
+    try{
+      const reqId=negotiated.canProgress?createButlerRequestId():undefined
+      const res=await butlerSync(origin,reqId)
+      if(res.kind==='sync')report(res)
+      setMemoryNotice('已触发增量同步并刷新索引进度。')
+      await loadMemory(false)
+    }catch(err){
+      setMemoryError(formatButlerError(err,'同步失败，请稍后重试。'))
+    }finally{
+      if(mountedRef.current)setMemoryBusy(false)
     }
   }
   async function deliver(){
@@ -820,10 +1901,18 @@ export function Butler({controller,app}:{controller:ReturnType<typeof useButler>
     patch({busy:true,hint:''})
     try{
       let failMsg=''
+      let temporaryVerifyBlock=false
       if(online&&negotiated.capabilities.verifyTarget){
         try{
           const verified=await verifyButlerTarget(origin,checkTarget)
-          if(!verified.ok||verified.target?.id!==target.id||verified.target.agent!==target.agent||
+          if(!verified.ok){
+            if(verified.reason==='directory_unverifiable'||verified.reason==='provider_unavailable'){
+              temporaryVerifyBlock=true
+              failMsg=formatButlerError({code:verified.reason})+'（未发送，草稿已保留）'
+            }else{
+              failMsg='目标会话已失效，未发送，草稿已保留'
+            }
+          }else if(verified.target?.id!==target.id||verified.target.agent!==target.agent||
               (verified.target.scope??'')!==(target.ref.scope??'')){
             failMsg='目标会话已失效，未发送，草稿已保留'
           }
@@ -841,7 +1930,8 @@ export function Butler({controller,app}:{controller:ReturnType<typeof useButler>
           detail:failMsg,draftPreserved:true,
         })
         patch(old=>({
-          busy:false,hint:failMsg,target:undefined,
+          busy:false,hint:failMsg,
+          ...(temporaryVerifyBlock?{}:{target:undefined}),
           lines:[...old.lines,{
             kind:'delivery_receipt' as const,opId:failed.opId,text:failMsg,
             targetRef:target.ref,targetTitle:target.title,targetAgent:target.agent,targetId:target.id,
@@ -862,6 +1952,7 @@ export function Butler({controller,app}:{controller:ReturnType<typeof useButler>
       if(!isCurrent())return
 
       // 3. Create operation-bound receipt, collapse draft card, keep Butler OPEN, preserve openedFrom & explicitPin
+      const boundTaskId=s.draftTaskId
       const {opId,observer}=tracker.begin({
         gateway:origin,
         agent:target.agent,
@@ -874,6 +1965,7 @@ export function Butler({controller,app}:{controller:ReturnType<typeof useButler>
         initialPhase:willQueueOffline?'queued_local':'submitting',
         detail:willQueueOffline?'网络暂不可用，已放入手机待发队列，恢复后自动提交。':'正在提交到电脑…',
         draftPreserved:willQueueOffline,
+        ...(boundTaskId?{taskId:boundTaskId}:{}),
       })
       const receiptLine:Line={
         kind:'delivery_receipt',
@@ -894,6 +1986,8 @@ export function Butler({controller,app}:{controller:ReturnType<typeof useButler>
         lines:[...old.lines,receiptLine].slice(-40),
         target:undefined,
         draft:undefined,
+        draftTaskId:undefined,
+        draftBindingReason:undefined,
         options:undefined,
         choices:undefined,
         include:undefined,
@@ -902,6 +1996,37 @@ export function Butler({controller,app}:{controller:ReturnType<typeof useButler>
       }))
       try{
         await a.send(content,sendMode,observer)
+        const settled=tracker.get(opId)
+        if(
+          negotiated.canWatch&&
+          online&&
+          !willQueueOffline&&
+          settled&&
+          (settled.phase==='accepted'||settled.phase==='queued_remote')&&
+          !settled.watchEnabled
+        ){
+          void butlerWatch(origin,{
+            target:checkTarget,
+            ...(boundTaskId?{taskId:boundTaskId}:{}),
+            opId,
+            triggers:[],
+          }).then(res=>{
+            if(!res||res.ok===false)return
+            const registeredTaskId=typeof res?.taskId==='string'&&res.taskId.trim()
+              ?res.taskId.trim()
+              :typeof res?.watchId==='string'&&res.watchId.trim()
+                ?res.watchId.trim()
+                :boundTaskId
+            const latestRec=tracker.get(opId)
+            if(registeredTaskId&&latestRec){
+              tracker.attachWatch(opId,{
+                taskId:registeredTaskId,
+                watchEnabled:latestRec.watchEnabled??false,
+                ...(latestRec.lifecycleState?{}:{lifecycleState:latestRec.phase==='queued_remote'?'queued_remote':'accepted'}),
+              })
+            }
+          }).catch(()=>{/* continuity registration is best-effort */})
+        }
       }catch(sendErr){
         const currentRec=tracker.get(opId)
         if(currentRec&&currentRec.phase!=='accepted'&&currentRec.phase!=='failed'){
@@ -1005,9 +2130,106 @@ export function Butler({controller,app}:{controller:ReturnType<typeof useButler>
     ?(index?`已连接 · ${index.count} 条会话索引${index.missing?.length?'（部分）':''}`:`已连接 · ${threads.length} 条会话就绪`)
     :'等待电脑连接'
   const petSnoozed=Boolean(companion.pet.hiddenUntil&&companion.pet.hiddenUntil>Date.now())
-  const isRoomWelcome=!settings&&!s.picker&&!lines.length&&companion.stageMode==='stage'
-  const showInChatStage=!settings&&!s.picker&&lines.length>0&&companion.stageMode==='stage'
+  const isRoomWelcome=!settings&&!memoryOpen&&!radarOpen&&!s.picker&&!lines.length&&companion.stageMode==='stage'
+  const showInChatStage=!settings&&!memoryOpen&&!radarOpen&&!s.picker&&lines.length>0&&companion.stageMode==='stage'
+  const radarNeedsMeCount=radarData?.digest.needsMeCount??0
+  const radarInProgressCount=radarData?.digest.inProgressCount??0
+  const radarVerifiedClock=formatClockTime(radarData?.lastVerifiedAt)
+  const showWelcomeRadarStrip=enabled&&probed&&negotiated.canRadar&&online&&(radarNeedsMeCount>0||radarInProgressCount>0)
+  const todayNeedsItems=filterTodayDecisions(radarData?.groups.needs_me??[])
+  const renderRadarCard=(item:ButlerRadarItem)=>{
+    const ref=origin?{gateway:origin,provider:item.agent,conversationId:item.threadId,...(item.scope!==undefined?{scope:item.scope}:{})}:undefined
+    const categoryLabel=item.needsMeCategory?BUTLER_NEEDS_ME_CATEGORY_LABELS[item.needsMeCategory]:undefined
+    const stateLabel=BUTLER_LIFECYCLE_LABELS[item.lifecycleState]
+    const timeLabel=formatSourceTime(item.updatedAt)||(item.isLivePending?'实时待处理':'')
+    const muteBusy=radarBusyKey===`mute:${item.id}`
+    const removeBusy=radarBusyKey===`remove:${item.id}`
+    const ackBusy=radarBusyKey===`ack:${item.id}`
+    const targetPayload={agent:item.agent,id:item.threadId,...(item.scope!==undefined?{scope:item.scope}:{})}
+    return <article key={item.id} className="bl-radar-item" data-group={item.group} data-muted={item.muted?'true':undefined}>
+      <button
+        type="button"
+        className="bl-radar-main"
+        disabled={locked||!ref}
+        onClick={()=>{if(ref){close();app.onSelect(ref)}}}
+      >
+        <span className="bl-radar-top">
+          <AgentGlyph agent={item.agent} size={13}/>
+          <span className="bl-radar-agent">{names[item.agent]}</span>
+          {categoryLabel
+            ?<span className="bl-radar-badge" data-cat={item.needsMeCategory}>{categoryLabel}</span>
+            :<span className="bl-radar-badge" data-state={item.lifecycleState}>{stateLabel}</span>}
+          {item.muted&&<span className="bl-radar-badge is-muted">已静音</span>}
+          <bdi className="bl-session-number" dir="ltr">#{numberFor(item.threadId)}</bdi>
+        </span>
+        <span className="bl-radar-title">{item.title}</span>
+        {item.snippet&&<span className="bl-radar-snippet">{item.snippet}</span>}
+        {item.lastSteerPreview&&<span className="bl-radar-steer">桌面插话：{item.lastSteerPreview}</span>}
+        <span className="bl-radar-foot">
+          <small>{timeLabel}</small>
+          <span className="bl-radar-open">查看原会话 <ChevronRight size={12}/></span>
+        </span>
+      </button>
+      <div className="bl-radar-actions">
+        {negotiated.canWatch&&<button
+          type="button"
+          className={'bl-link-chip'+(item.muted?' is-active':'')}
+          disabled={locked||!online||!!radarBusyKey}
+          onClick={()=>void handleRadarMute(item)}
+        >{muteBusy?'处理中…':item.muted?'取消静音':'静音'}</button>}
+        {negotiated.canWatch&&item.watchEnabled&&<button
+          type="button"
+          className="bl-link-chip bl-link-danger"
+          disabled={locked||!online||!!radarBusyKey}
+          onClick={()=>void handleRadarRemove(item)}
+        >{removeBusy?'处理中…':'取消关注'}</button>}
+        {negotiated.canWatch&&(item.group==='completed'||item.group==='needs_me')&&!item.acked&&(item.watchId||item.taskId)&&<button
+          type="button"
+          className="bl-link-chip"
+          disabled={locked||!online||!!radarBusyKey}
+          onClick={()=>void handleRadarAck(item)}
+        >{ackBusy?'处理中…':'已读'}</button>}
+        {item.group==='completed'&&item.lifecycleState==='completed'&&!localOnly&&<button
+          type="button"
+          className="bl-link-chip bl-radar-sum-chip"
+          disabled={locked||!online}
+          onClick={()=>handleSummarizeThread(targetPayload,item.title)}
+        >让管家总结结果</button>}
+      </div>
+    </article>
+  }
+  const subviewSwitcher=negotiated.canRadar&&negotiated.canMemory?(
+    <div className="bl-seg-group bl-subview-tabs" role="tablist" aria-label="管家视图切换">
+      <button
+        type="button"
+        role="tab"
+        aria-selected={radarOpen}
+        className={'bl-seg-btn'+(radarOpen?' active':'')}
+        onClick={()=>openRadarView(radarTodayOnly)}
+      >工作雷达{radarNeedsMeCount>0?` · ${radarNeedsMeCount}`:''}</button>
+      <button
+        type="button"
+        role="tab"
+        aria-selected={memoryOpen}
+        className={'bl-seg-btn'+(memoryOpen?' active':'')}
+        onClick={openMemoryView}
+      >记忆与主线程</button>
+    </div>
+  ):null
   const chatStageExpanded=companion.showChatStage!==false
+  const elapsedLabel=liveProgress&&s.busy&&s.draft===undefined
+    ?`${(elapsedMs/1000).toFixed(1)}s`
+    :''
+  const thinkingStageText=s.draft!==undefined
+    ?'正在核对附件…'
+    :liveProgress&&liveProgress.steps.length>0
+      ?liveProgress.steps.join(' → ')
+      :liveProgress?.label
+        ||(lines.at(-1)?.photos?.length
+          ?`${companionName}正在看图…`
+          :effectivePro
+            ?'正在检索会话与进度…'
+            :`${companionName}正在理解问题、核对会话…`)
   const chatStageStatus=
     !online?'等待电脑连接'
     :handling?'正在倾听…'
@@ -1034,17 +2256,47 @@ export function Butler({controller,app}:{controller:ReturnType<typeof useButler>
   >
     {roomBackdropNode}
     <header className="bl-header" data-room={isRoomWelcome?'true':undefined}>
-      <button type="button" className="bl-icon-btn" onClick={close} aria-label="返回"><ChevronLeft size={19}/></button>
+      <button type="button" className="bl-icon-btn" onClick={()=>{if(radarOpen)setRadarOpen(false);else if(memoryOpen)setMemoryOpen(false);else close()}} aria-label="返回"><ChevronLeft size={19}/></button>
       <span className="bl-avatar" data-state={mascotState}>
         <ButlerMascot size={32} avatar={resolvedAvatar} portraitUrl={portraitUrl} pro={isPro} state={mascotState} compact paused={motionPaused} breathingBlink={companion.motionBreathingBlink}/>
       </span>
       <div className="bl-head-title">
-        <span className="bl-head-name"><b>{displayName}</b><span className="bl-live-dot" data-online={online}/></span>
-        <small>{online?(localOnly?'仅本机状态可用 · 缺少模型组件':`${personaCombo.badgeText}${index?' · '+index.count+' 条'+(index.missing?.length?'（部分）':''):''}`):'等待电脑连接'}</small>
+        <span className="bl-head-name"><b>{radarOpen?'工作雷达':memoryOpen?'记忆与主线程':displayName}</b><span className="bl-live-dot" data-online={online}/></span>
+        <small>{radarOpen?(radarVerifiedClock?`最后核实 ${radarVerifiedClock} · 0 闲时消耗`:'实时核对三端进展 · 0 闲时消耗'):memoryOpen?'本设备独立保存 · 随时可改可删':online?(localOnly?'仅本机状态可用 · 缺少模型组件':`${personaCombo.badgeText}${index?' · '+index.count+' 条'+(index.missing?.length?'（部分）':''):''}`):'等待电脑连接'}</small>
       </div>
-      <button type="button" className={'bl-head-action'+(settings?' active':'')} disabled={locked} onClick={()=>{patch({picker:false});toggle(!settings)}}>{settings?'完成':'角色'}</button>
+      {negotiated.canRadar&&!settings&&!radarOpen&&!memoryOpen&&!s.picker?(
+        <button type="button" className="bl-icon-btn bl-head-radar" aria-label="雷达" title="工作雷达" disabled={locked} onClick={()=>openRadarView(false)}>
+          <RadarIcon size={18}/>
+          {radarNeedsMeCount>0&&<span className="bl-radar-dot" aria-hidden="true"/>}
+        </button>
+      ):negotiated.canMemory&&!settings&&!radarOpen&&!memoryOpen&&!s.picker?(
+        <button type="button" className="bl-icon-btn bl-head-memory" aria-label="记忆" title="记忆与主线程" disabled={locked} onClick={openMemoryView}>
+          <BrainIcon size={18}/>
+        </button>
+      ):null}
+      <button
+        type="button"
+        className={'bl-head-action'+(settings||memoryOpen||radarOpen?' active':'')}
+        disabled={locked}
+        onClick={()=>{
+          patch({picker:false})
+          if(radarOpen){setRadarOpen(false);return}
+          if(memoryOpen){setMemoryOpen(false);return}
+          toggle(!settings)
+        }}
+      >{settings||memoryOpen||radarOpen?'完成':'角色'}</button>
     </header>
     {settings?<main className="bl-settings">
+      {(negotiated.canRadar||negotiated.canMemory)&&<div className="bl-panel bl-memory-entry">
+        <div className="bl-panel-head">
+          <h3>{negotiated.canRadar?'工作雷达与记忆':'记忆与主线程'}</h3>
+          <div className="bl-mem-actions">
+            {negotiated.canRadar&&<button type="button" className="bl-chip-btn bl-accent-chip" disabled={locked} onClick={()=>openRadarView(false)}>打开工作雷达</button>}
+            {negotiated.canMemory&&<button type="button" className="bl-chip-btn" disabled={locked} onClick={openMemoryView}>打开记忆管理</button>}
+          </div>
+        </div>
+        <small>查看需要你决定的事项、主动盯办队列、已确认的项目主线程绑定与偏好记忆。</small>
+      </div>}
       {/* 0. Live Interactive Stage Preview + Expression/Action Test Strip */}
       <div className="bl-panel bl-stage-preview-panel">
         <div className="bl-panel-head">
@@ -1601,6 +2853,309 @@ export function Butler({controller,app}:{controller:ReturnType<typeof useButler>
         <button type="button" className="bl-btn bl-full" disabled={locked} onClick={reset}>清空本次管家对话</button>
         <button type="button" className="bl-btn bl-danger bl-full" disabled={locked} onClick={()=>enable(false)}>停用管家并清空本次对话</button>
       </div>
+    </main>:radarOpen?<main className="bl-radar">
+      {subviewSwitcher}
+      {radarError&&<div className="bl-notice-strip bl-notice-error" role="alert">{radarError}</div>}
+      {radarNotice&&<div className="bl-notice-strip bl-notice-ok" role="status">{radarNotice}</div>}
+
+      <div className="bl-panel bl-radar-banner">
+        <div className="bl-panel-head">
+          <h3>主动进展总览</h3>
+          <button type="button" className="bl-mini-reset" disabled={radarLoading||!online} onClick={()=>void loadRadar(true)}>
+            <RefreshIcon size={13}/> 刷新
+          </button>
+        </div>
+        <p className="bl-radar-summary">{radarData?.digest.summaryLine||(radarLoading?'正在核对三端进展…':'当前没有需要你处理或进行中的任务')}</p>
+        <div className="bl-radar-banner-meta">
+          <small>{radarVerifiedClock?`最后核实 ${radarVerifiedClock}`:'实时核对中'}{radarData?` · 盯办 ${radarData.activeWatchCount}/${radarData.maxWatches}`:''}</small>
+        </div>
+        <div className="bl-radar-filter-row">
+          <button
+            type="button"
+            className={'bl-chip-btn bl-radar-filter'+(radarTodayOnly?' active':'')}
+            aria-pressed={radarTodayOnly}
+            onClick={()=>setRadarTodayOnly(v=>!v)}
+          >只看今天要我决定的事{todayNeedsItems.length>0?`（${todayNeedsItems.length}）`:''}</button>
+        </div>
+      </div>
+
+      {radarLoading&&!radarData?(
+        <div className="bl-panel"><small>正在拉取三端实时状态与待决定事项…</small></div>
+      ):radarTodayOnly?(
+        <section className="bl-panel bl-group-stack bl-radar-group" aria-label="需要我">
+          <div className="bl-panel-head">
+            <h3>需要我 · 今天（{todayNeedsItems.length}）</h3>
+            <button type="button" className="bl-mini-reset" onClick={()=>setRadarTodayOnly(false)}>查看全部</button>
+          </div>
+          {todayNeedsItems.length>0?(
+            <div className="bl-radar-list">{todayNeedsItems.map(renderRadarCard)}</div>
+          ):<small className="bl-mem-empty">今天暂无需要你决定的事项。</small>}
+        </section>
+      ):(
+        <>
+          <section className="bl-panel bl-group-stack bl-radar-group" aria-label="需要我">
+            <div className="bl-panel-head">
+              <h3>需要我（{radarData?.groups.needs_me.length??0}）</h3>
+            </div>
+            {radarData&&radarData.groups.needs_me.length>0?(
+              <div className="bl-radar-list">{radarData.groups.needs_me.map(renderRadarCard)}</div>
+            ):<small className="bl-mem-empty">暂无等待审批、缺信息或异常卡点。</small>}
+          </section>
+
+          <section className="bl-panel bl-group-stack bl-radar-group" aria-label="进行中">
+            <div className="bl-panel-head">
+              <h3>进行中（{radarData?.groups.in_progress.length??0}）</h3>
+            </div>
+            {radarData&&radarData.groups.in_progress.length>0?(
+              <div className="bl-radar-list">{radarData.groups.in_progress.map(renderRadarCard)}</div>
+            ):<small className="bl-mem-empty">当前没有运行中或已盯办的活跃任务。</small>}
+          </section>
+
+          <section className="bl-panel bl-group-stack bl-radar-group" aria-label="已完成">
+            <div className="bl-panel-head">
+              <h3>已完成（{radarData?.groups.completed.length??0}）</h3>
+            </div>
+            {radarData&&radarData.groups.completed.length>0?(
+              <div className="bl-radar-list">{radarData.groups.completed.map(renderRadarCard)}</div>
+            ):<small className="bl-mem-empty">暂无最近完成的盯办任务。</small>}
+          </section>
+        </>
+      )}
+    </main>:memoryOpen?<main className="bl-memory">
+      {subviewSwitcher}
+      {memoryError&&<div className="bl-notice-strip bl-notice-error" role="alert">{memoryError}</div>}
+      {memoryNotice&&<div className="bl-notice-strip bl-notice-ok" role="status">{memoryNotice}</div>}
+
+      {/* 1. Index Sync Progress & Dossier Cache */}
+      <div className="bl-panel bl-group-stack">
+        <div className="bl-panel-head">
+          <h3>深索引进度</h3>
+          <button type="button" className="bl-mini-reset" disabled={memoryLoading||memoryBusy||!online} onClick={()=>void loadMemory(true)}>
+            <RefreshIcon size={13}/> 刷新
+          </button>
+        </div>
+        {memoryLoading&&!memoryData?(
+          <small>正在读取记忆与索引状态…</small>
+        ):(()=>{
+          const stats=memoryData?.indexStats
+          const indexed=stats?.indexedThreads??0
+          const total=stats?.totalThreads??0
+          const pct=total>0?Math.min(100,Math.round((indexed/total)*100)):0
+          return <>
+            <div className="bl-index-meta">
+              <b>已索引 {indexed} / {total} 条线程</b>
+              <small>
+                {[
+                  stats?.dossiers!==undefined?`档案 ${stats.dossiers}`:'',
+                  stats?.chunks!==undefined?`片段 ${stats.chunks}`:'',
+                ].filter(Boolean).join(' · ')||'增量索引后台自动推进'}
+              </small>
+            </div>
+            <div className="bl-index-bar" aria-hidden="true">
+              <span className="bl-index-bar-fill" style={{width:`${pct}%`}}/>
+            </div>
+            {stats?.unsyncedScope&&<small className="bl-notice-scope">{stats.unsyncedScope}</small>}
+            <div className="bl-mem-actions">
+              <button type="button" className="bl-chip-btn" disabled={memoryBusy||!online} onClick={()=>void handleSyncFromMemory()}>立即同步</button>
+              <button type="button" className="bl-chip-btn" disabled={memoryBusy||!online} onClick={()=>void handleClearMemoryScope('dossiers')}>清空档案缓存</button>
+            </div>
+          </>
+        })()}
+      </div>
+
+      {/* 2. Confirmed Primary-Thread Bindings (thread_bindings) */}
+      <div className="bl-panel bl-group-stack">
+        <div className="bl-panel-head">
+          <h3>已确认主线程（{memoryData?.bindings.length??0}）</h3>
+          <button
+            type="button"
+            className="bl-mini-reset"
+            disabled={memoryBusy||!online}
+            onClick={()=>{
+              setAddingBinding(v=>!v)
+              setMemoryError('')
+              if(!bindThreadKey&&threads[0])setBindThreadKey(conversationKey(threads[0].ref))
+            }}
+          >{addingBinding?'收起':'+ 新增绑定'}</button>
+        </div>
+        {addingBinding&&<div className="bl-mem-form">
+          <label className="bl-input-field">
+            <span>项目或主题别名</span>
+            <input
+              className="bl-field bl-single-input"
+              maxLength={120}
+              placeholder="例如：核心算法、第六章审稿"
+              value={bindAlias}
+              onChange={e=>setBindAlias(e.target.value)}
+            />
+          </label>
+          <label className="bl-input-field">
+            <span>所属项目（可选）</span>
+            <input
+              className="bl-field bl-single-input"
+              maxLength={120}
+              placeholder="留空则使用所选会话项目"
+              value={bindProject}
+              onChange={e=>setBindProject(e.target.value)}
+            />
+          </label>
+          <label className="bl-input-field">
+            <span>绑定到主线程</span>
+            <select
+              className="bl-field bl-single-input"
+              value={bindThreadKey}
+              onChange={e=>setBindThreadKey(e.target.value)}
+            >
+              <option value="">请选择一条会话…</option>
+              {threads.map(t=>(
+                <option key={conversationKey(t.ref)} value={conversationKey(t.ref)}>
+                  {`${names[t.agent]} · ${t.title} (#${numberFor(t.id)})`}
+                </option>
+              ))}
+            </select>
+          </label>
+          <div className="bl-mem-actions">
+            <button type="button" className="bl-btn bl-primary bl-mem-btn" disabled={memoryBusy||!bindAlias.trim()||!bindThreadKey} onClick={()=>void handleAddBinding()}>设为唯一主线程</button>
+            <button type="button" className="bl-btn bl-ghost bl-mem-btn" disabled={memoryBusy} onClick={()=>setAddingBinding(false)}>取消</button>
+          </div>
+        </div>}
+        {memoryData&&memoryData.bindings.length>0?(
+          <div className="bl-mem-list">
+            {memoryData.bindings.map(b=>{
+              const ref=origin?{gateway:origin,provider:b.agent,conversationId:b.threadId,...(b.scope!==undefined?{scope:b.scope}:{})}:undefined
+              const matchedThread=ref?threads.find(t=>sameConversation(t.ref,ref)):undefined
+              const displayTitle=b.title||matchedThread?.title||b.threadId
+              return <div key={b.id} className="bl-mem-item">
+                <div className="bl-mem-item-head">
+                  <span className="bl-mem-alias">
+                    <b>{b.alias}</b>
+                    <span className={'bl-mem-tag'+(b.role==='primary'?' is-primary':'')}>{b.role==='primary'?'主线程':'关联'}</span>
+                    {b.staleReason&&<span className="bl-mem-tag is-warn">需重新核对</span>}
+                  </span>
+                </div>
+                <div className="bl-mem-item-meta">
+                  <AgentGlyph agent={b.agent} size={13}/>
+                  <span className="bl-mem-item-title">{displayTitle}</span>
+                  <bdi className="bl-session-number" dir="ltr">#{b.threadId.slice(-6)}</bdi>
+                </div>
+                {b.project&&<small>项目：{b.project}</small>}
+                {b.staleReason&&<small className="bl-mem-stale">状态提示：{b.staleReason}</small>}
+                <div className="bl-mem-item-actions">
+                  {ref&&<button type="button" className="bl-link-chip" onClick={()=>{close();app.onSelect(ref)}}>查看原会话</button>}
+                  {b.role!=='primary'&&<button type="button" className="bl-link-chip" disabled={memoryBusy||!online} onClick={()=>void handlePromoteBinding(b)}>设为主线程</button>}
+                  <button type="button" className="bl-link-chip bl-link-danger" disabled={memoryBusy||!online} onClick={()=>void handleRemoveBinding(b)}>删除</button>
+                </div>
+              </div>
+            })}
+          </div>
+        ):!memoryLoading&&<small className="bl-mem-empty">还没有已确认的主线程绑定。可在管家回复卡片下方点「记作主线程」，或点右上角新增。</small>}
+      </div>
+
+      {/* 3. Preferences / Focus / Facts (butler_memory) */}
+      <div className="bl-panel bl-group-stack">
+        <div className="bl-panel-head">
+          <h3>偏好与长期记忆（{memoryData?.facts.length??0}）</h3>
+          <button
+            type="button"
+            className="bl-mini-reset"
+            disabled={memoryBusy||!online}
+            onClick={()=>{
+              if(editingFactId==='new'){setEditingFactId(null);return}
+              setEditingFactId('new')
+              setFactCategory('preference')
+              setFactKey('')
+              setFactValue('')
+              setMemoryError('')
+            }}
+          >{editingFactId==='new'?'收起':'+ 新增记忆'}</button>
+        </div>
+        {editingFactId!==null&&<div className="bl-mem-form">
+          <div className="bl-seg-group" role="radiogroup" aria-label="记忆类别">
+            {FACT_CATEGORY_OPTIONS.map(opt=>(
+              <button
+                type="button"
+                key={opt.id}
+                role="radio"
+                aria-checked={factCategory===opt.id}
+                className={'bl-seg-btn'+(factCategory===opt.id?' active':'')}
+                onClick={()=>setFactCategory(opt.id)}
+              >{opt.label}</button>
+            ))}
+          </div>
+          <label className="bl-input-field">
+            <span>记忆主题</span>
+            <input
+              className="bl-field bl-single-input"
+              maxLength={120}
+              placeholder="例如：汇报格式、当前重点"
+              value={factKey}
+              onChange={e=>setFactKey(e.target.value)}
+            />
+          </label>
+          <label className="bl-input-field">
+            <span>记忆内容</span>
+            <textarea
+              className="bl-field"
+              rows={2}
+              maxLength={400}
+              placeholder="例如：先给结论和风险，再列关键指标"
+              value={factValue}
+              onChange={e=>setFactValue(e.target.value)}
+            />
+          </label>
+          <small>为保护隐私，请勿输入密码、令牌、密钥或本机敏感路径。</small>
+          <div className="bl-mem-actions">
+            <button type="button" className="bl-btn bl-primary bl-mem-btn" disabled={memoryBusy||!factKey.trim()||!factValue.trim()} onClick={()=>void handleSaveFact()}>
+              {editingFactId==='new'?'保存记忆':'更新记忆'}
+            </button>
+            <button type="button" className="bl-btn bl-ghost bl-mem-btn" disabled={memoryBusy} onClick={()=>setEditingFactId(null)}>取消</button>
+          </div>
+        </div>}
+        {memoryData&&memoryData.facts.length>0?(
+          <div className="bl-mem-list">
+            {memoryData.facts.map(f=>(
+              <div key={f.id} className="bl-mem-item">
+                <div className="bl-mem-item-head">
+                  <span className="bl-mem-alias">
+                    <span className="bl-mem-tag">{FACT_CATEGORY_LABELS[f.category]}</span>
+                    <b>{f.key}</b>
+                  </span>
+                </div>
+                <p className="bl-mem-fact-val">{f.value}</p>
+                <div className="bl-mem-item-actions">
+                  <button
+                    type="button"
+                    className="bl-link-chip"
+                    disabled={memoryBusy||!online}
+                    onClick={()=>{
+                      setEditingFactId(f.id)
+                      setFactCategory(f.category)
+                      setFactKey(f.key)
+                      setFactValue(f.value)
+                      setMemoryError('')
+                    }}
+                  >编辑</button>
+                  <button type="button" className="bl-link-chip bl-link-danger" disabled={memoryBusy||!online} onClick={()=>void handleRemoveFact(f)}>删除</button>
+                </div>
+              </div>
+            ))}
+          </div>
+        ):!memoryLoading&&<small className="bl-mem-empty">还没有保存的偏好或长期记忆。聊天中说「记住…」会先弹确认卡，也可在此手动添加。</small>}
+      </div>
+
+      {/* 4. Clear Controls */}
+      <div className="bl-panel bl-danger-group">
+        <h3>数据清理</h3>
+        <button type="button" className="bl-btn bl-full" disabled={memoryBusy||!online} onClick={()=>void handleClearMemoryScope('aliases')}>
+          {clearConfirmScope==='aliases'?'再次点击确认清空主线程绑定':'清空已确认主线程绑定'}
+        </button>
+        <button type="button" className="bl-btn bl-full" disabled={memoryBusy||!online} onClick={()=>void handleClearMemoryScope('facts')}>
+          {clearConfirmScope==='facts'?'再次点击确认清空偏好与记忆':'清空偏好与长期记忆'}
+        </button>
+        <button type="button" className="bl-btn bl-danger bl-full" disabled={memoryBusy||!online} onClick={()=>void handleClearMemoryScope('all')}>
+          {clearConfirmScope==='all'?'再次点击确认清空全部记忆与缓存':'清空全部记忆与档案缓存'}
+        </button>
+      </div>
     </main>:s.picker?<main className="bl-picker">
       <div className="bl-picker-bar">
         <button type="button" className="bl-chip-btn" onClick={()=>patch({picker:false})}><ChevronLeft size={15}/>返回管家</button>
@@ -1679,6 +3234,16 @@ export function Butler({controller,app}:{controller:ReturnType<typeof useButler>
             ariaLabel={effectivePro?`和${companionName}打个招呼`:`摸摸${companionName}`}
           />
           <div className="bl-room-overlay">
+            {showWelcomeRadarStrip&&<div className="bl-radar-strip" role="region" aria-label="待办提醒">
+              {radarNeedsMeCount>0&&<button type="button" className="bl-radar-pill is-needs" disabled={locked} onClick={()=>openRadarView(true)}>
+                <span className="bl-radar-pill-dot is-needs" aria-hidden="true"/>
+                <span>需要我 · {radarNeedsMeCount}</span>
+              </button>}
+              {radarInProgressCount>0&&<button type="button" className="bl-radar-pill is-progress" disabled={locked} onClick={()=>openRadarView(false)}>
+                <span className="bl-radar-pill-dot is-progress" aria-hidden="true"/>
+                <span>进行中 · {radarInProgressCount}</span>
+              </button>}
+            </div>}
             <span className="bl-status-pill bl-room-pill" data-online={online}>
               <span className="bl-live-dot" data-online={online} aria-hidden="true"/>
               <span>{indexSummary}</span>
@@ -1715,6 +3280,16 @@ export function Butler({controller,app}:{controller:ReturnType<typeof useButler>
             <span className="bl-live-dot" data-online={online} aria-hidden="true"/>
             <span>{indexSummary}</span>
           </span>
+          {showWelcomeRadarStrip&&<div className="bl-radar-strip bl-radar-strip-centered" role="region" aria-label="待办提醒">
+            {radarNeedsMeCount>0&&<button type="button" className="bl-radar-pill is-needs" disabled={locked} onClick={()=>openRadarView(true)}>
+              <span className="bl-radar-pill-dot is-needs" aria-hidden="true"/>
+              <span>需要我 · {radarNeedsMeCount}</span>
+            </button>}
+            {radarInProgressCount>0&&<button type="button" className="bl-radar-pill is-progress" disabled={locked} onClick={()=>openRadarView(false)}>
+              <span className="bl-radar-pill-dot is-progress" aria-hidden="true"/>
+              <span>进行中 · {radarInProgressCount}</span>
+            </button>}
+          </div>}
           <h2>{effectivePro?'需要跟进哪项工作？':'今天想安排什么？'}</h2>
           <p className="bl-welcome-sub">{greetingText}</p>
           <div className="bl-quick-chips">
@@ -1732,27 +3307,46 @@ export function Butler({controller,app}:{controller:ReturnType<typeof useButler>
         if(l.kind==='delivery_receipt'&&l.opId){
           const rec=tracker.get(l.opId)
           const phase=rec?.phase??'uncertain'
-          const phaseLabel=DELIVERY_PHASE_LABELS[phase]
+          const lifecycle=rec?.lifecycleState
+          const badgeState=lifecycle??phase
+          const phaseLabel=lifecycle
+            ?BUTLER_LIFECYCLE_LABELS[lifecycle]
+            :(negotiated.canWatch&&phase==='accepted'?BUTLER_LIFECYCLE_LABELS.accepted:DELIVERY_PHASE_LABELS[phase])
           const recTitle=rec?.title??l.targetTitle??'目标会话'
           const recAgent=rec?.agent??l.targetAgent??'codex'
           const recId=rec?.threadId??l.targetId??''
           const recRef=l.targetRef??(origin&&recId?{gateway:origin,provider:recAgent,conversationId:recId,...(rec?.scope!==undefined?{scope:rec.scope}:{})}:undefined)
           const showDraftPreserved=Boolean(rec?.draftPreserved&&(phase==='failed'||phase==='uncertain')&&!(rec.detail&&rec.detail.includes('草稿已保留')))
-          return <div key={l.opId+':'+i} className="bl-card bl-receipt-card" data-phase={phase} role="status">
+          const canToggleWatch=Boolean(negotiated.canWatch&&online&&rec&&(phase==='accepted'||phase==='queued_remote'))
+          const watchBusy=watchingOpKey===l.opId
+          return <div key={l.opId+':'+i} className="bl-card bl-receipt-card" data-phase={phase} data-lifecycle={lifecycle} role="status">
             <div className="bl-receipt-head">
               <span className="bl-receipt-target">
                 <AgentGlyph agent={recAgent} size={13}/>
                 <b>{recTitle}</b>
                 {recId&&<bdi className="bl-session-number" dir="ltr">#{numberFor(recId)}</bdi>}
               </span>
-              <span className="bl-receipt-badge" data-phase={phase}>{phaseLabel}</span>
+              <span className="bl-receipt-badge" data-phase={badgeState}>{phaseLabel}</span>
             </div>
             {rec?.text&&<p className="bl-receipt-preview">{rec.text}{rec.imageCount>0?`（附 ${rec.imageCount} 图）`:''}</p>}
             {(rec?.detail||showDraftPreserved)&&<small className="bl-receipt-detail">
               {[rec?.detail,showDraftPreserved?'草稿已保留':''].filter(Boolean).join(' · ')}
             </small>}
-            {recRef&&<div className="bl-receipt-foot">
-              <button type="button" className="bl-link-chip" onClick={()=>{close();app.onSelect(recRef)}}>查看原会话</button>
+            {rec?.lastSteerPreview&&<small className="bl-receipt-steer">桌面插话：{rec.lastSteerPreview}</small>}
+            {(recRef||canToggleWatch)&&<div className="bl-receipt-foot">
+              {canToggleWatch&&<button
+                type="button"
+                className={'bl-link-chip bl-watch-chip'+(rec?.watchEnabled?' is-watching':'')}
+                disabled={locked||watchBusy}
+                onClick={()=>void toggleReceiptWatch(l.opId!)}
+              >{watchBusy?'处理中…':rec?.watchEnabled?'已盯办 · 取消':'盯住直到完成'}</button>}
+              {lifecycle==='completed'&&recRef&&!localOnly&&<button
+                type="button"
+                className="bl-link-chip bl-radar-sum-chip"
+                disabled={locked||!online}
+                onClick={()=>handleSummarizeThread({agent:recAgent,id:recId,...(rec?.scope!==undefined?{scope:rec.scope}:{})},recTitle)}
+              >让管家总结结果</button>}
+              {recRef&&<button type="button" className="bl-link-chip" onClick={()=>{close();app.onSelect(recRef)}}>查看原会话</button>}
             </div>}
           </div>
         }
@@ -1765,6 +3359,14 @@ export function Butler({controller,app}:{controller:ReturnType<typeof useButler>
             {s.draft===undefined&&<button type="button" className="bl-reuse" disabled={locked||!!s.photos.length}
               onClick={()=>patch({photos:l.photos!,hint:''})}>再用这组图</button>}</div>}
           <span className="bl-msg-text">{l.mine?l.text:renderInlineMarkdown(l.text)}</span>
+          {!l.mine&&!l.error&&(!l.kind||l.kind==='assistant'||l.kind==='status_list'||l.kind==='disambiguation')&&l.text.trim()&&
+            <CopyButton text={l.text}/>}
+
+          {!l.mine&&(l.unverifiedPrimaryNotice||l.unsyncedScope)&&<div className="bl-notice-strip" role="note">
+            {l.unverifiedPrimaryNotice&&<p className="bl-notice-main">{l.unverifiedPrimaryNotice}</p>}
+            {l.unsyncedScope&&<small className="bl-notice-scope">{/^未(?:完全)?同步/.test(l.unsyncedScope)?l.unsyncedScope:`未完全同步范围：${l.unsyncedScope}`}</small>}
+          </div>}
+
           {!!l.sources?.length&&<div className="bl-sources">{l.sources.map((row,j)=>{
             const ts=formatSourceTime(row.updatedAt)
             return <button type="button" key={conversationKey(row.ref)} className="bl-source" disabled={locked}
@@ -1778,15 +3380,225 @@ export function Butler({controller,app}:{controller:ReturnType<typeof useButler>
               <span className="bl-source-foot"><small>{ts?ts+' · ':''}查看原会话</small><ChevronRight size={13}/></span>
             </button>
           })}</div>}
+
+          {!l.mine&&(!l.replyCode||l.replyCode==='ambiguous_alias')&&(()=>{
+            const unavailableCandidates=(l.ambiguousCandidates??[]).filter(c=>c.status!=='online')
+            if(!unavailableCandidates.length)return null
+            return <div className="bl-ambiguous-strip" role="note" aria-label="其他同名候选状态">
+              <small className="bl-ambiguous-head">其他同名候选（暂不可读取，已保留绑定）</small>
+              <div className="bl-ambiguous-list">
+                {unavailableCandidates.map((cand,idx)=>{
+                  const statusLabel=cand.status==='offline'
+                    ?'临时离线'
+                    :cand.reason==='directory_unverifiable'
+                      ?'目录未同步'
+                      :'暂未核实'
+                  const labelText=cand.project||cand.alias||`#${cand.threadId.slice(-6)}`
+                  return <span
+                    key={`${cand.bindingId??cand.threadId}:${cand.agent}:${idx}`}
+                    className="bl-ambiguous-pill"
+                    data-status={cand.status}
+                  >
+                    <AgentGlyph agent={cand.agent} size={12}/>
+                    <span className="bl-ambiguous-copy">{`${names[cand.agent]} · ${labelText}（${statusLabel}）`}</span>
+                  </span>
+                })}
+              </div>
+            </div>
+          })()}
+
+          {!l.mine&&negotiated.canMemory&&(l.bindingSaved||l.bindingSuggestion)&&<div className="bl-source-actions" data-saved={l.bindingSaved?'true':undefined}>
+            {l.bindingSaved?(
+              <div className="bl-source-action-row">
+                <span className="bl-bound-pill">✓ 已记作主线程 · {l.bindingSaved.alias}</span>
+                <button
+                  type="button"
+                  className="bl-link-chip"
+                  disabled={locked||!!savingBindingKey}
+                  onClick={()=>void undoPrimaryBinding(i,l.bindingSaved!)}
+                >撤销</button>
+                <button type="button" className="bl-link-chip" disabled={locked} onClick={openMemoryView}>管理记忆</button>
+              </div>
+            ):l.bindingSuggestion?(
+              <>
+                <div className="bl-source-action-row">
+                  {l.bindingSuggestion.candidates.length===1?(
+                    <button
+                      type="button"
+                      className="bl-chip-btn bl-bind-chip"
+                      disabled={locked||!online||!!savingBindingKey}
+                      onClick={()=>void bindPrimaryCandidate(
+                        i,
+                        l.bindingSuggestion!.alias,
+                        l.bindingSuggestion!.project,
+                        l.bindingSuggestion!.candidates[0],
+                      )}
+                    >
+                      {savingBindingKey===`${i}:${l.bindingSuggestion.candidates[0].agent}:${l.bindingSuggestion.candidates[0].id}`
+                        ?'保存中…'
+                        :`记作主线程 · ${l.bindingSuggestion.alias}`}
+                    </button>
+                  ):<>
+                    <small className="bl-bind-label">设为「{l.bindingSuggestion.alias}」主线程：</small>
+                    {l.bindingSuggestion.candidates.map(cand=>{
+                      const saveKey=`${i}:${cand.agent}:${cand.id}`
+                      return <button
+                        type="button"
+                        key={saveKey}
+                        className="bl-chip-btn bl-bind-chip"
+                        disabled={locked||!online||!!savingBindingKey}
+                        onClick={()=>void bindPrimaryCandidate(i,l.bindingSuggestion!.alias,l.bindingSuggestion!.project,cand)}
+                      >
+                        {savingBindingKey===saveKey?'保存中…':`记作主线程 #${cand.id.slice(-6)}`}
+                      </button>
+                    })}
+                  </>}
+                </div>
+              </>
+            ):null}
+            {l.bindingError&&<small className="bl-action-error" role="alert">{l.bindingError}</small>}
+          </div>}
+
+          {!l.mine&&!!l.secondarySources?.length&&<details className="bl-sources-secondary">
+            <summary className="bl-secondary-summary">其他相关讨论（{l.secondarySources.length}）</summary>
+            <div className="bl-secondary-list">
+              {l.secondarySources.map(row=>{
+                const ts=formatSourceTime(row.updatedAt)
+                return <button
+                  type="button"
+                  key={conversationKey(row.ref)}
+                  className="bl-secondary-source"
+                  disabled={locked}
+                  onClick={()=>{close();app.onSelect(row.ref)}}
+                >
+                  <span className="bl-source-top">
+                    <AgentGlyph agent={row.agent} size={12}/>
+                    <SessionMeta row={row} number={numberFor(row.id)}/>
+                  </span>
+                  <span className="bl-secondary-title">{row.title}</span>
+                  {ts&&<small className="bl-secondary-time">{ts}</small>}
+                </button>
+              })}
+            </div>
+          </details>}
+
+          {!l.mine&&negotiated.canMemory&&l.memoryConfirm&&l.memoryConfirmState!=='dismissed'&&<div className="bl-memory-confirm" role="region" aria-label="确认保存记忆">
+            {l.memoryConfirmState==='saved'?(
+              <div className="bl-source-action-row">
+                <span className="bl-bound-pill">✓ 已记住</span>
+                <button type="button" className="bl-link-chip" disabled={locked} onClick={openMemoryView}>查看记忆</button>
+              </div>
+            ):(
+              <>
+                <div className="bl-memory-confirm-head">
+                  <b>{l.memoryConfirm.kind==='alias'?'记住这条主线程别名？':'记住这条偏好/记忆？'}</b>
+                  {l.memoryConfirm.kind==='fact'&&<span className="bl-mem-tag">{FACT_CATEGORY_LABELS[l.memoryConfirm.category]}</span>}
+                </div>
+                <p className="bl-memory-confirm-body">{l.memoryConfirm.summary}</p>
+                {l.memoryConfirmError&&<small className="bl-action-error" role="alert">{l.memoryConfirmError}</small>}
+                <div className="bl-mem-actions">
+                  <button
+                    type="button"
+                    className="bl-btn bl-primary bl-mem-btn"
+                    disabled={locked||!online||l.memoryConfirmState==='saving'}
+                    onClick={()=>void confirmMemoryCard(i,l.memoryConfirm!)}
+                  >{l.memoryConfirmState==='saving'?'保存中…':'确认记住'}</button>
+                  <button
+                    type="button"
+                    className="bl-btn bl-ghost bl-mem-btn"
+                    disabled={l.memoryConfirmState==='saving'}
+                    onClick={()=>dismissMemoryCard(i)}
+                  >忽略</button>
+                </div>
+              </>
+            )}
+          </div>}
+          {!l.mine&&negotiated.canWatch&&l.watchSuggestion&&l.watchConfirmState!=='dismissed'&&<div className="bl-watch-confirm" role="region" aria-label="确认开启盯办">
+            {l.watchConfirmState==='saved'?(
+              <div className="bl-source-action-row">
+                <span className="bl-bound-pill">
+                  ✓ 已开启盯办{!l.watchSuggestion.target&&l.watchSavedTarget?` · ${l.watchSavedTarget.title}`:''}
+                </span>
+                <button
+                  type="button"
+                  className="bl-link-chip"
+                  disabled={locked||!online}
+                  onClick={()=>void cancelWatchSuggestion(i,l.watchSuggestion!,l.watchSavedId,l.watchSavedTarget)}
+                >取消盯办</button>
+                {negotiated.canRadar&&<button type="button" className="bl-link-chip" disabled={locked} onClick={()=>openRadarView(false)}>查看雷达</button>}
+              </div>
+            ):l.watchSuggestion.target?(
+              <>
+                <div className="bl-memory-confirm-head">
+                  <b>开启完成与卡点提醒？</b>
+                  <span className="bl-mem-tag">主动盯办</span>
+                </div>
+                <p className="bl-memory-confirm-body">{l.watchSuggestion.summary}</p>
+                {l.watchConfirmError&&<small className="bl-action-error" role="alert">{l.watchConfirmError}</small>}
+                <div className="bl-mem-actions">
+                  <button
+                    type="button"
+                    className="bl-btn bl-primary bl-mem-btn"
+                    disabled={locked||!online||l.watchConfirmState==='saving'}
+                    onClick={()=>void confirmWatchSuggestion(i,l.watchSuggestion!,l.watchSuggestion!.target!)}
+                  >{l.watchConfirmState==='saving'?'开启中…':'开启盯办'}</button>
+                  <button
+                    type="button"
+                    className="bl-btn bl-ghost bl-mem-btn"
+                    disabled={l.watchConfirmState==='saving'}
+                    onClick={()=>dismissWatchSuggestion(i)}
+                  >暂不</button>
+                </div>
+              </>
+            ):l.watchSuggestion.candidates.length>0?(
+              <>
+                <div className="bl-memory-confirm-head">
+                  <b>选择要盯办的会话</b>
+                  <span className="bl-mem-tag">主动盯办</span>
+                </div>
+                <p className="bl-memory-confirm-body">{l.watchSuggestion.summary}</p>
+                <div className="bl-source-action-row bl-watch-candidates">
+                  {l.watchSuggestion.candidates.map(cand=>{
+                    const candKey=`${i}:${cand.agent}:${cand.id}:${cand.scope??''}`
+                    const isSavingThis=l.watchConfirmState==='saving'&&savingWatchCandidateKey===candKey
+                    return <button
+                      type="button"
+                      key={candKey}
+                      className="bl-chip-btn bl-bind-chip bl-watch-cand-chip"
+                      disabled={locked||!online||l.watchConfirmState==='saving'}
+                      onClick={()=>void confirmWatchSuggestion(i,l.watchSuggestion!,cand,candKey)}
+                    >
+                      <AgentGlyph agent={cand.agent} size={12}/>
+                      <span className="bl-watch-cand-title">{isSavingThis?'开启中…':cand.title}</span>
+                      <bdi className="bl-session-number" dir="ltr">#{numberFor(cand.id)}</bdi>
+                    </button>
+                  })}
+                </div>
+                {l.watchConfirmError&&<small className="bl-action-error" role="alert">{l.watchConfirmError}</small>}
+                <div className="bl-mem-actions">
+                  <button
+                    type="button"
+                    className="bl-btn bl-ghost bl-mem-btn"
+                    disabled={l.watchConfirmState==='saving'}
+                    onClick={()=>dismissWatchSuggestion(i)}
+                  >暂不</button>
+                </div>
+              </>
+            ):null}
+          </div>}
         </div>
       })}
       {s.busy&&<div className="bl-thinking" role="status">
         <span className="bl-dots" aria-hidden="true"><i/><i/><i/></span>
-        <span>{s.draft!==undefined?'正在核对附件…':lines.at(-1)?.photos?.length?`${companionName}正在看图…`:effectivePro?'正在检索会话与进度…':`${companionName}正在理解问题、核对会话…`}</span>
+        <span className="bl-thinking-body">
+          <span className="bl-thinking-stage">{thinkingStageText}</span>
+          {elapsedLabel&&<span className="bl-thinking-elapsed">{elapsedLabel}</span>}
+        </span>
       </div>}
       {s.draft!==undefined&&<div className="bl-card bl-draft-card">
         <div className="bl-card-head">
           <span className="bl-card-badge"><span className="bl-card-dot"/>待确认 · 尚未发送</span>
+          {(s.draftTaskId||s.draftBindingReason==='bound_task_followup'||s.draftBindingReason==='task_follow_up')&&<span className="bl-followup-tag">沿用原任务</span>}
           <button type="button" className="bl-link-chip" disabled={s.busy} onClick={()=>patch({picker:true})}>{s.target?'换一条会话':'搜索全部会话'}</button>
         </div>
         <div className="bl-target-group">{s.target?rowButton(s.target):s.options?.map(rowButton)}</div>
@@ -1806,7 +3618,7 @@ export function Butler({controller,app}:{controller:ReturnType<typeof useButler>
         </div>}
         {selected&&reason&&<div className="bl-block-note"><span>{reason}</span><button type="button" className="bl-link-chip" onClick={close}>查看原会话</button></div>}
         <div className="bl-actions bl-card-actions">
-          <button type="button" className="bl-btn bl-ghost" disabled={s.busy} onClick={()=>patch({draft:undefined,target:undefined,options:undefined,choices:undefined,include:undefined,why:undefined,hint:undefined})}>取消</button>
+          <button type="button" className="bl-btn bl-ghost" disabled={s.busy} onClick={()=>patch({draft:undefined,draftTaskId:undefined,draftBindingReason:undefined,target:undefined,options:undefined,choices:undefined,include:undefined,why:undefined,hint:undefined})}>取消</button>
           {s.target&&(!selected
             ?<button type="button" className="bl-btn bl-primary" onClick={()=>pick(s.target!)}>核对原会话</button>
             :<button type="button" className="bl-btn bl-primary" disabled={s.busy||!!reason||!s.draft.trim()} onClick={deliver}>{chat?.running?'确认追加':'确认发送'}{attached.length?' · '+attached.length+' 图':''}</button>)}

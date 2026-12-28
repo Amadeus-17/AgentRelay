@@ -87,6 +87,7 @@ function sanitizeMessage(raw: unknown): ChatMessageModel | undefined {
   const sanitized: ChatMessageModel = {
     key: item.key,
     kind: item.kind,
+    ...(item.progressOnly === true ? { progressOnly: true } : {}),
     text,
     ...(images.length ? { images } : {}),
     ...(questionHistory && questionHistory.questions.length ? { questionHistory } : {}),

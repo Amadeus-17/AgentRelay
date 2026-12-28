@@ -1,32 +1,23 @@
 param(
   [Parameter(Mandatory = $true)][string]$Root,
-  [Parameter(Mandatory = $true)][ValidateSet("Server", "Tunnel")][string]$Target
+  [Parameter(Mandatory = $true)][ValidateSet("Server")][string]$Target
 )
 $ErrorActionPreference = "Stop"
 $Root = (Resolve-Path -LiteralPath $Root).Path.TrimEnd('\')
-$taskName = if ($Target -eq "Server") { "CodexRemote" } else { "CodexRemoteTunnel" }
-$role = if ($Target -eq "Server") { "server" } else { "tunnel" }
+$taskName = "CodexRemote"
+$role = "server"
 $task = Get-ScheduledTask -TaskName $taskName
 if ([IO.Path]::GetFullPath($task.Actions.WorkingDirectory).TrimEnd('\') -ne $Root) { throw "Service belongs to another installation." }
 if ($task.State -eq "Disabled") { throw "Service is explicitly disabled. Start Remote first." }
 $entry = Join-Path $Root "dist-server\server\index.js"
-$supervisor = Join-Path $Root "dist-server\server\cli\tunnel-supervisor.js"
-$token = Join-Path $Root "data\cloudflared-token"
 $background = Join-Path $Root "scripts\background-task-windows.mjs"
-$watcher = Join-Path $Root "scripts\watch-network-windows.ps1"
-if ($Target -eq "Tunnel" -and -not (Test-Path -LiteralPath $token)) { throw "No managed tunnel." }
 function Get-OwnedProcesses {
-  Get-CimInstance Win32_Process -Filter "Name LIKE 'node%.exe' OR Name = 'cloudflared.exe' OR Name = 'powershell.exe'" |
+  Get-CimInstance Win32_Process -Filter "Name LIKE 'node%.exe'" |
     Where-Object {
       $line = $_.CommandLine
       $line -and (
         ($_.Name -like "node*.exe" -and $line.Contains($background) -and $line -match "(?:^|\s)`"?$role`"?(?:\s|$)") -or
-        ($Target -eq "Server" -and $_.Name -like "node*.exe" -and $line.Contains($entry)) -or
-        ($Target -eq "Tunnel" -and (
-          ($_.Name -like "node*.exe" -and $line.Contains($supervisor)) -or
-          ($_.Name -eq "cloudflared.exe" -and $line.Contains($token)) -or
-          ($_.Name -eq "powershell.exe" -and $line.Contains($watcher))
-        ))
+        ($_.Name -like "node*.exe" -and $line.Contains($entry))
       )
     }
 }

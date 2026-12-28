@@ -75,6 +75,7 @@
   }
   const methods = {
     GatewayClient:['connect','resumeConnection','restorePairing','disconnect','listThreads','readHistory','openComputerPage','readHistoryImage','readHistoryDocument','listCodexModels','readCodexModelDefaults','sendChatFrame','setVisibleThread','readLocalUsage','networkDiagnostics'],
+    RelayClipboard:['write'],
     App:['getInfo'], Network:[], BackgroundNotifications:['getState','setEnabled','setPersistentConnection','requestNotificationPermission'],
   };
   window.androidBridge = {};
@@ -89,6 +90,11 @@
       return Promise.resolve(String(group.length));
     },
     async nativePromise(plugin, method, params) {
+      if (plugin === 'RelayClipboard' && method === 'write') {
+        if (fixture.denyCopy) throw new Error('Clipboard blocked');
+        fixture.copied = params.text;
+        return {};
+      }
       if (plugin==='BackgroundNotifications') {
         if (method==='setEnabled') fixture.background.enabled=params.enabled;
         if (method==='setPersistentConnection') fixture.background.persistentConnection=params.enabled;

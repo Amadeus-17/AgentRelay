@@ -44,8 +44,7 @@ delivery or display on a physical device.
 
 - Use HTTPS and a strong access password.
 - Keep the Desktop debug endpoint and the web origin's upstream listener private.
-- Publish the password-protected web origin through a configured tunnel or
-  trusted reverse proxy.
+- Pair Android over LAN or Tailscale. Keep admin, debug and credential endpoints off the public Internet.
 - Keep runtime secrets and logs outside source control.
 - Review the selected native permission profile before granting full access.
 

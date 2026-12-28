@@ -1,7 +1,8 @@
 import { elementScroll, observeElementOffset, useVirtualizer, type VirtualizerOptions } from '@tanstack/react-virtual';
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { CopyButton } from './CopyButton';
 import { MarkdownText, type MarkdownLink } from './MarkdownText';
-import { activityGroupSummary, liveReplyUpdates, historyRows, replyPreview, typedReplyLength, typingInterval, type HistoryRow, type LiveReply } from './chat-history';
+import { activityGroupSummary, liveReplyUpdates, historyRows, replyCopyKeys, replyPreview, typedReplyLength, typingInterval, type HistoryRow, type LiveReply } from './chat-history';
 import { stamp } from './format';
 import { thinkingGroupLabel } from './chat-history';
 import { questionIntro } from '../codex-async-questions';
@@ -235,6 +236,7 @@ function useReplyTyping(messages: ChatMessageModel[], ready: boolean) {
 }
 
 interface HistoryProps {
+  activeTurnId?: string;
   conversationRef?: ConversationRef;
   cwd?: string;
   messages: ChatMessageModel[];
@@ -253,7 +255,7 @@ export function ChatHistory(props: HistoryProps) {
   return <ChatHistoryPanel key={props.conversationRef ? conversationKey(props.conversationRef) : ''} {...props} />;
 }
 
-function ChatHistoryPanel({ conversationRef, cwd, messages, agent, agentName, hasOlder, loadingOlder, loading, ready, loadOlder, loadDetails, telemetry }: HistoryProps) {
+function ChatHistoryPanel({ conversationRef, cwd, messages, activeTurnId, agent, agentName, hasOlder, loadingOlder, loading, ready, loadOlder, loadDetails, telemetry }: HistoryProps) {
   const claude = agent === 'claude';
   const scroller = useRef<HTMLDivElement>(null);
   const following = useRef(true);
@@ -282,6 +284,7 @@ function ChatHistoryPanel({ conversationRef, cwd, messages, agent, agentName, ha
   const previousThinkingGroups = useRef(new Map<string, string>());
   const rows = useMemo(() => historyRows(messages, hasOlder, openedGroups, previousGroups.current,
     previousThinkingGroups.current), [messages, hasOlder, openedGroups]);
+  const copyKeys = useMemo(() => replyCopyKeys(messages, activeTurnId), [messages, activeTurnId]);
   const lastAssistantKey = useMemo(() => {
     for (let i = messages.length - 1; i >= 0; i--) {
       if (messages[i]?.kind === 'assistant') return messages[i]!.key;
@@ -290,7 +293,10 @@ function ChatHistoryPanel({ conversationRef, cwd, messages, agent, agentName, ha
   }, [messages]);
   const getScrollElement = useCallback(() => scroller.current, []);
   const getItemKey = useCallback((index: number) => rows[index].key, [rows]);
-  const estimateSize = useCallback((index: number) => estimate(rows[index]), [rows]);
+  const estimateSize = useCallback((index: number) => {
+    const row = rows[index];
+    return estimate(row) + (row?.kind === 'message' && copyKeys.has(row.message.key) ? 44 : 0);
+  }, [rows, copyKeys]);
   type ScrollOptions = VirtualizerOptions<HTMLDivElement, HTMLDivElement>;
   const observedTop = useRef<number | null>(null);
   const observeOffset = useCallback<ScrollOptions['observeElementOffset']>((instance, onChange) =>
@@ -506,6 +512,10 @@ function ChatHistoryPanel({ conversationRef, cwd, messages, agent, agentName, ha
     {!!rows.length && <div className="dd-history-list" ref={virtual.containerRef}>
       {virtual.getVirtualItems().map(item => {
         const row = rows[item.index];
+        const settled = row.kind === 'message' && row.message.kind === 'assistant'
+          && !row.message.streaming && !reveal.has(row.message.key);
+        const showCopy = settled && copyKeys.has(row.message.key);
+        const showUsage = settled && telemetry && row.message.key === lastAssistantKey;
         return <div className="dd-history-row" key={row.key} data-index={item.index} ref={virtual.measureElement}>
           {row.kind === 'older' ? <div className="dd-older">
             <button type="button" disabled={loadingOlder} onClick={loadOlder}>{loadingOlder ? '正在加载…' : '加载更早的消息'}</button>
@@ -524,14 +534,15 @@ function ChatHistoryPanel({ conversationRef, cwd, messages, agent, agentName, ha
                 onToggle={toggle} onRetry={requestDetails} loadDetails={loadDetails} /></div>
               : <>
                 <Prose message={row.message} revealed={reveal.get(row.message.key)} origin={conversationRef?.gateway} cwd={cwd} conversation={conversationRef} />
-                {telemetry && row.message.key === lastAssistantKey && !row.message.streaming && !reveal.has(row.message.key) && (
-                  <div className="dd-turn-telemetry">
+                {(showCopy || showUsage) && <div className="dd-reply-actions">
+                  {showCopy && <CopyButton text={row.message.text} />}
+                  {showUsage && <div className="dd-turn-telemetry">
                     <button type="button" className="dd-turn-telemetry-btn" onClick={telemetry.onOpen}>
                       <span>{telemetry.text}</span>
                       <ChevronRight size={12} />
                     </button>
-                  </div>
-                )}
+                  </div>}
+                </div>}
               </>}
         </div>;
       })}

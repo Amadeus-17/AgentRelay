@@ -1,4 +1,5 @@
 import { asyncQuestions, parseQuestionReplies, questionItemId, type QuestionReply } from '../../gateway/src/shared/async-user-input';
+import { QuestionContinuation } from '../../gateway/src/shared/question-continuation';
 import type { QuestionGroup } from '../../gateway/src/client/async-questions';
 import type { ServerMessage } from '../../gateway/src/shared/protocol';
 import type { ConversationRef } from './conversation-ref';
@@ -51,6 +52,8 @@ const object = (value: unknown) => value && typeof value === 'object' ? value as
 export class AsyncQuestionIndex {
   readonly groups = new Map<string, MobileQuestionGroup>();
   private answers = new Map<string, QuestionReply>();
+  private readonly continued = new Set<string>();
+  private readonly continuation = new QuestionContinuation();
   revision = 0;
 
   constructor(readonly threadId: string) {}
@@ -82,7 +85,15 @@ export class AsyncQuestionIndex {
     }
   }
 
-  history(entries: unknown[]) {
+  private *pendingIds() {
+    for (const group of this.groups.values()) for (const q of this.pending(group)) yield q.id;
+  }
+
+  history(entries: unknown[], older = false) {
+    const items = entries.map(value => object(value)?.item);
+    for (const id of this.continuation.observe(items, this.pendingIds(), older ? 'older' : 'current')) {
+      if (!this.continued.has(id)) { this.continued.add(id); this.revision++; }
+    }
     for (const value of entries) {
       const entry = object(value);
       this.item(entry?.turnId, entry?.item);
@@ -92,10 +103,10 @@ export class AsyncQuestionIndex {
   event(frame: Extract<ServerMessage, { type: 'event' }>) {
     const params = object(frame.params);
     if (!params || params.threadId !== this.threadId) return;
-    if (frame.method === 'item/started' || frame.method === 'item/completed') this.item(params.turnId, params.item);
+    if (frame.method === 'item/started' || frame.method === 'item/completed') this.history([{ turnId: params.turnId, item: params.item }]);
     if (frame.method === 'turn/started' || frame.method === 'turn/completed') {
       const turn = object(params.turn);
-      if (turn && Array.isArray(turn.items)) for (const item of turn.items) this.item(turn.id, item);
+      if (turn && Array.isArray(turn.items)) this.history(turn.items.map(item => ({ turnId: turn.id, item })));
     }
   }
 
@@ -105,7 +116,7 @@ export class AsyncQuestionIndex {
   }
 
   pending(group: MobileQuestionGroup) {
-    return group.questions.filter(q => !this.answerFor(q));
+    return group.questions.filter(q => !this.continued.has(q.id) && !this.answerFor(q));
   }
 
   validate(group: MobileQuestionGroup, text: string): QuestionReply[] {
@@ -129,7 +140,7 @@ export function questionStates(index: AsyncQuestionIndex, count: number | undefi
     const unanswered = index.pending(group);
     if (count !== 0 && unanswered.length) pending.push({ ...group, questions: unanswered });
     history.set(group.turnId + '/' + group.messageId, group.questions.map(q => ({
-      title: q.title, options: q.options, answer: index.answerFor(q), open: count !== 0 && !index.answerFor(q),
+      title: q.title, options: q.options, answer: index.answerFor(q), open: count !== 0 && unanswered.includes(q),
     })));
   }
   return { pending, history };

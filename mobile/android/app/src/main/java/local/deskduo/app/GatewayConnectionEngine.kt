@@ -874,10 +874,7 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
             call.resolve()
             return
         }
-        val id = call.getString("threadId")?.takeIf {
-            provider == "codex" && it.matches(Regex("[A-Za-z0-9_-]{1,180}")) ||
-                provider == "claude" && it.matches(claudeId)
-        }
+        val id = sanitizeVisibleThreadId(provider, call.getString("threadId"))
         BackgroundMonitor.visibleConversation(provider ?: "codex", id)
         call.resolve()
     }
@@ -913,7 +910,7 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
         val normalized = normalizeManualLanOrigin(rawIp, port)
         val lanOrigin = normalized?.toHttpUrlOrNull()?.toString()
         if (lanOrigin == null) {
-            call.reject("请输入有效的局域网 IPv4 地址（例如 10.20.65.171）。", "INVALID_IP")
+            call.reject("请输入有效的局域网 IPv4 地址。", "INVALID_IP")
             return
         }
         val session: GatewaySession
@@ -2449,6 +2446,23 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
                             recordNetwork("heartbeat_ok " + routeName(session))
                             return@submit
                         }
+                        when (routeDirectButlerSocketFrame(message, uiForeground)) {
+                            DirectButlerFrameDisposition.FORWARD_FOREGROUND_ONLY -> {
+                                emitChatFrame(stripJournalCursor(message))
+                                return@submit
+                            }
+                            DirectButlerFrameDisposition.DISPATCH_WATCH_AND_FORWARD_FOREGROUND -> {
+                                BackgroundMonitor.readButlerWatchFrame(appContext, message)
+                                emitChatFrame(stripJournalCursor(message))
+                                return@submit
+                            }
+                            DirectButlerFrameDisposition.DISPATCH_WATCH_BACKGROUND_ONLY -> {
+                                BackgroundMonitor.readButlerWatchFrame(appContext, message)
+                                return@submit
+                            }
+                            DirectButlerFrameDisposition.DROP -> return@submit
+                            DirectButlerFrameDisposition.NOT_APPLICABLE -> Unit
+                        }
                         when (
                             routeGatedSocketFrame(
                                 watchGate = watchGate,
@@ -3144,6 +3158,31 @@ internal fun <T> enqueuePoolGuardedAttempt(
     )
 }
 
+internal enum class DirectButlerFrameDisposition {
+    NOT_APPLICABLE,
+    FORWARD_FOREGROUND_ONLY,
+    DISPATCH_WATCH_AND_FORWARD_FOREGROUND,
+    DISPATCH_WATCH_BACKGROUND_ONLY,
+    DROP,
+}
+
+internal fun routeDirectButlerSocketFrame(
+    message: JSONObject,
+    uiForeground: Boolean,
+): DirectButlerFrameDisposition = when (message.optString("type")) {
+    "butler.progress" -> if (uiForeground) {
+        DirectButlerFrameDisposition.FORWARD_FOREGROUND_ONLY
+    } else {
+        DirectButlerFrameDisposition.DROP
+    }
+    "butler.watch.event", "butler.watch.snapshot", "butler.watch.muted" -> if (uiForeground) {
+        DirectButlerFrameDisposition.DISPATCH_WATCH_AND_FORWARD_FOREGROUND
+    } else {
+        DirectButlerFrameDisposition.DISPATCH_WATCH_BACKGROUND_ONLY
+    }
+    else -> DirectButlerFrameDisposition.NOT_APPLICABLE
+}
+
 internal enum class GatedFrameDisposition {
     DROP,
     FORWARD_RECEIPT_WITHOUT_CURSOR,
@@ -3237,3 +3276,12 @@ internal fun normalizeManualLanOrigin(rawIp: String, port: Int = 4547): String? 
     if (!manualIpv4HostRegex.matches(host) || !isPrivateIp(host)) return null
     return "https://$host:$resolvedPort"
 }
+
+private val visibleCodexIdRegex = Regex("[A-Za-z0-9_-]{1,180}")
+
+internal fun sanitizeVisibleThreadId(provider: String?, threadId: String?): String? =
+    threadId?.takeIf {
+        provider == "codex" && it.matches(visibleCodexIdRegex) ||
+            provider == "claude" && it.matches(claudeId) ||
+            provider == "antigravity" && it.matches(antigravityId)
+    }

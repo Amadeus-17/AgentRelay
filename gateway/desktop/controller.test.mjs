@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import { controlCommand, summarize, probe, serviceStatus, externalEntry, health, diagnostics, startupReady,
-  publicDiagnosis, tunnelMetricsPort, mergePublicEntries } from './controller.mjs';
+  publicDiagnosis, mergePublicEntries } from './controller.mjs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
@@ -48,11 +48,11 @@ describe('local manager control boundary', () => {
     expect(source).toContain('Stop-ScheduledTask');
     expect(source).toContain('run-hidden-windows.vbs');
   });
-  it('requires owned backend, Desktop, password and managed tunnel readiness', () => {
-    const service = { running: true, tunnelManaged: true };
+  it('requires an owned backend, Desktop and password', () => {
+    const service = { running: true };
     const local = { reachable: true, body: { ok: true, codex: 'ready', transport: 'desktop', passwordConfigured: true } };
-    expect(summarize(service, local, { reachable: true })).toBe('healthy');
-    expect(summarize(service, local, { reachable: false })).toBe('degraded');
+    expect(summarize(service, local)).toBe('healthy');
+    expect(summarize(service, { ...local, body: { ...local.body, passwordConfigured: false } })).toBe('degraded');
     expect(summarize(service, { ...local, body: { ...local.body, transport: 'standalone' } }, { reachable: true })).toBe('degraded');
     expect(summarize({ running: false }, local, {})).toBe('unowned');
     expect(summarize({ conflict: true }, local, {})).toBe('conflict');
@@ -110,17 +110,6 @@ describe('local manager control boundary', () => {
     expect((await probe('http://127.0.0.1/health', true, fetcher)).reachable).toBe(false);
     expect(fetcher.mock.calls[0][1].redirect).toBe('error');
   });
-  it('reads the supervisor-owned tunnel metrics port and falls back for older roots', async () => {
-    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'remote-tunnel-port-'));
-    try {
-      expect(await tunnelMetricsPort(root)).toBe(20241);
-      await fs.mkdir(path.join(root, 'data'));
-      await fs.writeFile(path.join(root, 'data/tunnel-metrics.json'), '{"port":49123}', 'utf8');
-      expect(await tunnelMetricsPort(root)).toBe(49123);
-      await fs.writeFile(path.join(root, 'data/tunnel-metrics.json'), '{"port":"invalid"}', 'utf8');
-      expect(await tunnelMetricsPort(root)).toBe(20241);
-    } finally { await fs.rm(root, { recursive: true, force: true }); }
-  });
   it('reports external public access separately without treating it as a managed tunnel', async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'remote-external-health-'));
     try {
@@ -132,12 +121,12 @@ describe('local manager control boundary', () => {
       await fs.writeFile(path.join(root, 'dist-server/server/index.js'), '', 'utf8');
       await fs.writeFile(path.join(root, 'package.json'), '{"name":"codex-remote","version":"0.1.10"}', 'utf8');
       await fs.writeFile(path.join(root, '.env'), 'PUBLIC_ORIGIN=https://remote.example.com\n', 'utf8');
-      const execute = vi.fn().mockResolvedValue('{"running":true,"tunnelManaged":false}');
+      const execute = vi.fn().mockResolvedValue('{"running":true}');
       const body = { ok: true, codex: 'ready', transport: 'desktop', passwordConfigured: true };
       const fetcher = vi.fn().mockImplementation(async () => ({ ok: true, json: async () => body }));
       const result = await health(root, execute, 'darwin', fetcher);
       expect(result.publicEntry).toMatchObject({ configured: true, reachable: true, state: 'reachable' });
-      expect(result.tunnel).toEqual({ managed: false, ready: false });
+      expect(result).not.toHaveProperty('tunnel');
       expect(result.state).toBe('healthy');
       expect(fetcher.mock.calls.map(([url]) => url).sort()).toEqual([
         'http://127.0.0.1:4545/health', 'https://remote.example.com/health'
@@ -159,7 +148,7 @@ describe('local manager control boundary', () => {
       expect(fetcher.mock.calls.map(([url]) => url)).toEqual(['http://127.0.0.1:4545/health']);
     } finally { await fs.rm(root, { recursive: true, force: true }); }
   });
-  it('reads every public origin and resolves a managed SSH tunnel without exposing its key', async () => {
+  it('reads configured public origins without using old SSH configuration or exposing its key', async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'remote-multi-origin-'));
     try {
       await fs.mkdir(path.join(root, 'scripts'), { recursive: true });
@@ -185,16 +174,15 @@ describe('local manager control boundary', () => {
         if (url.startsWith('https://')) return { ok: true, json: async () => healthBody };
         return { ok: true, json: async () => healthBody };
       });
-      const execute = vi.fn(async (_file, args) => args.includes('Status') && args.some(arg => String(arg).includes('ssh-tunnel-windows.ps1'))
-        ? '{"configured":true,"managed":true,"installed":true,"enabled":true,"ready":true,"supervised":true}'
-        : '{"running":true,"tunnelManaged":false}');
+      const execute = vi.fn().mockResolvedValue('{"running":true}');
       const result = await health(root, execute, 'win32', fetcher);
       expect(result.publicUrls).toEqual(['https://primary.example.com', 'https://backup.example.com']);
       expect(result.publicEntries.map(entry => entry.state)).toEqual(['http-error', 'reachable']);
-      expect(result.sshTunnel).toMatchObject({ managed: true, host: 'edge.example.com', ready: true });
+      expect(result).not.toHaveProperty('sshTunnel');
+      expect(execute).toHaveBeenCalledTimes(1);
       expect(JSON.stringify(result)).not.toContain('secret-key');
-      expect(result.state).toBe('degraded');
-      expect(result.diagnostics.join('\n')).toContain('HTTP 502');
+      expect(result.state).toBe('healthy');
+      expect(result.publicEntry.detail).toContain('HTTP 502');
     } finally { await fs.rm(root, { recursive: true, force: true }); }
   });
   it('does not mistake a generic proxy response for the Remote health endpoint', () => {
@@ -211,21 +199,20 @@ describe('local manager control boundary', () => {
     expect(publicDiagnosis(http)).toMatchObject({ state: 'http-error' });
     expect(publicDiagnosis(http).detail).toContain('530');
     const gateway = await probe('https://remote.example.com/health', true, async () => ({ ok: false, status: 502 }));
-    expect(publicDiagnosis(gateway).detail).toContain('反向隧道');
+    expect(publicDiagnosis(gateway).detail).toContain('上游 API');
     expect(publicDiagnosis({ reachable: true, body: { ok: true } }).state).toBe('unexpected');
     expect(publicDiagnosis(null).state).toBe('unconfigured');
   });
   it('merges a later public observation without discarding local Desktop state', () => {
     const base = { state: 'degraded', service: { running: true }, backend: { ready: true },
       desktop: false, desktopDebug: { port: 9229, reachable: false, targetReady: false },
-      passwordConfigured: true, tunnel: { managed: false, ready: false },
-      sshTunnel: { managed: true, ready: true }, diagnostics: [] };
+      passwordConfigured: true, diagnostics: [] };
     const merged = mergePublicEntries(base, [{ configured: true, reachable: true, state: 'reachable', detail: 'ok' }]);
     expect(merged.desktop).toBe(false);
     expect(merged.publicEntry.reachable).toBe(true);
     expect(merged.state).toBe('degraded');
     expect(mergePublicEntries({ ...base, state: 'healthy' },
-      [{ configured: true, reachable: false, state: 'http-error', detail: 'bad' }]).state).toBe('degraded');
+      [{ configured: true, reachable: false, state: 'http-error', detail: 'bad' }]).state).toBe('healthy');
   });
   it('sends sensitive subprocess input through stdin without including it in argv', async () => {
     const password = 'synthetic-secret-with-spaces';
@@ -235,8 +222,7 @@ describe('local manager control boundary', () => {
   });
   it('allows a started service to await Desktop while preserving strict update verification', () => {
     const status = { state: 'degraded', service: { running: true }, backend: { ready: true },
-      desktop: false, passwordConfigured: true, tunnel: { managed: false, ready: false },
-      sshTunnel: { managed: false, ready: false },
+      desktop: false, passwordConfigured: true,
       desktopDebug: { port: 9444, reachable: false, targetReady: false } };
     expect(startupReady(status, false)).toBe(true);
     expect(startupReady(status)).toBe(false);
@@ -248,8 +234,7 @@ describe('local manager control boundary', () => {
     expect(startupReady({ ...status, desktop: true })).toBe(true);
     expect(diagnostics({ ...status, desktop: true })).toEqual([]);
     for (const change of [{ backend: { ready: false } }, { service: { running: false } },
-      { state: 'unowned' }, { state: 'conflict' }, { passwordConfigured: false },
-      { tunnel: { managed: true, ready: false } }, { sshTunnel: { managed: true, ready: false } }]) {
+      { state: 'unowned' }, { state: 'conflict' }, { passwordConfigured: false }]) {
       expect(startupReady({ ...status, ...change }, false)).toBe(false);
     }
   });
@@ -264,7 +249,7 @@ describe('local manager control boundary', () => {
       await fs.writeFile(path.join(root, 'dist-server/server/index.js'), '', 'utf8');
       await fs.writeFile(path.join(root, 'package.json'), '{"name":"codex-remote","version":"0.1.11"}', 'utf8');
       await fs.writeFile(path.join(root, '.env'), 'CODEX_DESKTOP_DEBUG_PORT=9444\n', 'utf8');
-      const execute = vi.fn().mockResolvedValue('{"running":true,"tunnelManaged":false}');
+      const execute = vi.fn().mockResolvedValue('{"running":true}');
       let connected = false;
       const fetcher = vi.fn(async (url) => ({ ok: true, json: async () =>
         url.endsWith('/json/list') ? [{ type: 'page', url: 'app://-/index.html', secret: 'not-forwarded' }] :

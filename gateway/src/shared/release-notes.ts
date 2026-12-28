@@ -2,6 +2,14 @@ export interface ReleaseNote { version: string; changes: string[] }
 
 // Public release metadata only; never include host paths or conversation data.
 export const releaseNotes: ReleaseNote[] = [
+  { version: '0.7.8', changes: [
+    '管家 V3 可绑定项目主会话，按设备管理记忆，在工作雷达中查看待处理、进行中和已完成的任务。',
+    '修复同名项目误选、任务提前报完成、旧提问重复提醒。配合安卓端，可一键复制整条回复。',
+    '移除旧版公网隧道组件。手机可在局域网直连，异地使用 Tailscale，直连失败时可能通过加密中继传输。'
+  ] },
+  { version: '0.7.7', changes: [
+    'Codex 对话收到下一条正常用户消息后，旧的异步提问保留在历史中，不再作为待办重复弹出。单独的操作审批照常保留。'
+  ] },
   { version: '0.7.5', changes: [
     '手机点开聊天里的电脑本机网页时，可在 App 内查看已授权的页面和实时数据。通过 Windows 托盘的「手机网页预览」管理允许读取的地址。'
   ] },

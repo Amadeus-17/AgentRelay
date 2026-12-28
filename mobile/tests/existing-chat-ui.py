@@ -38,6 +38,37 @@ def open_plus_sheet(page):
     return sheet
 
 
+def test_reply_copy(page):
+    answer = '## 验证结果\n\n**正常**。参见[报告](https://example.org/report)。\n\n| 项目 | 状态 |\n| --- | --- |\n| 检查 | 通过 |\n\n```js\nlet x = 3;\n```\n\n完整结尾。'
+    page.evaluate("""text => {
+        const items = [
+          {turnId:'prior',item:{id:'before',type:'agentMessage',text:'上一条回复'}},
+          {turnId:'turn',item:{id:'q',type:'userMessage',content:[{type:'text',text:'这次的结果呢'}]}},
+          {turnId:'turn',item:{id:'p',type:'agentMessage',phase:'commentary',text:'正在核对'}},
+          {turnId:'turn',item:{id:'tool',type:'commandExecution',command:'demo-test',status:'completed'}},
+          {turnId:'turn',item:{id:'final',type:'agentMessage',phase:'final_answer',text}},
+        ];
+        fixture.historyPage = () => ({items, activeTurnId:null, nextCursor:null, turns:[]});
+    }""",answer)
+    page.get_by_role('button', name='项目评审记录', exact=False).first.click()
+    buttons = page.locator('.dd-reply-copy')
+    expect(buttons).to_have_count(2)
+    reply = buttons.last
+    expect(reply).to_have_accessible_name('复制回复')
+    reply.click()
+    expect(reply).to_have_accessible_name('已复制回复')
+    assert page.evaluate('fixture.copied') == answer
+    page.get_by_role('button', name='复制代码', exact=True).click()
+    assert page.evaluate('fixture.copied') == 'let x = 3;'
+    buttons.first.click()
+    assert page.evaluate('fixture.copied') == '上一条回复'
+    page.evaluate('fixture.denyCopy = true')
+    reply.click()
+    expect(reply).to_have_accessible_name('复制失败，请重试')
+    assert page.evaluate('fixture.copied') == '上一条回复'
+    print('PASS copy full answer, separate code, previous reply and denied clipboard')
+
+
 def test_computer_page_link(page):
     page.evaluate("""() => {
         const text = '[打开实时监控](http://127.0.0.1:8080/?tab=cpu#server/alpha) [普通网站](https://example.org/)';
@@ -269,6 +300,38 @@ def test_context_meter(page):
     expect(sheet).to_contain_text('按 API 计费')
     sheet.get_by_role('button', name='关闭').click()
     expect(sheet).not_to_be_visible()
+
+
+def test_continued_question(page):
+    thread = page.locator('.dd-threads .dd-thread').first
+    expect(thread).to_be_visible()
+    page.evaluate("""() => {
+        const old = {turnId:'t-old',item:{id:'q-old',type:'agentMessage',questions:[{title:'旧问题',options:['一','二']}]}};
+        fixture.questionEntries=[old];
+        fixture.historyPage=()=>({items:fixture.questionEntries, nextCursor:null, activeTurnId:null});
+        fixture.serverFrame({type:'questions.snapshot',counts:{[fixture.id]:1}});
+    }""")
+    thread.click()
+    card = page.get_by_role('region', name='等待回答的问题')
+    expect(card).to_contain_text('旧问题')
+    page.evaluate("""() => {
+        const input = {type:'userMessage',id:'continued',content:[{type:'text',text:'改变主意了，先恢复'}]};
+        fixture.questionEntries.push({turnId:'t-new',item:input});
+        fixture.serverFrame({type:'event',method:'item/started',params:{threadId:fixture.id,turnId:'t-new',item:input}});
+    }""")
+    # The question count can be late; the confirmed native user message is sufficient.
+    expect(card).to_have_count(0)
+    expect(page.locator('.dd-question-record')).to_contain_text('历史提问')
+    expect(page.locator('.dd-question-record')).not_to_contain_text('已回答')
+    page.evaluate("""() => {
+        const q = {type:'agentMessage',id:'q-new',questions:[{title:'新问题',options:['三','四']}]};
+        fixture.serverFrame({type:'event',method:'item/completed',params:{threadId:fixture.id,turnId:'t-new',item:q}});
+        fixture.serverFrame({type:'event',method:'item/completed',params:{threadId:fixture.id,turnId:'t-new',item:fixture.questionEntries[1].item}});
+    }""")
+    expect(card).to_contain_text('新问题')
+    expect(card).not_to_contain_text('旧问题')
+    assert not page.evaluate("fixture.calls.some(r=>['turn/start','turn/steer'].includes(r.method))")
+    print('PASS ordinary follow-up retires old prompt, fresh question survives replay without sending')
 
 
 def test_async_questions(page):
@@ -571,6 +634,8 @@ def main():
                 page.evaluate("history.replaceState(null, '', location.pathname)")
                 test_existing_chat(page)
                 page.goto(f'http://127.0.0.1:{server.server_port}')
+                test_reply_copy(page)
+                page.goto(f'http://127.0.0.1:{server.server_port}')
                 test_computer_page_link(page)
                 page.goto(f'http://127.0.0.1:{server.server_port}')
                 test_large_history_send(page)
@@ -584,6 +649,8 @@ def main():
                 test_instant_jump_to_older_history(page)
                 page.goto(f'http://127.0.0.1:{server.server_port}')
                 test_context_meter(page)
+                page.goto(f'http://127.0.0.1:{server.server_port}')
+                test_continued_question(page)
                 page.goto(f'http://127.0.0.1:{server.server_port}')
                 test_async_questions(page)
                 page.goto(f'http://127.0.0.1:{server.server_port}')

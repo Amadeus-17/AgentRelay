@@ -704,13 +704,53 @@
 }
 .dd-app .dd-md hr { border: 0; border-top: 1px solid var(--line-2); margin: 1em 0; }
 
+/* Reply actions share one row. Keep both targets reachable on narrow screens. */
+.dd-app .dd-reply-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: -4px 0 4px;
+}
+.dd-app .dd-reply-copy, .bl .bl-msg .dd-reply-copy {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  gap: 4px;
+  min-width: 44px;
+  min-height: 44px;
+  margin-inline-start: -10px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--r-pill, 999px);
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.bl .bl-msg .dd-reply-copy { display: flex; margin-bottom: -8px; }
+.dd-app .dd-reply-copy:active, .bl .bl-msg .dd-reply-copy:active { background: var(--glass-row); }
+.dd-app .dd-reply-copy:focus-visible, .bl .bl-msg .dd-reply-copy:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -3px;
+}
+.dd-app .dd-reply-copy[data-copied], .bl .bl-msg .dd-reply-copy[data-copied] {
+  color: var(--good, var(--accent));
+}
+.dd-app .dd-reply-copy[data-failed], .dd-app .dd-code-copy[data-failed], .bl .bl-msg .dd-reply-copy[data-failed] {
+  color: var(--danger, var(--text));
+}
+
 /* Quiet 1-line telemetry footnote under latest assistant turn */
 .dd-app .dd-turn-telemetry {
   display: flex;
   justify-content: flex-end;
-  margin: 2px 0 6px;
+  margin-inline-start: auto;
+  min-width: 0;
 }
 .dd-app .dd-turn-telemetry-btn {
+  min-height: 44px;
   display: inline-flex;
   align-items: center;
   gap: 3px;

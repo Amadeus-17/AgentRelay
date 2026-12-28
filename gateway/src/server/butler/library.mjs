@@ -659,27 +659,57 @@ function row(agent,v){
   }
 }
 
-export async function catalogue(read){
-  const rows=new Map(),missing=[]
-  await Promise.all(agents.map(async agent=>{
+export async function catalogue(read,opts={}){
+  const requested=Array.isArray(opts?.agents)&&opts.agents.length
+    ?[...new Set(opts.agents.filter(a=>agents.includes(a)))]
+    :agents
+  const rows=new Map(),missing=[],agentIssues={}
+  await Promise.all(requested.map(async agent=>{
     const cursors=new Set()
+    let issue=null
     try{
       let cursor
       do{
         const answer=await read.list(agent,cursor)
-        if(!Array.isArray(answer.data)||agent!=='codex'&&answer.provider!==agent)throw Error('wrong list')
+        if(!answer||typeof answer!=='object'||!Array.isArray(answer.data)||(agent!=='codex'&&answer.provider!==agent)){
+          issue='provider_error'
+          missing.push(agent)
+          break
+        }
         for(const v of answer.data){
           const r=row(agent,v)
           if(r&&!rows.has(key(r)))rows.set(key(r),r)
         }
+        if(answer.snapshot?.stale===true){
+          if(!issue)issue='stale'
+          missing.push(agent)
+        }
+        if(answer.indexing===true){
+          if(!issue)issue='indexing'
+          missing.push(agent)
+        }
         cursor=answer.nextCursor
-        if(cursor&&(cursors.has(cursor)||cursors.size>=199))throw Error('incomplete list')
-        cursors.add(cursor)
-        if(answer.indexing||answer.snapshot?.stale)missing.push(agent)
+        if(cursor){
+          if(cursors.has(cursor)){
+            issue='cyclic_cursor'
+            missing.push(agent)
+            break
+          }
+          if(cursors.size>=199){
+            issue='truncated'
+            missing.push(agent)
+            break
+          }
+          cursors.add(cursor)
+        }
       }while(cursor)
-    }catch{missing.push(agent)}
+    }catch{
+      issue='provider_error'
+      missing.push(agent)
+    }
+    if(issue)agentIssues[agent]=issue
   }))
-  return {rows:[...rows.values()].sort((a,b)=>b.updatedAt-a.updatedAt),missing:[...new Set(missing)]}
+  return {rows:[...rows.values()].sort((a,b)=>b.updatedAt-a.updatedAt),missing:[...new Set(missing)],agentIssues}
 }
 
 export function keepRecent(all,max=8){

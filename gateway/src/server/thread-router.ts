@@ -25,7 +25,7 @@ interface ThreadServices {
   workspaceSnapshots: Pick<WorkspaceSnapshots, 'open' | 'readTimings'>;
   pushNotifications: Pick<PushNotifications, 'watch'>;
   localImages: Pick<LocalImages, 'remember'>;
-  recordQuestions(threadId: string, items: unknown[]): void;
+  recordQuestions(threadId: string, items: unknown[], position?: import('../shared/question-continuation.js').QuestionPage): void;
   reportImageFailure(): void;
   config: { codexWorkdir: string };
   authorizeDirectory?: (directory: string) => Promise<unknown>;
@@ -132,7 +132,8 @@ export function threadRouter({ requireAuth, isMobile, codexBridge, workspaceSnap
       const packed = mobile ? await withReadDeadline(mobileHistoryPage(readPage, limit, media, usage)) : null;
       const result = packed ? packed.source : await withReadDeadline(readPage(limit));
       if (historyCache && isHeadPage && limit >= 10) historyCache.prewarm(bridgeRequest, threadId, result.nextCursor);
-      recordQuestions(threadId, result.items.map(entry => entry.item));
+      recordQuestions(threadId, result.items.map(entry => entry.item),
+        isHeadPage ? 'current' : cursor && direction === 'desc' && !item ? 'older' : 'window');
       for (const entry of result.items) void localImages.remember(entry.item).catch(reportImageFailure);
       if (packed) { res.type('application/json').send(packed.json); return; }
       res.json(usage ? { ...result, contextUsage: usage } : result);

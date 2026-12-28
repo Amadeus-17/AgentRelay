@@ -21,6 +21,7 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onCreate(Bundle state) {
         registerPlugin(GatewayClientPlugin.class);
+        registerPlugin(RelayClipboard.class);
         registerPlugin(RelayButler.class);
         registerPlugin(BackgroundNotificationsPlugin.class);
         registerPlugin(SystemAppearancePlugin.class);

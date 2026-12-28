@@ -79,6 +79,8 @@ export interface ThreadSummaryModel {
 }
 
 export interface ChatMessageModel {
+  /** Codex commentary and partial answers are not the final response. */
+  progressOnly?: boolean;
   delivery?: 'sending' | 'accepted' | 'queued' | 'failed' | 'uncertain';
   images?: HistoryImageSource[];
   questionHistory?: { groupId: string; questions: Array<{ title: string; options: string[] | null; answer?: string; open: boolean }> };

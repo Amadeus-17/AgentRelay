@@ -10,6 +10,25 @@ export type HistoryRow =
 
 const timeGap = 30 * 60 * 1000;
 
+/** Pick the last answer per Codex turn, even when earlier rows are off-screen.
+ * Claude and Antigravity expose separate messages without turn IDs. */
+export function replyCopyKeys(messages: ChatMessageModel[], activeTurnId?: string): Set<string> {
+  const keys = new Set<string>();
+  const turns = new Set<string>();
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i]!;
+    if (message.kind !== 'assistant' || message.progressOnly) continue;
+    if (message.turnId) {
+      if (message.turnId === activeTurnId || turns.has(message.turnId)) continue;
+      turns.add(message.turnId);
+    }
+    if (!message.streaming && message.status !== 'inProgress' && !message.questionHistory && message.text.trim()) {
+      keys.add(message.key);
+    }
+  }
+  return keys;
+}
+
 export function thinkingGroupLabel(items: ChatMessageModel[]): string {
   const count = `思考 ${items.length} 次`;
   let seconds = 0;

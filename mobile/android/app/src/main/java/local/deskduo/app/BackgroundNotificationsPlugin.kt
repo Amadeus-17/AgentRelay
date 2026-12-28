@@ -40,10 +40,12 @@ class BackgroundNotificationsPlugin : Plugin() {
         val session = runCatching { sessions.session() }.getOrNull()
         val reply = JSObject()
         if (target != null && session != null && target.gateway == session.origin) {
-            reply.put("target", JSObject()
+            val targetJson = JSObject()
                 .put("gateway", displayedGateway(session))
                 .put("provider", target.provider)
-                .put("conversationId", target.conversationId))
+                .put("conversationId", target.conversationId)
+            target.scope?.let { targetJson.put("scope", it) }
+            reply.put("target", targetJson)
         }
         call.resolve(reply)
     }

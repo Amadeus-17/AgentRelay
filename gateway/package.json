@@ -1,18 +1,18 @@
 {
   "name": "codex-remote",
-  "version": "0.7.5",
+  "version": "0.7.8",
   "private": true,
   "type": "module",
-  "description": "AgentRelay Windows gateway for Codex Desktop, Antigravity and Claude Code CLI.",
+  "description": "AgentRelay Windows gateway for paired Android devices, with Codex, Antigravity, Claude and RelayButler.",
   "license": "MIT",
   "author": "CoralFlower325",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/CoralFlower325/Codex-remote.git"
+    "url": "git+https://github.com/QianLei31/AgentRelay.git"
   },
-  "homepage": "https://github.com/CoralFlower325/Codex-remote#readme",
+  "homepage": "https://github.com/QianLei31/AgentRelay#readme",
   "bugs": {
-    "url": "https://github.com/CoralFlower325/Codex-remote/issues"
+    "url": "https://github.com/QianLei31/AgentRelay/issues"
   },
   "scripts": {
     "postinstall": "node scripts/prepare-terminal.mjs",
@@ -33,7 +33,6 @@
     "setup:windows": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/setup-windows.ps1",
     "install-task:windows": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/install-task-windows.ps1",
     "uninstall-task:windows": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/install-task-windows.ps1 -Unregister",
-    "tunnel:windows": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/cloudflared-tunnel-windows.ps1",
     "manager:install": "npm --prefix desktop ci",
     "manager:build": "tsc -p tsconfig.manager.json && node scripts/build-manager.mjs",
     "manager": "npm run manager:build && npm --prefix desktop start --",

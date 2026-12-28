@@ -71,7 +71,7 @@ function messageModels(messages: CodexMessage[], activeTurn: string | null, ques
     if (cached && cached.activeTurn === activeTurn && cached.last === last && cached.question === question && cached.automated === automated) return cached.result;
     const result = (() : ChatMessageModel | ChatMessageModel[] => {
     const at = message.startedAtMs ?? message.completedAtMs;
-    const meta = { turnId: message.turnId, status: message.activity?.status ??
+    const meta = { turnId: message.turnId, ...(message.progressOnly ? { progressOnly: true } : {}), status: message.activity?.status ??
       (message.completed ? 'completed' : message.turnId === activeTurn ? 'inProgress' : undefined) };
     if (message.kind === 'activity' && message.label === '思考摘要') {
       const seconds = message.durationMs === undefined ? undefined : message.durationMs / 1000;

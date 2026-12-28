@@ -11,19 +11,97 @@ import type { ClaudeStatus, ClaudeModels, ClaudeProject, ClaudeConversationPage,
 import type { PreviewSanitizedNulls } from '../../gateway/src/shared/file-preview';
 import type { UsageDetail, UsageSummary } from '../../gateway/src/shared/local-usage';
 import type {
+  ButlerAmbiguousCandidate,
+  ButlerAmbiguousCandidateStatus,
   ButlerAskPayload,
+  ButlerBindingSuggestion,
   ButlerCapabilities,
+  ButlerIndexStats,
+  ButlerLifecycleState,
+  ButlerMemoryAliasAction,
+  ButlerMemoryAliasPayload,
+  ButlerMemoryBinding,
+  ButlerMemoryClearScope,
+  ButlerMemoryConfirm,
+  ButlerMemoryFact,
+  ButlerMemoryFactAction,
+  ButlerMemoryFactCategory,
+  ButlerMemoryFactPayload,
+  ButlerMemoryMutationResponse,
+  ButlerMemorySnapshot,
+  ButlerNeedsMeCategory,
+  ButlerProgressFrame,
+  ButlerRadarDigest,
+  ButlerRadarItem,
+  ButlerRadarSnapshot,
   ButlerStatusResponse,
+  ButlerTaskCancelPayload,
+  ButlerTaskSummary,
   ButlerVerifyResponse,
   ButlerVerifyTarget,
+  ButlerWatchAckPayload,
+  ButlerWatchFrame,
+  ButlerWatchMutePayload,
+  ButlerWatchMutationResponse,
+  ButlerWatchPayload,
+  ButlerWatchRemovePayload,
+  ButlerWatchSuggestion,
+  ButlerWatchTrigger,
+} from './ui/butler/protocol';
+import {
+  buildButlerMemoryAliasPayload,
+  buildButlerMemoryClearPayload,
+  buildButlerMemoryFactPayload,
+  buildButlerTaskCancelPayload,
+  buildButlerWatchAckPayload,
+  buildButlerWatchMutePayload,
+  buildButlerWatchPayload,
+  buildButlerWatchRemovePayload,
+  isValidButlerRequestId,
+  normalizeButlerMemoryResponse,
+  normalizeButlerRadarResponse,
+  normalizeButlerTasksResponse,
+  parseButlerProgressFrame,
+  parseButlerWatchFrame,
 } from './ui/butler/protocol';
 
 export type {
+  ButlerAmbiguousCandidate,
+  ButlerAmbiguousCandidateStatus,
   ButlerAskPayload,
+  ButlerBindingSuggestion,
   ButlerCapabilities,
+  ButlerIndexStats,
+  ButlerLifecycleState,
+  ButlerMemoryAliasAction,
+  ButlerMemoryAliasPayload,
+  ButlerMemoryBinding,
+  ButlerMemoryClearScope,
+  ButlerMemoryConfirm,
+  ButlerMemoryFact,
+  ButlerMemoryFactAction,
+  ButlerMemoryFactCategory,
+  ButlerMemoryFactPayload,
+  ButlerMemoryMutationResponse,
+  ButlerMemorySnapshot,
+  ButlerNeedsMeCategory,
+  ButlerProgressFrame,
+  ButlerRadarDigest,
+  ButlerRadarItem,
+  ButlerRadarSnapshot,
   ButlerStatusResponse,
+  ButlerTaskCancelPayload,
+  ButlerTaskSummary,
   ButlerVerifyResponse,
   ButlerVerifyTarget,
+  ButlerWatchAckPayload,
+  ButlerWatchFrame,
+  ButlerWatchMutePayload,
+  ButlerWatchMutationResponse,
+  ButlerWatchPayload,
+  ButlerWatchRemovePayload,
+  ButlerWatchSuggestion,
+  ButlerWatchTrigger,
 };
 
 export interface AntigravityCapabilities {
@@ -356,15 +434,51 @@ export interface ButlerBridgeSource {
 }
 
 export type ButlerBridgeAskResponse =
-  | { kind: 'draft'; index: number; text: string; options: ButlerBridgeSource[]; attach?: number[]; why?: string; conflict?: string }
-  | { kind: 'reply'; reply: string; sources?: ButlerBridgeSource[]; viewId?: string }
+  | {
+      kind: 'draft';
+      index: number;
+      text: string;
+      options: ButlerBridgeSource[];
+      attach?: number[];
+      why?: string;
+      conflict?: string;
+      taskId?: string;
+      resolvedVia?: string;
+      bindingReason?: string;
+    }
+  | {
+      kind: 'reply';
+      reply: string;
+      code?: string;
+      sources?: ButlerBridgeSource[];
+      secondarySources?: ButlerBridgeSource[];
+      ambiguousCandidates?: ButlerAmbiguousCandidate[];
+      unsyncedScope?: unknown;
+      unverifiedPrimaryNotice?: unknown;
+      bindingSuggestion?: ButlerBindingSuggestion;
+      memoryConfirm?: ButlerMemoryConfirm;
+      watchSuggestion?: ButlerWatchSuggestion;
+      taskId?: string;
+      viewId?: string;
+    }
   | { kind: 'sync'; count: number; missing?: string[] };
 
 export interface RelayButlerPlugin {
   ask(v: { mode: 'status'; gateway: string }): Promise<ButlerStatusResponse>;
   ask(v: { mode: 'clear'; gateway: string }): Promise<{ ok: boolean }>;
-  ask(v: { mode: 'sync'; gateway: string }): Promise<{ kind: 'sync'; count: number; missing?: string[] }>;
+  ask(v: { mode: 'sync'; gateway: string; requestId?: string }): Promise<{ kind: 'sync'; count: number; missing?: string[] }>;
   ask(v: { mode: 'verify'; gateway: string; target: ButlerVerifyTarget }): Promise<ButlerVerifyResponse>;
+  ask(v: { mode: 'memory'; gateway: string }): Promise<unknown>;
+  ask(v: { mode: 'memory_alias'; gateway: string } & ButlerMemoryAliasPayload): Promise<ButlerMemoryMutationResponse>;
+  ask(v: { mode: 'memory_fact'; gateway: string } & ButlerMemoryFactPayload): Promise<ButlerMemoryMutationResponse>;
+  ask(v: { mode: 'memory_clear'; gateway: string; scope: ButlerMemoryClearScope }): Promise<{ ok: boolean; scope?: ButlerMemoryClearScope }>;
+  ask(v: { mode: 'radar'; gateway: string }): Promise<unknown>;
+  ask(v: { mode: 'watch'; gateway: string } & ButlerWatchPayload): Promise<ButlerWatchMutationResponse>;
+  ask(v: { mode: 'watch_remove'; gateway: string } & ButlerWatchRemovePayload): Promise<ButlerWatchMutationResponse>;
+  ask(v: { mode: 'watch_ack'; gateway: string } & ButlerWatchAckPayload): Promise<ButlerWatchMutationResponse>;
+  ask(v: { mode: 'watch_mute'; gateway: string } & ButlerWatchMutePayload): Promise<ButlerWatchMutationResponse>;
+  ask(v: { mode: 'tasks'; gateway: string }): Promise<unknown>;
+  ask(v: { mode: 'task_cancel'; gateway: string } & ButlerTaskCancelPayload): Promise<{ ok: boolean; taskId?: string }>;
   ask(v: ButlerAskPayload): Promise<ButlerBridgeAskResponse>;
   prepare(): Promise<void>;
   release(): Promise<void>;
@@ -386,12 +500,143 @@ export function butlerAsk(payload: ButlerAskPayload): Promise<ButlerBridgeAskRes
   return relayButler.ask(payload);
 }
 
-export function butlerSync(origin: string): Promise<{ kind: 'sync'; count: number; missing?: string[] }> {
-  return relayButler.ask({ mode: 'sync', gateway: origin });
+export function butlerSync(origin: string, requestId?: string): Promise<{ kind: 'sync'; count: number; missing?: string[] }> {
+  return relayButler.ask({
+    mode: 'sync',
+    gateway: origin,
+    ...(isValidButlerRequestId(requestId) ? { requestId } : {}),
+  });
 }
 
 export function butlerClear(origin: string): Promise<{ ok: boolean }> {
   return relayButler.ask({ mode: 'clear', gateway: origin });
+}
+
+export async function butlerMemory(origin: string): Promise<ButlerMemorySnapshot> {
+  const raw = await relayButler.ask({ mode: 'memory', gateway: origin });
+  return normalizeButlerMemoryResponse(raw);
+}
+
+export function butlerMemoryAlias(
+  origin: string,
+  payload: ButlerMemoryAliasPayload,
+): Promise<ButlerMemoryMutationResponse> {
+  const clean = buildButlerMemoryAliasPayload(payload);
+  return relayButler.ask({ mode: 'memory_alias', gateway: origin, ...clean });
+}
+
+export function butlerMemoryFact(
+  origin: string,
+  payload: ButlerMemoryFactPayload,
+): Promise<ButlerMemoryMutationResponse> {
+  const clean = buildButlerMemoryFactPayload(payload);
+  return relayButler.ask({ mode: 'memory_fact', gateway: origin, ...clean });
+}
+
+export function butlerMemoryClear(
+  origin: string,
+  scope: ButlerMemoryClearScope,
+): Promise<{ ok: boolean; scope?: ButlerMemoryClearScope }> {
+  const clean = buildButlerMemoryClearPayload(scope);
+  return relayButler.ask({ mode: 'memory_clear', gateway: origin, scope: clean.scope });
+}
+
+export async function butlerRadar(origin: string): Promise<ButlerRadarSnapshot> {
+  const raw = await relayButler.ask({ mode: 'radar', gateway: origin });
+  return normalizeButlerRadarResponse(raw);
+}
+
+export function butlerWatch(
+  origin: string,
+  payload: ButlerWatchPayload,
+): Promise<ButlerWatchMutationResponse> {
+  const clean = buildButlerWatchPayload(payload);
+  return relayButler.ask({ mode: 'watch', gateway: origin, ...clean });
+}
+
+export function butlerWatchRemove(
+  origin: string,
+  payload: ButlerWatchRemovePayload,
+): Promise<ButlerWatchMutationResponse> {
+  const clean = buildButlerWatchRemovePayload(payload);
+  return relayButler.ask({ mode: 'watch_remove', gateway: origin, ...clean });
+}
+
+export function butlerWatchAck(
+  origin: string,
+  payload: ButlerWatchAckPayload,
+): Promise<ButlerWatchMutationResponse> {
+  const clean = buildButlerWatchAckPayload(payload);
+  return relayButler.ask({ mode: 'watch_ack', gateway: origin, ...clean });
+}
+
+export function butlerWatchMute(
+  origin: string,
+  payload: ButlerWatchMutePayload,
+): Promise<ButlerWatchMutationResponse> {
+  const clean = buildButlerWatchMutePayload(payload);
+  return relayButler.ask({ mode: 'watch_mute', gateway: origin, ...clean });
+}
+
+export async function butlerTasks(origin: string): Promise<ButlerTaskSummary[]> {
+  const raw = await relayButler.ask({ mode: 'tasks', gateway: origin });
+  return normalizeButlerTasksResponse(raw);
+}
+
+export function butlerTaskCancel(
+  origin: string,
+  payload: ButlerTaskCancelPayload,
+): Promise<{ ok: boolean; taskId?: string }> {
+  const clean = buildButlerTaskCancelPayload(payload);
+  return relayButler.ask({ mode: 'task_cancel', gateway: origin, ...clean });
+}
+
+export function subscribeButlerProgress(
+  onProgress: (frame: ButlerProgressFrame) => void,
+): () => void {
+  let active = true;
+  let handle: PluginListenerHandle | undefined;
+  void Promise.resolve(
+    gateway.addListener('chatFrame', ({ frame }) => {
+      if (!active || typeof frame !== 'string') return;
+      const parsed = parseButlerProgressFrame(frame);
+      if (parsed) onProgress(parsed);
+    }),
+  ).then(listener => {
+    if (!active) {
+      void listener.remove().catch(() => {});
+    } else {
+      handle = listener;
+    }
+  }).catch(() => {});
+  return () => {
+    active = false;
+    if (handle) void handle.remove().catch(() => {});
+  };
+}
+
+export function subscribeButlerWatch(
+  onWatch: (frame: ButlerWatchFrame) => void,
+): () => void {
+  let active = true;
+  let handle: PluginListenerHandle | undefined;
+  void Promise.resolve(
+    gateway.addListener('chatFrame', ({ frame }) => {
+      if (!active || typeof frame !== 'string') return;
+      const parsed = parseButlerWatchFrame(frame);
+      if (parsed) onWatch(parsed);
+    }),
+  ).then(listener => {
+    if (!active) {
+      void listener.remove().catch(() => {});
+    } else {
+      handle = listener;
+    }
+  }).catch(() => {});
+  return () => {
+    active = false;
+    if (handle) void handle.remove().catch(() => {});
+  };
 }
 const native = Capacitor.getPlatform() === 'android';
 export const antigravityNewChatKey = (origin: string) => 'deskduo:antigravity-new-chat:' + origin;

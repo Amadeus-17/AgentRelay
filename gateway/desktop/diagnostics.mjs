@@ -5,25 +5,11 @@ import { fileURLToPath } from 'node:url';
 import { commandEnvironment, control, serviceStatus, portListening } from './controller.mjs';
 import { cleanOutput } from './update-progress.mjs';
 import { run } from './process.mjs';
-import { repairMacTunnel } from './macos-tunnel.mjs';
-import { controlSshTunnel } from './ssh-tunnel.mjs';
 
-export async function repairControl(info, target, execute = run, platform = process.platform, selectedTunnel) {
-  if (!['Server', 'Tunnel', 'SshTunnel'].includes(target)) throw new Error('未知修复目标。');
+export async function repairControl(info, target, execute = run, platform = process.platform) {
+  if (target !== 'Server') throw new Error('未知修复目标。');
   const status = await serviceStatus(info, execute, platform);
   if (status.conflict || !status.running || !status.enabled) throw new Error('请先确认服务归属并开启 Remote。');
-  if (target === 'SshTunnel') {
-    await controlSshTunnel(info, 'Repair', execute, platform);
-    return;
-  }
-  if (target === 'Tunnel' && platform === 'darwin') {
-    if (!selectedTunnel) throw new Error('请先选择并确认要修复的 Cloudflare 服务。');
-    await repairMacTunnel(selectedTunnel, execute);
-    return;
-  }
-  if (target === 'Tunnel' && !status.tunnelManaged) {
-    throw new Error('此隧道由外部工具管理，请在原管理工具中处理。');
-  }
   if (platform === 'win32') {
     const script = fileURLToPath(new URL('./repair-windows.ps1', import.meta.url))
       .replace(/([\\/])app\.asar([\\/])/, '$1app.asar.unpacked$2');
@@ -44,14 +30,12 @@ export async function repairControl(info, target, execute = run, platform = proc
 }
 
 export async function readDiagnosticLogs(info, kind) {
-  if (!['Server', 'Tunnel', 'SshTunnel'].includes(kind)) throw new Error('未知日志类型。');
+  if (kind !== 'Server') throw new Error('未知日志类型。');
   let env = {};
   try { env = parseEnv(await fs.readFile(path.join(info.root, '.env'), 'utf8')); }
   catch (error) { if (error.code !== 'ENOENT') throw error; }
   const data = path.resolve(info.root, env.DATA_DIR?.trim() || 'data');
-  const names = kind === 'Tunnel' ? ['cloudflared.log']
-    : kind === 'SshTunnel' ? ['ssh-tunnel.log', 'ssh-tunnel-ssh.log']
-    : ['server.err.log', 'server.out.log', 'codex-remote.err.log', 'codex-remote.out.log'];
+  const names = ['server.err.log', 'server.out.log', 'codex-remote.err.log', 'codex-remote.out.log'];
   const parts = [];
   for (const name of names) {
     let file;
