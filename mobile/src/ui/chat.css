@@ -28,8 +28,18 @@
 .dd-reply-typing { white-space: pre-wrap; }
 .dd-system-message { margin: 3px 0; text-align: center; font-size: 13.5px; line-height: 22px;
   color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.dd-composer-row .dd-observed-model { min-width: 0; max-width: 75%; height: auto; min-height: 34px; padding-block: 4px; }
-.dd-composer-row .dd-observed-model > span { overflow: visible; white-space: normal; overflow-wrap: anywhere; line-height: 1.3; }
+.dd-composer-model-row {
+  display: flex; align-items: center; gap: 6px; margin-top: 6px; min-width: 0;
+}
+.dd-composer-model-row .dd-observed-model {
+  min-width: 0; max-width: 100%; height: 30px; padding: 0 10px; flex: 0 1 auto;
+}
+.dd-composer-model-row .dd-observed-model > span {
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; line-height: 1.2;
+}
+.dd-composer-model-row .dd-observed-effort {
+  flex: 0 0 auto; height: 30px; padding: 0 10px; white-space: nowrap;
+}
 .dd-usage-observed { display: flex; flex-wrap: wrap; gap: 3px 8px; font-size: 14.5px; }
 .dd-usage-metrics {
   display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; margin: 10px 0 0;
@@ -107,13 +117,25 @@
 .dd-user-images { display: flex; flex-wrap: wrap; gap: 5px; max-width: 100%; }
 .dd-user-images img { width: min(160px, 100%); height: 112px; object-fit: contain; border-radius: 8px; background: var(--bg); }
 
-.dd-composer-row .dd-model-control { position: relative; height: auto; min-height: 36px; min-width: 0; max-width: 42vw;
-  flex: 0 1 auto; gap: 3px; padding: 4px 7px; color: var(--muted); font-size: var(--dd-detail-size); }
-.dd-composer-row .dd-model-control > span { overflow: visible; white-space: normal; overflow-wrap: anywhere; line-height: 1.3; }
-.dd-composer-row .dd-model-control[data-choice=effort] { flex-shrink: 0; }
-.dd-composer-row .dd-model-control[data-choice=effort] > span { white-space: nowrap; }
+.dd-composer-model-row .dd-model-control {
+  position: relative; height: 30px; min-width: 0; max-width: 100%;
+  flex: 0 1 auto; gap: 4px; padding: 0 10px; color: var(--muted); font-size: 13px; white-space: nowrap;
+}
+.dd-composer-model-row .dd-model-control > span {
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; line-height: 1.2;
+}
+.dd-composer-model-row .dd-model-control[data-choice=effort] { flex: 0 0 auto; }
+.dd-composer-row .dd-round,
+.dd-composer-row .dd-upload-file,
+.dd-composer-row .dd-slash-trigger,
+.dd-composer-row .dd-ref-trigger {
+  flex: 0 0 auto; height: 34px; min-width: 34px; justify-content: center; white-space: nowrap;
+}
+.dd-composer-row .dd-upload-file { width: 34px; padding: 0; }
+.dd-composer-row .dd-ref-trigger { padding: 0 9px; gap: 4px; font-size: 12.5px; }
+.dd-composer-row .dd-ref-trigger > span { white-space: nowrap; }
 @media (max-width: 360px) {
-  .dd-chat .dd-composer-row { gap: 3px; }
+  .dd-chat .dd-composer-row { gap: 5px; }
 }
 .dd-model-control > svg { flex: 0 0 auto; }
 .dd-model-control:focus-within { outline: 2px solid #93c5fd; outline-offset: 2px; }
@@ -217,23 +239,15 @@
 .dd-app .dd-voice-bar button:disabled, .dd-app .dd-voice-mic:disabled { opacity: .52; }
 @media (max-width: 375px) {
   .dd-app .dd-voice-tabs button { font-size: 12px; padding-inline: 6px; }
-  .dd-app .dd-composer-row .dd-mini { min-width: 0; padding-inline: 4px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .dd-voice-wave i, .dd-app .dd-voice-mic, .dd-app .dd-voice-bar button { transition: none; }
   .dd-voice-tabs button:first-child[aria-pressed=true] { animation: none; }
 }
 .dd-composer-row .dd-send { flex: none; }
-.dd-composer-row:has(.dd-slash-trigger) .dd-model-control {
-  flex-shrink: 1; padding-inline: 5px; gap: 2px;
-}
-.dd-composer-row:has(.dd-slash-trigger) .dd-model-control > span { white-space: normal; text-wrap: balance; }
-@media (max-width: 360px) {
-  .dd-composer-row:has(.dd-slash-trigger) .dd-model-control { font-size: 12.5px; padding-inline: 3px; gap: 1px; }
-}
 .dd-app .dd-slash-trigger {
-  flex: 0 0 32px; justify-content: center; height: 34px; padding: 0;
-  font: 600 18px var(--mono); color: var(--muted);
+  flex: 0 0 34px; justify-content: center; height: 34px; padding: 0;
+  font: 600 17px var(--mono); color: var(--muted);
 }
 .dd-app .dd-slash-trigger[aria-expanded=true] { color: var(--text); background: var(--accent-soft); border-color: var(--accent); }
 .dd-slash-menu {

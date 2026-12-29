@@ -4,7 +4,7 @@ import { lstat, mkdir, open, readdir, readFile, realpath, rename, writeFile } fr
 import os from 'node:os';
 import path from 'node:path';
 import { parentPort, workerData } from 'node:worker_threads';
-import { addUsage, emptyUsage, type UsageBucket, type UsageProject, type UsageTool } from '../shared/local-usage.js';
+import { addUsage, emptyUsage, hourMs, totalTokens, usageHours, type UsageBucket, type UsageConversation, type UsageProject, type UsageTool } from '../shared/local-usage.js';
 import { readCatalogue } from './providers/antigravity/catalog.js';
 import { defaultConfigPath, installationEnabled, loadConfig } from './providers/antigravity/state.js';
 import { newUsageFile, observeUsageLine, projectFromCwd, type UsageFileState } from './local-usage-parser.js';
@@ -98,28 +98,79 @@ async function readFileUsage(source: Source, previous?: FileCache): Promise<File
     checkpoint: await checkpoint(source.file, offset), state, ...(source.conversation ? { conversation: source.conversation } : {}) };
 }
 
-async function projectDirectory(): Promise<Map<string, UsageProject>> {
+type AntigravityMeta = { project: UsageProject; title?: string };
+
+async function antigravityDirectory(): Promise<Map<string, AntigravityMeta>> {
   const configPath = defaultConfigPath();
   if (!configPath) return new Map();
   const config = await loadConfig(configPath).catch(() => undefined);
   if (!config || !await installationEnabled(config)) return new Map();
   const { items } = await readCatalogue(config);
-  return new Map([...items].map(([id, { project }]) => {
+  return new Map([...items].map(([id, { project, title }]) => {
     const single = project.workspaces?.length === 1 ? project.workspaces[0]
       : project.workspaces?.length ? undefined : project.workspace;
     // A workspace used from both tools should occupy one project segment.
-    return [id, single ? projectFromCwd(single) : { id: 'ag-' + project.id, name: project.name }];
+    const resolvedProject = single ? projectFromCwd(single) : { id: 'ag-' + project.id, name: project.name };
+    const cleanTitle = typeof title === 'string' && title.trim() ? title.trim().slice(0, 140) : undefined;
+    return [id, { project: resolvedProject, ...(cleanTitle ? { title: cleanTitle } : {}) }];
   }));
+}
+
+async function readCodexTitles(codexSessionsDir: string): Promise<Map<string, string>> {
+  const indexPath = path.join(path.dirname(codexSessionsDir), 'session_index.jsonl');
+  const titles = new Map<string, string>();
+  try {
+    const stat = await existing(indexPath);
+    if (!stat?.isFile() || stat.size > 16 * chunkBytes) return titles;
+    const raw = await readFile(indexPath, 'utf8');
+    for (const line of raw.split('\n')) {
+      if (!line.trim()) continue;
+      try {
+        const row = JSON.parse(line) as { id?: unknown; thread_name?: unknown };
+        if (typeof row.id === 'string' && row.id && typeof row.thread_name === 'string' && row.thread_name.trim()) {
+          titles.set(row.id, row.thread_name.trim().slice(0, 140));
+        }
+      } catch { /* ignore malformed line */ }
+    }
+  } catch { /* optional index */ }
+  return titles;
+}
+
+function conversationIdFor(file: FileCache): string | undefined {
+  if (file.tool === 'antigravity') return file.conversation;
+  if (file.state.session) return file.state.session;
+  const match = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i.exec(path.basename(file.file));
+  return match?.[1];
 }
 
 export class LocalUsageScanner {
   private cache: Cache = { version, files: {}, updatedAt: null };
   private projects = new Map<string, UsageProject>();
+  private agTitles = new Map<string, string>();
+  private codexTitles = new Map<string, string>();
+  private readonly customProjects: boolean;
 
   constructor(private readonly directory: string, private readonly codex: string, private readonly antigravity: string,
-    private readonly readProjects = projectDirectory) {}
+    private readonly readProjects?: () => Promise<Map<string, UsageProject>>) {
+    this.customProjects = Boolean(readProjects);
+  }
 
   private get file() { return path.join(this.directory, 'local-usage-v1.json'); }
+
+  private async refreshMeta() {
+    if (this.customProjects && this.readProjects) {
+      const next = await this.readProjects().catch(() => undefined);
+      if (next?.size) this.projects = next;
+    } else {
+      const meta = await antigravityDirectory().catch(() => undefined);
+      if (meta?.size) {
+        this.projects = new Map([...meta].map(([id, entry]) => [id, entry.project]));
+        this.agTitles = new Map([...meta].flatMap(([id, entry]) => entry.title ? [[id, entry.title] as [string, string]] : []));
+      }
+    }
+    const codexNames = await readCodexTitles(this.codex).catch(() => undefined);
+    if (codexNames?.size) this.codexTitles = codexNames;
+  }
 
   async load() {
     try {
@@ -128,28 +179,80 @@ export class LocalUsageScanner {
       const saved = JSON.parse(await readFile(this.file, 'utf8')) as Cache;
       if (saved.version === version && saved.files && typeof saved.files === 'object') this.cache = saved;
     } catch { /* A damaged derived cache can be rebuilt from the original logs. */ }
-    this.projects = await this.readProjects().catch(() => new Map());
+    await this.refreshMeta();
   }
 
   snapshot() {
     const combined = new Map<string, UsageBucket>();
+    const conversations = new Map<string, UsageConversation>();
+    const conversationHours = new Map<string, UsageConversation & { hour: number }>();
+    const cutoff = Date.now() - (usageHours + 48) * hourMs;
     for (const file of Object.values(this.cache.files)) {
       const project = file.tool === 'codex' ? projectFromCwd(file.state.cwd) :
         this.projects.get(file.conversation ?? '') ?? { id: 'ag-unassigned', name: '未归类' };
+      const conversationId = conversationIdFor(file);
+      const title = conversationId
+        ? (file.tool === 'codex' ? this.codexTitles.get(conversationId) : this.agTitles.get(conversationId))
+        : undefined;
       for (const { hour, model, counts } of Object.values(file.state.buckets)) {
         if (!counts.calls && !counts.turns) continue;
         const key = `${hour}\0${file.tool}\0${project.id}\0${model ?? ''}`;
         const current = combined.get(key);
         if (current) addUsage(current, counts);
         else combined.set(key, { hour, tool: file.tool, project, model, ...counts });
+
+        if (!conversationId) continue;
+        const convKey = `${file.tool}\0${conversationId}`;
+        const updatedAt = Math.max(file.mtime || 0, hour);
+        const existingConv = conversations.get(convKey);
+        if (existingConv) {
+          addUsage(existingConv, counts);
+          if (updatedAt > existingConv.updatedAt) existingConv.updatedAt = updatedAt;
+          if (!existingConv.title && title) existingConv.title = title;
+        } else {
+          conversations.set(convKey, {
+            conversationId,
+            tool: file.tool,
+            ...(title ? { title } : {}),
+            project,
+            updatedAt,
+            ...addUsage(emptyUsage(), counts),
+          });
+        }
+        if (hour >= cutoff) {
+          const hourKey = `${hour}\0${convKey}`;
+          const existingHour = conversationHours.get(hourKey);
+          if (existingHour) {
+            addUsage(existingHour, counts);
+            if (updatedAt > existingHour.updatedAt) existingHour.updatedAt = updatedAt;
+          } else {
+            conversationHours.set(hourKey, {
+              hour,
+              conversationId,
+              tool: file.tool,
+              ...(title ? { title } : {}),
+              project,
+              updatedAt,
+              ...addUsage(emptyUsage(), counts),
+            });
+          }
+        }
       }
     }
-    return { updatedAt: this.cache.updatedAt, buckets: [...combined.values()] };
+    const ranked = [...conversations.values()]
+      .filter(row => totalTokens(row) > 0)
+      .sort((a, b) => totalTokens(b) - totalTokens(a) || b.updatedAt - a.updatedAt)
+      .slice(0, 120);
+    return {
+      updatedAt: this.cache.updatedAt,
+      buckets: [...combined.values()],
+      conversations: ranked,
+      conversationHours: [...conversationHours.values()],
+    };
   }
 
   async scan(progress = () => {}) {
-    const nextProjects = await this.readProjects().catch(() => undefined);
-    if (nextProjects?.size) this.projects = nextProjects;
+    await this.refreshMeta();
     const scopes: Array<[UsageTool, string]> = [['codex', this.codex], ['antigravity', this.antigravity]];
     let changed = false;
     let lastProgress = Date.now();

@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { expect, it } from 'vitest';
 import { LocalUsageScanner } from './local-usage-worker.js';
-import { summarizeUsage } from './local-usage.js';
+import { rangeConversations, summarizeUsage } from './local-usage.js';
 
 const at = '2026-12-03T02:55:00.000Z';
 const later = '2026-12-03T03:10:00.000Z';
@@ -74,5 +74,53 @@ it('deduplicates repeated legacy samples and treats Antigravity cache reads as p
     });
     expect(scanner.snapshot().buckets.filter(bucket => bucket.tool === 'antigravity').every(bucket =>
       bucket.project.name === 'Antigravity project' && (bucket.model === 'test-ag' || bucket.calls === 0))).toBe(true);
+  } finally { await rm(root, { force: true, recursive: true }); }
+});
+
+it('aggregates per-conversation token usage with Codex titles and supports daily range filtering', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'relay-usage-conv-'));
+  try {
+    const codexHome = path.join(root, 'codex');
+    const sessions = path.join(codexHome, 'sessions');
+    const ag = path.join(root, 'brain');
+    const agChat = '7a827920-1111-4222-8333-111111111112';
+    const folder = path.join(ag, agChat, '.system_generated', 'logs');
+    await mkdir(sessions, { recursive: true });
+    await mkdir(folder, { recursive: true });
+    const nowIso = new Date().toISOString();
+    const hourFloor = Math.floor(Date.parse(nowIso) / 3_600_000) * 3_600_000;
+    await writeFile(path.join(codexHome, 'session_index.jsonl'),
+      JSON.stringify({ id: chat, thread_name: 'Codex Heavy Thread' }) + '\n');
+    await writeFile(path.join(sessions, `rollout-${chat}.jsonl`), rows(
+      line('session_meta', { id: chat, cwd: 'D:\\work\\alpha' }, nowIso),
+      line('event_msg', { type: 'task_started', turn_id: 'turn-1' }, nowIso),
+      line('token_usage_record', {
+        thread_id: chat, response_id: 'resp-1', turn_id: 'turn-1',
+        usage: { input_tokens: 1000, cached_input_tokens: 600, output_tokens: 200 }
+      }, nowIso),
+    ));
+    await writeFile(path.join(folder, 'transcript.jsonl'), rows(
+      { type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', step_index: 1, created_at: nowIso, content: '<USER_REQUEST>hi' },
+      { type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', step_index: 2, created_at: nowIso, model: 'gemini',
+        input_tokens: 300, cache_read_tokens: 200, output_tokens: 50 },
+    ));
+    const scanner = new LocalUsageScanner(path.join(root, 'cache'), sessions, ag,
+      async () => new Map([[agChat, { id: 'p-ag', name: 'AG Project' }]]));
+    await scanner.scan();
+    const snap = scanner.snapshot();
+    expect(snap.conversations).toHaveLength(2);
+    expect(snap.conversations[0]).toMatchObject({
+      conversationId: chat, tool: 'codex', title: 'Codex Heavy Thread',
+      grossInput: 1000, cachedInput: 600, output: 200, turns: 1,
+    });
+    expect(snap.conversations[1]).toMatchObject({
+      conversationId: agChat, tool: 'antigravity',
+      grossInput: 500, cachedInput: 200, output: 50, turns: 1,
+    });
+    const summary = summarizeUsage({ ...snap, status: 'ready' });
+    expect(summary.conversations?.map(c => c.tool)).toEqual(['codex', 'antigravity']);
+    const daily = rangeConversations(snap.conversationHours, hourFloor, hourFloor + 3_600_000);
+    expect(daily.map(c => c.conversationId)).toEqual([chat, agChat]);
+    expect(rangeConversations(snap.conversationHours, hourFloor + 7_200_000, hourFloor + 10_800_000)).toEqual([]);
   } finally { await rm(root, { force: true, recursive: true }); }
 });

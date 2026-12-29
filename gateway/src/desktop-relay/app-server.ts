@@ -120,7 +120,7 @@ function ensureHost(): typeof activeHost {
 async function getAppServer(): Promise<NativeAppServer | null> {
   if (activeService) return activeService;
   if (connecting) return connecting;
-  const gen = ++generation;
+  const gen = generation;
   connecting = Promise.resolve().then(async () => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
@@ -250,6 +250,9 @@ async function syncManagerRequests(onEvent: (event: ManagerRelayEvent) => void):
     cleanupManager();
     const manager = typeof rawManager.dup === 'function' ? rawManager.dup() : rawManager;
     managerCleanup.push(() => disposeQuietly(manager));
+    manager.onRpcBroken?.(() => {
+      if (!disposed && gen === generation) cleanupManager();
+    });
 
     const inFlight = new Set<string>();
     const rerun = new Set<string>();

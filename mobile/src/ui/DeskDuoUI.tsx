@@ -107,7 +107,9 @@ export function DeskDuoUI(props: DeskDuoUIProps) {
         onOpenConversation={ref => { setButlerOpen(false); onSelect(ref); }} />
     </Suspense>;
   } else if (statistics && !selected) {
-    body = <UsagePage origin={props.usageOrigin} usage={props.usage} onBack={() => setStatistics(false)} />;
+    body = <UsagePage origin={props.usageOrigin} usage={props.usage} threads={props.threads}
+      onOpenConversation={ref => { setStatistics(false); onSelect(ref); }}
+      onBack={() => setStatistics(false)} />;
   } else if (selected && chat && chatActions) {
     body = <Chat onSwitchConversation={conversationId => onSelect({ ...chat.thread.ref, conversationId })} chat={chat} actions={chatActions} link={link} agents={props.agents}
       threads={props.threads} onRefreshThreads={props.onRefreshThreads}

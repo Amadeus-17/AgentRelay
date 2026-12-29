@@ -643,6 +643,20 @@ function Conversation({ chat, onSwitchConversation, actions, link, agents, threa
             voice.edited(event.currentTarget.value);
             changeDraft(event.currentTarget.value);
           }} />
+        {(settings || (relayHost && !intro) || chat.model || chat.effort) && <div className="dd-composer-model-row">
+          {settings ? <>
+            <Choice name="模型" label={settings.modelLabel} disabled={Boolean(modelDisabled || settings.models.length < 2)}
+              onOpen={() => setPicker('model')} />
+            {settings.efforts.length >= 2 && <Choice name="推理强度" label={settings.effortLabel} disabled={modelDisabled}
+              onOpen={() => setPicker('effort')} />}
+          </> : <>
+            {relayHost && !intro ? <span className="dd-mini dd-observed-model"
+                title={chat.model ?? '模型未知'}>
+                <span>{chat.model ?? '模型未知'}</span>
+              </span> : chat.model && <span className="dd-mini dd-observed-model" title={chat.model}><span>{chat.model}</span></span>}
+            {chat.effort && <span className="dd-mini dd-observed-effort"><span>{chat.effort}</span></span>}
+          </>}
+        </div>}
         <div className="dd-composer-row">
           {actions.addImages && <>
             <input ref={imageInput} type="file" accept="image/*" multiple hidden onChange={async event => {
@@ -715,18 +729,6 @@ function Conversation({ chat, onSwitchConversation, actions, link, agents, threa
             <LinkChatIcon size={15} />
             {readAllRefs ? <span>全部</span> : selectedRefs.length > 0 ? <span>{selectedRefs.length}</span> : null}
           </button>}
-          {settings ? <>
-            <Choice name="模型" label={settings.modelLabel} disabled={Boolean(modelDisabled || settings.models.length < 2)}
-              onOpen={() => setPicker('model')} />
-            {settings.efforts.length >= 2 && <Choice name="推理强度" label={settings.effortLabel} disabled={modelDisabled}
-              onOpen={() => setPicker('effort')} />}
-          </> : <>
-            {relayHost && !intro ? <span className="dd-mini dd-observed-model"
-                title={chat.model ?? '模型未知'}>
-                <span>{chat.model ?? '模型未知'}</span>
-              </span> : chat.model && <span className="dd-mini"><span>{chat.model}</span></span>}
-            {chat.effort && <span className="dd-mini"><span>{chat.effort}</span></span>}
-          </>}
           <span className="dd-spacer" />
           {voice.mic}
           {(!running && caps.send || running && (caps.stop || caps.queue || caps.steer || directSend)) && <button type="button" className="dd-send" aria-label={primaryLabel}

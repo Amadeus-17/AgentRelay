@@ -1,8 +1,20 @@
 import { Worker } from 'node:worker_threads';
 import { Router } from 'express';
-import { addUsage, emptyUsage, hourMs, usageHours, type UsageBucket, type UsageHour, type UsageSummary } from '../shared/local-usage.js';
+import {
+  addUsage, emptyUsage, hourMs, totalTokens, usageHours,
+  type UsageBucket, type UsageConversation, type UsageHour, type UsageSummary
+} from '../shared/local-usage.js';
 
-type Message = { status: UsageSummary['status']; updatedAt: number | null; buckets: UsageBucket[] };
+export type ConversationHourRow = UsageConversation & { hour: number };
+type Message = {
+  status: UsageSummary['status'];
+  updatedAt: number | null;
+  buckets: UsageBucket[];
+  conversations?: UsageConversation[];
+  conversationHours?: ConversationHourRow[];
+};
+
+const MAX_SUMMARY_CONVERSATIONS = 100;
 
 export function summarizeUsage(message: Message, now = Date.now()): UsageSummary {
   const totals = emptyUsage();
@@ -18,7 +30,47 @@ export function summarizeUsage(message: Message, now = Date.now()): UsageSummary
     if (current) addUsage(current, bucket);
     else hours.set(bucket.hour, { hour: bucket.hour, ...addUsage(emptyUsage(), bucket) });
   }
-  return { status: message.status, updatedAt: message.updatedAt, totals, tools, hours: [...hours.values()].sort((a, b) => a.hour - b.hour) };
+  const conversations = message.conversations
+    ? [...message.conversations]
+      .filter(row => totalTokens(row) > 0)
+      .sort((a, b) => totalTokens(b) - totalTokens(a) || b.updatedAt - a.updatedAt)
+      .slice(0, MAX_SUMMARY_CONVERSATIONS)
+    : undefined;
+  return {
+    status: message.status,
+    updatedAt: message.updatedAt,
+    totals,
+    tools,
+    hours: [...hours.values()].sort((a, b) => a.hour - b.hour),
+    ...(conversations ? { conversations } : {}),
+  };
+}
+
+export function rangeConversations(rows: readonly ConversationHourRow[] | undefined, from: number, to: number): UsageConversation[] {
+  if (!rows?.length) return [];
+  const grouped = new Map<string, UsageConversation>();
+  for (const row of rows) {
+    if (row.hour < from || row.hour >= to) continue;
+    const key = `${row.tool}\0${row.conversationId}`;
+    const existing = grouped.get(key);
+    if (existing) {
+      addUsage(existing, row);
+      if (row.updatedAt > existing.updatedAt) existing.updatedAt = row.updatedAt;
+      if (!existing.title && row.title) existing.title = row.title;
+    } else {
+      grouped.set(key, {
+        conversationId: row.conversationId,
+        tool: row.tool,
+        ...(row.title ? { title: row.title } : {}),
+        project: row.project,
+        updatedAt: row.updatedAt,
+        ...addUsage(emptyUsage(), row),
+      });
+    }
+  }
+  return [...grouped.values()]
+    .filter(row => totalTokens(row) > 0)
+    .sort((a, b) => totalTokens(b) - totalTokens(a) || b.updatedAt - a.updatedAt);
 }
 
 export function localUsageRouter(directory: string, codexHome: string, home?: string) {
@@ -61,7 +113,10 @@ export function localUsageRouter(directory: string, codexHome: string, home?: st
       return;
     }
     const to = from + hours * hourMs;
-    res.json({ buckets: snapshot.buckets.filter(bucket => bucket.hour >= from && bucket.hour < to) });
+    res.json({
+      buckets: snapshot.buckets.filter(bucket => bucket.hour >= from && bucket.hour < to),
+      conversations: rangeConversations(snapshot.conversationHours, from, to),
+    });
   });
   return router;
 }

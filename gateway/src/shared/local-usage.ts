@@ -12,6 +12,13 @@ export interface UsageCounts {
 export interface UsageProject { id: string; name: string }
 export interface UsageHour extends UsageCounts { hour: number }
 export interface UsageBucket extends UsageHour { tool: UsageTool; project: UsageProject; model: string | null }
+export interface UsageConversation extends UsageCounts {
+  conversationId: string;
+  tool: UsageTool;
+  title?: string;
+  project: UsageProject;
+  updatedAt: number;
+}
 
 export interface UsageSummary {
   status: 'indexing' | 'ready' | 'unavailable';
@@ -19,9 +26,13 @@ export interface UsageSummary {
   totals: UsageCounts;
   tools: Record<UsageTool, UsageCounts>;
   hours: UsageHour[];
+  conversations?: UsageConversation[];
 }
 
-export interface UsageDetail { buckets: UsageBucket[] }
+export interface UsageDetail {
+  buckets: UsageBucket[];
+  conversations?: UsageConversation[];
+}
 
 export const hourMs = 3_600_000;
 export const usageHours = 24 * 150;
