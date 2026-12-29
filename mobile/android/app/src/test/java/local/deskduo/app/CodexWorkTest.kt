@@ -79,6 +79,14 @@ class CodexWorkTest {
             assertTrue(work.applyFrame(request).isEmpty())
             assertTrue(work.applyFrame(approval("main", "other").put("method", "item/tool/call")).isEmpty())
         }
+        val extraWork = CodexWork()
+        extraWork.applyThread(row("main", "idle"))
+        val picker = approval("main", "p1").put("method", "item/tool/requestOptionPicker")
+        assertEquals(listOf(BackgroundEvent("approval", "p1", "main")), extraWork.applyFrame(picker))
+        val interactiveCall = approval("main", "c1").put("method", "item/tool/call")
+        interactiveCall.getJSONObject("params").put("tool", "request_onboarding_input")
+        assertEquals(listOf(BackgroundEvent("approval", "c1", "main")), extraWork.applyFrame(interactiveCall))
+        assertEquals(2, extraWork.approvalCount)
     }
 
     @Test fun onlyNativeTopLevelTaskProducesAlerts() {

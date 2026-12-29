@@ -404,6 +404,9 @@ class GatewayClientPlugin : Plugin() {
     fun stopClaude(call: PluginCall) = claudeCall(call, ClaudeAction.STOP)
 
     @PluginMethod
+    fun respondClaude(call: PluginCall) = claudeCall(call, ClaudeAction.RESPOND)
+
+    @PluginMethod
     fun createClaudeConversation(call: PluginCall) = claudeCall(call, ClaudeAction.CREATE)
 
     private fun requireImageTls(session: GatewaySession) {
@@ -691,7 +694,7 @@ class GatewayClientPlugin : Plugin() {
         }
         val targetExecutor = when {
             action == ClaudeAction.CREATE && !chat -> claudeCreation
-            action == ClaudeAction.CREATE || action == ClaudeAction.SEND || action == ClaudeAction.STOP -> providerWriteExecutor
+            action == ClaudeAction.CREATE || action == ClaudeAction.SEND || action == ClaudeAction.STOP || action == ClaudeAction.RESPOND -> providerWriteExecutor
             else -> providerExecutor
         }
         try {

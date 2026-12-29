@@ -7,7 +7,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 
 internal val chatGptId = Regex("[a-zA-Z0-9_-]{1,128}")
-internal enum class ClaudeAction { STATUS, LIST, HISTORY, SEND, STOP, CREATE }
+internal enum class ClaudeAction { STATUS, LIST, HISTORY, SEND, STOP, RESPOND, CREATE }
 
 internal class ClaudeRequest(private val action: ClaudeAction, private val options: JSONObject, private val chat: Boolean = false) {
     private val provider = if (chat) "chatgpt" else "claude"
@@ -19,7 +19,7 @@ internal class ClaudeRequest(private val action: ClaudeAction, private val optio
     private fun id(name: String) = field(name, 36).takeIf(antigravityId::matches)?.lowercase() ?: invalid()
     val gateway = field("gateway", 1024)
     val create = action == ClaudeAction.CREATE
-    val writes = create || action == ClaudeAction.SEND || action == ClaudeAction.STOP
+    val writes = create || action == ClaudeAction.SEND || action == ClaudeAction.STOP || action == ClaudeAction.RESPOND
     private val conversation = if (writes && !create || action == ClaudeAction.HISTORY) {
         if (chat) field("conversationId", 128).takeIf(chatGptId::matches) ?: invalid() else id("conversationId")
     } else null
@@ -33,6 +33,7 @@ internal class ClaudeRequest(private val action: ClaudeAction, private val optio
             ClaudeAction.HISTORY -> url.addPathSegment("messages")
             ClaudeAction.SEND -> url.addPathSegment("send")
             ClaudeAction.STOP -> url.addPathSegment("stop")
+            ClaudeAction.RESPOND -> url.addPathSegment("respond")
         }
         if (action == ClaudeAction.LIST || action == ClaudeAction.HISTORY) {
             val cursor = if (action == ClaudeAction.LIST) "cursor" else "before"
@@ -47,7 +48,13 @@ internal class ClaudeRequest(private val action: ClaudeAction, private val optio
         val request = Request.Builder().url(url.build()).header("Cookie", session.cookie).header("Accept", "application/json")
         if (writes) {
             val body = JSONObject()
-            if (create || action == ClaudeAction.SEND) {
+            if (action == ClaudeAction.RESPOND) {
+                val reqId = options.opt("requestId")
+                if (!(reqId is String && reqId.isNotBlank() && reqId.length <= 256 && '\u0000' !in reqId)) invalid()
+                val result = options.optJSONObject("result") ?: invalid()
+                if (result.toString().length > 32_768) invalid()
+                body.put("requestId", reqId).put("result", result)
+            } else if (create || action == ClaudeAction.SEND) {
                 val images = if (chat && options.has("imagePaths")) options.optJSONArray("imagePaths") ?: invalid() else null
                 if (images != null) {
                     if (images.length() > 4) invalid()
@@ -74,7 +81,7 @@ internal class ClaudeRequest(private val action: ClaudeAction, private val optio
         return request.build()
     }
 
-    private fun state(p: JSONObject) = p.opt("status") in setOf("idle", "running")
+    private fun state(p: JSONObject) = p.opt("status") in setOf("idle", "running", "waiting")
 
     private fun rows(p: JSONObject, name: String, valid: (JSONObject) -> Boolean): Boolean {
         val items = p.optJSONArray(name) ?: return false
@@ -96,7 +103,7 @@ internal class ClaudeRequest(private val action: ClaudeAction, private val optio
                     item.opt("kind") in setOf("user", "assistant", "activity", "thinking", "systemNote")
             }
             ClaudeAction.CREATE -> if (chat) p.optString("conversationId").matches(chatGptId) && state(p) else p.optString("conversationId").matches(antigravityId) && p.opt("is_error") is Boolean
-            ClaudeAction.SEND -> state(p)
+            ClaudeAction.SEND, ClaudeAction.RESPOND -> state(p)
             ClaudeAction.STOP -> true
         }
     }

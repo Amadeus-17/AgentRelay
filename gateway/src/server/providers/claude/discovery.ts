@@ -34,8 +34,38 @@ export function workspace(cwd: string) {
   const m = /^\/mnt\/([a-z])(?:\/(.*))?$/i.exec(cwd);
   return m ? path.win32.normalize(m[1]!.toUpperCase() + ':\\' + (m[2] ?? '')) : path.win32.join('\\\\wsl.localhost', distro(), cwd);
 }
+type PendingToolWait = {
+  id: string;
+  name: string;
+  summary: string;
+  alwaysWaiting: boolean;
+};
+
+const alwaysWaitingTools = new Set(['AskUserQuestion', 'ExitPlanMode']);
+const permissionGatedTools = new Set(['Bash', 'Edit', 'Write', 'NotebookEdit', 'WebFetch', 'WebSearch']);
+
+function summarizePendingTool(name: string, input: unknown): string {
+  const obj = record(input);
+  if (name === 'AskUserQuestion') {
+    const questions = Array.isArray(obj.questions) ? obj.questions.map(record) : [];
+    const first = typeof questions[0]?.question === 'string' ? questions[0].question.trim() : '';
+    return first ? `需要回答问题：${first.slice(0, 140)}` : '需要回答 Claude 的提问（AskUserQuestion）';
+  }
+  if (name === 'ExitPlanMode') return '等待确认实施计划（ExitPlanMode）';
+  if (name === 'Bash' && typeof obj.command === 'string' && obj.command.trim()) {
+    return `可能等待桌面审批：Bash — ${obj.command.trim().replace(/\s+/g, ' ').slice(0, 120)}`;
+  }
+  if ((name === 'Edit' || name === 'Write' || name === 'NotebookEdit') && typeof obj.file_path === 'string' && obj.file_path.trim()) {
+    return `可能等待桌面审批：${name} — ${obj.file_path.trim().slice(0, 120)}`;
+  }
+  if (name === 'WebFetch' && typeof obj.url === 'string' && obj.url.trim()) {
+    return `可能等待桌面审批：WebFetch — ${obj.url.trim().slice(0, 120)}`;
+  }
+  return `可能等待桌面审批：${name}`;
+}
+
 type Meta = {
-  turnState: 'running' | 'idle'; turnStartedAt?: string;
+  turnState: 'running' | 'idle'; turnStartedAt?: string; pendingTool?: PendingToolWait;
   seenUser?: boolean; collabMuted?: boolean; start?: unknown; metrics?: ReturnType<typeof claudeMetrics>;
   cwd: string; custom: string; first: string; visible: boolean; model: string | null; usage: unknown;
 };
@@ -51,10 +81,14 @@ function trackTurn(meta: Meta, row: Record<string, unknown>) {
         if (text.trimStart().startsWith('[Request interrupted by user')) break;
         if (/^\s*(?:Stop hook feedback|<command-|<local-command|<bash-)/.test(text)) return;
       }
+      if (blocks.some(b => b.type === 'tool_result')) {
+        delete meta.pendingTool;
+      }
       if (meta.turnState !== 'running' || !blocks.some(b => b.type === 'tool_result')) {
         const start = utc(row.timestamp);
         if (start) meta.turnStartedAt = start;
         else delete meta.turnStartedAt;
+        delete meta.pendingTool;
       }
       meta.turnState = 'running';
       return;
@@ -66,8 +100,27 @@ function trackTurn(meta: Meta, row: Record<string, unknown>) {
       if (!visible(row)) return;
       const { stop_reason: reason, content } = record(row.message);
       const blocks = Array.isArray(content) ? content.map(record) : [];
-      if (reason == null || reason === 'tool_use' || blocks.some(b => b.type === 'tool_use') ||
-          (blocks.length && blocks.every(b => b.type === 'thinking'))) {
+      const toolBlocks = blocks.filter(b => b.type === 'tool_use');
+      if (toolBlocks.length) {
+        const named = toolBlocks.filter(b => typeof b.name === 'string' && b.name);
+        const chosen = named.find(b => alwaysWaitingTools.has(String(b.name)))
+          ?? [...named].reverse().find(b => permissionGatedTools.has(String(b.name)) || String(b.name).startsWith('mcp__'));
+        if (chosen) {
+          const name = String(chosen.name);
+          const id = typeof chosen.id === 'string' && chosen.id ? chosen.id : `${name}:${typeof row.uuid === 'string' ? row.uuid : ''}`;
+          meta.pendingTool = {
+            id,
+            name,
+            summary: summarizePendingTool(name, chosen.input),
+            alwaysWaiting: alwaysWaitingTools.has(name),
+          };
+        } else {
+          delete meta.pendingTool;
+        }
+        meta.turnState = 'running';
+        return;
+      }
+      if (reason == null || reason === 'tool_use' || (blocks.length && blocks.every(b => b.type === 'thinking'))) {
         meta.turnState = 'running';
         return;
       }
@@ -83,6 +136,7 @@ function trackTurn(meta: Meta, row: Record<string, unknown>) {
   }
   meta.turnState = 'idle';
   delete meta.turnStartedAt;
+  delete meta.pendingTool;
 }
 const cache = new Map<string, { key: string; meta: Meta; ino: number; size: number; anchor: Buffer }>();
 async function metadata(file: string, key: string, size: number, ino: number) {
@@ -178,7 +232,8 @@ async function metadata(file: string, key: string, size: number, ino: number) {
   } finally { await h.close(); }
 }
 export interface Session {
-  externalRunning?: boolean; externalStartedAt?: string; size?: number; mtimeMs?: number;
+  externalRunning?: boolean; externalWaiting?: boolean; externalWaitingId?: string; externalWaitingDetail?: string;
+  externalStartedAt?: string; size?: number; mtimeMs?: number;
   collabMuted?: boolean;
   id: string; file: string; title: string; updatedAt: string; distro: string; wslUser: string;
   project: { id: string; name: string; path: string; wslPath: string }; latest: Partial<ReturnType<typeof claudeMetrics>> & Pick<Meta, 'model' | 'usage'>;
@@ -214,7 +269,13 @@ async function readSession(id: string, file: string, now: number): Promise<Sessi
   const wslUser = /[\\/]home[\\/]([^\\/]+)/.exec(root)?.[1] ?? process.env.DESKDUO_CLAUDE_WSL_USER ?? '';
   const title = meta.custom || meta.first || 'Claude 会话';
   const externalRunning = meta.turnState === 'running' && now - info.mtimeMs <= 15 * 60_000;
+  const externalWaiting = Boolean(externalRunning && meta.pendingTool && (meta.pendingTool.alwaysWaiting || now - info.mtimeMs >= 15_000));
   return { id, file, size: info.size, mtimeMs: info.mtimeMs, externalRunning,
+    ...(externalWaiting && meta.pendingTool ? {
+      externalWaiting: true,
+      externalWaitingId: meta.pendingTool.id,
+      externalWaitingDetail: meta.pendingTool.summary,
+    } : {}),
     ...(externalRunning && meta.turnStartedAt && { externalStartedAt: meta.turnStartedAt }),
     ...(meta.collabMuted && { collabMuted: true }), distro: distro(), wslUser,
     title: title.replace(/\s+/g, ' ').slice(0, 160), latest: { ...meta.metrics, model: meta.model, usage: meta.usage },
@@ -236,7 +297,7 @@ async function scanClaude(options: DiscoveryOptions) {
       const rows = fullScan.rows;
       const old = rows.find(row => row.file === session.file);
       if (old && (old.size !== session.size || old.mtimeMs !== session.mtimeMs ||
-          old.externalRunning !== session.externalRunning)) {
+          old.externalRunning !== session.externalRunning || old.externalWaiting !== session.externalWaiting)) {
         fullScan.rows = rows.map(row => row === old ? session : row).sort(byUpdated);
         fullScan.promise = Promise.resolve(fullScan.rows);
       }

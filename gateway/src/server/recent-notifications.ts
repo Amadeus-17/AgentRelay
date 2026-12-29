@@ -14,9 +14,22 @@ function string(value: unknown) {
 
 type ResolveMeta = (id: string) => Promise<unknown>;
 
-export function isCodexApprovalMethod(method: string): boolean {
-  return method.endsWith('/requestApproval') || method === 'item/tool/requestUserInput' ||
-    method === 'mcpServer/elicitation/request' || method === 'execCommandApproval' || method === 'applyPatchApproval';
+const codexInteractiveDynamicTools = new Set([
+  'request_option_picker',
+  'request_onboarding_input',
+  'request_environment_input',
+  'setup_codex_step',
+]);
+
+export function isCodexApprovalMethod(method: string, params?: unknown): boolean {
+  if (method.endsWith('/requestApproval') || method.endsWith('/elicitation/request') ||
+    method === 'execCommandApproval' || method === 'applyPatchApproval') return true;
+  if (method.startsWith('item/tool/request') && method !== 'item/tool/requestSetupCodexContextPicker') return true;
+  if (method === 'item/tool/call') {
+    const tool = string(object(params).tool);
+    return codexInteractiveDynamicTools.has(tool) || tool.startsWith('request_');
+  }
+  return false;
 }
 
 function mutedThread(thread: Record<string, unknown>, id: string) {
@@ -177,9 +190,9 @@ export class RecentNotifications {
       }
     }
     else if (clear) this.active.delete(key);
-    if (provider === 'antigravity') {
-      if (clear) this.syncAntigravityApprovals(conversationId, title, [], parentId, parentTitle);
-      else if (active && Array.isArray(p.pendingApprovals)) this.syncAntigravityApprovals(conversationId, title, p.pendingApprovals, parentId, parentTitle);
+    if (provider === 'antigravity' || provider === 'claude') {
+      if (clear) this.syncProviderApprovals(provider, conversationId, title, [], parentId, parentTitle);
+      else if (active && Array.isArray(p.pendingApprovals)) this.syncProviderApprovals(provider, conversationId, title, p.pendingApprovals, parentId, parentTitle);
     }
     if (muted || !revision || active) return;
     const status = string(completion.status) || string(completion.outcome);
@@ -198,12 +211,19 @@ export class RecentNotifications {
 
   forgetAntigravityConversation(conversationId: string) {
     this.active.delete('antigravity:' + conversationId);
-    this.syncAntigravityApprovals(conversationId, '', []);
+    this.syncProviderApprovals('antigravity', conversationId, '', []);
     this.items = this.items.filter(item => item.provider !== 'antigravity' || item.conversationId !== conversationId);
   }
 
-  private syncAntigravityApprovals(conversationId: string, title: string, approvals: unknown[], parentId?: string, parentTitle?: string) {
-    const prefix = 'antigravity:' + conversationId + ':';
+  private syncProviderApprovals(
+    provider: 'antigravity' | 'claude',
+    conversationId: string,
+    title: string,
+    approvals: unknown[],
+    parentId?: string,
+    parentTitle?: string,
+  ) {
+    const prefix = provider + ':' + conversationId + ':';
     const current = new Set(approvals.map(item => string(object(item).id)).filter(Boolean));
     const stale = new Set<string>();
     for (const [key, id] of this.pendingApprovals) {
@@ -214,20 +234,20 @@ export class RecentNotifications {
     }
     if (stale.size) {
       this.items = this.items.filter(item => !stale.has(item.id));
-      if (!current.size && !this.hasUnread('antigravity', conversationId)) this.dismiss('antigravity', conversationId);
+      if (!current.size && !this.hasUnread(provider, conversationId)) this.dismiss(provider, conversationId);
     }
     for (const revision of current) {
       const key = prefix + revision;
       if (this.pendingApprovals.has(key)) continue;
-      const id = 'antigravity-approval:' + conversationId + ':' + revision;
+      const id = provider + '-approval:' + conversationId + ':' + revision;
       this.pendingApprovals.set(key, id);
-      this.record({ id, provider: 'antigravity', conversationId, title, kind: 'approval', revision, at: Date.now(),
+      this.record({ id, provider, conversationId, title, kind: 'approval', revision, at: Date.now(),
         ...(parentId ? { parentId } : {}), ...(parentTitle ? { parentTitle } : {}) });
     }
   }
 
   async observeCodexApproval(requestId: string | number, method: string, params: unknown, resolveMeta: ResolveMeta) {
-    if (!isCodexApprovalMethod(method)) return;
+    if (!isCodexApprovalMethod(method, params)) return;
     await this.observePrompts('approval', params, [String(requestId)], resolveMeta);
   }
 

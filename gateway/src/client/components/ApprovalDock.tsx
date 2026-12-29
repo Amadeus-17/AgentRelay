@@ -100,14 +100,19 @@ function ApprovalCard({
       | { network?: unknown; fileSystem?: unknown; action?: string; target?: string }
       | undefined;
     const file = singleRequestDecisions && request.params.permissionKind === 'file';
+    const confirm = singleRequestDecisions && request.params.permissionKind === 'confirm';
+    const customTitle = typeof request.params.permissionTitle === 'string' && request.params.permissionTitle.trim()
+      ? request.params.permissionTitle.trim() : '';
+    const detailText = (file || confirm) && typeof permissions?.target === 'string' && permissions.target.trim()
+      ? permissions.target : JSON.stringify(permissions ?? {}, null, 2);
     return (
       <div className="approval-card">
         <ApprovalHeading
           icon={<ShieldCheck size={17} />}
-          title={file ? '允许访问工作区外的文件？' : '允许额外权限？'}
+          title={customTitle || (file ? '允许访问工作区外的文件？' : '允许额外权限？')}
           description={String(request.params.reason ?? `${agentName} 请求扩展当前任务的权限。`)}
         />
-        <pre className="approval-command">{file ? permissions?.target : JSON.stringify(permissions ?? {}, null, 2)}</pre>
+        {detailText ? <pre className="approval-command">{detailText}</pre> : null}
         <ApprovalButtons
           working={working}
           availableDecisions={singleRequestDecisions ? available : undefined}
@@ -121,8 +126,12 @@ function ApprovalCard({
     return <UserInputApproval agentName={agentName} request={request} working={working} onRespond={respond} />;
   }
 
+  if (request.method === 'item/tool/requestOptionPicker') {
+    return <OptionPickerApproval agentName={agentName} request={request} working={working} onRespond={respond} />;
+  }
+
   if (request.method === 'mcpServer/elicitation/request') {
-    return <ElicitationApproval request={request} working={working} onRespond={respond} />;
+    return <ElicitationApproval request={request} singleRequestDecisions={singleRequestDecisions} working={working} onRespond={respond} />;
   }
 
   return (
@@ -145,19 +154,23 @@ function ApprovalCard({
   );
 }
 
-function ElicitationApproval({ request, working, onRespond }: {
+function ElicitationApproval({ request, singleRequestDecisions, working, onRespond }: {
   request: ServerRequest;
+  singleRequestDecisions: boolean;
   working: boolean;
   onRespond: (result: unknown) => Promise<void>;
 }) {
   const card = readElicitation(request.params);
+  const options = singleRequestDecisions
+    ? card.options.filter(option => option.decision === 'accept' || option.decision === 'decline' || option.decision === 'cancel')
+    : card.options;
   const [values, setValues] = useState<ElicitationValues>({});
   const title = card.server === 'cua_repl' ? 'Browser use 权限审批' : card.server ? `允许 ${card.server} 操作？` : '允许 MCP 请求？';
   return (
     <div className="approval-card elicitation-card">
       <ApprovalHeading icon={<ShieldCheck size={17} />} title={title} description={card.message} />
       {card.context && <pre className="approval-command">{card.context}</pre>}
-      {card.fields === null && <p role="status">此表单包含复杂字段，请在电脑上的 Codex Desktop 中填写。</p>}
+      {card.fields === null && <p role="status">{card.desktopOnlyReason ?? '此表单包含复杂字段，请在电脑上的 Codex Desktop 中填写。'}</p>}
       {card.fields?.map(field => {
         const { name, type, required } = field;
         const value = Object.hasOwn(values, name) ? values[name] : field.initial;
@@ -189,11 +202,100 @@ function ElicitationApproval({ request, working, onRespond }: {
         );
       })}
       <div className="approval-actions">
-        {card.options.map(({ decision, label }) => {
+        {options.map(({ decision, label }) => {
           const response = elicitationResponse(card, decision, values);
           return <button key={decision} type="button" className={decision === 'accept' ? 'primary-button' : 'secondary-button'}
             disabled={working || !response} onClick={() => { if (response) void onRespond(response); }}>{label}</button>;
         })}
+      </div>
+    </div>
+  );
+}
+
+function OptionPickerApproval({
+  agentName,
+  request,
+  working,
+  onRespond,
+}: {
+  agentName: string;
+  request: ServerRequest;
+  working: boolean;
+  onRespond: (result: unknown) => Promise<void>;
+}) {
+  const question = typeof request.params.question === 'string' && request.params.question.trim()
+    ? request.params.question.trim() : '请选择一项以继续执行';
+  const allowMultiple = request.params.allowMultiple === true;
+  const options = (Array.isArray(request.params.options) ? request.params.options : []) as Array<{
+    label: string;
+    description?: string | null;
+  }>;
+  const submitLabel = typeof request.params.submitLabel === 'string' && request.params.submitLabel.trim()
+    ? request.params.submitLabel.trim() : '提交选择';
+  const skipLabel = typeof request.params.skipLabel === 'string' && request.params.skipLabel.trim()
+    ? request.params.skipLabel.trim() : '跳过';
+  const [selected, setSelected] = useState<string[]>([]);
+  const [freeform, setFreeform] = useState('');
+  const canSubmit = selected.length > 0 || freeform.trim().length > 0;
+  return (
+    <div className="approval-card">
+      <ApprovalHeading
+        icon={<MessageSquareText size={17} />}
+        title={`${agentName} 需要你的选择`}
+        description={question}
+      />
+      {options.length > 0 && (
+        <div className="choice-grid">
+          {options.map((option, index) => {
+            const active = selected.includes(option.label);
+            return (
+              <button
+                type="button"
+                key={option.label + ':' + index}
+                disabled={working}
+                className={`choice-button${active ? ' choice-button--active' : ''}`}
+                aria-pressed={active}
+                onClick={() => setSelected(prev => !allowMultiple
+                  ? [option.label]
+                  : prev.includes(option.label) ? prev.filter(item => item !== option.label) : [...prev, option.label])}
+              >
+                <span>{option.label}</span>
+                {option.description ? <small>{option.description}</small> : null}
+              </button>
+            );
+          })}
+        </div>
+      )}
+      <input
+        className="question-input"
+        type="text"
+        disabled={working}
+        value={freeform}
+        onChange={event => setFreeform(event.currentTarget.value)}
+        placeholder="或在此输入自定义补充内容…"
+      />
+      <div className="approval-actions">
+        <button
+          type="button"
+          className="primary-button"
+          disabled={working || !canSubmit}
+          onClick={() => void onRespond({
+            action: 'submit',
+            selectedOptions: selected,
+            freeformAnswer: freeform.trim() || null,
+          })}
+        >
+          {working ? <LoaderCircle size={16} className="spin" aria-hidden="true" /> : null}
+          {submitLabel}
+        </button>
+        <button
+          type="button"
+          className="secondary-button"
+          disabled={working}
+          onClick={() => void onRespond({ action: 'dismiss', selectedOptions: [], freeformAnswer: null })}
+        >
+          {skipLabel}
+        </button>
       </div>
     </div>
   );

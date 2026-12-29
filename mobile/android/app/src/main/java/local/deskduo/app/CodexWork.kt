@@ -199,13 +199,16 @@ internal class CodexWork(private val now: () -> Long = { System.nanoTime() / 1_0
     private fun approval(message: JSONObject): Pair<String, String>? {
         observeMute(message)
         val method = message.optString("method")
-        if (!method.endsWith("/requestApproval") &&
-            method != "item/tool/requestUserInput" &&
-            method != "mcpServer/elicitation/request" &&
-            method != "execCommandApproval" &&
-            method != "applyPatchApproval") return null
+        val params = message.optJSONObject("params") ?: return null
+        val isInteractiveMethod = method.endsWith("/requestApproval") ||
+            method.endsWith("/elicitation/request") ||
+            method == "execCommandApproval" ||
+            method == "applyPatchApproval" ||
+            (method.startsWith("item/tool/request") && method != "item/tool/requestSetupCodexContextPicker") ||
+            (method == "item/tool/call" && (params.optString("tool") in interactiveDynamicTools || params.optString("tool").startsWith("request_")))
+        if (!isInteractiveMethod) return null
         val key = message.optString("requestId").takeIf { it.isNotBlank() && it.length <= 512 } ?: return null
-        val id = message.optJSONObject("params")?.optString("threadId") ?: return null
+        val id = params.optString("threadId").takeIf { it.isNotBlank() } ?: return null
         state(id) ?: return null
         return key to id
     }
@@ -300,6 +303,7 @@ internal class CodexWork(private val now: () -> Long = { System.nanoTime() / 1_0
     private companion object {
         val threadIdPattern = Regex("[A-Za-z0-9_-]{1,180}")
         val terminal = setOf("completed", "failed", "interrupted")
+        val interactiveDynamicTools = setOf("request_option_picker", "request_onboarding_input", "setup_codex_step")
         const val SETTLE_MS = 25_000L
         fun isMainThread(thread: JSONObject): Boolean {
             if (thread.optBoolean("ephemeral") || thread.optBoolean("isSide")) return false

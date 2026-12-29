@@ -42,6 +42,7 @@ export function claudeRouter(opts: Options) {
   const clock = opts.clock ?? Date.now;
   const externalRuns = new Map<string, {
     file: string; size: number; mtimeMs: number; title: string; collabMuted: boolean; startedAt: string;
+    waiting?: boolean; waitingId?: string;
   }>();
   const externalCompleted = new Map<string, Completion>();
   const publish = (params: object) => opts.publish({ type: 'event',
@@ -54,7 +55,16 @@ export function claudeRouter(opts: Options) {
   });
   function state(s: Session) {
     const owned = runner.state(s.id);
-    if (owned.status === 'running') return owned;
+    if (owned.status !== 'idle') return owned;
+    if (s.externalWaiting) {
+      return {
+        status: 'waiting' as const,
+        startedAt: s.externalStartedAt ?? s.updatedAt,
+        external: true as const,
+        ...(s.externalWaitingDetail ? { waitingDetail: s.externalWaitingDetail } : {}),
+        pendingApprovals: [{ id: s.externalWaitingId ?? s.id, ...(s.externalWaitingDetail ? { summary: s.externalWaitingDetail } : {}) }],
+      };
+    }
     if (s.externalRunning) return { status: 'running' as const, startedAt: s.externalStartedAt ?? s.updatedAt, external: true as const };
     return { status: 'idle' as const, completion: owned.completion ?? externalCompleted.get(s.id) };
   }
@@ -87,7 +97,7 @@ export function claudeRouter(opts: Options) {
     const prev = externalRuns.get(id);
     if (!prev) return;
     externalRuns.delete(id);
-    if (runner.state(id).status === 'running') return;
+    if (runner.state(id).status !== 'idle') return;
     const completion: Completion = { revision: randomUUID(), completedAt: new Date(clock()).toISOString(), status: 'completed' };
     externalCompleted.set(id, completion);
     if (externalCompleted.size > 500) externalCompleted.delete(externalCompleted.keys().next().value!);
@@ -96,16 +106,31 @@ export function claudeRouter(opts: Options) {
   }
   function observe(s: Session) {
     const { id, title, file, size = 0, mtimeMs = 0 } = s;
-    if (runner.state(id).status === 'running') { externalRuns.delete(id); return; }
+    if (runner.state(id).status !== 'idle') { externalRuns.delete(id); return; }
     if (!s.externalRunning) return finishExternal(id);
+    const waiting = Boolean(s.externalWaiting);
+    const waitingId = s.externalWaitingId;
     const prev = externalRuns.get(id);
-    if (prev && prev.size === size && prev.mtimeMs === mtimeMs && prev.file === file) return;
+    if (prev && prev.size === size && prev.mtimeMs === mtimeMs && prev.file === file &&
+        Boolean(prev.waiting) === waiting && prev.waitingId === waitingId) return;
     const startedAt = prev?.startedAt ?? s.externalStartedAt ?? s.updatedAt;
     const collabMuted = !!(prev?.collabMuted || s.collabMuted || isCollabMuted({ provider, id, title }));
-    externalRuns.set(id, { file, size, mtimeMs, title, collabMuted, startedAt });
+    externalRuns.set(id, { file, size, mtimeMs, title, collabMuted, startedAt, waiting, ...(waitingId ? { waitingId } : {}) });
     externalCompleted.delete(id);
-    publish({ conversationId: id, status: 'running', startedAt, external: true, title,
-      ...(prev && { historyChanged: true }), ...(collabMuted && { suppressNotification: true }) });
+    const pendingApprovals = waiting
+      ? [{ id: waitingId ?? id, ...(s.externalWaitingDetail ? { summary: s.externalWaitingDetail } : {}) }]
+      : [];
+    publish({
+      conversationId: id,
+      status: waiting ? 'waiting' : 'running',
+      startedAt,
+      external: true,
+      title,
+      pendingApprovals,
+      ...(waiting && s.externalWaitingDetail ? { waitingDetail: s.externalWaitingDetail } : {}),
+      ...(prev && (prev.size !== size || prev.mtimeMs !== mtimeMs) && { historyChanged: true }),
+      ...(collabMuted && { suppressNotification: true }),
+    });
   }
   if (opts.polling !== false && !opts.signal?.aborted) {
     let watching = false, full = true;
@@ -156,7 +181,7 @@ export function claudeRouter(opts: Options) {
     if (!previous.length) await readBefore(scan, 1200, undefined);
     const [quota, commands] = await Promise.all([quotaRead, claudeCommands(process.env.DESKDUO_CLAUDE_WSL_DISTRO, user)]);
     res.json({ provider, projects: previous.length ? previous : projects, quota, commands,
-      models: modelCatalog().claude, efforts, status: 'ready', capabilities: { list: true, history: true, send: true, interrupt: true } });
+      models: modelCatalog().claude, efforts, status: 'ready', capabilities: { list: true, history: true, send: true, interrupt: true, approve: true } });
   });
   router.get('/conversations', async (req, res) => {
     const n = limit(req, 30), token = req.query.cursor;
@@ -189,6 +214,12 @@ export function claudeRouter(opts: Options) {
     const conversationId = idOf(req.params.id);
     await runner.stop(conversationId, record(req.body).expectedRunId);
     res.status(202).json({ provider, conversationId });
+  });
+  router.post('/conversations/:id/respond', (req, res) => {
+    const conversationId = idOf(req.params.id);
+    const body = record(req.body);
+    const next = runner.respond(conversationId, body.requestId, body.result);
+    res.json({ provider, conversationId, ...next });
   });
   router.post('/conversations', async (req, res) => {
     const body = record(req.body);

@@ -223,14 +223,17 @@ export class PushNotifications {
     if (!this.subscriptions.size || !this.watchedThreads.has(threadId)) return;
     const questions = method === 'item/tool/requestUserInput' && Array.isArray(params.questions)
       ? params.questions.map(value => firstText(recordValue(value)?.question)).filter(Boolean).join('；') : null;
-    const message = method === 'mcpServer/elicitation/request' && firstText(params.message);
+    const optionQuestion = method === 'item/tool/requestOptionPicker' ? firstText(params.question) : null;
+    const message = method === 'mcpServer/elicitation/request' && firstText(params.message, params.title, params.description);
     const title = await this.conversationTitle(threadId, params);
     if (!title) return;
+    const isQuestion = method === 'item/tool/requestUserInput' || method === 'item/tool/requestOptionPicker';
+    const questionText = questions || optionQuestion;
     await this.notify({
       title,
-      body: method === 'item/tool/requestUserInput' ? `需要你回答${questions ? `：${truncateReply(questions)}` : ''}`
+      body: isQuestion ? `需要你回答${questionText ? `：${truncateReply(questionText)}` : ''}`
         : message ? `需要你确认：${truncateReply(message)}` : '任务需要你的确认',
-      tag: `${method === 'item/tool/requestUserInput' ? 'codex-question' : 'codex-approval'}-${threadId}`, url: `/?thread=${encodeURIComponent(threadId)}`, threadId
+      tag: `${isQuestion ? 'codex-question' : 'codex-approval'}-${threadId}`, url: `/?thread=${encodeURIComponent(threadId)}`, threadId
     });
   }
 

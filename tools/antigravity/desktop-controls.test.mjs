@@ -50,7 +50,7 @@ test('shows only direct active child waits and never routes replies across traje
   assert.deepEqual(result.interactions, [{ id: parent.id, kind: 'run_command', commandLine: 'echo main' }]);
   assert.deepEqual(result.waitingApprovals, [
     { id: parent.id, kind: 'run_command', summary: 'echo main' },
-    { id: browser.id, kind: 'desktop_approval', summary: download, fromSubagent: true },
+    { id: browser.id, kind: 'browser_action', summary: download, fromSubagent: true },
     { id: command.id, kind: 'run_command', summary: 'echo main', fromSubagent: true },
   ]);
   assert.notEqual(command.id, parent.id);

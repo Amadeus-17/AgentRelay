@@ -29,4 +29,87 @@ describe('approval rendering with real React', () => {
     expect(html).not.toContain('aria-pressed="true"');
     expect(html).toContain('class="primary-button" disabled=""');
   });
+
+  it('renders item/tool/requestOptionPicker with selectable options, freeform input and skip button', () => {
+    const html = renderToStaticMarkup(createElement(ApprovalDock, {
+      requests: [{
+        requestId: 'opt-1',
+        method: 'item/tool/requestOptionPicker',
+        params: {
+          threadId: 't1',
+          question: 'Pick a target framework',
+          options: [{ label: 'React', description: 'UI library' }, { label: 'Vue' }],
+          allowMultiple: true,
+          submitLabel: '确认选择',
+          skipLabel: '暂不选择',
+        },
+      }],
+      onRespond: vi.fn(), onError: vi.fn(),
+    }));
+    expect(html).toContain('Pick a target framework');
+    expect(html).toContain('React');
+    expect(html).toContain('UI library');
+    expect(html).toContain('确认选择');
+    expect(html).toContain('暂不选择');
+    expect(html).toContain('自定义补充内容');
+  });
+
+  it('marks openai/userVerification and browser_auth elicitations desktop-only without offering allow', () => {
+    const html = renderToStaticMarkup(createElement(ApprovalDock, {
+      requests: [
+        {
+          requestId: 'uv-1',
+          method: 'mcpServer/elicitation/request',
+          params: {
+            threadId: 't1',
+            serverName: 'codex_apps',
+            mode: 'openai/userVerification',
+            title: 'Verify identity',
+            description: 'Touch ID required',
+          },
+        },
+        {
+          requestId: 'ba-1',
+          method: 'mcpServer/elicitation/request',
+          params: {
+            threadId: 't1',
+            serverName: 'password_manager',
+            mode: 'form',
+            message: 'Fill credentials?',
+            _meta: { codex_approval_kind: 'browser_auth' },
+          },
+        },
+      ],
+      onRespond: vi.fn(), onError: vi.fn(),
+    }));
+    expect(html).toContain('Verify identity');
+    expect(html).toContain('WebAuthn');
+    expect(html).toContain('密码管理器');
+    expect(html).not.toContain('允许一次');
+    expect(html).toContain('拒绝');
+  });
+
+  it('renders custom confirm title and target for Antigravity/Claude tool approvals', () => {
+    const html = renderToStaticMarkup(createElement(ApprovalDock, {
+      agentName: 'Antigravity',
+      singleRequestDecisions: true,
+      requests: [{
+        requestId: 'mcp-1',
+        method: 'item/permissions/requestApproval',
+        params: {
+          threadId: 't1',
+          permissionKind: 'confirm',
+          permissionTitle: '允许调用 MCP 工具？',
+          reason: '请求调用 MCP · github / create_issue',
+          permissions: { action: 'mcp_tool', target: 'MCP · github / create_issue' },
+          availableDecisions: ['decline', 'accept'],
+        },
+      }],
+      onRespond: vi.fn(), onError: vi.fn(),
+    }));
+    expect(html).toContain('允许调用 MCP 工具？');
+    expect(html).toContain('MCP · github / create_issue');
+    expect(html).toContain('允许一次');
+    expect(html).toContain('拒绝');
+  });
 });

@@ -156,8 +156,11 @@ export function useClaudeConversation(ref: ConversationRef, thread: ThreadSummar
   const photos = providerImages(draft, origin, conversationId, 'claude');
   const pendingOpRef = useRef<{ revision: number; opId: string; expectedRunId?: string } | undefined>(undefined);
   const working = current.working;
-  const running = (session?.status ?? thread.state) === 'running';
-  const canInterrupt = Boolean(running && status?.capabilities.interrupt === true && session?.runId);
+  const effectiveState = session?.status ?? thread.state;
+  const waiting = effectiveState === 'waiting';
+  const running = effectiveState === 'running';
+  const nativeRequests = session?.requests?.length ? session.requests : undefined;
+  const canInterrupt = Boolean((running || waiting) && status?.capabilities.interrupt === true && session?.runId);
   const { modelSettings } = useAgentModels('claude', origin, conversationId, status?.models, status?.efforts);
   const target = { gateway: origin, conversationId };
   const actions: ChatActions = {
@@ -172,11 +175,11 @@ export function useClaudeConversation(ref: ConversationRef, thread: ThreadSummar
     },
     ...photos.actions,
     async send(text) {
-      if (!ready || !canRead || !status?.capabilities.send || (running && !canInterrupt) || working || current.uncertain || (!text.trim() && !current.images?.length)) return false;
+      if (!ready || !canRead || !status?.capabilities.send || ((running || waiting) && !canInterrupt) || working || current.uncertain || (!text.trim() && !current.images?.length)) return false;
       const rev = draft.revision();
       const reused = pendingOpRef.current?.revision === rev ? pendingOpRef.current : undefined;
       const opId = reused?.opId ?? crypto.randomUUID();
-      const expectedRunId = reused ? reused.expectedRunId : (running ? session!.runId : undefined);
+      const expectedRunId = reused ? reused.expectedRunId : ((running || waiting) ? session!.runId : undefined);
       pendingOpRef.current = { revision: rev, opId, expectedRunId };
       const action = draft.begin(draft.get().text || text);
       if (!action) return false;
@@ -196,16 +199,26 @@ export function useClaudeConversation(ref: ConversationRef, thread: ThreadSummar
     },
     stop() { if (canInterrupt) void gateway.stopClaude({ ...target, expectedRunId: session?.runId }).catch(e => setError(messageOf(e))); },
     answer() {},
+    respond: nativeRequests?.length ? async (requestId, result) => {
+      const next = await gateway.respondClaude({ ...target, requestId, result });
+      setSession(next);
+      read.current?.();
+    } : undefined,
   };
-  const chat: ChatModel = { commands: status?.commands, thread: { ...thread, state: session?.status ?? thread.state }, messages, model, modelSettings,
-    running, runningSince: Date.parse(session?.startedAt ?? '') || undefined, requests: [], hasOlder: older,
+  const deniedList = session?.completion?.deniedTools;
+  const chat: ChatModel = { commands: status?.commands, thread: { ...thread, state: effectiveState }, messages, model, modelSettings,
+    running, runningSince: Date.parse(session?.startedAt ?? '') || undefined, requests: [], nativeRequests,
+    waitingDetail: session?.waitingDetail, hasOlder: older,
     loadingOlder: loading && ready, loading: loading && !ready, ready: ready && canRead, showUsage: true, accountQuota: status?.quota ?? undefined, ...metrics,
-    working, uncertain: current.uncertain, stopLabel: '停止', capabilities: { send: Boolean(status?.capabilities.send && (!running || canInterrupt)),
-      steer: false, queue: false, stop: canInterrupt, approve: false },
+    working, uncertain: current.uncertain, stopLabel: '停止', capabilities: { send: Boolean(status?.capabilities.send && ((!running && !waiting) || canInterrupt)),
+      steer: false, queue: false, stop: canInterrupt, approve: Boolean(nativeRequests?.length) },
     draft: current.text, draftImages: current.images, imageOrigin: origin, error,
     notice: current.uncertain ? '上次 Claude 发送结果尚未确认，请刷新核对后再决定是否重发。'
+      : waiting && nativeRequests?.length ? 'Claude 正在等待你的审批确认。'
+      : waiting ? '电脑端 Claude 正在等待审批或回答，完成后会自动刷新。'
       : canInterrupt ? 'Claude 正在运行，直接发送将终止当前轮次并开始新指令。'
       : running ? '电脑端 Claude 正在运行，完成后会自动刷新并提醒。'
+      : deniedList?.length ? `上一轮部分工具权限被拒绝：${deniedList.join('、')}`
       : session?.completion?.status === 'failed' ? 'Claude 执行失败，请核对会话。' : undefined };
   return { chat, actions };
 }

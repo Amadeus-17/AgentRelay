@@ -474,8 +474,8 @@ export function useCodexConversation(
     const request = requests.get(requestId);
     const turn = timeline.activeTurnId;
     if (!request) throw new ChatActionError('这项请求已经处理，请在电脑上核对。');
-    // MCP can ask on behalf of a thread between turns. Its pending request ID is authoritative.
-    const threadScoped = request.method === 'mcpServer/elicitation/request' && request.params.turnId == null;
+    // MCP or interactive prompts can ask on behalf of a thread between turns. Their pending request ID is authoritative.
+    const threadScoped = request.params.turnId == null;
     if (!connected || !writable || !state.loaded || (!turn && !threadScoped)
       || (typeof request.params.turnId === 'string' && request.params.turnId !== turn)
       || requests.isUncertain(requestId)) throw new ChatActionError('请求状态已变化，请先在电脑上核对。');

@@ -42,9 +42,11 @@ it.each([false, true])('uses stdin and the native CLI (create=%s)', async create
   expect(args.slice(0, 6)).toEqual(['-d', 'Decodo-WSL', '-u', 'dev', '--cd', '/mnt/d/work']);
   expect(args.join(' ')).not.toContain(input);
   expect(args.join(' ').includes('--resume')).toBe(!create);
-  expect(child.stdin.read().toString()).toBe(input);
+  expect(JSON.parse(child.stdin.read().toString())).toEqual({
+    type: 'user', message: { role: 'user', content: input },
+  });
   expect(publish).toHaveBeenCalledWith(expect.objectContaining({ status: 'running' }));
-  child.stdout.write(JSON.stringify({ session_id: id, result: '完成' }));
+  child.stdout.write(JSON.stringify({ type: 'result', session_id: id, result: '完成' }) + '\n');
   child.emit('close', 0);
   expect(await done).toMatchObject({ conversationId: id, result: '完成', is_error: false });
   expect(publish).toHaveBeenLastCalledWith(expect.objectContaining({ status: 'idle', historyChanged: true }));
@@ -504,4 +506,127 @@ it('coalesces and caches quota for 30s and falls back to the last good read on e
   await read;
   expect(slow).toHaveBeenCalledWith(latest);
   expect(await readClaudeQuota({ file: path.join(root, 'other'), cache: true })).toBeNull();
+});
+
+it('handles real-time can_use_tool control_request approvals (Bash, Edit, AskUserQuestion, ExitPlanMode) and surfaces permission_denials', async () => {
+  const { runner, child, publish } = mockRunner();
+  const done = runner.start(session, 'run task');
+  // Consume initial user envelope
+  expect(JSON.parse(child.stdin.read().toString()).type).toBe('user');
+
+  // 1. Bash approval request
+  child.stdout.write(JSON.stringify({
+    type: 'control_request',
+    request_id: 'req-bash-1',
+    request: { subtype: 'can_use_tool', tool_name: 'Bash', input: { command: 'npm test', description: 'Run unit tests' } },
+  }) + '\n');
+  expect(runner.state(id)).toMatchObject({
+    status: 'waiting',
+    requests: [{ requestId: 'req-bash-1', method: 'item/commandExecution/requestApproval', params: { command: 'npm test' } }],
+    pendingApprovals: [{ id: 'req-bash-1' }],
+  });
+  runner.respond(id, 'req-bash-1', { decision: 'accept' });
+  expect(JSON.parse(child.stdin.read().toString())).toEqual({
+    type: 'control_response',
+    response: { subtype: 'success', request_id: 'req-bash-1', response: { behavior: 'allow', updatedInput: { command: 'npm test', description: 'Run unit tests' } } },
+  });
+  expect(runner.state(id).status).toBe('running');
+
+  // 2. AskUserQuestion interactive prompt
+  child.stdout.write(JSON.stringify({
+    type: 'control_request',
+    request_id: 'req-ask-1',
+    request: {
+      subtype: 'can_use_tool',
+      tool_name: 'AskUserQuestion',
+      input: { questions: [{ question: 'Choose mode?', header: 'Mode', options: [{ label: 'Fast' }, { label: 'Safe' }] }] },
+    },
+  }) + '\n');
+  expect(runner.state(id)).toMatchObject({
+    status: 'waiting',
+    requests: [{ requestId: 'req-ask-1', method: 'item/tool/requestUserInput' }],
+  });
+  runner.respond(id, 'req-ask-1', { answers: { 'q-0': { answers: ['Fast'] } } });
+  expect(JSON.parse(child.stdin.read().toString())).toEqual({
+    type: 'control_response',
+    response: {
+      subtype: 'success',
+      request_id: 'req-ask-1',
+      response: {
+        behavior: 'allow',
+        updatedInput: {
+          questions: [{ question: 'Choose mode?', header: 'Mode', options: [{ label: 'Fast' }, { label: 'Safe' }] }],
+          answers: { 'Choose mode?': 'Fast' },
+        },
+      },
+    },
+  });
+
+  // 3. ExitPlanMode denied
+  child.stdout.write(JSON.stringify({
+    type: 'control_request',
+    request_id: 'req-plan-1',
+    request: { subtype: 'can_use_tool', tool_name: 'ExitPlanMode', input: { plan: 'Step 1: edit file' } },
+  }) + '\n');
+  expect(runner.state(id)).toMatchObject({
+    status: 'waiting',
+    requests: [{ requestId: 'req-plan-1', method: 'item/permissions/requestApproval', params: { permissionTitle: '确认实施计划并继续？' } }],
+  });
+  runner.respond(id, 'req-plan-1', { decision: 'decline' });
+  expect(JSON.parse(child.stdin.read().toString())).toMatchObject({
+    type: 'control_response',
+    response: { subtype: 'success', request_id: 'req-plan-1', response: { behavior: 'deny' } },
+  });
+
+  // 4. Final result with permission_denials surfaced in completion
+  child.stdout.write(JSON.stringify({
+    type: 'result',
+    session_id: id,
+    result: 'Done with denials',
+    permission_denials: [{ tool_name: 'Write', tool_use_id: 'tu-1' }],
+  }) + '\n');
+  child.emit('close', 0);
+  expect(await done).toMatchObject({ conversationId: id, is_error: false, result: 'Done with denials' });
+  expect(runner.state(id)).toMatchObject({ status: 'idle', completion: { status: 'completed', deniedTools: ['Write'] } });
+  expect(publish).toHaveBeenCalledWith(expect.objectContaining({ status: 'waiting', pendingApprovals: [expect.objectContaining({ id: 'req-bash-1' })] }));
+});
+
+it('detects external Claude sessions waiting on AskUserQuestion, ExitPlanMode, or stalled Bash/Edit approval', async t => {
+  const { file, read, clean } = await transcript();
+  t.onTestFinished(clean);
+  await appendFile(file, line({
+    type: 'assistant',
+    message: {
+      stop_reason: 'tool_use',
+      content: [{ type: 'tool_use', id: 'tu-ask', name: 'AskUserQuestion', input: { questions: [{ question: 'Deploy now?' }] } }],
+    },
+  }));
+  const { mtimeMs: t1 } = await fs.stat(file);
+  expect(await read(t1 + 100)).toMatchObject({
+    externalRunning: true,
+    externalWaiting: true,
+    externalWaitingId: 'tu-ask',
+    externalWaitingDetail: expect.stringContaining('Deploy now?'),
+  });
+  // Tool result clears waiting immediately
+  await appendFile(file, line({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'tu-ask', content: 'yes' }] } }));
+  const { mtimeMs: t2 } = await fs.stat(file);
+  expect((await read(t2 + 100)).externalWaiting).toBeUndefined();
+
+  // Permission-gated Bash is running immediately, then transitions to externalWaiting after 15s idle without tool_result
+  await appendFile(file, line({
+    type: 'assistant',
+    message: {
+      stop_reason: 'tool_use',
+      content: [{ type: 'tool_use', id: 'tu-bash', name: 'Bash', input: { command: 'rm -rf build' } }],
+    },
+  }));
+  const { mtimeMs: t3 } = await fs.stat(file);
+  expect((await read(t3 + 5_000)).externalWaiting).toBeUndefined();
+  expect(await read(t3 + 20_000)).toMatchObject({
+    externalRunning: true,
+    externalWaiting: true,
+    externalWaitingId: 'tu-bash',
+    externalWaitingDetail: expect.stringContaining('Bash — rm -rf build'),
+  });
 });

@@ -90,7 +90,10 @@ function messageModels(messages: CodexMessage[], activeTurn: string | null, ques
 }
 
 function requestModel(card: CodexRequestCard): PendingRequestModel {
-  const kind = card.kind === 'files' ? 'file' : card.kind === 'permissions' || card.kind === 'elicitation' ? 'permission' : card.kind;
+  const kind = card.kind === 'files' ? 'file'
+    : card.kind === 'optionPicker' ? 'question'
+    : card.kind === 'permissions' || card.kind === 'elicitation' || card.kind === 'desktop' ? 'permission'
+    : card.kind;
   return { id: card.requestId, kind, title: card.title, detail: card.detail };
 }
 

@@ -209,14 +209,16 @@ export interface ClaudeStatus {
   quota?: AntigravityAccountQuota | null;
   models: AgentModel[]; efforts: string[];
   provider: 'claude'; projects: ClaudeProject[];
-  capabilities: { list: boolean; history: boolean; send: boolean; interrupt?: boolean };
+  capabilities: { list: boolean; history: boolean; send: boolean; interrupt?: boolean; approve?: boolean };
 }
 export interface ClaudeState {
   external?: boolean;
   runId?: string;
-  status: 'running' | 'idle';
+  status: 'running' | 'waiting' | 'idle';
   startedAt?: string;
-  completion?: { revision: string; status: 'completed' | 'failed' | 'stopped'; completedAt: string };
+  waitingDetail?: string;
+  requests?: import('../../gateway/src/client/types').ServerRequest[];
+  completion?: { revision: string; status: 'completed' | 'failed' | 'stopped'; completedAt: string; deniedTools?: string[] };
 }
 export interface ClaudeConversation extends ClaudeState {
   id: string; project: ClaudeProject; title: string; updatedAt: string;
@@ -260,6 +262,7 @@ interface GatewayClientPlugin {
   readClaudeMessages(input: { gateway: string; conversationId: string; before?: string; limit?: number }): Promise<ClaudeHistory>;
   sendClaudeMessage(input: Target & Prompt & { expectedRunId?: string; opId?: string; effort?: string }): Promise<ClaudeState>;
   stopClaude(input: { expectedRunId?: string; gateway: string; conversationId: string }): Promise<void>;
+  respondClaude(input: Target & { requestId: string | number; result: unknown }): Promise<ClaudeState>;
   createClaudeConversation(input: { gateway: string; requestId: string; projectId: string; wslPath: string; text: string; model?: string; effort?: string }):
     Promise<{ conversationId: string; result: string; is_error: boolean }>;
   readLocalUsage(input: { gateway: string; refresh?: boolean }): Promise<UsageSummary>;
@@ -341,7 +344,7 @@ async function webPreview(origin: string, route: 'pages' | 'page', params: Recor
 const chatPath = (id: string) => 'chatgpt/conversations/' + encodeURIComponent(id);
 const web: Pick<GatewayClientPlugin, 'uploadAttachmentImage' | 'getChatGptStatus' | 'listChatGptConversations' | 'readChatGptMessages' |
   'sendChatGptMessage' | 'stopChatGpt' | 'createChatGptConversation' | 'sendClaudeMessage' | 'createClaudeConversation' |
-  'getClaudeStatus' | 'listClaudeConversations' | 'readClaudeMessages' | 'stopClaude' |
+  'getClaudeStatus' | 'listClaudeConversations' | 'readClaudeMessages' | 'stopClaude' | 'respondClaude' |
   'readHistoryDocumentPages' | 'readHistoryDocumentPage' | 'downloadHistoryFile'> = {
   async uploadAttachmentImage({ gateway, mime, data }) {
     if (location.protocol !== 'https:' || new URL(gateway).origin !== location.origin) throw Error('请从配对的 HTTPS 网关上传。');
@@ -411,6 +414,7 @@ const web: Pick<GatewayClientPlugin, 'uploadAttachmentImage' | 'getChatGptStatus
   readClaudeMessages: p => webRequest(p.gateway, 'claude/conversations/' + encodeURIComponent(p.conversationId) + '/messages' +
     (p.before ? '?before=' + encodeURIComponent(p.before) : '')),
   stopClaude: p => webRequest(p.gateway, 'claude/conversations/' + encodeURIComponent(p.conversationId) + '/stop', { expectedRunId: p.expectedRunId }),
+  respondClaude: ({ gateway, conversationId, requestId, result }) => webRequest(gateway, 'claude/conversations/' + encodeURIComponent(conversationId) + '/respond', { requestId, result }),
   sendClaudeMessage: ({ gateway, conversationId, ...body }) => webRequest(gateway, 'claude/conversations/' + encodeURIComponent(conversationId) + '/send', body),
   createClaudeConversation: ({ gateway, ...body }) => webRequest(gateway, 'claude/conversations', body),
 };

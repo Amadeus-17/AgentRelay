@@ -5,33 +5,79 @@ import { buildInteractionReply, collectPendingInteractions, collectWaitingApprov
 const trajectoryId = '11111111-2222-3333-4444-555555555555';
 const waiting = 'CORTEX_STEP_STATUS_WAITING';
 
-test('reports browser and unrecognized waiting steps as bounded desktop-only hints', () => {
-  const download = 'Allow download from http://127.0.0.1:48498?';
-  const browser = { status: waiting, type: 'BROWSER_ACTION', metadata: { executionId: 'run1', createdAt: 'now' },
-    requestedInteraction: { browserAction: { actionDescription: ' \nAllow\0download from http://127.0.0.1:48498?\u202e ' } } };
+test('reports desktop-only setup/deploy and unrecognized waiting steps as bounded desktop-only hints', () => {
+  const setupStep = { status: waiting, type: 'BROWSER_SETUP', metadata: { executionId: 'run1', createdAt: 'now' },
+    requestedInteraction: { openBrowserSetup: { actionDescription: ' \nOpen\0browser setup\u202e ' } } };
   const steps = [
-    { status: 9, requestedInteraction: { mcp: { private: 'hidden' } } },
+    { status: 9, requestedInteraction: { deploy: { private: 'hidden' } } },
     { status: waiting, requestedInteraction: { permission: { message: 'Alternate permission' } } },
     { status: 9, type: 'CORTEX_STEP_TYPE_OPEN_BROWSER_URL', openBrowserUrl: { url: 'https://example.test' } },
     { status: 9, requestedInteraction: { confirmBrowserSetup: { title: 'x'.repeat(200) } } },
     { status: waiting, type: 'CORTEX_STEP_TYPE_INVOKE_SUBAGENT', requestedInteraction: {} },
-    { ...browser, status: 'CORTEX_STEP_STATUS_RUNNING' }, browser,
+    { ...setupStep, status: 'CORTEX_STEP_STATUS_RUNNING' }, setupStep,
   ];
   assert.deepEqual(collectPendingInteractions(steps, trajectoryId), []);
   const found = collectWaitingApprovals(steps, trajectoryId, 30);
-  assert.deepEqual(found.map(item => item.summary), [download, 'x'.repeat(160), 'https://example.test', 'Alternate permission', 'mcp']);
-  assert.equal(found[0].interactionType, 'browserAction');
+  assert.deepEqual(found.map(item => item.summary), ['Open browser setup', 'x'.repeat(160), 'https://example.test', 'Alternate permission', 'deploy']);
+  assert.equal(found[0].interactionType, 'openBrowserSetup');
   for (const item of found) {
     assert.match(item.id, /^[a-f0-9]{64}$/);
     assert.equal(item.kind, 'desktop_approval');
     assert.equal(buildInteractionReply(item, { allow: true }), undefined);
     assert.equal(buildInteractionReply(item, { allow: false }), undefined);
   }
-  assert.equal(found[0].id, collectWaitingApprovals([browser], trajectoryId, 36)[0].id);
-  assert.notEqual(found[0].id, collectWaitingApprovals([browser], trajectoryId, 37)[0].id);
-  assert.notEqual(found[0].id, collectWaitingApprovals([browser], 'other', 36)[0].id);
-  assert.deepEqual(collectWaitingApprovals([browser], 'invalid/trajectory'), []);
-  assert.equal(collectWaitingApprovals(Array(40).fill(browser), trajectoryId).length, 32);
+  assert.equal(found[0].id, collectWaitingApprovals([setupStep], trajectoryId, 36)[0].id);
+  assert.notEqual(found[0].id, collectWaitingApprovals([setupStep], trajectoryId, 37)[0].id);
+  assert.notEqual(found[0].id, collectWaitingApprovals([setupStep], 'other', 36)[0].id);
+  assert.deepEqual(collectWaitingApprovals([setupStep], 'invalid/trajectory'), []);
+  assert.equal(collectWaitingApprovals(Array(40).fill(setupStep), trajectoryId).length, 32);
+});
+
+test('supports all 10 confirm-style interactions and elicitation with exact proto replies', () => {
+  const cases = [
+    ['approvalInteraction', 'approval_interaction', {}],
+    ['mcp', 'mcp_tool', { mcpTool: { serverName: 'github', toolCall: { name: 'create_issue', argumentsJson: '{"title":"bug"}' } } }],
+    ['sendCommandInput', 'send_command_input', { sendCommandInput: { commandId: 'cmd-1', input: 'y\n' } }],
+    ['readUrlContent', 'read_url_content', { readUrlContent: { url: 'https://example.com/doc' } }],
+    ['openBrowserUrl', 'open_browser_url', { openBrowserUrl: { url: 'https://example.com/app' } }],
+    ['browserAction', 'browser_action', { browserSubagent: { taskName: 'Allow download from http://127.0.0.1:48498?' } }],
+    ['executeBrowserJavascript', 'execute_browser_javascript', { executeBrowserJavascript: { title: 'Inspect DOM', javascriptSource: 'document.title' } }],
+    ['captureBrowserScreenshot', 'capture_browser_screenshot', { captureBrowserScreenshot: { screenshotName: 'page.png' } }],
+    ['clickBrowserPixel', 'click_browser_pixel', { clickBrowserPixel: { clickType: 'LEFT', x: 100, y: 200 } }],
+    ['runExtensionCode', 'run_extension_code', { runExtensionCode: { userFacingExplanation: 'Open diff view', code: 'vscode.commands.executeCommand("x")' } }],
+  ];
+  for (const [protoKey, expectedKind, extra] of cases) {
+    const step = { status: waiting, requestedInteraction: { [protoKey]: {} }, ...extra };
+    const [entry] = collectPendingInteractions([step], trajectoryId, 5);
+    assert.equal(entry?.kind, expectedKind, `expected ${expectedKind} for ${protoKey}`);
+    assert.deepEqual(buildInteractionReply(entry, { allow: true }), {
+      trajectoryId, stepIndex: 5, [protoKey]: { confirm: true },
+    });
+    assert.deepEqual(buildInteractionReply(entry, { allow: false }), {
+      trajectoryId, stepIndex: 5, [protoKey]: { confirm: false },
+    });
+  }
+  const elicitStep = {
+    status: waiting,
+    requestedInteraction: {
+      elicitation: {
+        serverName: 'linear',
+        mode: 'form',
+        message: 'Confirm workspace token scope?',
+        requestedSchemaJson: '{"type":"object","properties":{"confirm":{"type":"boolean"}}}',
+      },
+    },
+  };
+  const [elicit] = collectPendingInteractions([elicitStep], trajectoryId, 8);
+  assert.equal(elicit?.kind, 'elicitation');
+  assert.equal(elicit.public.serverName, 'linear');
+  assert.deepEqual(buildInteractionReply(elicit, { action: 'accept', contentJson: '{"confirm":true}' }), {
+    trajectoryId, stepIndex: 8, elicitation: { action: 'accept', contentJson: '{"confirm":true}' },
+  });
+  assert.deepEqual(buildInteractionReply(elicit, { action: 'decline' }), {
+    trajectoryId, stepIndex: 8, elicitation: { action: 'decline' },
+  });
+  assert.equal(buildInteractionReply(elicit, { action: 'invalid' }), undefined);
 });
 
 test('reuses actionable IDs without extending reply privileges to display hints', () => {
@@ -86,7 +132,7 @@ test('projects only genuine waiting interactions and binds each request to its a
     permission(['PERMISSION_SCOPE_ONCE']),
     { ...permission(), status: 'CORTEX_STEP_STATUS_DONE' },
     command(text),
-    { status: waiting, requestedInteraction: { mcp: {} } },
+    { status: waiting, requestedInteraction: { openBrowserSetup: {} } },
     { ...command('modified'), requestedInteraction: { runCommand: {}, permission: {} } },
     command('wild', { sandboxOverride: true }),
     command('old', { proposedCommandLine: 'changed' }),

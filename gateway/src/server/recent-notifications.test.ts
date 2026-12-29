@@ -288,3 +288,22 @@ test('dismiss clears main and child Antigravity side-chat notifications and reco
   expect(dismissed).toHaveBeenCalledWith(expect.objectContaining({ provider: 'antigravity', conversationId: 'side-1' }));
   expect(cache.list().dismissed.map(d => d.conversationId).sort()).toEqual(['main-1', 'side-1']);
 });
+
+test('announces Codex optionPicker, interactive tool/call, and Claude pending approvals', async () => {
+  const recorded = vi.fn();
+  const cache = new RecentNotifications(undefined, undefined, recorded);
+  const meta = async (id: string) => ({ id, name: 'Task' });
+  await cache.observeCodexApproval('opt-1', 'item/tool/requestOptionPicker', { threadId: 'a', question: 'Pick one' }, meta);
+  await cache.observeCodexApproval('dyn-1', 'item/tool/call', { threadId: 'a', tool: 'request_onboarding_input' }, meta);
+  await cache.observeCodexApproval('dyn-ignored', 'item/tool/call', { threadId: 'a', tool: 'internal_sync' }, meta);
+  cache.observeBroadcast(frame('claude', '', {
+    status: 'waiting', completion: null, pendingApprovals: [{ id: 'tool-req-1', summary: 'Bash: rm -rf tmp' }],
+  }));
+  expect(cache.list().items.map(i => `${i.provider}:${i.kind}:${i.revision}`)).toEqual([
+    'codex:approval:opt-1',
+    'codex:approval:dyn-1',
+    'claude:approval:tool-req-1',
+  ]);
+  cache.observeBroadcast(frame('claude', '', { status: 'running', completion: null, pendingApprovals: [] }));
+  expect(cache.list().items.map(i => i.revision)).toEqual(['opt-1', 'dyn-1']);
+});

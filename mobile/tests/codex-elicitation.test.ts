@@ -249,3 +249,36 @@ test('thread rows merge live and snapshot request IDs independently of status an
     expect(waiting()).toEqual([]);
   });
 });
+
+test('passes through optionPicker, interactive tool/call and future requestApproval without silent drop', () => {
+  const picker = {
+    requestId: 'p1',
+    method: 'item/tool/requestOptionPicker',
+    params: { threadId: 'main', question: 'Select mode', options: [{ label: 'Fast' }, { label: 'Safe' }], allowMultiple: false },
+  };
+  const dynamicCall = {
+    requestId: 'd1',
+    method: 'item/tool/call',
+    params: { threadId: 'main', tool: 'request_onboarding_input', arguments: { questions: [] } },
+  };
+  const nonInteractiveCall = {
+    requestId: 'd2',
+    method: 'item/tool/call',
+    params: { threadId: 'main', tool: 'internal_helper', arguments: {} },
+  };
+  const futureApproval = {
+    requestId: 'f1',
+    method: 'item/futureCapability/requestApproval',
+    params: { threadId: 'main', reason: 'Allow future feature?' },
+  };
+  const tracked = new CodexRequests('main');
+  expect(tracked.apply({ type: 'server.request.snapshot', requests: [picker, dynamicCall, nonInteractiveCall, futureApproval] })).toBe(true);
+  expect(tracked.values().map(r => r.requestId)).toEqual(['p1', 'd1', 'f1']);
+  expect(requestCard(picker, false)).toMatchObject({ kind: 'optionPicker', question: 'Select mode' });
+  expect(responseFor(picker, { kind: 'optionPicker', action: 'submit', selectedOptions: ['Fast'] }))
+    .toEqual({ action: 'submit', selectedOptions: ['Fast'], freeformAnswer: null });
+  expect(responseFor(picker, { kind: 'optionPicker', action: 'dismiss', selectedOptions: [] }))
+    .toEqual({ action: 'dismiss', selectedOptions: [], freeformAnswer: null });
+  expect(requestCard(dynamicCall, false)).toMatchObject({ kind: 'desktop', title: '需要在 Desktop 处理' });
+  expect(requestCard(futureApproval, false)).toMatchObject({ kind: 'desktop', title: '需要在 Desktop 处理' });
+});

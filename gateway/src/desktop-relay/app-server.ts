@@ -256,6 +256,85 @@ async function syncManagerRequests(onEvent: (event: ManagerRelayEvent) => void):
 
     const inFlight = new Set<string>();
     const rerun = new Set<string>();
+    const liveWatchers = new Map<string, () => void>();
+
+    const stopLiveWatch = (threadId: string) => {
+      const stop = liveWatchers.get(threadId);
+      if (!stop) return;
+      liveWatchers.delete(threadId);
+      try { stop(); } catch { /* ignore */ }
+    };
+
+    const reconcileRequests = (threadId: string, rawRequests: unknown) => {
+      if (disposed || gen !== generation) return;
+      const active = (Array.isArray(rawRequests) ? rawRequests : []).filter(validRawRequest);
+      const nextIds = new Set<string | number>();
+      for (const req of active) {
+        nextIds.add(req.id);
+        const already = trackedById.has(req.id);
+        trackedById.set(req.id, { threadId, request: req });
+        if (!already) {
+          onEvent({ type: 'mcp-request', hostId: 'local', request: req });
+        }
+      }
+      const prevIds = trackedByThread.get(threadId);
+      if (prevIds) {
+        for (const oldId of prevIds) {
+          if (!nextIds.has(oldId)) {
+            trackedById.delete(oldId);
+            onEvent({
+              type: 'mcp-notification',
+              hostId: 'local',
+              method: 'serverRequest/resolved',
+              params: { threadId, requestId: oldId }
+            });
+          }
+        }
+      }
+      if (nextIds.size > 0) {
+        trackedByThread.set(threadId, nextIds);
+        ensureLiveWatch(threadId);
+      } else {
+        trackedByThread.delete(threadId);
+        stopLiveWatch(threadId);
+      }
+    };
+
+    const ensureLiveWatch = (threadId: string) => {
+      if (!threadId || disposed || gen !== generation || liveWatchers.has(threadId)) return;
+      let closed = false;
+      let lease: Disposable | null = null;
+      let sub: (Promise<Disposable> & Disposable) | null = null;
+      const stop = () => {
+        if (closed) return;
+        closed = true;
+        disposeQuietly(lease);
+        lease = null;
+        disposeQuietly(sub);
+      };
+      liveWatchers.set(threadId, stop);
+      try {
+        sub = manager.subscribe({
+          type: 'thread',
+          key: { hostId: 'local', threadId },
+          field: 'listState',
+          listener: (value: ThreadListState | null) => {
+            if (closed || disposed || gen !== generation || !value) return;
+            reconcileRequests(threadId, value.requests);
+          }
+        });
+        Promise.resolve(sub).then((resolved) => {
+          if (closed) disposeQuietly(resolved);
+          else lease = resolved;
+        }).catch(() => stopLiveWatch(threadId));
+      } catch {
+        stopLiveWatch(threadId);
+      }
+    };
+
+    managerCleanup.push(() => {
+      for (const threadId of [...liveWatchers.keys()]) stopLiveWatch(threadId);
+    });
 
     const readThreadListState = (threadId: string): Promise<ThreadListState | null> =>
       new Promise((resolve) => {
@@ -298,32 +377,7 @@ async function syncManagerRequests(onEvent: (event: ManagerRelayEvent) => void):
       try {
         const state = await readThreadListState(threadId);
         if (disposed || gen !== generation || !state) return;
-        const active = (Array.isArray(state.requests) ? state.requests : []).filter(validRawRequest);
-        const nextIds = new Set<string | number>();
-        for (const req of active) {
-          nextIds.add(req.id);
-          const already = trackedById.has(req.id);
-          trackedById.set(req.id, { threadId, request: req });
-          if (!already) {
-            onEvent({ type: 'mcp-request', hostId: 'local', request: req });
-          }
-        }
-        const prevIds = trackedByThread.get(threadId);
-        if (prevIds) {
-          for (const oldId of prevIds) {
-            if (!nextIds.has(oldId)) {
-              trackedById.delete(oldId);
-              onEvent({
-                type: 'mcp-notification',
-                hostId: 'local',
-                method: 'serverRequest/resolved',
-                params: { threadId, requestId: oldId }
-              });
-            }
-          }
-        }
-        if (nextIds.size > 0) trackedByThread.set(threadId, nextIds);
-        else trackedByThread.delete(threadId);
+        reconcileRequests(threadId, state.requests);
       } finally {
         inFlight.delete(threadId);
         if (rerun.delete(threadId) && !disposed && gen === generation) {
@@ -340,7 +394,10 @@ async function syncManagerRequests(onEvent: (event: ManagerRelayEvent) => void):
       if (ownerThread) {
         const set = trackedByThread.get(ownerThread);
         set?.delete(requestId);
-        if (set && set.size === 0) trackedByThread.delete(ownerThread);
+        if (set && set.size === 0) {
+          trackedByThread.delete(ownerThread);
+          stopLiveWatch(ownerThread);
+        }
       }
       onEvent({
         type: 'mcp-notification',
@@ -395,6 +452,17 @@ async function syncManagerRequests(onEvent: (event: ManagerRelayEvent) => void):
       listener: (payload: { conversationId?: string; requestId?: string | number } | null) => {
         if (payload?.requestId != null) {
           resolveOne(typeof payload.conversationId === 'string' ? payload.conversationId : undefined, payload.requestId);
+        }
+      }
+    }));
+
+    trackSubscription(managerCleanup, manager.subscribe({
+      type: 'event',
+      key: { hostId: 'local' },
+      event: 'turn-completed',
+      listener: (payload: { conversationId?: string } | null) => {
+        if (typeof payload?.conversationId === 'string' && trackedByThread.has(payload.conversationId)) {
+          void syncThread(payload.conversationId);
         }
       }
     }));

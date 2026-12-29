@@ -44,6 +44,21 @@ class ClaudeGatewayTest {
         assertFalse(ref.copy(conversationId = "invalid").isValid())
     }
 
+    @Test fun claudeRespondActionPostsDecisionAndAcceptsWaitingState() {
+        val reqId = "req-tool-1"
+        val options = JSONObject().put("gateway", session.origin).put("conversationId", id)
+            .put("requestId", reqId).put("result", JSONObject().put("decision", "accept"))
+        val req = ClaudeRequest(ClaudeAction.RESPOND, options)
+        val built = req.request(session)
+        assertEquals("POST", built.method)
+        assertEquals("/api/providers/claude/conversations/$id/respond", built.url.encodedPath)
+        val body = JSONObject(Buffer().apply { built.body!!.writeTo(this) }.readUtf8())
+        assertEquals(reqId, body.getString("requestId"))
+        assertEquals("accept", body.getJSONObject("result").getString("decision"))
+        assertTrue(req.validates(JSONObject().put("provider", "claude").put("conversationId", id).put("status", "running")))
+        assertTrue(req.validates(JSONObject().put("provider", "claude").put("conversationId", id).put("status", "waiting")))
+    }
+
     @Test fun chatGptForwardsPhotoOnlyPromptsForCreateAndSend() {
         val file = "C:/private/mobile-uploads/$id.webp"
         val options = JSONObject().put("gateway", session.origin).put("conversationId", id)

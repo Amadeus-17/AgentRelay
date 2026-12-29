@@ -69,29 +69,46 @@ function formatToolParams(meta: Fields): string[] {
   return lines;
 }
 
+const desktopOnlyKinds: Record<string, string> = {
+  browser_auth: '此请求需要电脑上的浏览器凭据或密码管理器，请在 Codex Desktop 中处理。',
+  browser_email_otp: '此请求需要电脑上的邮箱验证码校验，请在 Codex Desktop 中处理。',
+  wallet_enrollment: '此请求需要在电脑上完成支付或钱包注册，请在 Codex Desktop 中处理。',
+};
+
 export function readElicitation(params: Fields) {
   const server = text(params.serverName);
-  const message = String(params.message ?? '请求你的确认以继续执行。');
+  const mode = text(params.mode);
+  const isUserVerification = mode === 'openai/userVerification';
+  const message = text(params.message) || text(params.title) || text(params.description) || '请求你的确认以继续执行。';
   const meta = object(params._meta) ? params._meta : {};
+  const approvalKind = text(meta.codex_approval_kind);
   const urls = [...new Set([params.url, meta.origin, meta.host, meta.url].map(text).filter(Boolean))];
   const paramLines = formatToolParams(meta);
-  const context = [server && 'MCP · ' + server, ...urls.map(url => 'Origin / URL · ' + url), ...paramLines].filter(Boolean).join('\n');
-  const urlMode = params.mode === 'url';
-  const fields = urlMode ? [] : ['form', 'openai/form', 'openaiForm'].includes(String(params.mode))
-    ? formFields(params.requestedSchema) : null;
+  const verificationDesc = isUserVerification && text(params.description) && text(params.description) !== message
+    ? [text(params.description)] : [];
+  const context = [server && 'MCP · ' + server, ...urls.map(url => 'Origin / URL · ' + url), ...verificationDesc, ...paramLines]
+    .filter(Boolean).join('\n');
+  const urlMode = mode === 'url';
+  const explicitDesktopReason = isUserVerification
+    ? '此请求需要在电脑上完成身份验证（WebAuthn / 生物识别），请在 Codex Desktop 中处理。'
+    : desktopOnlyKinds[approvalKind] ?? null;
+  const fields = explicitDesktopReason ? null
+    : urlMode ? []
+    : ['form', 'openai/form', 'openaiForm'].includes(mode) ? formFields(params.requestedSchema) : null;
+  const desktopOnlyReason = explicitDesktopReason ?? (fields === null ? '此表单包含复杂字段，请在电脑上的 Codex Desktop 中填写。' : null);
   const options: Array<{ decision: ElicitationDecision; label: string }> = [];
   if (fields) {
     options.push({ decision: 'accept', label: fields.length ? '允许并提交' : '允许一次' });
     if (!fields.length) {
       const offered = [meta.persist, meta.persistOptions].flat();
       // Explicit scopes take precedence over the generic tool-approval marker.
-      const tool = meta.codex_approval_kind === 'mcp_tool_call' && meta.persist == null && meta.persistOptions == null;
+      const tool = approvalKind === 'mcp_tool_call' && meta.persist == null && meta.persistOptions == null;
       if (tool || offered.includes('session')) options.push({ decision: 'acceptForSession', label: '本次会话允许' });
       if (tool || offered.includes('always')) options.push({ decision: 'acceptAlways', label: '始终允许' });
     }
   }
   options.push({ decision: 'decline', label: '拒绝' });
-  return { server, message, context, urls, fields, urlMode, options };
+  return { server, message, context, urls, fields, urlMode, desktopOnlyReason, options };
 }
 
 export type Elicitation = ReturnType<typeof readElicitation>;

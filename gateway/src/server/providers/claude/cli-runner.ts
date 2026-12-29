@@ -2,7 +2,7 @@ import { isCollabMuted } from '../../collab-mute.js';
 import { efforts, modelId } from '../../model-catalog.js';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { uuid } from '../antigravity/state.js';
+import { record, uuid } from '../antigravity/state.js';
 import type { Session } from './discovery.js';
 import { ClaudeError } from './history.js';
 
@@ -10,16 +10,169 @@ const findBinary = 'BIN=$(find "$HOME/.config/Claude/claude-code" -maxdepth 3 -t
 const desktop = "D=$(ls /tmp/.X11-unix/ 2>/dev/null | grep -E '^X[0-9]+$' | sort -V | tail -n 1 | sed 's/^X/:/'); " +
   '[ -n "$D" ] && DISPLAY="$D" DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus /usr/bin/claude-desktop "claude://resume?session=$1" >/dev/null 2>&1 &';
 
-export type Completion = { revision: string; completedAt: string; status: 'completed' | 'failed' | 'stopped' };
+export type Completion = {
+  revision: string; completedAt: string; status: 'completed' | 'failed' | 'stopped';
+  deniedTools?: string[];
+};
+export type ClaudeServerRequest = {
+  requestId: string;
+  method: string;
+  params: Record<string, unknown>;
+};
+type PendingControlRequest = {
+  requestId: string;
+  toolName: string;
+  input: Record<string, unknown>;
+  summary: string;
+  serverRequest: ClaudeServerRequest;
+};
 type Options = { model?: unknown; effort?: unknown; expectedRunId?: unknown; opId?: unknown };
-type Admission = { status: 'running'; runId: string; startedAt: string };
+type Admission = {
+  status: 'running' | 'waiting'; runId: string; startedAt: string;
+  requests?: ClaudeServerRequest[];
+  pendingApprovals?: Array<{ id: string; summary?: string }>;
+  waitingDetail?: string;
+};
 type Outcome = 'alive' | 'exited';
 type Signal = 'INT' | 'TERM' | 'KILL' | 'CHECK';
-type Run = Admission & {
+type Run = {
+  status: 'running'; runId: string; startedAt: string;
   distro: string; wslUser: string; nonce: string; linuxPid: number | null;
   stopped: boolean; superseded: boolean; exited: Promise<void>;
+  pendingRequests: Map<string, PendingControlRequest>;
+  writeControlResponse(requestId: string, payload: Record<string, unknown>): void;
+  publishState(): void;
   terminate(): Promise<Outcome>;
 };
+
+function clipText(value: unknown, max = 2048): string {
+  if (typeof value !== 'string') return '';
+  const trimmed = value.replace(/\0/g, '').trim();
+  return trimmed.length > max ? trimmed.slice(0, max - 1) + '…' : trimmed;
+}
+
+function projectClaudeControlRequest(conversationId: string, requestId: string, req: Record<string, unknown>): PendingControlRequest | null {
+  if (req.subtype !== 'can_use_tool') return null;
+  const toolName = clipText(req.tool_name, 160);
+  if (!toolName) return null;
+  const input = record(req.input);
+  const reason = clipText(req.decision_reason, 1024) || clipText(req.title, 512);
+  const baseParams = { threadId: conversationId, turnId: conversationId };
+
+  if (toolName === 'Bash') {
+    const command = clipText(input.command, 32767) || JSON.stringify(input).slice(0, 2048);
+    const description = clipText(input.description, 512) || reason || 'Claude 请求执行终端命令。';
+    return {
+      requestId, toolName, input,
+      summary: `Bash: ${command.replace(/\s+/g, ' ').slice(0, 120)}`,
+      serverRequest: {
+        requestId,
+        method: 'item/commandExecution/requestApproval',
+        params: { ...baseParams, command, reason: description, availableDecisions: ['decline', 'accept'] },
+      },
+    };
+  }
+
+  if (toolName === 'Edit' || toolName === 'Write' || toolName === 'NotebookEdit') {
+    const filePath = clipText(input.file_path ?? input.notebook_path, 4096) || clipText(req.blocked_path, 4096);
+    const desc = reason || `Claude 请求使用 ${toolName} 修改文件。`;
+    return {
+      requestId, toolName, input,
+      summary: `${toolName}: ${filePath || '文件修改'}`,
+      serverRequest: {
+        requestId,
+        method: 'item/fileChange/requestApproval',
+        params: { ...baseParams, ...(filePath ? { grantRoot: filePath } : {}), reason: desc, availableDecisions: ['decline', 'accept'] },
+      },
+    };
+  }
+
+  if (toolName === 'AskUserQuestion') {
+    const rawQuestions = Array.isArray(input.questions) ? input.questions.map(record) : [];
+    const questions = rawQuestions.flatMap((item, index) => {
+      const question = clipText(item.question, 4096);
+      if (!question) return [];
+      const header = clipText(item.header, 256);
+      const options = (Array.isArray(item.options) ? item.options.map(record) : []).flatMap(opt => {
+        const label = clipText(opt.label, 512);
+        if (!label) return [];
+        const description = clipText(opt.description, 1024);
+        return [{ label, ...(description ? { description } : {}) }];
+      });
+      return [{ id: `q-${index}`, header, question, isOther: true, isMultiSelect: item.multiSelect === true, options }];
+    });
+    if (questions.length) {
+      return {
+        requestId, toolName, input,
+        summary: `提问：${questions[0]!.question.slice(0, 120)}`,
+        serverRequest: {
+          requestId,
+          method: 'item/tool/requestUserInput',
+          params: { ...baseParams, canCancel: true, questions },
+        },
+      };
+    }
+  }
+
+  const isPlan = toolName === 'ExitPlanMode';
+  const target = isPlan
+    ? clipText(input.plan, 4096) || '确认退出计划模式并开始执行。'
+    : clipText(input.url, 2048) || clipText(req.blocked_path, 2048) || JSON.stringify(input, null, 2).slice(0, 2048);
+  const title = isPlan ? '确认实施计划并继续？' : `允许 Claude 调用 ${toolName}？`;
+  return {
+    requestId, toolName, input,
+    summary: isPlan ? '等待确认实施计划（ExitPlanMode）' : `${toolName}: ${target.replace(/\s+/g, ' ').slice(0, 120)}`,
+    serverRequest: {
+      requestId,
+      method: 'item/permissions/requestApproval',
+      params: {
+        ...baseParams,
+        permissionKind: 'confirm',
+        permissionTitle: title,
+        permissions: { action: toolName, target },
+        reason: reason || (isPlan ? 'Claude 已完成规划，请确认是否按此计划执行。' : `Claude 请求调用工具 ${toolName}。`),
+        availableDecisions: ['decline', 'accept'],
+      },
+    },
+  };
+}
+
+function buildClaudePermissionResponse(pending: PendingControlRequest, result: unknown): Record<string, unknown> {
+  const fields = record(result);
+  if (pending.serverRequest.method === 'item/tool/requestUserInput') {
+    if (fields.cancelled === true) {
+      return { behavior: 'deny', message: 'User cancelled the question on mobile.' };
+    }
+    const rawQuestions = Array.isArray(pending.input.questions) ? pending.input.questions.map(record) : [];
+    const provided = record(fields.answers);
+    const mapped: Record<string, string> = {};
+    for (const [index, q] of rawQuestions.entries()) {
+      const qText = typeof q.question === 'string' ? q.question : '';
+      const entry = record(provided[`q-${index}`]);
+      const list = Array.isArray(entry.answers) ? entry.answers.filter((v): v is string => typeof v === 'string' && Boolean(v.trim())) : [];
+      if (qText && list.length) mapped[qText] = list.join(', ');
+    }
+    if (!Object.keys(mapped).length) {
+      throw new ClaudeError(400, 'invalid_response', '请先填写问题回答。');
+    }
+    return { behavior: 'allow', updatedInput: { ...pending.input, answers: mapped } };
+  }
+  const decision = fields.decision;
+  if (decision !== 'accept' && decision !== 'decline' && decision !== 'cancel') {
+    throw new ClaudeError(400, 'invalid_response', '审批决定无效。');
+  }
+  if (decision === 'accept') {
+    return { behavior: 'allow', updatedInput: pending.input };
+  }
+  return { behavior: 'deny', message: 'User declined permission on mobile.' };
+}
+
+function deniedToolNames(response: unknown): string[] | undefined {
+  const denials = record(response).permission_denials;
+  if (!Array.isArray(denials) || !denials.length) return;
+  const names = [...new Set(denials.map(item => clipText(record(item).tool_name, 128)).filter(Boolean))];
+  return names.length ? names : undefined;
+}
 
 function validId(value: unknown) {
   if (value === undefined) return;
@@ -63,8 +216,20 @@ function waitFor(event: Promise<void>, ms: number) {
   });
 }
 
-function snapshot({ runId, startedAt }: Admission): Admission {
-  return { status: 'running', runId, startedAt };
+function snapshot(run: Pick<Run, 'runId' | 'startedAt'> & { pendingRequests?: Map<string, PendingControlRequest> }): Admission {
+  const pending = run.pendingRequests ? [...run.pendingRequests.values()] : [];
+  if (pending.length) {
+    const waitingDetail = pending[0]?.summary;
+    return {
+      status: 'waiting',
+      runId: run.runId,
+      startedAt: run.startedAt,
+      requests: pending.map(item => item.serverRequest),
+      pendingApprovals: pending.map(item => ({ id: item.requestId, summary: item.summary })),
+      ...(waitingDetail ? { waitingDetail } : {}),
+    };
+  }
+  return { status: 'running', runId: run.runId, startedAt: run.startedAt };
 }
 
 const changed = () => new ClaudeError(409, 'state_changed', '当前运行轮次已变化，草稿已保留。');
@@ -108,6 +273,21 @@ export class ClaudeRunner {
       if (expectedRunId && expectedRunId !== run.runId) throw changed();
       if (await run.terminate() !== 'exited') throw unconfirmed();
     });
+  }
+
+  respond(id: string, requestId: unknown, result: unknown) {
+    if (typeof requestId !== 'string' || !requestId.trim() || requestId.length > 256 || requestId.includes('\0')) {
+      throw new ClaudeError(400, 'invalid_request_id', '审批请求标识无效。');
+    }
+    const run = this.active.get(id);
+    if (!run) throw new ClaudeError(409, 'idle', '当前 Claude 会话已结束，无需再审批。');
+    const pending = run.pendingRequests.get(requestId);
+    if (!pending) throw new ClaudeError(409, 'request_not_found', '该审批请求已处理或已失效。');
+    const payload = buildClaudePermissionResponse(pending, result);
+    run.pendingRequests.delete(requestId);
+    run.writeControlResponse(requestId, payload);
+    run.publishState();
+    return snapshot(run);
   }
 
   async admitSend(session: Session, text: unknown, options: Options = {}) {
@@ -172,7 +352,9 @@ export class ClaudeRunner {
     const nonce = randomUUID().replace(/-/g, '');
     const args = [...wslArgs(distro, wslUser), '--cd', session.project.wslPath, '-e', 'bash', '-lc'];
     const command = findBinary + 'printf "__AR_PID__:%s:%s\\n" "$1" "$$" >&2; exec env DESKDUO_RUN_ID="$1" "$BIN" -p '
-      + (createId ? '' : '--resume "$2" ') + '--output-format json ' + (createId ? '"${@:2}"' : '"${@:3}"');
+      + (createId ? '' : '--resume "$2" ')
+      + '--input-format stream-json --output-format stream-json --verbose --permission-prompt-tool stdio '
+      + (createId ? '"${@:2}"' : '"${@:3}"');
     const argv = [...args, command, '--', nonce, ...(createId ? [] : [id]), ...flags];
     const child = this.launch('wsl.exe', argv, { windowsHide: true });
     const title = createId ? text.slice(0, 100) : session.title;
@@ -205,30 +387,58 @@ export class ClaudeRunner {
       finish(closeCode);
       return 'exited';
     };
-    const run: Run = { status: 'running', runId: randomUUID(), startedAt: new Date().toISOString(),
+    const pendingRequests = new Map<string, PendingControlRequest>();
+    const run: Run = {
+      status: 'running', runId: randomUUID(), startedAt: new Date().toISOString(),
       distro, wslUser, nonce, linuxPid: null, stopped: false, superseded: false, exited,
-      terminate: () => terminating ??= terminate().finally(() => { terminating = undefined; }) };
-    let output = '';
+      pendingRequests,
+      writeControlResponse(requestId, payload) {
+        const frame = JSON.stringify({
+          type: 'control_response',
+          response: { subtype: 'success', request_id: requestId, response: payload },
+        }) + '\n';
+        try { child.stdin.write(frame, 'utf8'); } catch { /* closed */ }
+      },
+      publishState: () => {
+        if (this.active.get(id) === run && !run.stopped && !run.superseded) {
+          this.publish({ ...notification(id), conversationId: id, title, ...snapshot(run) });
+        }
+      },
+      terminate: () => terminating ??= terminate().finally(() => { terminating = undefined; }),
+    };
+    let rawOutput = '';
+    let stdoutBuf = '';
+    let streamResult: Record<string, unknown> | undefined;
+    let observedSessionId: string | undefined;
     let finish!: (code: number | null) => void;
     const done = new Promise<{ conversationId: string; result: string; is_error: boolean }>(resolve => {
       let settled = false;
       finish = (code: number | null) => {
         if (settled) return;
         settled = true;
+        pendingRequests.clear();
         if (this.active.get(id) === run) this.active.delete(id);
         markExited();
         if (run.superseded) {
           resolve({ conversationId: id, is_error: true, result: '' });
           return;
         }
-        let response;
-        try { response = JSON.parse(output); } catch { /* incomplete output */ }
-        const nativeId = typeof response?.session_id === 'string' && uuid.test(response.session_id)
-          ? response.session_id.toLowerCase() : null;
+        let response = streamResult;
+        if (!response) {
+          try { response = record(JSON.parse(rawOutput)); } catch { /* incomplete output */ }
+        }
+        const rawSid = typeof response?.session_id === 'string' ? response.session_id : observedSessionId;
+        const nativeId = typeof rawSid === 'string' && uuid.test(rawSid)
+          ? rawSid.toLowerCase() : null;
         const conversationId = createId && nativeId ? nativeId : id;
         const failed = code !== 0 || !nativeId || nativeId !== conversationId || !!response?.is_error;
-        const completion: Completion = { revision: randomUUID(), completedAt: new Date().toISOString(),
-          status: run.stopped ? 'stopped' : failed ? 'failed' : 'completed' };
+        const deniedTools = deniedToolNames(response);
+        const completion: Completion = {
+          revision: randomUUID(),
+          completedAt: new Date().toISOString(),
+          status: run.stopped ? 'stopped' : failed ? 'failed' : 'completed',
+          ...(deniedTools ? { deniedTools } : {}),
+        };
         this.completed.set(conversationId, completion);
         this.publish({ ...notification(conversationId), conversationId, previousId: createId, title, ...this.state(conversationId), historyChanged: true });
         resolve({ conversationId, is_error: failed || run.stopped,
@@ -250,10 +460,43 @@ export class ClaudeRunner {
       if (!run.stopped) finish(code);
       else if (!terminating) void run.terminate();
     };
+    const handleStreamLine = (rawLine: string) => {
+      const trimmed = rawLine.trim();
+      if (!trimmed.startsWith('{')) return;
+      let msg: Record<string, unknown>;
+      try { msg = record(JSON.parse(trimmed)); } catch { return; }
+      if (typeof msg.session_id === 'string' && uuid.test(msg.session_id)) {
+        observedSessionId = msg.session_id.toLowerCase();
+      }
+      if (msg.type === 'control_request' && typeof msg.request_id === 'string' && msg.request_id) {
+        const projected = projectClaudeControlRequest(id, msg.request_id, record(msg.request));
+        if (projected) {
+          pendingRequests.set(projected.requestId, projected);
+          run.publishState();
+        }
+        return;
+      }
+      if (msg.type === 'control_cancel_request' && typeof msg.request_id === 'string') {
+        if (pendingRequests.delete(msg.request_id)) run.publishState();
+        return;
+      }
+      if (msg.type === 'result') {
+        streamResult = msg;
+        try { child.stdin.end(); } catch { /* already closed */ }
+      }
+    };
     child.once('error', () => { if (child.pid === undefined) onClose(null); });
     child.once('close', onClose);
-    child.stdout.setEncoding('utf8').on('data', chunk => {
-      if (output.length < 8 * 1024 * 1024) output += chunk;
+    child.stdout.setEncoding('utf8').on('data', (chunk: string) => {
+      if (rawOutput.length < 8 * 1024 * 1024) rawOutput += chunk;
+      stdoutBuf += chunk;
+      let nl = stdoutBuf.indexOf('\n');
+      while (nl !== -1) {
+        handleStreamLine(stdoutBuf.slice(0, nl));
+        stdoutBuf = stdoutBuf.slice(nl + 1);
+        nl = stdoutBuf.indexOf('\n');
+      }
+      if (stdoutBuf.length > 4 * 1024 * 1024) stdoutBuf = '';
     });
     const prefix = '__AR_PID__:' + nonce + ':';
     let line = '', overflow = false;
@@ -279,7 +522,8 @@ export class ClaudeRunner {
     });
     child.stdin.on('error', () => { void run.terminate(); });
     this.publish({ ...notification(id), conversationId: id, title, ...snapshot(run) });
-    child.stdin.end(text, 'utf8');
+    const userEnvelope = JSON.stringify({ type: 'user', message: { role: 'user', content: text } }) + '\n';
+    child.stdin.write(userEnvelope, 'utf8');
     return { ...snapshot(run), done };
   }
 }

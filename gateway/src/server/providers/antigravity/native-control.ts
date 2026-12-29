@@ -139,6 +139,27 @@ function questionRows(input: unknown) {
   return rows;
 }
 
+const confirmInteractionKinds = new Set([
+  'approval_interaction',
+  'mcp_tool',
+  'send_command_input',
+  'read_url_content',
+  'open_browser_url',
+  'browser_action',
+  'execute_browser_javascript',
+  'capture_browser_screenshot',
+  'click_browser_pixel',
+  'run_extension_code',
+]);
+
+function parseJsonObject(raw: unknown): Record<string, unknown> | undefined {
+  if (typeof raw !== 'string' || !raw.trim() || raw.length > 32768) return;
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, unknown> : undefined;
+  } catch { return; }
+}
+
 function projectState(target: Target, value: unknown): NativeState | null {
   const input = record(value);
   const { stateToken, runState, executionId, currentModelId, interactions, waitingApprovals } = input;
@@ -151,7 +172,7 @@ function projectState(target: Target, value: unknown): NativeState | null {
     const item = record(interaction);
     const { id, kind } = item;
     if (typeof id !== 'string' || !nativeHash.test(id) || approvals.has(id)) continue;
-    const summary = approvalHint(item.description) || approvalHint(item.target) || approvalHint(item.commandLine)
+    const summary = approvalHint(item.description) || approvalHint(item.message) || approvalHint(item.target) || approvalHint(item.commandLine)
       || (Array.isArray(item.questions) && approvalHint(record(item.questions[0]).question));
     approvals.set(id, summary ? { id, summary } : { id });
     if (kind === 'ask_question') {
@@ -169,6 +190,24 @@ function projectState(target: Target, value: unknown): NativeState | null {
         ...(kind === 'file_permission' ? { permissionKind: 'file' } : {}),
         availableDecisions: item.canAllow === true ? ['decline', 'accept'] : ['decline'],
         ...(displayText(item.description, 2048) ? { reason: item.description } : {}),
+      } });
+    } else if (typeof kind === 'string' && confirmInteractionKinds.has(kind) && displayText(item.target, 8192)) {
+      requests.push({ requestId: id, method: 'item/permissions/requestApproval', params: {
+        ...params, permissionKind: 'confirm',
+        ...(displayText(item.title, 256) ? { permissionTitle: item.title } : {}),
+        permissions: { action: kind, target: item.target },
+        availableDecisions: ['decline', 'accept'],
+        ...(displayText(item.description, 2048) ? { reason: item.description } : {}),
+      } });
+    } else if (kind === 'elicitation' && displayText(item.message, 4096)) {
+      const requestedSchema = parseJsonObject(item.requestedSchemaJson);
+      requests.push({ requestId: id, method: 'mcpServer/elicitation/request', params: {
+        ...params,
+        ...(displayText(item.serverName, 256) ? { serverName: item.serverName } : {}),
+        mode: displayText(item.mode, 64) ? item.mode : 'form',
+        message: item.message,
+        ...(displayText(item.url, 4096) ? { url: item.url } : {}),
+        ...(requestedSchema ? { requestedSchema } : {}),
       } });
     }
   }
@@ -193,6 +232,18 @@ function projectState(target: Target, value: unknown): NativeState | null {
 
 function decisionFor(request: ControlRequest, input: unknown): object {
   const fields = record(input);
+  if (request.method === 'mcpServer/elicitation/request') {
+    const action = fields.action;
+    if (action !== 'accept' && action !== 'decline' && action !== 'cancel') return invalidControl();
+    if (!Object.keys(fields).every(k => k === 'action' || k === 'content' || k === '_meta')) return invalidControl();
+    let contentJson: string | undefined;
+    if (action === 'accept' && fields.content !== undefined && fields.content !== null) {
+      if (typeof fields.content !== 'object' || Array.isArray(fields.content)) return invalidControl();
+      contentJson = JSON.stringify(fields.content);
+      if (contentJson.length > 16384 || contentJson.includes('\0')) return invalidControl();
+    }
+    return { action, ...(contentJson ? { contentJson } : {}) };
+  }
   if (Object.keys(fields).length !== 1) return invalidControl();
   if (request.method !== 'item/tool/requestUserInput') {
     const allowed = request.params.availableDecisions;

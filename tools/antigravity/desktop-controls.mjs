@@ -187,9 +187,10 @@ export function createDesktopControls({ env = process.env, fetch = globalThis.fe
     if (after?.root.trajectoryId !== entry.trajectoryId || typeof before?.type !== 'string' || !before.metadata ||
         typeof before.metadata.createdAt !== 'string' || !Number.isFinite(Date.parse(before.metadata.createdAt))) return;
     const [step] = await stepsFrom(after, entry.stepIndex) ?? [];
+    const allowRunning = entry.kind !== 'permission' && entry.kind !== 'file_permission' && entry.kind !== 'ask_question';
     return step?.type === before.type && step?.metadata?.executionId === before.metadata.executionId &&
       step?.metadata?.createdAt === before.metadata.createdAt && resolvedStepStatuses.has(step.status) &&
-      (step.status !== 'CORTEX_STEP_STATUS_RUNNING' || entry.kind === 'run_command');
+      (step.status !== 'CORTEX_STEP_STATUS_RUNNING' || allowRunning);
   }
 
   async function write(method, requestBody, isAllowed) {
