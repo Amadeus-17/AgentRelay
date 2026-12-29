@@ -71,7 +71,7 @@ function transportError(method: string, error: Error): Error {
   if (error instanceof NativeRpcError || isAllowedRpcMethod(method) && rpcMethods[method] === 'read') return error;
   return new Error('与 Desktop 的连接中断或响应超时，操作结果无法确认。请先核对会话或原生运行记录，不要直接重复提交。', { cause: error });
 }
-const INSTALL_RELAY = `(() => {
+const INSTALL_RELAY = `(async () => {
   if (!window.__codexRemoteAppServerRequest && !window.electronBridge?.sendMessageFromView) return false;
   window.__codexRemotePendingRequests ??= new Map();
   window.__codexRemoteRelayTransfer ??= 0;
@@ -94,17 +94,20 @@ const INSTALL_RELAY = `(() => {
       }));
     }
   };
-  if (window.__codexRemoteRelayListener) {
-    window.removeEventListener('message', window.__codexRemoteRelayListener);
-  }
-  window.__codexRemoteRelayListener = (event) => {
-    const data = event.data;
+  const forwardRelayData = (data, fromManager = false) => {
     if (!data || data.hostId !== 'local') return;
     if (data.type === 'mcp-request' && data.request && data.request.id != null) {
+      const existed = window.__codexRemotePendingRequests.has(data.request.id);
       window.__codexRemotePendingRequests.set(data.request.id, data.request);
+      if (fromManager && existed) return;
+      sendRelay(data);
+      return;
     }
     if (data.type === 'mcp-notification' && data.method === 'serverRequest/resolved' && data.params) {
-      window.__codexRemotePendingRequests.delete(data.params.requestId);
+      const existed = window.__codexRemotePendingRequests.delete(data.params.requestId);
+      if (fromManager && !existed) return;
+      sendRelay(data);
+      return;
     }
     if (data.type === 'mcp-notification' ||
         data.type === 'mcp-request' ||
@@ -113,7 +116,22 @@ const INSTALL_RELAY = `(() => {
       sendRelay(data);
     }
   };
+  if (window.__codexRemoteRelayListener) {
+    window.removeEventListener('message', window.__codexRemoteRelayListener);
+  }
+  window.__codexRemoteRelayListener = (event) => forwardRelayData(event.data, false);
   window.addEventListener('message', window.__codexRemoteRelayListener);
+  if (typeof window.__codexRemoteSyncManagerRequests === 'function') {
+    try {
+      const hydrated = await window.__codexRemoteSyncManagerRequests((event) => forwardRelayData(event, true));
+      if (Array.isArray(hydrated)) {
+        window.__codexRemotePendingRequests.clear();
+        for (const req of hydrated) {
+          if (req && req.id != null) window.__codexRemotePendingRequests.set(req.id, req);
+        }
+      }
+    } catch { /* Fall back to window message listener on older Desktop builds. */ }
+  }
   return [...window.__codexRemotePendingRequests.values()];
 })()`;
 
@@ -548,8 +566,11 @@ export class DesktopBridge extends EventEmitter {
     if (!record(request) || !identifier(request.id) || typeof request.method !== 'string' ||
       !record(request.params)) throw new Error('Invalid approval request.');
     const requestId = `desktop:${request.id}`;
+    const alreadyTracked = this.approvals.has(requestId);
     this.approvals.set(requestId, { method: request.method, params: request.params, nativeId: request.id });
-    this.emit('server-request', { requestId, method: request.method, params: request.params });
+    if (!alreadyTracked) {
+      this.emit('server-request', { requestId, method: request.method, params: request.params });
+    }
   }
 }
 

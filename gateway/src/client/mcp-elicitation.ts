@@ -53,12 +53,29 @@ function complex(schema: Fields) {
       .some(key => Object.hasOwn(schema, key));
 }
 
+function formatToolParams(meta: Fields): string[] {
+  const display = meta.tool_params_display;
+  if (!Array.isArray(display) || display.length === 0) return [];
+  const lines: string[] = [];
+  for (const item of display.slice(0, 6)) {
+    if (!object(item)) continue;
+    const label = text(item.display_name) || text(item.displayName) || text(item.name);
+    if (!label) continue;
+    const raw = item.value;
+    const formatted = typeof raw === 'string' ? raw : raw == null ? '' : JSON.stringify(raw);
+    if (!formatted) continue;
+    lines.push(`${label}: ${formatted.length > 160 ? formatted.slice(0, 157) + '...' : formatted}`);
+  }
+  return lines;
+}
+
 export function readElicitation(params: Fields) {
   const server = text(params.serverName);
   const message = String(params.message ?? '请求你的确认以继续执行。');
   const meta = object(params._meta) ? params._meta : {};
   const urls = [...new Set([params.url, meta.origin, meta.host, meta.url].map(text).filter(Boolean))];
-  const context = [server && 'MCP · ' + server, ...urls.map(url => 'Origin / URL · ' + url)].filter(Boolean).join('\n');
+  const paramLines = formatToolParams(meta);
+  const context = [server && 'MCP · ' + server, ...urls.map(url => 'Origin / URL · ' + url), ...paramLines].filter(Boolean).join('\n');
   const urlMode = params.mode === 'url';
   const fields = urlMode ? [] : ['form', 'openai/form', 'openaiForm'].includes(String(params.mode))
     ? formFields(params.requestedSchema) : null;

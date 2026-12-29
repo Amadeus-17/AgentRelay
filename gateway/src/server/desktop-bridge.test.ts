@@ -196,6 +196,21 @@ describe('desktop RPC transport', () => {
     expect(bridge.getPendingServerRequests()).toEqual([]);
   });
 
+  it('deduplicates repeated pending approvals from manager hydration and live relay frames', async () => {
+    const { bridge, relay } = await desktop([
+      { id: 1607, method: 'mcpServer/elicitation/request', params: { threadId: 't', serverName: 'cross_agent_reader' } }
+    ]);
+    const emitted: unknown[] = [];
+    bridge.on('server-request', (req) => emitted.push(req));
+    await bridge.connect();
+    relay({
+      type: 'mcp-request',
+      request: { id: 1607, method: 'mcpServer/elicitation/request', params: { threadId: 't', serverName: 'cross_agent_reader' } }
+    });
+    expect(emitted).toHaveLength(1);
+    expect(bridge.getPendingServerRequests()).toHaveLength(1);
+  });
+
   it.each(['{', 'null', JSON.stringify({ method: 'Runtime.bindingCalled' }),
     JSON.stringify({ method: 'Runtime.bindingCalled', params: { name: '__codexRemoteRelay', payload: 'null' } })])(
     'disconnects malformed relay frames safely and allows a fresh connection: %s', async frame => {
