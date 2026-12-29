@@ -148,6 +148,13 @@ describe('private document attachment storage', () => {
     expect((await request(server, url)).body).toEqual(response.body);
     const retained = await request(server, url + '/retain', Buffer.from('{}'), { 'Content-Type': 'application/json' });
     expect(retained.status).toBe(200);
+    const autoRetainId = randomUUID();
+    const xlsxRes = await request(server, `/api/attachments/${autoRetainId}?retain=1`, Buffer.from('PK\x03\x04xlsx'), {
+      'X-Attachment-Name': encodeURIComponent('数据表.xlsx'),
+      'Content-Type': 'application/octet-stream',
+    });
+    expect(xlsxRes.status).toBe(201);
+    expect(xlsxRes.body).toMatchObject({ id: autoRetainId, name: '数据表.xlsx', wslPath: expect.any(String) });
     expect((await request(server, `/api/attachments/${randomUUID()}`, Buffer.alloc(MAX_DOCUMENT_BYTES + 1))).status).toBe(413);
   });
 });

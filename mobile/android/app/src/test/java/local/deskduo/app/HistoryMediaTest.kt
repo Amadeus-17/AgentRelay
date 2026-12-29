@@ -95,4 +95,17 @@ class HistoryMediaTest {
         assertFalse(historyImageWithinDecodeBounds(8193, 1))
         assertFalse(historyImageWithinDecodeBounds(6000, 6000))
     }
+
+    @Test fun validatesTransferPathsAndResolvesCommonMimeTypes() {
+        assertTrue(isValidTransferPath("D:/work/报告.pdf"))
+        assertTrue(isValidTransferPath("E:/data/metrics.xlsx"))
+        assertTrue(isValidTransferPath("C:/tmp/archive.zip"))
+        assertFalse(isValidTransferPath("relative/file.pdf"))
+        assertFalse(isValidTransferPath("D:/work/../secret.txt"))
+        assertFalse(isValidTransferPath("D:/work/bad:name.txt"))
+        assertEquals("application/pdf", mimeTypeForFilename("report.PDF"))
+        assertEquals("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", mimeTypeForFilename("data.xlsx"))
+        assertEquals("application/vnd.openxmlformats-officedocument.wordprocessingml.document", mimeTypeForFilename("paper.docx"))
+        assertEquals("application/octet-stream", mimeTypeForFilename("raw.bin"))
+    }
 }

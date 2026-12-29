@@ -1,15 +1,22 @@
 package local.deskduo.app
 
+import android.content.ContentValues
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.provider.MediaStore
+import android.provider.OpenableColumns
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import java.io.File
+import java.io.FileOutputStream
+import java.net.URLEncoder
 import java.security.MessageDigest
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import android.Manifest
 import android.app.Activity
@@ -807,6 +814,295 @@ class GatewayClientPlugin : Plugin() {
 
     @PluginMethod
     fun readHistoryDocumentPage(call: PluginCall) = readHistoryMedia(call, HistoryMedia.DOCUMENT_PAGE)
+
+    @PluginMethod
+    fun downloadHistoryFile(call: PluginCall) {
+        try {
+            mediaExecutor.execute {
+                try {
+                    val gatewayOrigin = call.getString("gateway").orEmpty()
+                    val path = call.getString("path").orEmpty()
+                    if (!isValidTransferPath(path)) {
+                        throw HistoryMediaFailure("INVALID_ATTACHMENT", "文件路径无效。")
+                    }
+                    val session = secureStore.session()
+                        ?: throw HistoryMediaFailure("SESSION_EXPIRED", "会话已失效，请重新配对。")
+                    if (displayedGateway(session) != gatewayOrigin) {
+                        throw HistoryMediaFailure("GATEWAY_CHANGED", "配对电脑已变化，请重新打开对话。")
+                    }
+                    val url = session.origin.toHttpUrl().newBuilder()
+                        .addPathSegments("api/file-preview/download")
+                        .addQueryParameter("path", path)
+                        .build()
+                    val req = Request.Builder().url(url).header("Cookie", session.cookie).build()
+                    val network = networkFor(session).newBuilder()
+                        .readTimeout(120, TimeUnit.SECONDS)
+                        .callTimeout(300, TimeUnit.SECONDS)
+                        .build()
+                    val fileName = path.substringAfterLast('/').ifBlank { "download" }
+                    val mime = mimeTypeForFilename(fileName)
+                    val saved = network.newCall(req).execute().use { response ->
+                        if (response.code == 401) {
+                            submit {
+                                if (secureStore.session() == session) {
+                                    forgetSession()
+                                    notifyListeners("connection", state(null))
+                                }
+                            }
+                            throw HistoryMediaFailure("SESSION_EXPIRED", "会话已失效，请重新配对。")
+                        }
+                        if (!response.isSuccessful) {
+                            val msg = runCatching {
+                                JSONObject(response.peekBody(8192L).string()).opt("error") as? String
+                            }.getOrNull()?.takeIf { it.isNotBlank() && it.length <= 512 }
+                            throw HistoryMediaFailure("DOWNLOAD_FAILED", msg ?: "电脑端暂时无法提供该文件下载。")
+                        }
+                        val body = response.body ?: throw HistoryMediaFailure("DOWNLOAD_FAILED", "电脑没有返回文件内容。")
+                        if (body.contentLength() > MAX_HISTORY_DOWNLOAD_BYTES) {
+                            throw HistoryMediaFailure("FILE_TOO_LARGE", "文件超过 200 MB 上限。")
+                        }
+                        saveDownloadedStream(fileName, mime, body.byteStream())
+                    }
+                    call.resolve(saved)
+                } catch (failure: HistoryMediaFailure) {
+                    call.reject(failure.message, failure.code)
+                } catch (_: IOException) {
+                    call.reject("下载中断，请检查网络连接后重试。", "OFFLINE")
+                } catch (_: Exception) {
+                    call.reject("文件保存失败，请重试。", "DOWNLOAD_FAILED")
+                }
+            }
+        } catch (_: RejectedExecutionException) {
+            call.reject("暂时无法下载文件。", "OFFLINE")
+        }
+    }
+
+    private fun saveDownloadedStream(fileName: String, mime: String, input: java.io.InputStream): JSObject {
+        val resolver = context.contentResolver
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                put(MediaStore.Downloads.MIME_TYPE, mime)
+                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/AgentRelay")
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: throw HistoryMediaFailure("DOWNLOAD_FAILED", "无法在手机下载目录创建文件。")
+            var total = 0L
+            try {
+                resolver.openOutputStream(uri)?.use { out ->
+                    val buf = ByteArray(16 * 1024)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        total += n
+                        if (total > MAX_HISTORY_DOWNLOAD_BYTES) {
+                            throw HistoryMediaFailure("FILE_TOO_LARGE", "文件超过 200 MB 上限。")
+                        }
+                        out.write(buf, 0, n)
+                    }
+                    out.flush()
+                } ?: throw HistoryMediaFailure("DOWNLOAD_FAILED", "无法写入手机下载目录。")
+                val done = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
+                resolver.update(uri, done, null, null)
+                val actualName = resolver.query(uri, arrayOf(MediaStore.Downloads.DISPLAY_NAME), null, null, null)?.use { c ->
+                    if (c.moveToFirst()) c.getString(0) else null
+                } ?: fileName
+                return JSObject().apply {
+                    put("name", actualName)
+                    put("size", total)
+                    put("location", "Download/AgentRelay/$actualName")
+                }
+            } catch (error: Throwable) {
+                runCatching { resolver.delete(uri, null, null) }
+                throw error
+            }
+        }
+        @Suppress("DEPRECATION")
+        val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "AgentRelay")
+        dir.mkdirs()
+        val dest = File(dir, fileName)
+        var total = 0L
+        try {
+            FileOutputStream(dest).use { out ->
+                val buf = ByteArray(16 * 1024)
+                while (true) {
+                    val n = input.read(buf)
+                    if (n <= 0) break
+                    total += n
+                    if (total > MAX_HISTORY_DOWNLOAD_BYTES) {
+                        throw HistoryMediaFailure("FILE_TOO_LARGE", "文件超过 200 MB 上限。")
+                    }
+                    out.write(buf, 0, n)
+                }
+                out.flush()
+            }
+        } catch (error: Throwable) {
+            runCatching { dest.delete() }
+            throw error
+        }
+        return JSObject().apply {
+            put("name", dest.name)
+            put("size", total)
+            put("location", "Download/AgentRelay/${dest.name}")
+        }
+    }
+
+    @PluginMethod
+    fun pickAndUploadFiles(call: PluginCall) {
+        val gatewayOrigin = call.getString("gateway").orEmpty()
+        val session = runCatching { secureStore.session() }.getOrNull()
+        if (session == null) {
+            call.reject("会话已失效，请重新配对。", "SESSION_EXPIRED")
+            return
+        }
+        if (displayedGateway(session) != gatewayOrigin) {
+            call.reject("配对电脑已变化，请重新打开对话。", "GATEWAY_CHANGED")
+            return
+        }
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+        }
+        startActivityForResult(call, intent, "handlePickUploadFiles")
+    }
+
+    @ActivityCallback
+    private fun handlePickUploadFiles(call: PluginCall, result: ActivityResult) {
+        val data = result.data
+        if (result.resultCode != Activity.RESULT_OK || data == null) {
+            call.resolve(JSObject().apply {
+                put("cancelled", true)
+                put("files", JSONArray())
+            })
+            return
+        }
+        val uris = mutableListOf<Uri>()
+        val clip = data.clipData
+        if (clip != null && clip.itemCount > 0) {
+            for (i in 0 until minOf(clip.itemCount, 10)) {
+                clip.getItemAt(i)?.uri?.let { uris.add(it) }
+            }
+        } else {
+            data.data?.let { uris.add(it) }
+        }
+        if (uris.isEmpty()) {
+            call.resolve(JSObject().apply {
+                put("cancelled", true)
+                put("files", JSONArray())
+            })
+            return
+        }
+        val gatewayOrigin = call.getString("gateway").orEmpty()
+        try {
+            mediaExecutor.execute {
+                try {
+                    val session = secureStore.session()
+                        ?: throw GatewayError("SESSION_EXPIRED", "会话已失效，请重新配对。")
+                    if (displayedGateway(session) != gatewayOrigin) {
+                        throw GatewayError("GATEWAY_CHANGED", "配对电脑已变化，请重新打开对话。")
+                    }
+                    val network = networkFor(session).newBuilder()
+                        .writeTimeout(120, TimeUnit.SECONDS)
+                        .readTimeout(60, TimeUnit.SECONDS)
+                        .callTimeout(180, TimeUnit.SECONDS)
+                        .build()
+                    val uploaded = JSONArray()
+                    for (uri in uris) {
+                        val meta = queryUriMeta(uri)
+                        val name = meta.first.ifBlank { "upload.bin" }
+                        if (meta.second > MAX_UPLOAD_FILE_BYTES) {
+                            throw GatewayError("FILE_TOO_LARGE", "「$name」超过 20 MB 单文件上传上限。")
+                        }
+                        val temp = File.createTempFile("agentrelay-up-", ".tmp", context.cacheDir)
+                        try {
+                            var size = 0L
+                            context.contentResolver.openInputStream(uri)?.use { input ->
+                                FileOutputStream(temp).use { out ->
+                                    val buf = ByteArray(16 * 1024)
+                                    while (true) {
+                                        val n = input.read(buf)
+                                        if (n <= 0) break
+                                        size += n
+                                        if (size > MAX_UPLOAD_FILE_BYTES) {
+                                            throw GatewayError("FILE_TOO_LARGE", "「$name」超过 20 MB 单文件上传上限。")
+                                        }
+                                        out.write(buf, 0, n)
+                                    }
+                                }
+                            } ?: throw GatewayError("UPLOAD_FAILED", "无法读取所选文件「$name」。")
+                            if (size == 0L) throw GatewayError("UPLOAD_FAILED", "所选文件「$name」为空。")
+                            val id = UUID.randomUUID().toString()
+                            val url = session.origin.toHttpUrl().newBuilder()
+                                .addPathSegments("api/attachments/$id")
+                                .addQueryParameter("retain", "1")
+                                .build()
+                            val encodedName = URLEncoder.encode(name, "UTF-8").replace("+", "%20")
+                            val req = Request.Builder()
+                                .url(url)
+                                .header("Cookie", session.cookie)
+                                .header("X-Attachment-Name", encodedName)
+                                .post(temp.asRequestBody("application/octet-stream".toMediaType()))
+                                .build()
+                            network.newCall(req).execute().use { response ->
+                                checkSession(response, session)
+                                val bodyText = response.body?.string().orEmpty()
+                                val obj = runCatching { JSONObject(bodyText) }.getOrNull()
+                                if (!response.isSuccessful) {
+                                    val msg = obj?.optString("error")?.takeIf { it.isNotBlank() }
+                                    throw GatewayError("UPLOAD_FAILED", msg ?: "上传「$name」失败（HTTP ${response.code}）。")
+                                }
+                                val path = obj?.optString("path").orEmpty()
+                                val wslPath = obj?.optString("wslPath").orEmpty().ifBlank { path }
+                                val savedName = obj?.optString("name").orEmpty().ifBlank { name }
+                                val savedSize = obj?.optLong("size", size) ?: size
+                                if (path.isBlank()) throw GatewayError("UPLOAD_FAILED", "电脑返回的文件路径无效。")
+                                uploaded.put(JSONObject().apply {
+                                    put("id", obj?.optString("id")?.ifBlank { id } ?: id)
+                                    put("name", savedName)
+                                    put("path", path)
+                                    put("wslPath", wslPath)
+                                    put("size", savedSize)
+                                })
+                            }
+                        } finally {
+                            runCatching { temp.delete() }
+                        }
+                    }
+                    call.resolve(JSObject().apply {
+                        put("cancelled", false)
+                        put("files", uploaded)
+                    })
+                } catch (error: GatewayError) {
+                    call.reject(error.message, error.kind)
+                } catch (_: IOException) {
+                    call.reject("上传中断，请检查网络连接后重试。", "OFFLINE")
+                } catch (_: Exception) {
+                    call.reject("文件上传失败，请重试。", "UPLOAD_FAILED")
+                }
+            }
+        } catch (_: RejectedExecutionException) {
+            call.reject("暂时无法上传文件。", "OFFLINE")
+        }
+    }
+
+    private fun queryUriMeta(uri: Uri): Pair<String, Long> {
+        var name = ""
+        var size = -1L
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                if (nameIdx >= 0 && !cursor.isNull(nameIdx)) name = cursor.getString(nameIdx).orEmpty()
+                if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) size = cursor.getLong(sizeIdx)
+            }
+        }
+        if (name.isBlank()) {
+            name = uri.lastPathSegment?.substringAfterLast('/')?.substringAfterLast(':') ?: "upload.bin"
+        }
+        return name to size
+    }
 
     private fun readHistoryMedia(call: PluginCall, media: HistoryMedia) {
         try {

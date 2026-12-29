@@ -1,18 +1,22 @@
 const supportedDocumentExtensions = new Set([
+  '.avif', '.bmp',
   '.c', '.cc', '.cpp', '.cs', '.css', '.csv',
   '.doc', '.docx',
-  '.go', '.h', '.hpp', '.htm', '.html',
+  '.gif', '.go', '.gz',
+  '.h', '.hpp', '.htm', '.html',
   '.ini', '.ipynb',
-  '.java', '.js', '.json', '.jsx',
+  '.java', '.jpeg', '.jpg', '.js', '.json', '.jsx',
   '.log',
   '.markdown', '.md', '.mdx',
-  '.pdf',
-  '.php', '.ppt', '.pptx', '.ps1', '.py',
+  '.odp', '.ods', '.odt',
+  '.pdf', '.php', '.png', '.ppt', '.pptx', '.ps1', '.py',
   '.rb', '.rs', '.rtf',
   '.sh', '.sql',
-  '.toml', '.ts', '.tsv', '.tsx', '.txt',
+  '.tar', '.toml', '.ts', '.tsv', '.tsx', '.txt',
+  '.webp',
   '.xls', '.xlsx', '.xml',
-  '.yaml', '.yml'
+  '.yaml', '.yml',
+  '.zip'
 ]);
 
 export const documentAccept = [...supportedDocumentExtensions].join(',');

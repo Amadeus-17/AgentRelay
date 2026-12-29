@@ -1,3 +1,4 @@
+import { createReadStream } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -10,7 +11,41 @@ import { previewRevision, previewWatchRouter } from './preview-watch.js';
 import { safePreviewResource, previewPolicy } from '../shared/preview-security.js';
 
 const MAX_TEXT_BYTES = 1024 * 1024;
+const MAX_DOWNLOAD_BYTES = 200 * 1024 * 1024;
 const images = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.avif', '.svg']);
+const downloadMimeByExt: Record<string, string> = {
+  '.pdf': 'application/pdf',
+  '.doc': 'application/msword',
+  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  '.xls': 'application/vnd.ms-excel',
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  '.ppt': 'application/vnd.ms-powerpoint',
+  '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  '.odt': 'application/vnd.oasis.opendocument.text',
+  '.ods': 'application/vnd.oasis.opendocument.spreadsheet',
+  '.odp': 'application/vnd.oasis.opendocument.presentation',
+  '.rtf': 'application/rtf',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.bmp': 'image/bmp',
+  '.avif': 'image/avif',
+  '.svg': 'image/svg+xml',
+  '.md': 'text/markdown; charset=utf-8',
+  '.markdown': 'text/markdown; charset=utf-8',
+  '.txt': 'text/plain; charset=utf-8',
+  '.csv': 'text/csv; charset=utf-8',
+  '.tsv': 'text/tab-separated-values; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.html': 'text/html; charset=utf-8',
+  '.htm': 'text/html; charset=utf-8',
+  '.xml': 'application/xml; charset=utf-8',
+  '.zip': 'application/zip',
+  '.gz': 'application/gzip',
+  '.tar': 'application/x-tar',
+};
 
 export async function readPreviewFile(requestedPath: string): Promise<PreviewFile> {
   requestedPath = normalizePreviewPath(requestedPath);
@@ -130,6 +165,32 @@ export function filePreviewRouter(authenticate: RequestHandler, office = new Off
       res.status((error as NodeJS.ErrnoException).code === 'ENOENT' ? 404 : 400)
         .json({ error: (error as Error).message });
     }
+  });
+  router.get('/download', async (req, res) => {
+    const requestedPath = normalizePreviewPath(typeof req.query.path === 'string' ? req.query.path : '');
+    if (!requestedPath || !path.isAbsolute(requestedPath)) {
+      res.status(400).json({ error: '需要提供电脑上的绝对文件路径。' }); return;
+    }
+    const filePath = path.resolve(requestedPath);
+    const info = await fs.stat(filePath).catch(() => null);
+    if (!info?.isFile()) { res.status(404).json({ error: '电脑上找不到该文件。' }); return; }
+    if (info.size > MAX_DOWNLOAD_BYTES) {
+      res.status(413).json({ error: '单个文件超过 200 MB 上限，请在电脑端直接拷贝。' }); return;
+    }
+    const name = path.basename(filePath);
+    const ext = path.extname(name).toLowerCase();
+    const asciiName = name.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_') || 'download';
+    res.setHeader('Content-Type', downloadMimeByExt[ext] ?? 'application/octet-stream');
+    res.setHeader('Content-Length', String(info.size));
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Disposition', `attachment; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(name)}`);
+    const stream = createReadStream(filePath);
+    stream.on('error', () => {
+      if (!res.headersSent) res.status(500).json({ error: '读取文件失败。' });
+      else res.destroy();
+    });
+    res.on('close', () => stream.destroy());
+    stream.pipe(res);
   });
   router.get('/content/*filePath', async (req, res) => {
     const parts = req.params.filePath;

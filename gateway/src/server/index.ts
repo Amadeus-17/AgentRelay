@@ -449,10 +449,12 @@ app.use(threadRouter({ requireAuth, codexBridge, workspaceSnapshots, pushNotific
 
 app.use('/api/file-preview', filePreviewRouter(requireAuth, undefined, isAuthenticated));
 app.use('/api/attachments', documentAttachmentRouter(requireAuth, (req, res, next) => {
-  if (!req.get('origin') || !allowedOrigins().includes(req.get('origin')!)) {
-    res.status(403).json({ error: '不受信任的上传来源。' }); return;
+  try {
+    assertTrustedOrigin(req.get('origin'), allowedOrigins());
+    next();
+  } catch {
+    res.status(403).json({ error: '不受信任的上传来源。' });
   }
-  next();
 }, new DocumentAttachments(path.join(config.dataDir, 'document-attachments'))));
 
 app.get(

@@ -6,6 +6,8 @@ import org.json.JSONObject
 
 internal const val MAX_HISTORY_IMAGE_BYTES = 8L * 1024 * 1024
 internal const val MAX_HISTORY_DOCUMENT_RESPONSE = 2L * 1024 * 1024 + 4096
+internal const val MAX_HISTORY_DOWNLOAD_BYTES = 200L * 1024 * 1024
+internal const val MAX_UPLOAD_FILE_BYTES = 20L * 1024 * 1024
 private const val MAX_HISTORY_DOCUMENT_TEXT = 1024 * 1024
 private const val MAX_HISTORY_IMAGE_SIDE = 8192
 private const val MAX_HISTORY_IMAGE_PIXELS = 24L * 1024 * 1024
@@ -108,3 +110,43 @@ internal fun historyImageMime(value: String?): String? = when (value?.substringB
 internal fun historyImageWithinDecodeBounds(width: Int, height: Int) =
     width in 1..MAX_HISTORY_IMAGE_SIDE && height in 1..MAX_HISTORY_IMAGE_SIDE &&
         width.toLong() * height <= MAX_HISTORY_IMAGE_PIXELS
+
+internal fun isValidTransferPath(path: String): Boolean =
+    path.length in 4..4096 && drivePath.matches(path) &&
+        path.substring(3).split('/').all { part ->
+            part.isNotEmpty() && part != "." && part != ".." &&
+                !part.endsWith('.') && !part.endsWith(' ') &&
+                part.none { it.code < 32 || it.code == 127 || it in "\\<>:\"|?*" }
+        }
+
+internal fun mimeTypeForFilename(name: String): String = when (name.substringAfterLast('.', "").lowercase()) {
+    "pdf" -> "application/pdf"
+    "doc" -> "application/msword"
+    "docx" -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    "xls" -> "application/vnd.ms-excel"
+    "xlsx" -> "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    "ppt" -> "application/vnd.ms-powerpoint"
+    "pptx" -> "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+    "odt" -> "application/vnd.oasis.opendocument.text"
+    "ods" -> "application/vnd.oasis.opendocument.spreadsheet"
+    "odp" -> "application/vnd.oasis.opendocument.presentation"
+    "rtf" -> "application/rtf"
+    "png" -> "image/png"
+    "jpg", "jpeg" -> "image/jpeg"
+    "webp" -> "image/webp"
+    "gif" -> "image/gif"
+    "bmp" -> "image/bmp"
+    "avif" -> "image/avif"
+    "svg" -> "image/svg+xml"
+    "md", "markdown" -> "text/markdown"
+    "txt", "log" -> "text/plain"
+    "csv" -> "text/csv"
+    "tsv" -> "text/tab-separated-values"
+    "json" -> "application/json"
+    "html", "htm" -> "text/html"
+    "xml" -> "application/xml"
+    "zip" -> "application/zip"
+    "gz" -> "application/gzip"
+    "tar" -> "application/x-tar"
+    else -> "application/octet-stream"
+}

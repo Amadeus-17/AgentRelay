@@ -136,7 +136,39 @@
 
 .dd-file-info { padding: 8px 16px 18px; }
 .dd-file-info code { display: block; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
-.dd-file-info button { padding: 8px 14px; border-radius: 8px; background: #2563eb; color: white; border: 0; }
+.dd-file-info button { padding: 8px 14px; border-radius: 8px; background: #2563eb; color: white; border: 0; font: inherit; }
+.dd-file-info button:disabled { opacity: .55; }
+.dd-file-info-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.dd-file-info button.dd-file-info-secondary { background: #272832; border: 1px solid #3a3b43; color: #f4f4f5; }
+.dd-file-info-status { margin: 8px 0 0; font-size: 13px; color: #86efac; }
+.dd-file-info-status[data-tone=error] { color: #fca5a5; }
+.dd-download-banner {
+  position: absolute;
+  top: 10px;
+  left: 12px;
+  right: 12px;
+  z-index: 3;
+  padding: 7px 12px;
+  border-radius: 10px;
+  background: rgba(20, 21, 25, .92);
+  border: 1px solid #3a3b43;
+  color: #e4e4e7;
+  font-size: 13px;
+  text-align: center;
+  pointer-events: none;
+}
+.dd-download-banner[data-tone=ok], .dd-download-inline[data-tone=ok] { color: #86efac; border-color: rgba(134, 239, 172, .35); }
+.dd-download-banner[data-tone=error], .dd-download-inline[data-tone=error] { color: #fca5a5; border-color: rgba(252, 165, 165, .35); }
+.dd-download-inline {
+  flex: none;
+  padding: 6px 12px;
+  font-size: 13px;
+  border-bottom: 1px solid #ffffff14;
+  background: #1b1c22;
+  color: #e4e4e7;
+}
+.dd-image-viewer > header > button:disabled,
+.dd-history-file-viewer > header > button:disabled { opacity: .45; }
 
 .dd-preview-bottom {
   display: flex;

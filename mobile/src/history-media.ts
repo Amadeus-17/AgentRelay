@@ -57,6 +57,19 @@ export function historyFile(href: string, cwd = ''): { path: string; type: 'imag
   }
 }
 
+export function downloadableFile(href: string, cwd = ''): { path: string; name: string } | undefined {
+  if (href.length > 4096 || /^\/\//.test(href) || /^[\\/]{2}/.test(href)) return;
+  const target = previewTarget(href, cwd);
+  if (target?.kind !== 'file' || !isDrivePath(target.path) || target.path.length > 4096) return;
+  if (/[<>"|?*\x7f]|[. ]\/|\/\//.test(target.path)) return;
+  try {
+    if (/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(decodeURIComponent(href))) return;
+  } catch { return; }
+  const name = target.path.split('/').at(-1);
+  if (!name || name === '.' || name === '..') return;
+  return { path: target.path, name };
+}
+
 export function desktopHistoryImage(path: string): HistoryImageSource | undefined {
   const normalized = normalizePreviewPath(path);
   if (normalized.length <= 4096 && isDrivePath(normalized) && imageFile.test(normalized)) return { path: normalized };

@@ -3,6 +3,7 @@ import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { Router, raw, type RequestHandler } from 'express';
 import { documentExtension, isSupportedDocumentName } from '../shared/document-formats.js';
+import { toWslPath } from './mobile-uploads.js';
 
 export const MAX_DOCUMENT_BYTES = 20 * 1024 * 1024;
 const MAX_STORAGE_BYTES = 1024 * 1024 * 1024;
@@ -172,7 +173,10 @@ export function documentAttachmentRouter(authenticate: RequestHandler, trusted: 
       try { name = decodeURIComponent(req.get('x-attachment-name') ?? ''); }
       catch { throw new AttachmentError('附件文件名无效。'); }
       const document = await documents.upload(String(req.params.id), name, req.body as Buffer);
-      res.status(201).json({ id: document.id, name: document.name, path: document.path, size: document.size });
+      if (req.query.retain === '1') await documents.retain(document.id);
+      const normalizedPath = document.path.replaceAll(path.sep, '/');
+      const wslPath = process.platform === 'win32' ? toWslPath(normalizedPath) : normalizedPath;
+      res.status(201).json({ id: document.id, name: document.name, path: normalizedPath, wslPath, size: document.size });
     } catch (error) { next(error); }
   });
   router.use(((error, _req, res, _next) => {

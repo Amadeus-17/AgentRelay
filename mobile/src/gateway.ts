@@ -233,6 +233,8 @@ export type AppVersion = { versionCode: number; versionName: string };
 export type UpdateInfo = { available: false } | (AppVersion & {
   available: true; sha256: string; size: number; notes: string; publishedAt: string; downloadPath: string;
 });
+export type UploadedFile = { id: string; name: string; path: string; wslPath: string; size: number };
+export type DownloadedFile = { name: string; size: number; location: string };
 
 type ChatGptPrompt = Prompt & { imagePaths?: string[] };
 interface GatewayClientPlugin {
@@ -305,6 +307,8 @@ interface GatewayClientPlugin {
   readHistoryDocument(input: { gateway: string; path: string }): Promise<{ name: string; text: string; truncated: boolean }>;
   readHistoryDocumentPages(input: { gateway: string; path: string }): Promise<{ name: string; pageCount: number; revision: string }>;
   readHistoryDocumentPage(input: { gateway: string; path: string; page: number; width?: number; revision?: string }): Promise<{ url: string }>;
+  downloadHistoryFile(input: { gateway: string; path: string }): Promise<DownloadedFile>;
+  pickAndUploadFiles(input: { gateway: string }): Promise<{ cancelled?: boolean; files: UploadedFile[] }>;
   listCodexModels(input: { fresh?: boolean }): Promise<unknown>;
   readCodexModelDefaults(input: { cwd?: string }): Promise<unknown>;
   sendChatFrame(input: { frame: string; gateway?: string }): Promise<void>;
@@ -338,7 +342,7 @@ const chatPath = (id: string) => 'chatgpt/conversations/' + encodeURIComponent(i
 const web: Pick<GatewayClientPlugin, 'uploadAttachmentImage' | 'getChatGptStatus' | 'listChatGptConversations' | 'readChatGptMessages' |
   'sendChatGptMessage' | 'stopChatGpt' | 'createChatGptConversation' | 'sendClaudeMessage' | 'createClaudeConversation' |
   'getClaudeStatus' | 'listClaudeConversations' | 'readClaudeMessages' | 'stopClaude' |
-  'readHistoryDocumentPages' | 'readHistoryDocumentPage'> = {
+  'readHistoryDocumentPages' | 'readHistoryDocumentPage' | 'downloadHistoryFile'> = {
   async uploadAttachmentImage({ gateway, mime, data }) {
     if (location.protocol !== 'https:' || new URL(gateway).origin !== location.origin) throw Error('请从配对的 HTTPS 网关上传。');
     const response = await fetch('/api/attachments/upload', {
@@ -374,6 +378,28 @@ const web: Pick<GatewayClientPlugin, 'uploadAttachmentImage' | 'getChatGptStatus
       reader.readAsDataURL(image);
     });
   },
+  async downloadHistoryFile({ gateway, path }) {
+    if (new URL(gateway).origin !== location.origin) throw Error('请从配对网关下载文件。');
+    const response = await fetch(`/api/file-preview/download?${new URLSearchParams({ path })}`, {
+      credentials: 'same-origin', redirect: 'error', cache: 'no-store',
+    });
+    if (!response.ok) {
+      const data = await response.json().catch(() => null);
+      throw Error(typeof data?.error === 'string' ? data.error : '文件下载失败，请重试。');
+    }
+    const blob = await response.blob();
+    const name = path.replace(/\\/g, '/').split('/').at(-1) || 'download';
+    const url = URL.createObjectURL(blob);
+    try {
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = name;
+      a.click();
+    } finally {
+      window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
+    }
+    return { name, size: blob.size, location: name };
+  },
   getChatGptStatus: p => webRequest(p.gateway, 'chatgpt/status'),
   listChatGptConversations: p => webRequest(p.gateway, 'chatgpt/conversations'),
   readChatGptMessages: p => webRequest(p.gateway, chatPath(p.conversationId) + '/messages' + (p.passive ? '?passive=1' : '')),
@@ -391,6 +417,29 @@ const web: Pick<GatewayClientPlugin, 'uploadAttachmentImage' | 'getChatGptStatus
 export const gateway = Capacitor.isNativePlatform() ? nativeGateway : new Proxy(nativeGateway, {
   get: (target, key) => Reflect.get(Object.hasOwn(web, key) ? web : target, key),
 });
+export async function uploadBrowserAttachmentFile(origin: string, file: File): Promise<UploadedFile> {
+  if (new URL(origin).origin !== location.origin) throw Error('请从配对网关上传文件。');
+  if (file.size <= 0 || file.size > 20 * 1024 * 1024) throw Error('单个文件不能为空且不能超过 20 MB。');
+  const id = crypto.randomUUID();
+  const response = await fetch(`/api/attachments/${id}?retain=1`, {
+    method: 'POST',
+    headers: { 'X-Attachment-Name': encodeURIComponent(file.name), 'Content-Type': 'application/octet-stream' },
+    body: file,
+    credentials: 'same-origin',
+    redirect: 'error',
+    cache: 'no-store',
+  });
+  const data = await response.json().catch(() => null);
+  if (!response.ok) throw Error(typeof data?.error === 'string' ? data.error : '文件上传失败，请重试。');
+  if (typeof data?.path !== 'string' || !data.path) throw Error('电脑返回的文件路径无效。');
+  return {
+    id: String(data.id || id),
+    name: String(data.name || file.name),
+    path: data.path,
+    wslPath: typeof data.wslPath === 'string' && data.wslPath ? data.wslPath : data.path,
+    size: typeof data.size === 'number' ? data.size : file.size,
+  };
+}
 const native = Capacitor.getPlatform() === 'android';
 export const antigravityNewChatKey = (origin: string) => 'deskduo:antigravity-new-chat:' + origin;
 

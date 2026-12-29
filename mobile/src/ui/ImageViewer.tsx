@@ -187,8 +187,9 @@ export function useVisualViewportSize(dialog: RefObject<HTMLDialogElement | null
   }, [dialog]);
 }
 
-export function ImageViewer({ src, title, onClose, fallback, footer }: {
+export function ImageViewer({ src, title, onClose, fallback, footer, onDownload, downloading, downloadNotice, downloadError }: {
   src?: string; title: string; onClose: () => void; fallback?: ReactNode; footer?: ReactNode;
+  onDownload?: () => void; downloading?: boolean; downloadNotice?: string; downloadError?: string;
 }) {
   const dialog = useMediaDialog(onClose);
   const g = useImageGestures(onClose, src, !!footer);
@@ -206,13 +207,21 @@ export function ImageViewer({ src, title, onClose, fallback, footer }: {
       <strong>{title || '图片'}</strong>
       {g.layout && !failed && <button type="button" className="dd-image-viewer-zoom" onClick={() => g.toggleZoom(center)}
         aria-label={zoom > 100 ? '恢复图片大小' : '放大图片'}>{zoom}%</button>}
-      {src && <a href={src} download aria-label="下载图片"><DownloadIcon size={19} /></a>}
+      {onDownload ? (
+        <button type="button" aria-label={downloading ? '正在下载原文件' : '下载原文件到手机'} title="下载原文件到手机"
+          disabled={downloading} onClick={onDownload}><DownloadIcon size={19} /></button>
+      ) : src && <a href={src} download aria-label="下载图片"><DownloadIcon size={19} /></a>}
       <button type="button" aria-label="关闭图片预览" onClick={onClose} autoFocus><CloseIcon size={22} /></button>
     </header>
     <div ref={g.stage} className="dd-image-viewer-stage" data-zoom={zoom} data-long={g.long || undefined}
       onPointerDown={g.down} onPointerMove={g.dragImage}
       onPointerUp={event => g.end(event, false)} onPointerCancel={event => g.end(event, true)}
       onLostPointerCapture={event => g.end(event, true)} onWheel={event => g.scrollBy(-event.deltaY)}>
+      {(downloading || downloadNotice || downloadError) && (
+        <div className="dd-download-banner" data-tone={downloadError ? 'error' : downloadNotice ? 'ok' : undefined} role="status">
+          {downloadError || downloadNotice || '正在从电脑下载原文件…'}
+        </div>
+      )}
       {src && !failed ? <img key={attempt} src={src} alt={title} draggable={false}
         onLoad={event => g.setNatural({ width: event.currentTarget.naturalWidth, height: event.currentTarget.naturalHeight })}
         onError={() => setFailed(true)}
@@ -229,7 +238,10 @@ export function ImageViewer({ src, title, onClose, fallback, footer }: {
   </dialog>, document.body);
 }
 
-export function ImageThumbnail({ src, alt }: { src: string; alt: string }) {
+export function ImageThumbnail({ src, alt, onDownload, downloading, downloadNotice, downloadError }: {
+  src: string; alt: string;
+  onDownload?: () => void; downloading?: boolean; downloadNotice?: string; downloadError?: string;
+}) {
   const [open, setOpen] = useState(false);
   const [failed, setFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
@@ -245,6 +257,7 @@ export function ImageThumbnail({ src, alt }: { src: string; alt: string }) {
           onLoad={event => setLong(event.currentTarget.naturalHeight > event.currentTarget.naturalWidth * 2)} />}
       {long && !failed && <span className="image-thumbnail-label" aria-hidden="true">长图</span>}
     </button>
-    {open && <ImageViewer src={src} title={alt} onClose={() => setOpen(false)} />}
+    {open && <ImageViewer src={src} title={alt} onClose={() => setOpen(false)}
+      onDownload={onDownload} downloading={downloading} downloadNotice={downloadNotice} downloadError={downloadError} />}
   </>;
 }

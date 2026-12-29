@@ -1,5 +1,7 @@
+import { Capacitor } from '@capacitor/core';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ApprovalDock } from '../../../gateway/src/client/components/ApprovalDock';
+import { documentAccept } from '../../../gateway/src/shared/document-formats';
 import { ChoiceSheet } from './ChoiceSheet';
 import { ModelSheet } from './ModelSheet';
 import { PageBar } from './PageBar';
@@ -14,9 +16,10 @@ import { PreviewComposerProvider } from './PreviewComposer';
 import { imageLimit } from '../codex-images';
 import { conversationKey } from '../conversation-ref';
 import { buildReferencedConversationsPrompt, flattenReferableConversations } from '../conversation-refs-prompt';
+import { gateway, uploadBrowserAttachmentFile, type UploadedFile } from '../gateway';
 import { ConversationRefSheet } from './ConversationRefSheet';
 import { elapsed, relativeTime } from './format';
-import { AgentGlyph, ChevronDown, FolderIcon, HomeIcon, LinkChatIcon, PlusIcon, QueueIcon, SendIcon, ShieldIcon, SidebarIcon, SteerIcon, StopIcon } from './icons';
+import { AgentGlyph, ChevronDown, FileIcon, FolderIcon, HomeIcon, LinkChatIcon, PaperclipIcon, PlusIcon, QueueIcon, SendIcon, ShieldIcon, SidebarIcon, SteerIcon, StopIcon } from './icons';
 import type { AgentCardModel, AgentCommand, ChatActions, ChatMessageModel, ChatModel, LinkInfo, QueuedMessageModel, SendMode, ThreadSummaryModel } from './types';
 import './chat.css';
 
@@ -121,11 +124,34 @@ export function Chat(props: ChatProps) {
 
 type OptimisticMessage = ChatMessageModel & { matchText: string; withImages: boolean; existing: Set<string>; expires?: number };
 
+function formatFileSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function appendUploadedFiles(text: string, files: readonly UploadedFile[], agent: ChatModel['thread']['agent']): string {
+  if (!files.length) return text;
+  const lines = files.map(file => agent === 'claude'
+    ? `[Uploaded file from phone, saved on PC at: ${file.wslPath} (Windows: ${file.path})]`
+    : `[已从手机上传文件到电脑，文件路径: ${file.path}]`);
+  return [text, ...lines].filter(Boolean).join('\n\n');
+}
+
 function Conversation({ chat, onSwitchConversation, actions, link, agents, threads, onRefreshThreads, onOpenDrawer, onHome, onNewThread, intro }: ChatProps) {
   const [showSides, setShowSides] = useState(false);
   const [showRefPicker, setShowRefPicker] = useState(false);
   const [selectedRefKeys, setSelectedRefKeys] = useState<string[]>([]);
   const [readAllRefs, setReadAllRefs] = useState(false);
+  const [uploadedFiles, setUploadedFiles] = useState<UploadedFile[]>([]);
+  const [uploadingFiles, setUploadingFiles] = useState(false);
+  const [uploadHint, setUploadHint] = useState('');
+  const fileInput = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (!uploadHint) return;
+    const timer = window.setTimeout(() => setUploadHint(''), 2800);
+    return () => window.clearTimeout(timer);
+  }, [uploadHint]);
   const referable = useMemo(
     () => threads ? flattenReferableConversations(threads, intro ? undefined : chat.thread.ref.conversationId) : [],
     [threads, intro, chat.thread.ref.conversationId],
@@ -142,7 +168,7 @@ function Conversation({ chat, onSwitchConversation, actions, link, agents, threa
   const [sending, setSending] = useState<SendMode | 'interrupt' | null>(null);
   const [optimisticMessages, setOptimisticMessages] = useState<OptimisticMessage[]>([]);
   const [unconfirmed, setUnconfirmed] = useState<{ key: string; original: string; imageIds: string[];
-    refKeys: string[]; readAll: boolean;
+    refKeys: string[]; readAll: boolean; files: UploadedFile[];
     feedback?: ReturnType<typeof voice.takeFeedback> }>();
   const nextId = useRef(0);
   const newerText = useRef('');
@@ -210,7 +236,7 @@ function Conversation({ chat, onSwitchConversation, actions, link, agents, threa
       return remaining.length === ids.length ? ids : remaining;
     });
   }, [chat.draftImages]);
-  const hasDraft = draft.trim().length > 0 || images.length > 0 || hasRefs;
+  const hasDraft = draft.trim().length > 0 || images.length > 0 || hasRefs || uploadedFiles.length > 0;
   const connected = link.phase === 'connected';
   const canCompose = Boolean(caps.send || running || waiting || !connected || (chat.ready === false && !intro));
   const canPick = canCompose && !!chat.commands?.length;
@@ -249,7 +275,7 @@ function Conversation({ chat, onSwitchConversation, actions, link, agents, threa
   const shownLink = link.display ?? link.phase;
   const ready = connected && !link.restarting && (chat.ready ?? !chat.loading);
   const voice = useVoiceComposer(chat.thread.ref, Boolean(ready && canCompose && !sending && !chat.uncertain), draft, changeDraft);
-  const working = preparingImages || !!sending || chat.working;
+  const working = preparingImages || uploadingFiles || !!sending || chat.working;
   const blocked = !ready || working || !!hiddenImageIds.length || chat.uncertain;
   const queueBlocked = !ready || preparingImages || sending === 'interrupt' || chat.uncertain;
   const stopLabel = chat.stopLabel ?? '停止';
@@ -306,10 +332,11 @@ function Conversation({ chat, onSwitchConversation, actions, link, agents, threa
     setDraft(chat.draft);
   }, [chat.draft]);
 
-  function restore(original: string, imageIds: string[], refKeys?: string[], readAll?: boolean) {
+  function restore(original: string, imageIds: string[], refKeys?: string[], readAll?: boolean, files?: UploadedFile[]) {
     setHiddenImageIds(ids => ids.filter(id => !imageIds.includes(id)));
     if (refKeys?.length) setSelectedRefKeys(refKeys);
     if (readAll) setReadAllRefs(true);
+    if (files?.length) setUploadedFiles(prev => [...files, ...prev]);
     const restored = [original, newerText.current].filter(Boolean).join('\n');
     newerText.current = restored;
     setDraft(restored);
@@ -321,12 +348,12 @@ function Conversation({ chat, onSwitchConversation, actions, link, agents, threa
     if (!unconfirmed || (chat.working && !chat.sendFailed)) return;
     suppressedDraft.current = undefined;
     setUnconfirmed(undefined);
-    const { original, imageIds, key, refKeys, readAll } = unconfirmed;
+    const { original, imageIds, key, refKeys, readAll, files } = unconfirmed;
     const retained = original.trim() ? chat.draft?.trim() === original.trim()
       : chat.draftImages?.some(image => imageIds.includes(image.id));
     if (chat.draft === undefined || retained || chat.uncertain || chat.sendFailed) {
       setOptimisticMessages(items => items.filter(item => item.key !== key));
-      restore(original, imageIds, refKeys, readAll);
+      restore(original, imageIds, refKeys, readAll, files);
       unconfirmed.feedback?.restore();
     } else unconfirmed.feedback?.confirm();
   }, [unconfirmed, chat.working, chat.draft, chat.draftImages, chat.uncertain, chat.sendFailed]);
@@ -351,7 +378,8 @@ function Conversation({ chat, onSwitchConversation, actions, link, agents, threa
     if (!canSubmit(mode)) return false;
     const refKeysSnapshot = [...selectedRefKeys];
     const readAllSnapshot = readAllRefs;
-    const text = hasRefs
+    const filesSnapshot = [...uploadedFiles];
+    const withRefs = hasRefs
       ? buildReferencedConversationsPrompt({
           userText: rawText,
           selected: selectedRefs,
@@ -359,6 +387,7 @@ function Conversation({ chat, onSwitchConversation, actions, link, agents, threa
           maxChars: intro && chat.thread.agent === 'antigravity' ? 3800 : 12000,
         })
       : rawText;
+    const text = appendUploadedFiles(withRefs, filesSnapshot, chat.thread.agent);
     const feedback = voice.takeFeedback(rawText);
     actions.firstSendFeedback?.(feedback?.confirm);
     setConfirmStop(false);
@@ -370,6 +399,7 @@ function Conversation({ chat, onSwitchConversation, actions, link, agents, threa
     setDraft('');
     setSelectedRefKeys([]);
     setReadAllRefs(false);
+    setUploadedFiles([]);
     if (imageIds.length) setHiddenImageIds(ids => [...ids, ...imageIds]);
     if (mode === 'queue') {
       const id = 'optimistic-queue:' + ++nextId.current;
@@ -380,7 +410,7 @@ function Conversation({ chat, onSwitchConversation, actions, link, agents, threa
           if (await actions.send(text, 'queue', imageIds)) feedback?.confirm();
         } catch (error) {
           feedback?.restore();
-          restore(draft, imageIds, refKeysSnapshot, readAllSnapshot);
+          restore(draft, imageIds, refKeysSnapshot, readAllSnapshot, filesSnapshot);
           report(error);
         } finally {
           setOptimisticQueue(items => items.filter(item => item.id !== id));
@@ -399,7 +429,7 @@ function Conversation({ chat, onSwitchConversation, actions, link, agents, threa
     }
     try {
       const ok = mode === 'interrupt' ? await actions.interruptAndSend!(text) : await actions.send(text, mode);
-      if (!ok) setUnconfirmed({ key, original: draft, imageIds, refKeys: refKeysSnapshot, readAll: readAllSnapshot, feedback });
+      if (!ok) setUnconfirmed({ key, original: draft, imageIds, refKeys: refKeysSnapshot, readAll: readAllSnapshot, files: filesSnapshot, feedback });
       else { suppressedDraft.current = undefined; feedback?.confirm(); }
       const expires = Date.now() + 65_000;
       setOptimisticMessages(items => items.map(item => item.key === key ? { ...item, expires } : item));
@@ -408,7 +438,7 @@ function Conversation({ chat, onSwitchConversation, actions, link, agents, threa
       suppressedDraft.current = undefined;
       feedback?.restore();
       setOptimisticMessages(items => items.filter(item => item.key !== key));
-      restore(draft, imageIds, refKeysSnapshot, readAllSnapshot);
+      restore(draft, imageIds, refKeysSnapshot, readAllSnapshot, filesSnapshot);
       report(error);
       return false;
     } finally {
@@ -566,6 +596,26 @@ function Conversation({ chat, onSwitchConversation, actions, link, agents, threa
         </div>}
         {images.length > 0 && <small className="dd-image-hint">大图或多图会按需等比压缩</small>}
         {preparingImages && <small role="status">正在准备图片…</small>}
+        {uploadingFiles && <small role="status">正在上传文件到电脑…</small>}
+        {uploadHint && <small className="dd-image-hint" role="status">{uploadHint}</small>}
+        {uploadedFiles.length > 0 && <div className="dd-ref-strip" aria-label="已上传到电脑的文件">
+          {uploadedFiles.map(file => {
+            const pcPath = chat.thread.agent === 'claude' ? file.wslPath : file.path;
+            return <span className="dd-ref-pill" key={file.id}>
+              <button type="button" className="dd-ref-pill-body" title={pcPath} onClick={() => {
+                void navigator.clipboard?.writeText(pcPath).then(
+                  () => setUploadHint(`已复制电脑路径：${file.name}`),
+                  () => setUploadHint(`已传至电脑：${pcPath}`),
+                );
+              }}>
+                <FileIcon size={12} />
+                <span>{file.name} · {formatFileSize(file.size)}</span>
+              </button>
+              <button type="button" className="dd-ref-pill-x" aria-label={'移除 ' + file.name}
+                onClick={() => setUploadedFiles(list => list.filter(item => item.id !== file.id))}>×</button>
+            </span>;
+          })}
+        </div>}
         {hasRefs && <div className="dd-ref-strip" aria-label="已引用要读取的历史对话">
           {readAllRefs ? (
             <span className="dd-ref-pill" data-all="true">
@@ -608,6 +658,52 @@ function Conversation({ chat, onSwitchConversation, actions, link, agents, threa
             <button type="button" className="dd-round dd-attach-image" aria-label="添加图片" title="添加图片"
               disabled={!canCompose || working || !!hiddenImageIds.length || chat.uncertain || images.length >= maxImages}
               onClick={() => imageInput.current?.click()}><PlusIcon size={16} /></button>
+          </>}
+          {chat.imageOrigin && canCompose && <>
+            <input ref={fileInput} type="file" accept={documentAccept} multiple hidden onChange={async event => {
+              const picked = Array.from(event.currentTarget.files ?? []);
+              event.currentTarget.value = '';
+              if (!picked.length || !chat.imageOrigin) return;
+              setLocalError('');
+              setUploadingFiles(true);
+              try {
+                const results: UploadedFile[] = [];
+                for (const file of picked.slice(0, 10)) {
+                  results.push(await uploadBrowserAttachmentFile(chat.imageOrigin, file));
+                }
+                if (results.length) {
+                  setUploadedFiles(prev => [...prev, ...results]);
+                  setUploadHint(`已上传 ${results.length} 个文件到电脑，可直接发送或点标签复制路径`);
+                }
+              } catch (error) {
+                setLocalError(error instanceof Error ? error.message : '文件上传失败，请重试。');
+              } finally {
+                setUploadingFiles(false);
+              }
+            }} />
+            <button type="button" className="dd-mini dd-upload-file" aria-label="上传文件到电脑"
+              title="选择 PDF / Word / Excel / PPT / 图片 / 代码上传到电脑"
+              disabled={!connected || working || chat.uncertain}
+              onClick={async () => {
+                if (!chat.imageOrigin) return;
+                if (!Capacitor.isNativePlatform()) {
+                  fileInput.current?.click();
+                  return;
+                }
+                setLocalError('');
+                setUploadingFiles(true);
+                try {
+                  const res = await gateway.pickAndUploadFiles({ gateway: chat.imageOrigin });
+                  if (!res.cancelled && res.files?.length) {
+                    setUploadedFiles(prev => [...prev, ...res.files]);
+                    setUploadHint(`已上传 ${res.files.length} 个文件到电脑，可直接发送或点标签复制路径`);
+                  }
+                } catch (error) {
+                  setLocalError(error instanceof Error ? error.message : '文件上传失败，请重试。');
+                } finally {
+                  setUploadingFiles(false);
+                }
+              }}><PaperclipIcon size={15} /></button>
           </>}
           {canPick && <button type="button" className="dd-mini dd-slash-trigger" aria-label="指令与技能"
             aria-expanded={showSlash} onClick={() => setSlashOverride(!showSlash)}>/</button>}

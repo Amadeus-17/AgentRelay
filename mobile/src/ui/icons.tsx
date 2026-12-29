@@ -30,6 +30,7 @@ export const DownloadIcon = (p: IconProps) => <svg {...base(p)}><path d="M12 3v1
 export const BrainIcon = (p: IconProps) => <svg {...base(p)}><path d="M9 4.5a3 3 0 0 0-3 3v.3A3 3 0 0 0 4.5 13a3 3 0 0 0 2 4.6A2.5 2.5 0 0 0 9 19.5h.5V4.5z" /><path d="M15 4.5a3 3 0 0 1 3 3v.3a3 3 0 0 1 1.5 5.2 3 3 0 0 1-2 4.6 2.5 2.5 0 0 1-2.5 1.9h-.5V4.5z" /></svg>;
 export const TerminalIcon = (p: IconProps) => <svg {...base(p)}><rect x="3.5" y="4.5" width="17" height="15" rx="3" /><path d="m7.5 10 2.5 2-2.5 2M12.5 15h4" /></svg>;
 export const FileIcon = (p: IconProps) => <svg {...base(p)}><path d="M7 3.5h6.5L18 8v11.5a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1v-15a1 1 0 0 1 1-1z" /><path d="M13 3.5V8h5" /></svg>;
+export const PaperclipIcon = (p: IconProps) => <svg {...base(p)}><path d="m21 11.5-8.8 8.8a5 5 0 0 1-7.1-7.1l9.2-9.2a3.3 3.3 0 0 1 4.7 4.7l-9.2 9.2a1.7 1.7 0 0 1-2.4-2.4l8.1-8.1" /></svg>;
 export const SparkIcon = (p: IconProps) => <svg {...base(p)}><path d="M12 3.5 13.8 10 20.5 12l-6.7 2-1.8 6.5-1.8-6.5L3.5 12l6.7-2z" /></svg>;
 export const ShieldIcon = (p: IconProps) => <svg {...base(p)}><path d="M12 3.5 19 6v5.5c0 4.3-3 7.4-7 9-4-1.6-7-4.7-7-9V6z" /><path d="m9 12 2 2 4-4" /></svg>;
 export const QueueIcon = (p: IconProps) => <svg {...base(p)}><path d="M5 7h10M5 12h10M5 17h6" /><path d="m17 14 3 3-3 3" /></svg>;

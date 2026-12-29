@@ -194,4 +194,19 @@ describe('authenticated local previews', () => {
       await fs.rm(hidden, { recursive: true, force: true });
     }
   });
+  it('streams selective file downloads with authentication and attachment headers', async () => {
+    const target = path.join(directory, 'document.docx');
+    const url = `${origin}/api/file-preview/download?path=${encodeURIComponent(target)}`;
+    expect((await request(url)).status).toBe(401);
+    const res = await request(url, { headers: { cookie: 'preview=test' } });
+    expect(res.status).toBe(200);
+    expect(res.headers.get('content-disposition')).toContain('attachment;');
+    expect(res.headers.get('content-disposition')).toContain('document.docx');
+    expect(res.headers.get('content-type')).toContain('wordprocessingml');
+    expect(Buffer.from(await res.arrayBuffer())).toEqual(await fs.readFile(target));
+    expect((await request(`${origin}/api/file-preview/download?path=${encodeURIComponent(path.join(directory, 'missing.pdf'))}`,
+      { headers: { cookie: 'preview=test' } })).status).toBe(404);
+    expect((await request(`${origin}/api/file-preview/download?path=relative.pdf`,
+      { headers: { cookie: 'preview=test' } })).status).toBe(400);
+  });
 });

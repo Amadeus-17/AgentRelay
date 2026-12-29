@@ -4,7 +4,7 @@ import { HistoryFileLink } from '../src/ui/HistoryImage';
 import { PreviewComposer, PreviewComposerProvider } from '../src/ui/PreviewComposer';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { documentPageLoader, historyFile, markdownHistoryImage } from '../src/history-media';
+import { documentPageLoader, downloadableFile, historyFile, markdownHistoryImage } from '../src/history-media';
 
 test('shares in-flight reads, evicts old pages, and discards late results on close', async () => {
   const reads: number[] = [];
@@ -88,4 +88,13 @@ test('PreviewComposer renders nothing outside chat context and mirrors chat draf
   assert.match(html, /dd-preview-composer/);
   assert.match(html, /把第 3 页图表标题改大/);
   assert.match(html, /aria-label="发送"/);
+});
+
+test('downloadableFile accepts local drive files of any extension and rejects unsafe links', () => {
+  assert.deepEqual(downloadableFile('file:///D:/work/archive.zip'), { path: 'D:/work/archive.zip', name: 'archive.zip' });
+  assert.deepEqual(downloadableFile('D:/work/script.py'), { path: 'D:/work/script.py', name: 'script.py' });
+  assert.deepEqual(downloadableFile('result.xlsx', 'D:\\work'), { path: 'D:/work/result.xlsx', name: 'result.xlsx' });
+  assert.equal(downloadableFile('https://example.com/a.pdf'), undefined);
+  assert.equal(downloadableFile('D:/work/../secret.txt'), undefined);
+  assert.equal(downloadableFile('//server/share/a.zip'), undefined);
 });

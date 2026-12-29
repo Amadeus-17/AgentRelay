@@ -1,11 +1,40 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { MarkdownLink } from '../../../gateway/src/client/components/MarkdownText';
 import { gateway } from '../gateway';
-import { documentPageLoader, historyFile, isInlineHistoryImage, type HistoryImageSource } from '../history-media';
+import { documentPageLoader, downloadableFile, historyFile, isInlineHistoryImage, type HistoryImageSource } from '../history-media';
+import { DownloadIcon } from './icons';
 import { ImageThumbnail, ImageViewer, useMediaDialog, useVisualViewportSize } from './ImageViewer';
 import { PreviewComposer } from './PreviewComposer';
 import './history-media.css';
+
+function useFileDownload(origin?: string, filePath?: string) {
+  const [downloading, setDownloading] = useState(false);
+  const [notice, setNotice] = useState('');
+  const [error, setError] = useState('');
+  useEffect(() => {
+    if (!notice) return;
+    const timer = window.setTimeout(() => setNotice(''), 4000);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
+  const download = useCallback(() => {
+    if (!origin || !filePath || downloading) return;
+    setDownloading(true);
+    setNotice('');
+    setError('');
+    void gateway.downloadHistoryFile({ gateway: origin, path: filePath }).then(saved => {
+      setNotice(`已保存至 ${saved.location}`);
+    }).catch(err => {
+      setError(err instanceof Error ? err.message : '下载失败，请检查网络后重试。');
+    }).finally(() => setDownloading(false));
+  }, [origin, filePath, downloading]);
+  return {
+    onDownload: origin && filePath ? download : undefined,
+    downloading,
+    downloadNotice: notice || undefined,
+    downloadError: error || undefined,
+  };
+}
 
 type HistoryFile = NonNullable<ReturnType<typeof historyFile>>;
 type LoadedFile =
@@ -42,7 +71,9 @@ function ImageStatus({ failed, retry }: { failed: boolean; retry: () => void }) 
 
 function ComputerImage({ origin, path, alt }: { origin: string; path: string; alt: string }) {
   const { file, retry } = useHistoryFile(origin, { path, type: 'image' });
-  return file?.type === 'image' ? <ImageThumbnail key={file.url} src={file.url} alt={alt} /> : <ImageStatus failed={file?.type === 'error'} retry={retry} />;
+  const dl = useFileDownload(origin, path);
+  return file?.type === 'image' ? <ImageThumbnail key={file.url} src={file.url} alt={alt} {...dl} />
+    : <ImageStatus failed={file?.type === 'error'} retry={retry} />;
 }
 
 export function HistoryImage({ origin, source, alt }: { origin?: string; source?: HistoryImageSource; alt: string }) {
@@ -54,7 +85,8 @@ export function HistoryImage({ origin, source, alt }: { origin?: string; source?
 
 function ImageFileViewer({ origin, target, title, onClose }: { origin: string; target: HistoryFile; title: string; onClose: () => void }) {
   const { file, retry } = useHistoryFile(origin, target);
-  return <ImageViewer src={file?.type === 'image' ? file.url : undefined} title={title} onClose={onClose}
+  const dl = useFileDownload(origin, target.path);
+  return <ImageViewer src={file?.type === 'image' ? file.url : undefined} title={title} onClose={onClose} {...dl}
     fallback={<ImageStatus failed={file?.type === 'error'} retry={retry} />} />;
 }
 
@@ -62,14 +94,22 @@ function DocumentViewer({ origin, target, title, onClose }: { origin: string; ta
   const dialog = useMediaDialog(onClose);
   useVisualViewportSize(dialog);
   const { file, retry } = useHistoryFile(origin, target);
+  const dl = useFileDownload(origin, target.path);
   return createPortal(<dialog ref={dialog} className="dd-history-file-viewer" aria-label="文件预览"
     onCancel={event => { event.preventDefault(); onClose(); }}
     onClick={event => { if (event.target === event.currentTarget) onClose(); }}>
     <header><strong>{file?.type === 'text' ? file.name : title}</strong>
+      {dl.onDownload && <button type="button" aria-label={dl.downloading ? '正在下载原文件' : '下载原文件到手机'}
+        title="下载原文件到手机" disabled={dl.downloading} onClick={dl.onDownload}><DownloadIcon size={18} /></button>}
       <button type="button" aria-label="关闭文件预览" onClick={onClose}>×</button>
     </header>
+    {(dl.downloading || dl.downloadNotice || dl.downloadError) && (
+      <div className="dd-download-inline" data-tone={dl.downloadError ? 'error' : dl.downloadNotice ? 'ok' : undefined} role="status">
+        {dl.downloadError || dl.downloadNotice || '正在从电脑下载原文件…'}
+      </div>
+    )}
     <div className="dd-history-file-stage">
-      {file?.type === 'text' && <><pre>{file.text}</pre>{file.truncated && <p>仅显示文件开头，请在电脑上查看完整内容。</p>}</>}
+      {file?.type === 'text' && <><pre>{file.text}</pre>{file.truncated && <p>仅显示文件开头，可点右上角下载按钮获取完整原文件。</p>}</>}
       {file?.type === 'error' && <button type="button" className="dd-history-media-status" onClick={retry}>文件暂不可用，重试</button>}
       {!file && <span className="dd-history-media-status" role="status">正在读取文件…</span>}
     </div>
@@ -87,6 +127,7 @@ function PagedDocumentViewer({ origin, target: { path }, title, onClose }: {
   const [page, setPage] = useState(1);
   const [src, setSrc] = useState<string>();
   const [error, setError] = useState('');
+  const dl = useFileDownload(origin, path);
   const revision = info?.revision;
   const pages = useMemo(() => documentPageLoader(page => {
     const width = Math.min(1600, Math.max(960, Math.round(window.innerWidth * Math.min(window.devicePixelRatio || 2, 2.5))));
@@ -132,7 +173,7 @@ function PagedDocumentViewer({ origin, target: { path }, title, onClose }: {
       : <span>第 1 / 1 页</span>}
     <button type="button" disabled={page === info.pageCount} onClick={() => jump(page + 1)}>下一页</button>
   </nav>;
-  return <ImageViewer src={src} title={info?.name || title} onClose={onClose} footer={footer}
+  return <ImageViewer src={src} title={info?.name || title} onClose={onClose} footer={footer} {...dl}
     fallback={error ? <div className="dd-doc-error" role="alert">{error}
       <button type="button" onClick={() => {
         setError('');
@@ -142,17 +183,20 @@ function PagedDocumentViewer({ origin, target: { path }, title, onClose }: {
     </div> : <span role="status">{info ? '正在加载文档页面…' : '正在电脑端生成文档预览…'}</span>} />;
 }
 
-function FileInfo({ href, title, onClose }: { href: string; title: string; onClose: () => void }) {
+function FileInfo({ origin, downloadPath, href, title, onClose }: {
+  origin?: string; downloadPath?: string; href: string; title: string; onClose: () => void;
+}) {
   const dialog = useMediaDialog(onClose);
   const [feedback, setFeedback] = useState('');
+  const dl = useFileDownload(origin, downloadPath);
   useEffect(() => {
     if (!feedback) return;
     const timer = window.setTimeout(() => setFeedback(''), 1800);
     return () => window.clearTimeout(timer);
   }, [feedback]);
-  let path = href;
+  let path = downloadPath ?? href;
   try {
-    path = decodeURIComponent(href).replace(/^file:\/\/\/(?=[a-z]:\/)/i, '');
+    path = decodeURIComponent(path).replace(/^file:\/\/\/(?=[a-z]:\/)/i, '');
   } catch { /* Keep malformed escapes readable as supplied. */ }
   const copy = async () => {
     try {
@@ -168,8 +212,20 @@ function FileInfo({ href, title, onClose }: { href: string; title: string; onClo
     <header><strong>{title}</strong><button type="button" aria-label="关闭文件信息" onClick={onClose}>×</button></header>
     <div className="dd-file-info">
       <code>{path}</code>
-      <p>此文件类型暂不支持在手机端预览，请在电脑上查看。</p>
-      <button type="button" onClick={copy} aria-live="polite">{feedback || '复制路径'}</button>
+      <p>{dl.onDownload ? '此文件暂不支持直接预览，但可直接下载到手机查看。' : '此文件类型暂不支持在手机端预览，请在电脑上查看。'}</p>
+      {(dl.downloadNotice || dl.downloadError) && (
+        <p className="dd-file-info-status" data-tone={dl.downloadError ? 'error' : 'ok'} role="status">
+          {dl.downloadError || dl.downloadNotice}
+        </p>
+      )}
+      <div className="dd-file-info-actions">
+        {dl.onDownload && <button type="button" disabled={dl.downloading} onClick={dl.onDownload}>
+          {dl.downloading ? '正在下载…' : '下载到手机'}
+        </button>}
+        <button type="button" className={dl.onDownload ? 'dd-file-info-secondary' : undefined} onClick={copy} aria-live="polite">
+          {feedback || '复制路径'}
+        </button>
+      </div>
     </div>
   </dialog>, document.body);
 }
@@ -182,14 +238,15 @@ function webLink(href: string) {
 export function HistoryFileLink({ origin, cwd, link }: { origin?: string; cwd?: string; link: MarkdownLink }) {
   const [open, setOpen] = useState(false);
   const target = link.href ? historyFile(link.href, cwd) : undefined;
+  const downloadable = !target && origin && link.href ? downloadableFile(link.href, cwd) : undefined;
   const href = link.href ?? '';
-  if ((!origin || !target) && webLink(href)) {
+  if ((!origin || (!target && !downloadable)) && webLink(href)) {
     return <a href={href} target="_blank" rel="noopener noreferrer">{link.children}</a>;
   }
-  const title = typeof link.children === 'string' ? link.children : target?.path.split('/').at(-1) || '文件';
+  const title = typeof link.children === 'string' ? link.children : (target?.path ?? downloadable?.path)?.split('/').at(-1) || '文件';
   const FileViewer = target?.type === 'image' ? ImageFileViewer : target?.type === 'pages' ? PagedDocumentViewer : DocumentViewer;
   return <><button type="button" className="dd-history-file-link" onClick={() => setOpen(true)}>{link.children}</button>
     {open && (origin && target ? <FileViewer key={origin + '\0' + target.path} origin={origin} target={target} title={title} onClose={() => setOpen(false)} />
-      : <FileInfo href={href} title={title} onClose={() => setOpen(false)} />)}
+      : <FileInfo origin={origin} downloadPath={downloadable?.path} href={href} title={title} onClose={() => setOpen(false)} />)}
   </>;
 }
