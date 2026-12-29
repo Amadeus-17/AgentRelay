@@ -22,27 +22,36 @@ async function readHistory(file: string, now = Date.now()) {
   if (!info.isFile() || info.size > 16 << 20) return null;
   const history = JSON.parse(await readFile(file, 'utf8'));
   if (history?.version !== 2 || !Array.isArray(history.samples)) return null;
-  let latest: { t: number; fh: number; sd: number; fhReset?: number; sdReset?: number } | undefined;
+  let latest: { t: number; fh?: number; sd?: number; fhReset?: number; sdReset?: number } | undefined;
   for (const sample of history.samples) {
     const { t, org, u, r } = sample ?? {};
+    const hasFh = percent(u?.fh);
+    const hasSd = percent(u?.sd);
     if (typeof org !== 'string' || !org || !Number.isSafeInteger(t) || t <= 0 || t > 8.64e15 ||
-        !percent(u?.fh) || !percent(u?.sd) || latest && t <= latest.t) continue;
+        (!hasFh && !hasSd) || (u?.fh !== undefined && !hasFh) || (u?.sd !== undefined && !hasSd) ||
+        (latest && t <= latest.t)) continue;
     const fhReset = parseResetMs(u?.fh_reset ?? u?.fhReset ?? r?.fh);
     const sdReset = parseResetMs(u?.sd_reset ?? u?.sdReset ?? r?.sd);
-    latest = { t, fh: u.fh, sd: u.sd, ...(fhReset ? { fhReset } : {}), ...(sdReset ? { sdReset } : {}) };
+    latest = {
+      t,
+      ...(hasFh ? { fh: u.fh } : {}),
+      ...(hasSd ? { sd: u.sd } : {}),
+      ...(fhReset ? { fhReset } : {}),
+      ...(sdReset ? { sdReset } : {}),
+    };
   }
   if (!latest) return null;
   const ageMs = latest.t >= REAL_EPOCH_FLOOR_MS ? Math.max(0, now - latest.t) : 0;
   const bars: Array<{ label: string; minutes: 300 | 10080; usedPercent: number; resetsAt?: number }> = [];
   const fhExpired = (latest.fhReset !== undefined && latest.fhReset <= now) || ageMs > 5 * 60 * 60_000;
   const sdExpired = (latest.sdReset !== undefined && latest.sdReset <= now) || ageMs > 7 * 24 * 60 * 60_000;
-  if (!fhExpired) {
+  if (latest.fh !== undefined && !fhExpired) {
     bars.push({
       label: '5 小时', minutes: 300, usedPercent: latest.fh,
       ...(latest.fhReset ? { resetsAt: Math.floor(latest.fhReset / 1000) } : {}),
     });
   }
-  if (!sdExpired) {
+  if (latest.sd !== undefined && !sdExpired) {
     bars.push({
       label: '每周', minutes: 10080, usedPercent: latest.sd,
       ...(latest.sdReset ? { resetsAt: Math.floor(latest.sdReset / 1000) } : {}),

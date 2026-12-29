@@ -239,6 +239,7 @@ export function RealApp() {
   const agRows = useSticky(ag.rows, rows => rows.length > 0, connected, cacheKey('ag-rows'));
   const codexQuota = useSticky(quota, bars => Boolean(bars?.length), connected, cacheKey('codex-quota'));
   const agBars = useSticky(agQuota.quota?.bars, bars => Boolean(bars?.length), connected, cacheKey('ag-quota'));
+  const claudeBars = useSticky(claude.status?.quota?.bars, bars => Boolean(bars?.length), connected, cacheKey('claude-quota'));
   const usageSummary = useSticky(usage.summary, summary => Boolean(summary), connected, cacheKey('usage'));
   const shownUsage = useMemo(() => usageSummary === usage.summary ? usage
     : { ...usage, summary: usageSummary, days: usageDays(usageSummary) }, [usage, usageSummary]);
@@ -266,9 +267,10 @@ export function RealApp() {
       running: agRunning,
       quota: agBars,
       note: agQuota.loading ? '正在读取额度…' : '额度暂不可用' },
-    { id: 'claude', name: 'Claude', quota: claude.status?.quota?.bars, available: !!claude.status?.capabilities.list,
+    { id: 'claude', name: 'Claude', quota: claudeBars, available: !!claude.status?.capabilities.list,
       statusLabel: linkLabel ?? (claude.status?.capabilities.list ? 'Claude Code' : '未连接'),
-      running: claudeRows.filter(row => row.status === 'running').length },
+      running: claudeRows.filter(row => row.status === 'running' || row.status === 'waiting').length,
+      note: claudeBars?.length ? undefined : '额度暂不可用' },
     { id: 'chatgpt', name: 'ChatGPT', available: !!chatgpt.status?.capabilities.list,
       statusLabel: linkLabel ?? (chatgpt.status?.capabilities.list ? chatgpt.status.currentModel || '已连接' : '未连接'),
       running: chatgpt.rows.filter(row => row.status === 'running').length },

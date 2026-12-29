@@ -5,6 +5,7 @@ import { conversationKey } from '../conversation-ref';
 import { GatewayRestartBanner } from './GatewayRestartBanner';
 import { UsageHeatCard, type LocalUsageView } from './UsagePage';
 import { formatTokens } from '../local-usage';
+import { activeQuotaBars, compactWindowLabel, remainingPercent } from '../quota-model';
 import { totalTokens, type UsageCounts } from '../../../gateway/src/shared/local-usage';
 
 const linkText: Record<LinkDisplay, string> = {
@@ -49,7 +50,7 @@ export function ThreadRow({ row, current, onOpen }: {
 }
 
 function QuotaRow({ bar, label = bar.label }: { bar: QuotaBar; label?: string }) {
-  const remaining = Math.max(0, Math.min(100, 100 - bar.usedPercent));
+  const remaining = remainingPercent(bar.usedPercent);
   return <div className="dd-quota-row">
     <span>{label}</span>
     <span className="dd-bar"><i style={{ width: `${remaining}%` }} /></span>
@@ -68,14 +69,9 @@ function AntigravityQuota({ bars }: { bars: QuotaBar[] }) {
     {[...pools].map(([label, windows]) => <div className="dd-agent-quota-pool" key={label}>
       <strong>{label}</strong>
       {windows.sort((a, b) => (a.minutes ?? 0) - (b.minutes ?? 0)).map(bar =>
-        <QuotaRow key={bar.minutes} bar={bar} label={bar.minutes === 300 ? '5h' : '周'} />)}
+        <QuotaRow key={bar.minutes} bar={bar} label={compactWindowLabel(bar.minutes, bar.label)} />)}
     </div>)}
   </div>;
-}
-
-function activeQuotaBars(bars?: QuotaBar[], nowSec = Date.now() / 1000): QuotaBar[] {
-  if (!bars?.length) return [];
-  return bars.filter(bar => bar.resetsAt === undefined || bar.resetsAt > nowSec);
 }
 
 function AgentCard({ agent, usage, onOpen }: { agent: AgentCardModel; usage?: UsageCounts; onOpen?: () => void }) {

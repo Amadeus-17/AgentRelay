@@ -186,6 +186,25 @@ it('drops expired weekly and 5h windows from both official snapshots and local p
     expect(refreshed?.bars).toContainEqual({
       label: 'Gemini', minutes: 10080, usedPercent: 2, resetsAt: Math.floor(refreshedWeeklyMs / 1000),
     });
+
+    // An untouched 100% full 5h bucket reports resetTimeMs: null; keep it instead of dropping it.
+    await writeFile(path.join(ptDir, 'quota-snapshots.json'), JSON.stringify({
+      'user@example.com': {
+        email: 'user@example.com',
+        observedAt: now - 30_000,
+        groups: [{
+          displayName: 'Claude and GPT models',
+          buckets: [
+            { bucketId: '3p-weekly', window: 'weekly', remainingFraction: 0.5, resetTimeMs: refreshedWeeklyMs },
+            { bucketId: '3p-5h', window: '5h', remainingFraction: 1, resetTimeMs: null, resetAt: null },
+          ],
+        }],
+      },
+    }));
+    const fullBucket = await readLocalQuota(root, bridgeDir, now);
+    expect(fullBucket?.bars).toContainEqual({
+      label: 'Claude / GPT', minutes: 300, usedPercent: 0,
+    });
   } finally {
     await rm(root, { recursive: true, force: true });
   }

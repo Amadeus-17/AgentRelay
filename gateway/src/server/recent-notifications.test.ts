@@ -307,3 +307,16 @@ test('announces Codex optionPicker, interactive tool/call, and Claude pending ap
   cache.observeBroadcast(frame('claude', '', { status: 'running', completion: null, pendingApprovals: [] }));
   expect(cache.list().items.map(i => i.revision)).toEqual(['opt-1', 'dyn-1']);
 });
+
+test('EventJournal keeps only the newest account/rateLimits/updated per limitId so reconnect never replays stale quota', () => {
+  const journal = new EventJournal();
+  journal.append({ type: 'event', method: 'account/rateLimits/updated', params: { rateLimits: { limitId: 'codex', primary: { usedPercent: 11 } } } });
+  journal.append({ type: 'event', method: 'account/rateLimits/updated', params: { rateLimits: { limitId: 'codex', primary: { usedPercent: 64 } } } });
+  journal.append({ type: 'event', method: 'account/rateLimits/updated', params: { rateLimits: { limitId: 'codex_other', primary: { usedPercent: 18 } } } });
+  const { entries } = journal.resume(journal.epoch, 0, new Set());
+  const limits = entries.map(e => JSON.parse(e.payload).params.rateLimits);
+  expect(limits).toEqual([
+    { limitId: 'codex', primary: { usedPercent: 64 } },
+    { limitId: 'codex_other', primary: { usedPercent: 18 } },
+  ]);
+});

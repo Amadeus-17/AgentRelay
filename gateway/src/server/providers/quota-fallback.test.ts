@@ -44,6 +44,12 @@ it('projects only the newest valid Claude sample and tolerates malformed history
     expect(await readClaudeQuota({ file })).toEqual({ observedAt: new Date(5000).toISOString(), bars: [
       { label: '5 小时', minutes: 300, usedPercent: 0 }, { label: '每周', minutes: 10080, usedPercent: 42.5 },
     ] });
+    await writeFile(file, JSON.stringify({ version: 2, samples: [
+      { t: 7000, org: 'a', u: { sd: 12 } },
+    ] }));
+    expect(await readClaudeQuota({ file })).toEqual({ observedAt: new Date(7000).toISOString(), bars: [
+      { label: '每周', minutes: 10080, usedPercent: 12 },
+    ] });
     await writeFile(file, '{');
     expect(await readClaudeQuota({ file })).toBeNull();
   } finally { await rm(root, { recursive: true }); }

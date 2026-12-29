@@ -1,8 +1,9 @@
 import { useEffect, useRef } from 'react';
 import type { ContextWindowUsage } from '../../../gateway/src/shared/context-usage';
 import { antigravityModelLabel } from '../antigravity-models';
+import { activeQuotaBars, detailWindowLabel, isQuotaBarExpired, remainingPercent } from '../quota-model';
 import { stamp } from './format';
-import type { AgentCardModel, AgentId, ChatModel } from './types';
+import type { AgentCardModel, AgentId, ChatModel, QuotaBar } from './types';
 
 const tokens = new Intl.NumberFormat('zh-CN');
 
@@ -45,16 +46,15 @@ export function ChatUsage({ usage, account, provider = 'codex', invocation, acco
   const openLabel = antigravity ? '查看 Antigravity 用量' : '查看上下文与额度';
   const percent = usage?.windowTokens ? Math.min(100, usage.usedTokens * 100 / usage.windowTokens) : undefined;
   const label = percent === undefined ? '上下文占用未知' : '上下文已用 ' + Math.round(percent) + '%';
-  const quota = accountQuota?.bars ?? account?.quota ?? [];
+  const quota: readonly QuotaBar[] = accountQuota?.bars ?? account?.quota ?? [];
   const nowSec = Math.floor(Date.now() / 1000);
-  const isExpired = (bar: { resetsAt?: number }) => typeof bar.resetsAt === 'number' && bar.resetsAt <= nowSec;
-  const activeQuota = quota.filter(bar => !isExpired(bar));
+  const activeQuota = activeQuotaBars(quota, nowSec);
   const pool = /gemini/i.test(model ?? invocation?.model ?? '') ? 'gemini'
     : /claude|gpt/i.test(model ?? invocation?.model ?? '') ? 'claude' : undefined;
   const windows = [300, 10080].flatMap(minutes => {
     const bar = activeQuota.find(b => b.minutes === minutes && Number.isFinite(b.usedPercent) &&
       (!antigravity || pool && b.label.toLowerCase().includes(pool)));
-    return bar ? [Math.round(100 - bar.usedPercent) + '%'] : [];
+    return bar ? [Math.round(remainingPercent(bar.usedPercent)) + '%'] : [];
   });
   const speed = typeof tokensPerSecond === 'number' && Number.isFinite(tokensPerSecond) && tokensPerSecond > 0
     ? tokensPerSecond.toFixed(1) + ' tok/s' : '';
@@ -103,13 +103,13 @@ export function ChatUsage({ usage, account, provider = 'codex', invocation, acco
         {Number.isFinite(quotaObservedAt) &&
           <small>读取时间 <time dateTime={accountQuota?.observedAt}>{stamp(quotaObservedAt)}</time></small>}
         {quota.map(bar => {
-          const expired = isExpired(bar);
-          const remaining = Math.round(100 - bar.usedPercent);
-          const period = bar.minutes === 300 ? '5 小时' : bar.minutes === 10080 ? '每周' : bar.label;
+          const expired = isQuotaBarExpired(bar, nowSec);
+          const remaining = remainingPercent(bar.usedPercent);
+          const period = detailWindowLabel(bar.minutes, bar.label);
           return <div key={bar.label + '/' + (bar.minutes ?? '')}>
             <div className="dd-quota-row"><span>{antigravity ? bar.label + ' · ' + period : period}</span>
-              <span className="dd-bar"><i style={{ width: (expired ? 0 : 100 - bar.usedPercent) + '%' }} /></span>
-              <b>{expired ? '已到重置时间，等待同步' : `剩余 ${remaining}%`}</b></div>
+              <span className="dd-bar"><i style={{ width: (expired ? 0 : remaining) + '%' }} /></span>
+              <b>{expired ? '已到重置时间，等待同步' : `剩余 ${Math.round(remaining)}%`}</b></div>
             {bar.resetsAt && <small>重置时间 {new Date(bar.resetsAt * 1000).toLocaleString('zh-CN')}</small>}
           </div>;
         })}

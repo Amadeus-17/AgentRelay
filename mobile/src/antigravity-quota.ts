@@ -1,26 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { gateway, type AntigravityAccountQuota, type AntigravityGatewayError } from './gateway';
+import { isQuotaBarExpired, parseAccountQuota } from './quota-model';
 
-export function parseAntigravityQuota(value: unknown): AntigravityAccountQuota | undefined {
-  if (typeof value !== 'object' || value === null) return;
-  const { observedAt, bars } = value as Partial<AntigravityAccountQuota>;
-  if (typeof observedAt !== 'string' || !Number.isFinite(Date.parse(observedAt)) ||
-      !Array.isArray(bars) || !bars.length || bars.length > 32) return;
-  const rows: AntigravityAccountQuota['bars'] = [];
-  const seen = new Set<string>();
-  for (const bar of bars) {
-    if (!bar || typeof bar.label !== 'string' || !bar.label.trim() || bar.label.length > 96 ||
-        (bar.minutes !== 300 && bar.minutes !== 10080) || !Number.isFinite(bar.usedPercent) ||
-        bar.usedPercent < 0 || bar.usedPercent > 100) continue;
-    const key = bar.label + '/' + bar.minutes;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    const { label, minutes, usedPercent, resetsAt } = bar;
-    rows.push({ label, minutes, usedPercent, ...(typeof resetsAt === 'number' && Number.isSafeInteger(resetsAt) &&
-      resetsAt > 0 && resetsAt <= 8.64e12 ? { resetsAt } : {}) });
-  }
-  return rows.length ? { observedAt, bars: rows } : undefined;
-}
+export const parseAntigravityQuota = parseAccountQuota;
 
 export function useAntigravityAccountQuota(origin: string | undefined, connected: boolean, conversationId?: string) {
   const [snapshot, setSnapshot] = useState<{ origin: string; quota?: AntigravityAccountQuota }>();
@@ -35,7 +17,7 @@ export function useAntigravityAccountQuota(origin: string | undefined, connected
     let lastRead = 0;
     const read = async () => {
       const nowMs = Date.now();
-      const hasExpiredBar = latestBars.current.some(b => typeof b.resetsAt === 'number' && b.resetsAt * 1000 <= nowMs);
+      const hasExpiredBar = latestBars.current.some(b => isQuotaBarExpired(b, nowMs / 1000));
       const minGap = hasExpiredBar ? 10_000 : 60_000;
       if (reading || nowMs - lastRead < minGap) return;
       reading = true;
@@ -57,11 +39,12 @@ export function useAntigravityAccountQuota(origin: string | undefined, connected
           const result = await gateway.readAntigravityUsage({ gateway: origin, conversationId });
           if (result.provider === 'antigravity' && result.conversationId === conversationId) quota = result.quota;
         }
-        const parsed = parseAntigravityQuota(quota);
+        const parsed = parseAccountQuota(quota);
         latestBars.current = parsed?.bars ?? [];
         if (active) setSnapshot({ origin, quota: parsed });
       } catch {
-        if (active) setSnapshot({ origin });
+        // Keep the previous valid snapshot on transient transport errors.
+        if (active) setSnapshot(prev => prev?.origin === origin ? prev : { origin });
       } finally {
         reading = false;
       }

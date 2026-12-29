@@ -152,10 +152,27 @@ async function officialUsage(executable: string): Promise<unknown> {
 
 type Bars = AntigravityQuota['bars'];
 
-function addWindow(bars: Bars, label: string, minutes: 300 | 10080, fraction: unknown, reset: number, now: number) {
-  if (typeof fraction !== 'number' || !(fraction >= 0 && fraction <= 1) || !Number.isFinite(reset) ||
-      reset <= now || bars.some(b => b.label === label && b.minutes === minutes)) return;
-  bars.push({ label, minutes, usedPercent: Math.round((1 - fraction) * 10000) / 100, resetsAt: Math.floor(reset / 1000) });
+function addWindow(
+  bars: Bars,
+  label: string,
+  minutes: 300 | 10080,
+  fraction: unknown,
+  reset: number | undefined,
+  now: number,
+  observedAtMs?: number,
+) {
+  if (typeof fraction !== 'number' || !(fraction >= 0 && fraction <= 1) ||
+      bars.some(b => b.label === label && b.minutes === minutes)) return;
+  if (reset !== undefined) {
+    if (!Number.isFinite(reset) || reset <= now) return;
+    bars.push({ label, minutes, usedPercent: Math.round((1 - fraction) * 10000) / 100, resetsAt: Math.floor(reset / 1000) });
+    return;
+  }
+  // When a window is untouched at 100% remaining, Antigravity reports resetTimeMs: null.
+  // Accept null reset only when the snapshot itself is still within the window duration.
+  const windowMs = minutes * 60_000;
+  if (observedAtMs !== undefined && observedAtMs > 0 && now - observedAtMs > windowMs) return;
+  bars.push({ label, minutes, usedPercent: Math.round((1 - fraction) * 10000) / 100 });
 }
 
 type LocalWindowCandidate = {
@@ -164,8 +181,14 @@ type LocalWindowCandidate = {
   label: 'Gemini' | 'Claude / GPT';
   minutes: 300 | 10080;
   fraction: number;
-  reset: number;
+  reset?: number;
 };
+
+function optionalResetMs(value: unknown): number | undefined {
+  if (value === null || value === undefined || value === '') return undefined;
+  const n = typeof value === 'number' ? value : Number(value);
+  return Number.isFinite(n) && n > 0 ? n : undefined;
+}
 
 function latestSampleFraction(entry: Record<string, unknown>): { fraction?: number; atMs: number } {
   const candidates: Array<{ fraction: number; atMs: number }> = [];
@@ -195,8 +218,8 @@ function sampleCandidates(input: unknown): LocalWindowCandidate[] {
     const baseTime = typeof lastAt === 'number' ? lastAt : Date.parse(String(lastAt));
     const latest = latestSampleFraction(row);
     const time = Math.max(Number.isFinite(baseTime) ? baseTime : 0, latest.atMs);
-    const reset = Number(resetTimeMs);
-    if (!match || !Number.isFinite(time) || time <= 0 || typeof latest.fraction !== 'number' || !Number.isFinite(reset)) return [];
+    const reset = optionalResetMs(resetTimeMs);
+    if (!match || !Number.isFinite(time) || time <= 0 || typeof latest.fraction !== 'number' || reset === undefined) return [];
     return [{
       account: match[1]!.toLowerCase(),
       time,
@@ -224,15 +247,17 @@ function snapshotCandidates(input: unknown): LocalWindowCandidate[] {
         const b = record(bucket);
         const minutes = typeof b.window === 'string' ? windowMinutes.get(b.window) : undefined;
         const fraction = b.remainingFraction;
-        const reset = Number(b.resetTimeMs ?? b.resetAt);
-        if (!minutes || typeof fraction !== 'number' || !(fraction >= 0 && fraction <= 1) || !Number.isFinite(reset)) continue;
+        const reset = optionalResetMs(b.resetTimeMs ?? b.resetAt);
+        if (!minutes || typeof fraction !== 'number' || !(fraction >= 0 && fraction <= 1)) continue;
+        // Only allow null resetTimeMs when the bucket is at full capacity (100% remaining).
+        if (reset === undefined && fraction < 0.999) continue;
         out.push({
           account,
           time: observedAt,
           label: label as 'Gemini' | 'Claude / GPT',
           minutes,
           fraction,
-          reset,
+          ...(reset !== undefined ? { reset } : {}),
         });
       }
     }
@@ -241,7 +266,7 @@ function snapshotCandidates(input: unknown): LocalWindowCandidate[] {
 }
 
 function selectLocalBars(candidates: LocalWindowCandidate[], now: number): { bars: Bars; observedAtMs: number } {
-  const sorted = [...candidates].sort((a, b) => b.time - a.time || b.reset - a.reset);
+  const sorted = [...candidates].sort((a, b) => b.time - a.time || (b.reset ?? Infinity) - (a.reset ?? Infinity));
   const activeAccount = sorted[0]?.account;
   if (!activeAccount) return { bars: [], observedAtMs: 0 };
   const bars: Bars = [];
@@ -249,7 +274,7 @@ function selectLocalBars(candidates: LocalWindowCandidate[], now: number): { bar
   for (const sample of sorted) {
     if (sample.account !== activeAccount) continue;
     const before = bars.length;
-    addWindow(bars, sample.label, sample.minutes, sample.fraction, sample.reset, now);
+    addWindow(bars, sample.label, sample.minutes, sample.fraction, sample.reset, now, sample.time);
     if (bars.length > before && sample.time > observedAtMs) observedAtMs = sample.time;
   }
   return { bars, observedAtMs };
@@ -294,7 +319,10 @@ export async function readLocalQuota(profile: string | undefined, directory: str
       const { id, quota } = record(model);
       if (typeof id !== 'string' || !/^(gemini|claude)-/.test(id)) continue;
       const { remainingFraction, resetTime } = record(quota);
-      addWindow(bars, id.startsWith('gemini-') ? 'Gemini' : 'Claude / GPT', 300, remainingFraction, Date.parse(String(resetTime)), now);
+      const parsedReset = typeof resetTime === 'string' ? Date.parse(resetTime) : NaN;
+      const reset = Number.isFinite(parsedReset) && parsedReset > 0 ? parsedReset : undefined;
+      if (reset === undefined && !(typeof remainingFraction === 'number' && remainingFraction >= 0.999)) continue;
+      addWindow(bars, id.startsWith('gemini-') ? 'Gemini' : 'Claude / GPT', 300, remainingFraction, reset, now);
     }
   }
   return bars.length ? { observedAt: new Date(now).toISOString(), bars } : null;
