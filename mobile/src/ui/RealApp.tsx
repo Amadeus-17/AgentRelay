@@ -120,7 +120,10 @@ function Conversation({ thread, model, channel, connected, writable, origin, set
   const chat: ChatModel = {
     commands,
     thread: { ...model, state: conv.requests.length || conv.asyncQuestions.pending.length ? 'waiting' : conv.running ? 'running' : model.state === 'running' ? 'idle' : model.state },
-    messages: useMemo(() => messageModels(conv.messages, conv.turnId, conv.asyncQuestions), [conv.messages, conv.turnId, conv.asyncQuestions]),
+    messages: useMemo(() => {
+      const server = messageModels(conv.messages, conv.turnId, conv.asyncQuestions);
+      return conv.localBubbles.length ? [...server, ...conv.localBubbles] : server;
+    }, [conv.messages, conv.turnId, conv.asyncQuestions, conv.localBubbles]),
     asyncQuestions: conv.asyncQuestions.pending,
     running: conv.running, queuedMessages: conv.queuedMessages,
     runningSince,
@@ -135,6 +138,7 @@ function Conversation({ thread, model, channel, connected, writable, origin, set
     contextUsage: conv.contextUsage, tokensPerSecond: conv.tokensPerSecond,
     uncertain: conv.uncertain,
     working: conv.working, sendFailed: Boolean(conv.actionError),
+    externalEcho: true,
     ready: connected && conv.loaded,
     capabilities: { send: writable, queue: writable, steer: writable, stop: writable, approve: writable },
     error: conv.error || conv.actionError || undefined,

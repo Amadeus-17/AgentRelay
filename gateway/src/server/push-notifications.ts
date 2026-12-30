@@ -6,6 +6,7 @@ import webPush from 'web-push';
 import { asyncQuestions, questionItemId } from '../shared/async-user-input.js';
 import { parseHeartbeatResponse } from '../shared/heartbeat.js';
 import type { PushSubscription, VapidKeys } from 'web-push';
+import { allowedPushEndpoint, pushDeliveryAgent } from './push-endpoint.js';
 
 interface PushState {
   keys: VapidKeys;
@@ -65,8 +66,7 @@ function subscriptionValue(value: unknown): PushSubscription | null {
   const candidate = value as Partial<PushSubscription>;
   if (typeof candidate.endpoint !== 'string' || !candidate.keys) return null;
   try {
-    const endpoint = new URL(candidate.endpoint);
-    if (endpoint.protocol !== 'https:' || endpoint.username || endpoint.password) return null;
+    if (!allowedPushEndpoint(candidate.endpoint)) return null;
     const { p256dh, auth } = candidate.keys;
     if (typeof p256dh !== 'string' || typeof auth !== 'string'
       || !/^[A-Za-z0-9_-]+={0,2}$/.test(p256dh) || !/^[A-Za-z0-9_-]+={0,2}$/.test(auth)
@@ -81,6 +81,7 @@ function subscriptionValue(value: unknown): PushSubscription | null {
 
 export class PushNotifications {
   readonly mute = new CodexMute();
+  private readonly deliveryAgent = pushDeliveryAgent();
   private readonly file: string;
   private readonly state: PushState;
   private readonly subscriptions: Map<string, PushSubscription>;
@@ -100,12 +101,16 @@ export class PushNotifications {
         if (!stored?.keys || typeof stored.keys.publicKey !== 'string' || typeof stored.keys.privateKey !== 'string' ||
           Buffer.from(stored.keys.publicKey, 'base64url').length !== 65 ||
           Buffer.from(stored.keys.privateKey, 'base64url').length !== 32 ||
-          !Array.isArray(stored.subscriptions) || !stored.subscriptions.every(entry => subscriptionValue(entry)) ||
+          !Array.isArray(stored.subscriptions) ||
           !Array.isArray(stored.watchedThreads) ||
           !stored.watchedThreads.every(entry => typeof entry === 'string' && entry.length > 0 && entry.length <= 1024)) {
           throw new Error('Invalid push state');
         }
-        state = stored;
+        state = {
+          ...stored,
+          subscriptions: stored.subscriptions.map(subscriptionValue).filter((value): value is PushSubscription => value !== null).slice(0, 128),
+          watchedThreads: stored.watchedThreads.slice(-2000),
+        };
       } else {
         state = { keys: webPush.generateVAPIDKeys(), subscriptions: [], watchedThreads: [] };
         fresh = true;
@@ -148,6 +153,7 @@ export class PushNotifications {
     const subscription = subscriptionValue(value);
     if (!subscription) return false;
     const previous = this.subscriptions.get(subscription.endpoint);
+    if (!previous && this.subscriptions.size >= 128) return false;
     this.subscriptions.set(subscription.endpoint, subscription);
     try { this.save(); }
     catch (error) {
@@ -170,8 +176,9 @@ export class PushNotifications {
 
   // The caller admits only ordinary persisted chats, never side chats or subagents.
   watch(threadId: string): void {
-    if (this.unavailable || this.persistenceFailed || !threadId || this.watchedThreads.has(threadId)) return;
+    if (this.unavailable || this.persistenceFailed || !threadId || threadId.length > 1024 || this.watchedThreads.has(threadId)) return;
     this.watchedThreads.add(threadId);
+    while (this.watchedThreads.size > 2000) this.watchedThreads.delete(this.watchedThreads.values().next().value!);
     try { this.save(); } catch { /* Optional persistence must not fail the native action. */ }
   }
 
@@ -263,11 +270,12 @@ export class PushNotifications {
 
   private async send(subscription: PushSubscription, payload: NotificationPayload): Promise<void> {
     if (this.unavailable || this.persistenceFailed) throw new Error('Notification storage is unavailable.');
+    if (!allowedPushEndpoint(subscription.endpoint)) throw new Error('Push provider is not allowed.');
     let timer: ReturnType<typeof setTimeout>;
     try {
       const sending = webPush.sendNotification(subscription, JSON.stringify(payload), {
         vapidDetails: { subject: this.subject, ...this.state.keys },
-        timeout: 8000, TTL: 300, urgency: 'high', contentEncoding: 'aes128gcm'
+        timeout: 8000, TTL: 300, urgency: 'high', contentEncoding: 'aes128gcm', agent: this.deliveryAgent
       });
       await Promise.race([
         sending,
@@ -314,6 +322,8 @@ export class PushNotifications {
       return 'sent';
     } catch { return 'failed'; }
   }
+
+  close(): void { this.deliveryAgent.destroy(); }
 
   router(): Router {
     const router = Router();

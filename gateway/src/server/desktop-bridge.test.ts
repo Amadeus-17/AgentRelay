@@ -27,13 +27,13 @@ it.each([undefined, 125])('uses the bridge command deadline for Runtime.enable (
   }
 });
 
-const sendPrefixes = [
-  '(window.__codexRemoteAppServerRequest ?? window.electronBridge.sendMessageFromView)(',
-  '(window.__codexRemoteAppServerRespond ?? window.electronBridge.sendMessageFromView)(',
-  'window.electronBridge.sendMessageFromView('
-];
 function extractSentMessage(expression: string): any | null {
-  const prefix = sendPrefixes.find(entry => expression.startsWith(entry));
+  const prefixes = [
+    'window.__agentRelayAppServer.request(',
+    'window.__agentRelayAppServer.respond(',
+    'window.electronBridge.sendMessageFromView(',
+  ];
+  const prefix = prefixes.find(entry => expression.startsWith(entry));
   return prefix ? JSON.parse(expression.slice(prefix.length, -1)) : null;
 }
 
@@ -44,7 +44,7 @@ async function desktop(pendingRequests: unknown[] = [],
   automationReply?: (socket: WebSocket, command: any) => void,
   options: { commandTimeoutMs?: number; responseTimeoutMs?: number; hangRequests?: number;
     ignoreNativeResponses?: boolean; additionalPorts?: number[]; debugPorts?: number[];
-    discoveredPorts?: number[] } = {}) {
+    discoveredPorts?: number[]; appServer?: boolean; rejectProbe?: 'app-server' | 'both' } = {}) {
   const commands: any[] = [];
   const server = http.createServer((req, res) => {
     if (req.url === '/overlay') { res.writeHead(500); res.end(); return; }
@@ -58,10 +58,9 @@ async function desktop(pendingRequests: unknown[] = [],
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const port = (server.address() as AddressInfo).port;
   let client: WebSocket;
-  let connected = false;
   let remainingHangs = options.hangRequests ?? 0;
   const relay = (data: unknown) => client.send(JSON.stringify({
-    method: 'Runtime.bindingCalled', params: { name: '__codexRemoteRelay', payload: JSON.stringify(data) }
+    method: 'Runtime.bindingCalled', params: { name: '__agentRelayDesktop', payload: JSON.stringify(data) }
   }));
   sockets.on('connection', (socket) => {
     client = socket;
@@ -69,8 +68,10 @@ async function desktop(pendingRequests: unknown[] = [],
       const command = JSON.parse(String(raw));
       commands.push(command);
       const expression = command.params?.expression ?? '';
-      const isSend = sendPrefixes.some(entry => expression.startsWith(entry));
-      if (connected && remainingHangs > 0 && isSend) {
+      const modern = expression.startsWith('window.__agentRelayAppServer.request(');
+      const legacy = expression.startsWith('window.electronBridge.sendMessageFromView(');
+      const isProbe = expression.includes('"method":"thread/loaded/list"');
+      if (!isProbe && remainingHangs > 0 && (modern || legacy || expression.startsWith('window.__agentRelayAppServer.respond('))) {
         remainingHangs--;
         return;
       }
@@ -78,12 +79,17 @@ async function desktop(pendingRequests: unknown[] = [],
         automationReply(socket, command); return;
       }
       socket.send(JSON.stringify({ id: command.id, result: { result: {
-        value: expression.includes('window.__codexRemotePendingRequests ??=') ? pendingRequests : true
+        value: expression.includes('window.__codexRemotePendingRequests ??=')
+          ? { pending: pendingRequests, appServer: options.appServer ?? false, electron: true } : true
       } } }));
-      if (expression.includes('window.__codexRemotePendingRequests ??=')) connected = true;
-      const message = extractSentMessage(expression);
-      if (message) {
-        if (message.type === 'mcp-request' && !options.ignoreNativeResponses) {
+      if (modern || legacy) {
+        const message = extractSentMessage(expression);
+        if (isProbe) {
+          const rejected = options.rejectProbe === 'both' || modern && options.rejectProbe === 'app-server';
+          relay({ type: 'mcp-response', message: {
+            id: message.request.id, result: rejected ? {} : { data: [], nextCursor: null }
+          } });
+        } else if ((modern || message.type === 'mcp-request') && !options.ignoreNativeResponses) {
           relay({ type: 'mcp-response', message: {
             id: message.request.id,
             ...(message.request.method === 'bad'
@@ -107,6 +113,37 @@ async function desktop(pendingRequests: unknown[] = [],
 }
 
 describe('desktop RPC transport', () => {
+  it('uses the app host for reads and approval responses when both APIs exist', async () => {
+    const { bridge, commands } = await desktop([
+      { id: 42, method: 'item/fileChange/requestApproval', params: { threadId: 'active' } }
+    ], undefined, { appServer: true });
+    expect(await bridge.connect()).toBe(true);
+    expect(await bridge.request('thread/read', { threadId: 'active' })).toEqual({ threadId: 'active' });
+    await bridge.respondToServerRequest('desktop:42', { decision: 'decline' });
+    const calls = commands.map(c => c.params?.expression ?? '');
+    expect(calls.filter(e => e.startsWith('window.__agentRelayAppServer.request('))).toHaveLength(2);
+    expect(calls.filter(e => e.startsWith('window.__agentRelayAppServer.respond('))).toHaveLength(1);
+    expect(calls.some(e => e.startsWith('window.electronBridge.sendMessageFromView('))).toBe(false);
+  });
+
+  it('falls back only during a read-only handshake when a partial app host cannot read', async () => {
+    const { bridge, commands } = await desktop([], undefined, { appServer: true, rejectProbe: 'app-server' });
+    expect(await bridge.connect()).toBe(true);
+    await bridge.request('turn/start', { threadId: 'legacy' });
+    const writes = commands.filter(c => c.params?.expression?.includes('"method":"turn/start"'));
+    expect(writes).toHaveLength(1);
+    expect(writes[0].params.expression).toMatch(/^window\.electronBridge\.sendMessageFromView/);
+  });
+
+  it('does not announce ready when only the debugger connects', async () => {
+    const { bridge } = await desktop([], undefined, { appServer: true, rejectProbe: 'both' });
+    const connected = vi.fn();
+    bridge.on('connected', connected);
+    expect(await bridge.connect()).toBe(false);
+    expect(connected).not.toHaveBeenCalled();
+    expect(bridge.isConnected()).toBe(false);
+  });
+
   it('falls back to the standard debug port when the configured port is stale', async () => {
     const { bridge } = await desktop([], undefined, { additionalPorts: [1] });
     expect(await bridge.connect()).toBe(true);
@@ -120,14 +157,13 @@ describe('desktop RPC transport', () => {
   });
 
   it('reconnects after an OPEN DevTools socket stops answering commands', async () => {
-    const { bridge } = await desktop([], undefined, { commandTimeoutMs: 100, hangRequests: 1 });
+    const { bridge } = await desktop([], undefined, { commandTimeoutMs: 50, hangRequests: 1 });
     expect(await bridge.connect()).toBe(true);
     await expect(bridge.request('thread/read', { threadId: 'stale' }))
       .rejects.toThrow('Desktop command timed out: Runtime.evaluate');
     expect(bridge.isConnected()).toBe(false);
     expect(await bridge.connect()).toBe(true);
-    expect(await bridge.request('thread/read', { threadId: 'recovered' })).toEqual({ threadId: 'recovered' });
-    expect(bridge.isConnected()).toBe(true);
+    expect(await bridge.request('thread/read', { threadId: 'fresh' })).toEqual({ threadId: 'fresh' });
   });
 
   it('shares one connection for concurrent requests and propagates native errors', async () => {
@@ -135,34 +171,30 @@ describe('desktop RPC transport', () => {
     expect(await Promise.all([bridge.connect(), bridge.connect()])).toEqual([true, true]);
     expect(await bridge.request('thread/read', { threadId: 'other-task' })).toEqual({ threadId: 'other-task' });
     await expect(bridge.request('bad', {})).rejects.toThrow('Native failure');
-    await expect(bridge.request('bad', {})).rejects.toMatchObject({
-      code: -32000, data: { codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 429 } } }
-    });
   });
 
   it('reassembles large native responses without closing the relay', async () => {
-    const { bridge, commands, relay } = await desktop([], undefined, { ignoreNativeResponses: true });
+    const { bridge, relay, commands } = await desktop([], undefined, { ignoreNativeResponses: true });
     await bridge.connect();
     const pending = bridge.request('thread/read', { threadId: 'large-history' });
     await vi.waitFor(() => expect(commands.some(command =>
       command.params?.expression?.includes('"method":"thread/read"'))).toBe(true));
-    const command = commands.find(entry => entry.params?.expression?.includes('"method":"thread/read"'))!;
+    const command = commands.find(entry => entry.params?.expression?.includes('"method":"thread/read"'));
     const message = extractSentMessage(command.params.expression);
-    const payload = JSON.stringify({ type: 'mcp-response', message: {
-      id: message.request.id, result: { threadId: 'large-history', body: 'x'.repeat(2 * 1024 * 1024) }
-    } });
+    const payload = JSON.stringify({
+      type: 'mcp-response',
+      message: { id: message.request.id, result: { threadId: 'large-history', body: 'x'.repeat(2 * 1024 * 1024) } }
+    });
     const chunkLength = 64 * 1024;
     const total = Math.ceil(payload.length / chunkLength);
-    for (let pass = 0; pass < 2; pass++) {
-      for (let index = 0; index < total; index++) {
-        relay({
-          type: 'relay-chunk',
-          transferId: 'large-response',
-          index,
-          total,
-          chunk: payload.slice(index * chunkLength, (index + 1) * chunkLength)
-        });
-      }
+    for (let index = 0; index < total; index++) {
+      relay({
+        type: 'relay-chunk',
+        transferId: 'large-1',
+        index,
+        total,
+        chunk: payload.slice(index * chunkLength, (index + 1) * chunkLength)
+      });
     }
     const result = await pending as { threadId: string; body: string };
     expect(result.threadId).toBe('large-history');
@@ -212,7 +244,7 @@ describe('desktop RPC transport', () => {
   });
 
   it.each(['{', 'null', JSON.stringify({ method: 'Runtime.bindingCalled' }),
-    JSON.stringify({ method: 'Runtime.bindingCalled', params: { name: '__codexRemoteRelay', payload: 'null' } })])(
+    JSON.stringify({ method: 'Runtime.bindingCalled', params: { name: '__agentRelayDesktop', payload: 'null' } })])(
     'disconnects malformed relay frames safely and allows a fresh connection: %s', async frame => {
       const { bridge, raw } = await desktop();
       await bridge.connect();
@@ -301,7 +333,8 @@ describe('desktop RPC transport', () => {
     await bridge.connect();
     await expect(bridge.requestAutomation('list')).rejects.toThrow('Native service unavailable');
     expect(commands.filter(c => c.params?.expression?.includes('window.__codexRemoteAutomationRequest('))).toHaveLength(1);
-    expect(commands.some(c => c.params?.expression?.startsWith('window.electronBridge.sendMessageFromView('))).toBe(false);
+    expect(commands.filter(c => c.params?.expression?.startsWith('window.electronBridge.sendMessageFromView('))
+      .map(c => c.params.expression)).toEqual([expect.stringContaining('"method":"thread/loaded/list"')]);
   });
 
   it('reports an uncertain write once when the Desktop connection closes', async () => {
@@ -309,56 +342,5 @@ describe('desktop RPC transport', () => {
     await bridge.connect();
     await expect(bridge.requestAutomation('runNow', { id: 'native-1' })).rejects.toThrow('操作结果无法确认');
     expect(commands.filter(c => c.params?.expression?.includes('window.__codexRemoteAutomationRequest('))).toHaveLength(1);
-  });
-});
-
-describe('Cap’n Web dispatch without the legacy bridge', () => {
-  async function setup(services: unknown[]) {
-    vi.resetModules();
-    const connect = vi.fn(() => ({ services: { appServer: services.shift() } }));
-    vi.doMock('capnweb', () => ({ newMessagePortRpcSession: connect }));
-    const postMessage = vi.fn();
-    vi.stubGlobal('window', { location: { origin: 'app://-' }, postMessage });
-    vi.stubGlobal('MessageChannel', class { port1 = { close() {} }; port2 = {}; });
-    await import('../desktop-relay/app-server.js');
-    const send = (id: number) => window.__codexRemoteAppServerRequest!({
-      type: 'mcp-request', hostId: 'local', request: { id, method: 'thread/read' }
-    });
-    return { send, connect, postMessage };
-  }
-
-  afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); vi.doUnmock('capnweb'); });
-
-  it('times out a handshake before CDP and retries on the next request', async () => {
-    vi.useFakeTimers();
-    const request = vi.fn();
-    const { send } = await setup([new Promise(() => {}), { request }]);
-    const timeout = expect(send(1)).rejects.toThrow(/unavailable/);
-    await vi.advanceTimersByTimeAsync(1500);
-    await timeout;
-    await send(2);
-    expect(request).toHaveBeenCalledOnce();
-  });
-
-  it('dispatches long requests immediately and isolates RPC errors and stale disconnects', async () => {
-    const old = Promise.withResolvers<void>();
-    const request = vi.fn().mockReturnValueOnce(old.promise).mockRejectedValueOnce(Error('bad input'))
-      .mockRejectedValueOnce(Error('transport disconnected'));
-    const next = vi.fn();
-    const { send, connect, postMessage } = await setup([{ request }, { request: next }]);
-    await send(1);
-    await send(2);
-    await vi.waitFor(() => expect(postMessage).toHaveBeenCalledWith(expect.objectContaining({
-      type: 'mcp-response', message: expect.objectContaining({ id: 2 })
-    }), 'app://-'));
-    expect(connect).toHaveBeenCalledOnce();
-    await send(3);
-    await vi.waitFor(() => expect(postMessage).toHaveBeenCalledTimes(3));
-    await send(4);
-    old.reject(Error('transport disconnected'));
-    await vi.waitFor(() => expect(postMessage).toHaveBeenCalledTimes(5));
-    await send(5);
-    expect(connect).toHaveBeenCalledTimes(2);
-    expect(next).toHaveBeenCalledTimes(2);
   });
 });

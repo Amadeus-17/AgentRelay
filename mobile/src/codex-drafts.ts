@@ -1,4 +1,5 @@
 import { discardDraftImages, forgetDraftImages, imageLimit, maxImages, type DraftImage } from './codex-images';
+import { CodexEchoes } from './codex-echo';
 import { conversationKey, type ProviderId } from './conversation-ref';
 import { readingPositions } from './reading-positions';
 
@@ -48,6 +49,7 @@ function valid(value: unknown, now: number): value is SavedDraft {
 interface LiveDraft {
   state: Draft;
   editRevision: number;
+  echoes: CodexEchoes;
   listeners: Set<() => void>;
   origin: string;
   active?: { dispatched: boolean };
@@ -119,6 +121,7 @@ export function createCodexDrafts(storage?: DraftStorage, now = Date.now, deboun
           uncertain: restored.uncertain || restored.dispatched, working: false,
         } : empty,
         editRevision: 0,
+        echoes: new CodexEchoes(),
         listeners: new Set<() => void>(), origin: host,
       };
       live.set(key, entry);
@@ -152,6 +155,7 @@ export function createCodexDrafts(storage?: DraftStorage, now = Date.now, deboun
       };
       return {
         get,
+        echoes: entry.echoes,
         revision() { return entry.editRevision; },
         subscribe(listener: () => void) {
           entry.listeners.add(listener);
@@ -228,6 +232,7 @@ export function createCodexDrafts(storage?: DraftStorage, now = Date.now, deboun
         if (entry.origin !== origin) continue;
         live.delete(key);
         entry.state = empty;
+        entry.echoes.reset();
         entry.listeners.forEach(listener => listener());
       }
       flush();

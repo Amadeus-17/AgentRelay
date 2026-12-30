@@ -73,14 +73,14 @@ export function rangeConversations(rows: readonly ConversationHourRow[] | undefi
     .sort((a, b) => totalTokens(b) - totalTokens(a) || b.updatedAt - a.updatedAt);
 }
 
-export function localUsageRouter(directory: string, codexHome: string, home?: string) {
+export function localUsageRouter(directory: string, codexHome: string, home?: string, signal?: AbortSignal) {
   const router = Router();
   let snapshot: Message = { status: 'indexing', updatedAt: null, buckets: [] };
   let summary = summarizeUsage(snapshot);
   let worker: Worker | undefined;
   let restartAt = 0;
   const start = () => {
-    if (worker || Date.now() < restartAt) return;
+    if (signal?.aborted || worker || Date.now() < restartAt) return;
     try {
       const next = new Worker(new URL('./local-usage-worker.js', import.meta.url), { workerData: { directory, codexHome, home } });
       worker = next;
@@ -100,6 +100,11 @@ export function localUsageRouter(directory: string, codexHome: string, home?: st
     } catch { summary = { ...summary, status: 'unavailable' }; restartAt = Date.now() + 30_000; }
   };
   start();
+  signal?.addEventListener('abort', () => {
+    const current = worker;
+    worker = undefined;
+    if (current) void current.terminate().catch(() => {});
+  }, { once: true });
 
   router.get('/', (req, res) => {
     res.set('Cache-Control', 'private, no-store');

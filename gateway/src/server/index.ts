@@ -18,6 +18,7 @@ import {
   clearSessionCookie,
   isPasswordConfigured,
   issueSession,
+  onAuthRevocation,
   readSessionCookie,
   revokeSessionCookie,
   sessionCookie,
@@ -40,7 +41,9 @@ import { EphemeralChats } from './ephemeral-chats.js';
 import { QueueDispatcher } from './queue-dispatcher.js';
 import { QuestionTracker } from './question-tracker.js';
 import { EventJournal } from './event-journal.js';
-import { filePreviewRouter } from './file-preview.js';
+import { filePreviewRouter, sendOpenedFile } from './file-preview.js';
+import { FileAccessError, FileAccessPolicy, fixedWindowsFileRoots } from './file-access.js';
+import { projectFileRoots } from './project-file-roots.js';
 import { phoneWebPreview } from './phone-web-preview.js';
 import { DocumentAttachments, documentAttachmentRouter } from './document-attachments.js';
 import { LocalImages, imageExtensions } from './local-images.js';
@@ -69,6 +72,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
 if (process.platform !== 'win32') installRotatingConsole(config.dataDir);
 const server = http.createServer(app);
+const lifetime = new AbortController();
 let lanWarning: string | null = null;
 const lanServer = (() => {
   if (!config.lanPort) return null;
@@ -100,6 +104,19 @@ const eventJournal = new EventJournal();
 const questionTracker = new QuestionTracker();
 const localImages = new LocalImages(path.join(config.dataDir, 'image-attachments'));
 const metadataReader = new MetadataReader((method, params) => codexBridge.request(method, params));
+const fileRoots = projectFileRoots(metadataReader.read, process.env.CODEX_WORKDIR?.trim());
+const attachmentRoots = [
+  path.join(config.dataDir, 'document-attachments'),
+  path.join(config.dataDir, 'mobile-uploads'),
+  path.join(config.dataDir, 'image-attachments'),
+];
+const widePreviewRoots = process.platform === 'win32' && process.env.AGENTRELAY_PREVIEW_PROJECTS_ONLY !== '1'
+  ? fixedWindowsFileRoots
+  : undefined;
+const directoryRoots = widePreviewRoots
+  ? async () => [...new Set([...await fileRoots(), ...await widePreviewRoots()])]
+  : fileRoots;
+const fileAccess = new FileAccessPolicy(directoryRoots, config.dataDir, attachmentRoots, widePreviewRoots);
 const workspaceSnapshots = new WorkspaceSnapshots((method, params) => codexBridge.request(method, params));
 const historyCache = new ThreadHistoryCache();
 const latestContextUsage = new Map<string, ContextWindowUsage>();
@@ -121,6 +138,12 @@ const automations = new Automations(
 const terminalWss = new WebSocketServer({ noServer: true, maxPayload: 128 * 1024 });
 const terminals = new TerminalManager(config.codexWorkdir);
 const sessionConnections = new SessionConnections();
+const unsubRevocationRecheck = onAuthRevocation(event => {
+  if (event.kind === 'device_revoked' || event.kind === 'all_revoked') {
+    sessionConnections.recheck();
+  }
+});
+lifetime.signal.addEventListener('abort', () => unsubRevocationRecheck(), { once: true });
 const recentNotifications = new RecentNotifications(undefined, undefined,
   item => broadcast({ type: 'notification.event', item }),
   entry => broadcast({ type: 'notification.dismiss', ...entry }));
@@ -185,7 +208,7 @@ app.post('/api/attachments/upload', requireAuth, (req: Request, res: Response, n
   res.status(status).json({ error: 'Image upload failed.' });
 });
 app.use(express.json({ limit: '1mb' }));
-app.use('/api/local-usage', (await import('./local-usage.js')).localUsageRouter(config.dataDir, config.codexHome));
+app.use('/api/local-usage', (await import('./local-usage.js')).localUsageRouter(config.dataDir, config.codexHome, undefined, lifetime.signal));
 function publish(message: Parameters<typeof broadcast>[0]) {
   recentNotifications.observeBroadcast(message);
   broadcast(message);
@@ -370,6 +393,7 @@ app.post(
   asyncRoute(async (req, res) => {
     assertTrustedOrigin(req.get('origin'), allowedOrigins());
     revokeSessionCookie(req.headers.cookie);
+    sessionConnections.recheck();
     res.setHeader('Set-Cookie', clearSessionCookie(isSecureRequest(req)));
     res.json({ ok: true });
   })
@@ -454,9 +478,25 @@ app.get(
 );
 
 app.use(threadRouter({ requireAuth, codexBridge, workspaceSnapshots, pushNotifications,
+  authorizeDirectory: directory => fileAccess.authorizeDirectory(directory),
   localImages, recordQuestions, reportImageFailure, config, historyCache, latestContextUsage }));
 
-app.use('/api/file-preview', filePreviewRouter(requireAuth, undefined, isAuthenticated));
+app.use('/api/file-preview', filePreviewRouter(
+  requireAuth,
+  undefined,
+  isAuthenticated,
+  undefined,
+  fileAccess,
+  req => {
+    const cookie = req.headers.cookie, agent = req.headers['user-agent'];
+    return () => Boolean(readSessionCookie(cookie, agent));
+  },
+  undefined,
+  req => {
+    const origin = `${req.protocol}://${req.get('host')}`;
+    return allowedOrigins().includes(origin) ? origin : undefined;
+  },
+));
 app.use('/api/attachments', documentAttachmentRouter(requireAuth, (req, res, next) => {
   try {
     assertTrustedOrigin(req.get('origin'), allowedOrigins());
@@ -476,18 +516,17 @@ app.get(
       res.status(400).json({ error: 'path is required.' });
       return;
     }
-    const imagePath = path.resolve(requestedPath);
-    const extension = path.extname(imagePath).toLowerCase();
+    const extension = path.extname(requestedPath).toLowerCase();
     if (!imageExtensions.has(extension)) {
       res.status(415).json({ error: 'Only local image files are supported.' });
       return;
     }
-    const retained = await localImages.resolve(imagePath);
+    const retained = await localImages.open(requestedPath, () => fileAccess.open(requestedPath));
     if (!retained) {
       res.status(404).json({ error: 'Local image was not found.' });
       return;
     }
-    res.sendFile(retained);
+    await sendOpenedFile(req, res, retained);
   })
 );
 
@@ -675,8 +714,16 @@ if (fs.existsSync(productionClientDir)) {
 
 app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
   const message = error instanceof Error ? error.message : String(error);
-  if (!(error instanceof UntrustedOriginError)) console.error('[request]', message);
-  res.status(error instanceof UntrustedOriginError ? error.status : 500).json({ error: message });
+  if (error instanceof FileAccessError) {
+    res.status(error.status).json({ error: error.message });
+    return;
+  }
+  if (error instanceof UntrustedOriginError) {
+    res.status(error.status).json({ error: error.message });
+    return;
+  }
+  console.error('[request]', message);
+  res.status(500).json({ error: '请求处理失败，请重试。' });
 });
 
 lanServer?.on('error', error => { console.error('[LAN]', error.message); });
@@ -698,6 +745,8 @@ process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);
 
 function shutdown(): void {
+  lifetime.abort();
+  pushNotifications.close();
   voice.close();
   clearInterval(pingTimer);
   restartNotices?.close();

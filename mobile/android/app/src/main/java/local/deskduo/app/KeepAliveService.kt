@@ -275,10 +275,16 @@ class KeepAliveService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (!started) {
+        BackgroundMonitor.restoreOrigin(runCatching { sessions.session()?.origin }.getOrNull())
+        val request = if (intent == null && !started) {
+            BackgroundMonitor.restoreKeepAliveRequest(this) ?: 0L
+        } else {
+            intent?.getLongExtra(KeepAliveStartState.REQUEST_EXTRA, 0L) ?: 0L
+        }
+        if (!started || request != 0L) {
             try {
                 TaskNotifications.registerChannels(this)
-                lastBody = connectionBody(false, BackgroundMonitor.counts())
+                lastBody = connectionBody(synced, BackgroundMonitor.counts())
                 val foreground = connectionNotification(lastBody)
                 if (Build.VERSION.SDK_INT >= 29) {
                     startForeground(LOCAL_ID, foreground, keepAliveForegroundServiceType(Build.VERSION.SDK_INT))
@@ -286,16 +292,33 @@ class KeepAliveService : Service() {
                     startForeground(LOCAL_ID, foreground)
                 }
             } catch (_: SecurityException) {
-                BackgroundMonitor.running(false)
-                stopSelf()
+                BackgroundMonitor.keepAliveStartFailed(request)
+                stopSelfResult(startId)
                 return START_NOT_STICKY
             } catch (_: IllegalStateException) {
-                BackgroundMonitor.running(false)
-                stopSelf()
+                BackgroundMonitor.keepAliveStartFailed(request)
+                stopSelfResult(startId)
                 return START_NOT_STICKY
             }
-            BackgroundMonitor.restoreOrigin(runCatching { sessions.session()?.origin }.getOrNull())
-            if (!BackgroundMonitor.needsService(this)) { stopSelf(); return START_NOT_STICKY }
+        }
+        if (request != 0L) {
+            val launch = BackgroundMonitor.keepAlivePromoted(this, request)
+            if (launch == KeepAliveStartState.StartResult.STALE) {
+                if (!started && stopSelfResult(startId)) stopForeground(STOP_FOREGROUND_REMOVE)
+                return START_NOT_STICKY
+            }
+            if (launch == KeepAliveStartState.StartResult.STOP) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelfResult(startId)
+                return START_NOT_STICKY
+            }
+        }
+        if (!started) {
+            if (!BackgroundMonitor.needsService(this)) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelfResult(startId)
+                return START_NOT_STICKY
+            }
             started = true
             syncActiveWorkLock()
             watchScreen()
@@ -661,7 +684,7 @@ class KeepAliveService : Service() {
         client.dispatcher.cancelAll()
         client.connectionPool.evictAll()
         stopForeground(STOP_FOREGROUND_REMOVE)
-        BackgroundMonitor.running(false)
+        BackgroundMonitor.keepAliveDestroyed(this)
         super.onDestroy()
     }
 

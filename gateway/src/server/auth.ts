@@ -3,7 +3,52 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { config } from './config.js';
-import { listDeviceSessions, registeredAppKey, registerSession, revokeDeviceSession, sessionId, sessionRegistered } from './session-store.js';
+import {
+  activeMobileAppKeys,
+  appKeyForDevice,
+  listDeviceSessions,
+  registeredAppKey,
+  registerSession,
+  revokeDeviceSession,
+  sessionId,
+  sessionRegistered,
+} from './session-store.js';
+
+export type SessionScope = 'web' | 'mobile';
+
+export type AuthRevocationEvent =
+  | {
+      kind: 'device_revoked';
+      appKey?: string;
+      revokedSessionHashes: string[];
+      remainingMobileAppKeys: number;
+    }
+  | {
+      kind: 'sessions_replaced';
+      appKey: string;
+      revokedSessionHashes: string[];
+      remainingMobileAppKeys: number;
+    }
+  | {
+      kind: 'all_revoked';
+      reason: 'revoke_all' | 'password_changed';
+      remainingMobileAppKeys: 0;
+    };
+
+export type AuthRevocationListener = (event: AuthRevocationEvent) => void;
+
+const revocationListeners = new Set<AuthRevocationListener>();
+
+export function onAuthRevocation(cb: AuthRevocationListener): () => void {
+  revocationListeners.add(cb);
+  return () => { revocationListeners.delete(cb); };
+}
+
+function emitAuthRevocation(event: AuthRevocationEvent): void {
+  for (const listener of [...revocationListeners]) {
+    try { listener(event); } catch { /* Listener failures must never block revocation. */ }
+  }
+}
 
 interface AuthRecord {
   version: 1;
@@ -11,6 +56,8 @@ interface AuthRecord {
   hash: string;
   updatedAt: string;
   generation?: string;
+  scryptN?: number;
+  normalization?: 'exact';
 }
 
 interface SessionPayload {
@@ -19,10 +66,12 @@ interface SessionPayload {
   iat: number;
   generation?: string;
   version?: 2;
+  scope?: SessionScope;
 }
 
 const COOKIE_NAME = 'codex_remote_session';
-const SCRYPT_N = 16384;
+const SCRYPT_N = 131072;
+const LEGACY_SCRYPT_N = 16384;
 const SCRYPT_R = 8;
 const SCRYPT_P = 1;
 const KEY_LENGTH = 64;
@@ -52,7 +101,6 @@ function writeJsonPrivate(filePath: string, value: unknown): void {
 }
 
 function getSessionSecret(): Buffer {
-  ensureDataDir();
   try {
     const stored = fs.readFileSync(config.secretFile, 'utf8').trim();
     if (stored.length >= 64) return Buffer.from(stored, 'base64url');
@@ -60,7 +108,7 @@ function getSessionSecret(): Buffer {
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
   }
-
+  ensureDataDir();
   const secret = crypto.randomBytes(48);
   try { fs.writeFileSync(config.secretFile, secret.toString('base64url'), { mode: 0o600, flag: 'wx' }); }
   catch (error) {
@@ -93,20 +141,27 @@ export function isPasswordConfigured(): boolean {
 
 export async function setPassword(password: string): Promise<void> {
   const normalized = password.trim();
-  if (normalized.length < 12 || normalized.length > 256 || /^(.)\1+$/u.test(normalized) ||
+  if (normalized.length < 12 || password.length > 256 || /^(.)\1+$/u.test(normalized) ||
       /^(?:password|123456789|qwerty|admin|letmein|codexremote)[\d!@#$]*$/i.test(normalized)) {
     throw new Error('新密码需为 12 至 256 个字符，请使用不重复的长口令。');
   }
 
   const salt = crypto.randomBytes(16);
-  const hash = await scrypt(normalized, salt);
+  const hash = await scrypt(password, salt, SCRYPT_N);
   writeJsonPrivate(config.authFile, {
     version: 1,
     salt: salt.toString('base64url'),
     hash: hash.toString('base64url'),
     updatedAt: new Date().toISOString(),
-    generation: crypto.randomUUID()
+    generation: crypto.randomUUID(),
+    scryptN: SCRYPT_N,
+    normalization: 'exact',
   } satisfies AuthRecord);
+  emitAuthRevocation({
+    kind: 'all_revoked',
+    reason: 'password_changed',
+    remainingMobileAppKeys: 0,
+  });
 }
 
 export async function verifyPassword(password: string): Promise<boolean> {
@@ -116,13 +171,15 @@ export async function verifyPassword(password: string): Promise<boolean> {
 
   const salt = Buffer.from(record.salt, 'base64url');
   const expected = Buffer.from(record.hash, 'base64url');
-  const actual = await scrypt(password, salt);
+  const cost = record.scryptN ?? LEGACY_SCRYPT_N;
+  if (cost !== LEGACY_SCRYPT_N && cost !== SCRYPT_N) return false;
+  const actual = await scrypt(record.normalization === 'exact' ? password : password.trim(), salt, cost);
   return expected.length === actual.length && crypto.timingSafeEqual(expected, actual);
 }
 
-function scrypt(password: string, salt: Buffer): Promise<Buffer> {
+function scrypt(password: string, salt: Buffer, cost: number): Promise<Buffer> {
   return new Promise((resolve, reject) => {
-    crypto.scrypt(password, salt, KEY_LENGTH, { N: SCRYPT_N, r: SCRYPT_R, p: SCRYPT_P }, (error, key) => {
+    crypto.scrypt(password, salt, KEY_LENGTH, { N: cost, r: SCRYPT_R, p: SCRYPT_P, maxmem: 256 * 1024 * 1024 }, (error, key) => {
       if (error) reject(error);
       else resolve(key);
     });
@@ -140,18 +197,52 @@ function sessionGeneration(): string {
 
 export function authenticatedDevices() {
   const generation = sessionGeneration();
-  const devices = listDeviceSessions(config.dataDir, generation);
+  const seenApps = new Set<string>();
+  const devices = listDeviceSessions(config.dataDir, generation).filter(device => {
+    const app = appKeyForDevice(config.dataDir, device.id);
+    if (!app) return true;
+    if (seenApps.has(app)) return false;
+    seenApps.add(app);
+    return true;
+  });
   return { devices: devices.slice(0, 200), deviceCount: devices.length, legacyDevicesPossible: generation === 'legacy' };
 }
 
+export function getActiveMobileAppKeys(): Set<string> {
+  try {
+    return activeMobileAppKeys(config.dataDir, sessionGeneration());
+  } catch {
+    return new Set<string>();
+  }
+}
+
 export function revokeDevice(id: string): void {
+  const appKey = appKeyForDevice(config.dataDir, id);
+  const revoked = new Set<string>([id]);
+  if (appKey) {
+    for (const device of listDeviceSessions(config.dataDir, sessionGeneration(), appKey)) {
+      revokeDeviceSession(config.dataDir, device.id);
+      revoked.add(device.id);
+    }
+  }
   revokeDeviceSession(config.dataDir, id);
+  emitAuthRevocation({
+    kind: 'device_revoked',
+    ...(appKey ? { appKey } : {}),
+    revokedSessionHashes: [...revoked],
+    remainingMobileAppKeys: getActiveMobileAppKeys().size,
+  });
 }
 
 export function revokeAllDevices(): void {
   const record = readJson<AuthRecord>(config.authFile);
   if (!record?.hash) throw new Error('尚未设置访问密码。');
   writeJsonPrivate(config.authFile, { ...record, generation: crypto.randomUUID() });
+  emitAuthRevocation({
+    kind: 'all_revoked',
+    reason: 'revoke_all',
+    remainingMobileAppKeys: 0,
+  });
 }
 
 export function issueSession(agent?: string, appKey?: string): string {
@@ -161,7 +252,8 @@ export function issueSession(agent?: string, appKey?: string): string {
     iat: Math.floor(Date.now() / 1000),
     exp: Math.floor(Date.now() / 1000) + config.sessionDays * 24 * 60 * 60,
     generation: sessionGeneration(),
-    version: 2
+    version: 2,
+    scope: appKey ? 'mobile' : 'web',
   };
   registerSession(config.dataDir, payload.sid, payload.iat, payload.exp, payload.generation!, agent, appKey);
   const encoded = base64UrlJson(payload);
@@ -187,6 +279,8 @@ export function verifySessionToken(token: string | undefined, agent?: string): S
     if ((payload.generation || 'legacy') !== generation) return null;
     if (!payload.version) registerSession(config.dataDir, payload.sid, payload.iat, payload.exp, generation, agent);
     if (!sessionRegistered(config.dataDir, payload.sid, generation)) return null;
+    if (payload.scope !== undefined && payload.scope !== 'web' && payload.scope !== 'mobile') return null;
+    payload.scope ??= registeredAppKey(config.dataDir, payload.sid) ? 'mobile' : 'web';
     return payload;
   } catch { return null; }
 }
@@ -204,18 +298,27 @@ export function revokeSessionCookie(cookieHeader: string | undefined): void {
 export function renewAppSession(cookieHeader: string | undefined): string | null {
   const session = readSessionCookie(cookieHeader);
   const appKey = session && registeredAppKey(config.dataDir, session.sid);
-  return appKey ? replaceAppSession(appKey) : null;
+  // A lost renewal reply must not revoke the only cookie the phone still owns.
+  // Prior tokens keep their original expiry/idle bounds; device revocation covers the family.
+  return appKey ? issueSession(undefined, appKey) : null;
 }
 
 export function replaceAppSession(appKey: string): string {
   const prior = listDeviceSessions(config.dataDir, sessionGeneration(), appKey);
   const token = issueSession(undefined, appKey);
   try {
-    for (const { id } of prior) revokeDevice(id);
+    // Pairing replacement revokes the prior snapshot only, never the new family member.
+    for (const { id } of prior) revokeDeviceSession(config.dataDir, id);
   } catch (error) {
     revokeSessionCookie(sessionCookie(token, true));
     throw error;
   }
+  emitAuthRevocation({
+    kind: 'sessions_replaced',
+    appKey,
+    revokedSessionHashes: prior.map(({ id }) => id),
+    remainingMobileAppKeys: getActiveMobileAppKeys().size,
+  });
   return token;
 }
 

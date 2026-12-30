@@ -14,7 +14,6 @@ interface DebugTarget {
 }
 
 export interface DesktopWindowStatus {
-  appServerInjectionError?: string;
   available: boolean;
   title: string | null;
   url: string | null;
@@ -39,7 +38,8 @@ const configuredDebugPorts = (process.env.CODEX_DESKTOP_DEBUG_PORT ?? '')
   .split(',').map(value => Number.parseInt(value.trim(), 10))
   .filter(port => Number.isInteger(port) && port > 0 && port <= 65_535);
 const DEBUG_PORTS = [...new Set([...configuredDebugPorts, DEFAULT_DEBUG_PORT])];
-const BINDING = '__codexRemoteRelay';
+type DesktopTransport = 'app-server' | 'electron';
+const BINDING = '__agentRelayDesktop';
 const MAX_NATIVE_RESPONSE_BYTES = 100 * 1024 * 1024;
 const MAX_PENDING_RELAY_BYTES = 128 * 1024 * 1024;
 const MAX_RELAY_CHUNK_LENGTH = 512 * 1024;
@@ -72,7 +72,6 @@ function transportError(method: string, error: Error): Error {
   return new Error('与 Desktop 的连接中断或响应超时，操作结果无法确认。请先核对会话或原生运行记录，不要直接重复提交。', { cause: error });
 }
 const INSTALL_RELAY = `(async () => {
-  if (!window.__codexRemoteAppServerRequest && !window.electronBridge?.sendMessageFromView) return false;
   window.__codexRemotePendingRequests ??= new Map();
   window.__codexRemoteRelayTransfer ??= 0;
   const sendRelay = (value) => {
@@ -94,20 +93,19 @@ const INSTALL_RELAY = `(async () => {
       }));
     }
   };
-  const forwardRelayData = (data, fromManager = false) => {
+  if (window.__agentRelayListener) {
+    window.removeEventListener('message', window.__agentRelayListener);
+  }
+  let installing = true;
+  const receive = (data) => {
+    if (data?.type === 'app-server-disconnected') return sendRelay(data);
     if (!data || data.hostId !== 'local') return;
     if (data.type === 'mcp-request' && data.request && data.request.id != null) {
-      const existed = window.__codexRemotePendingRequests.has(data.request.id);
       window.__codexRemotePendingRequests.set(data.request.id, data.request);
-      if (fromManager && existed) return;
-      sendRelay(data);
-      return;
+      if (installing) return; // Included in the initial snapshot.
     }
     if (data.type === 'mcp-notification' && data.method === 'serverRequest/resolved' && data.params) {
-      const existed = window.__codexRemotePendingRequests.delete(data.params.requestId);
-      if (fromManager && !existed) return;
-      sendRelay(data);
-      return;
+      window.__codexRemotePendingRequests.delete(data.params.requestId);
     }
     if (data.type === 'mcp-notification' ||
         data.type === 'mcp-request' ||
@@ -116,28 +114,20 @@ const INSTALL_RELAY = `(async () => {
       sendRelay(data);
     }
   };
-  if (window.__codexRemoteRelayListener) {
-    window.removeEventListener('message', window.__codexRemoteRelayListener);
-  }
-  window.__codexRemoteRelayListener = (event) => forwardRelayData(event.data, false);
-  window.addEventListener('message', window.__codexRemoteRelayListener);
-  if (typeof window.__codexRemoteSyncManagerRequests === 'function') {
-    try {
-      const hydrated = await window.__codexRemoteSyncManagerRequests((event) => forwardRelayData(event, true));
-      if (Array.isArray(hydrated)) {
-        window.__codexRemotePendingRequests.clear();
-        for (const req of hydrated) {
-          if (req && req.id != null) window.__codexRemotePendingRequests.set(req.id, req);
-        }
-      }
-    } catch { /* Fall back to window message listener on older Desktop builds. */ }
-  }
-  return [...window.__codexRemotePendingRequests.values()];
+  window.__agentRelayListener = ({ data }) => {
+    if (data?.type === 'mcp-notification' && window.__agentRelayAppServer?.manages(data.method)) return;
+    receive(data);
+  };
+  window.addEventListener('message', window.__agentRelayListener);
+  const appServer = await window.__agentRelayConnect(receive);
+  installing = false;
+  const pending = [...window.__codexRemotePendingRequests.values()];
+  return { pending, appServer, electron: typeof window.electronBridge?.sendMessageFromView === 'function' };
 })()`;
 
 export class DesktopBridge extends EventEmitter {
-  appServerInjectionError: string | null = null;
   private socket: WebSocket | null = null;
+  private transport: DesktopTransport | null = null;
   private connecting: Promise<boolean> | null = null;
   private nextId = 0;
   private commands = new Map<number, Pending>();
@@ -150,9 +140,8 @@ export class DesktopBridge extends EventEmitter {
   private retryAfter = 0;
   private closed = false;
   private readonly debugPorts: number[];
-  private activePort: number | null = null;
-  private discoveredPorts: number[] = [];
-  private discoveryCheckedAt = 0;
+  private lastReportedPort: number | null = null;
+  private noTargetReported = false;
   private lastActivity = 'connect';
 
   constructor(debugPorts: number | number[] = DEBUG_PORTS, private readonly commandTimeoutMs = 15_000,
@@ -164,7 +153,7 @@ export class DesktopBridge extends EventEmitter {
   }
 
   isConnected(): boolean {
-    return this.socket?.readyState === WebSocket.OPEN;
+    return this.transport !== null && this.socket?.readyState === WebSocket.OPEN;
   }
 
   async connect(): Promise<boolean> {
@@ -172,7 +161,12 @@ export class DesktopBridge extends EventEmitter {
     if (this.connecting) return this.connecting;
     if (this.isConnected()) return true;
     if (Date.now() < this.retryAfter) return false;
-    this.connecting = this.open().catch(() => {
+    this.connecting = this.open().then(connected => {
+      // Bound repeated UI reads while Desktop is down. Do not cache a port
+      // list or an empty discovery across the next scheduled attempt.
+      if (!connected) this.retryAfter = Date.now() + 1500;
+      return connected;
+    }).catch(() => {
       const socket = this.socket;
       if (socket) this.disconnectSocket(socket, new Error('Codex Desktop connection failed.'));
       this.retryAfter = Date.now() + 3000;
@@ -182,18 +176,15 @@ export class DesktopBridge extends EventEmitter {
   }
 
   private async open(): Promise<boolean> {
-    if (Date.now() - this.discoveryCheckedAt >= 3000) {
-      this.discoveredPorts = await this.discoverDebugPorts().catch(() => []);
-      this.discoveryCheckedAt = Date.now();
-    }
-    const orderedPorts = [...new Set([
-      ...(this.activePort ? [this.activePort] : []),
-      ...this.discoveredPorts,
-      ...this.debugPorts
-    ])];
+    // A launcher can replace Desktop and its loopback port in one account
+    // switch. Only current trusted processes and configured fallbacks qualify.
+    const discovered = await this.discoverDebugPorts().catch(() => []);
+    if (this.closed) return false;
+    const orderedPorts = [...new Set([...discovered, ...this.debugPorts])];
     let port: number | null = null;
     let page: DebugTarget | undefined;
     for (const candidate of orderedPorts) {
+      if (this.closed) return false;
       try {
         const response = await fetch(`http://127.0.0.1:${candidate}/json/list`, {
           signal: AbortSignal.timeout(1500)
@@ -212,11 +203,19 @@ export class DesktopBridge extends EventEmitter {
         continue;
       }
     }
-    if (port === null || !page) return false;
-    if (this.activePort !== port) {
-      console.debug('[desktop-bridge] debug target selected', { port, url: page.url });
+    if (this.closed) return false;
+    if (port === null || !page) {
+      if (!this.noTargetReported) console.debug('[desktop-bridge] waiting for desktop', {
+        at: new Date().toISOString(), discovered: discovered.length
+      });
+      this.noTargetReported = true;
+      return false;
     }
-    this.activePort = port;
+    if (this.lastReportedPort !== port || this.noTargetReported) {
+      console.debug('[desktop-bridge] debug target selected', { at: new Date().toISOString(), port });
+    }
+    this.noTargetReported = false;
+    this.lastReportedPort = port;
     const socket = new WebSocket(page.webSocketDebuggerUrl, { maxPayload: 16 * 1024 * 1024 });
     this.socket = socket;
     socket.on('message', (raw) => {
@@ -239,26 +238,48 @@ export class DesktopBridge extends EventEmitter {
       const timer = setTimeout(() => { socket.terminate(); reject(new Error('Desktop connection timed out.')); }, 2000);
       socket.once('open', () => { clearTimeout(timer); resolve(); });
       socket.once('error', (error) => { clearTimeout(timer); reject(error); });
+      socket.once('close', () => { clearTimeout(timer); reject(new Error('Desktop closed before its handshake completed.')); });
     });
     await this.call('Runtime.enable');
     await this.call('Runtime.addBinding', { name: BINDING });
-    try {
-      const appServerScript = await readFile(new URL('../../dist/desktop-relay/app-server.js', import.meta.url), 'utf8');
-      await this.evaluate(appServerScript);
-      this.appServerInjectionError = null;
-    } catch (error) {
-      this.appServerInjectionError = String(error);
-      console.warn('[desktop-bridge] app-server injection failed', this.appServerInjectionError);
+    const script = await readFile(new URL('../../dist/desktop-relay/app-server.js', import.meta.url), 'utf8');
+    const installed = await this.evaluate(`${script}\n${INSTALL_RELAY}`, 5000);
+    if (!Array.isArray(installed?.pending)) throw new Error('Codex Desktop RPC bridge is unavailable.');
+    if (this.socket !== socket || this.closed) return false;
+    for (const request of installed.pending) this.retainApproval(request);
+    // An open DevTools socket alone does not prove the renderer accepts RPCs.
+    // Only negotiate with a bounded read. Never replay a user action on another transport.
+    if (installed.appServer && await this.probe('app-server')) {
+      this.transport = 'app-server';
+    } else if (installed.electron && this.socket === socket) {
+      if (installed.appServer) await this.evaluate('window.__agentRelayAppServer?.close()');
+      if (await this.probe('electron')) this.transport = 'electron';
     }
-    const installed = await this.evaluate(INSTALL_RELAY);
-    if (!Array.isArray(installed)) throw new Error('Codex Desktop RPC bridge is unavailable.');
-    for (const request of installed) this.retainApproval(request);
+    if (this.closed || this.socket !== socket || !this.isConnected()) {
+      throw new Error('Codex Desktop did not answer the read-only RPC probe.');
+    }
+    console.debug('[desktop-bridge] RPC ready', { at: new Date().toISOString(), transport: this.transport });
     this.emit('connected');
     return true;
   }
 
+  private async probe(transport: DesktopTransport): Promise<boolean> {
+    try {
+      const page = await this.dispatch(transport, 'thread/loaded/list', { limit: 1 }, 4000);
+      return record(page) && Array.isArray(page.data);
+    } catch {
+      return false;
+    }
+  }
+
   async request(method: string, params: unknown): Promise<unknown> {
-    if (!this.isConnected()) throw new Error('Codex Desktop is not connected.');
+    if (!this.transport || !this.isConnected()) throw new Error('Codex Desktop is not connected.');
+    return this.dispatch(this.transport, method, params, this.responseTimeoutMs);
+  }
+
+  private dispatch(transport: DesktopTransport, method: string, params: unknown, timeoutMs: number): Promise<unknown> {
+    const socket = this.socket;
+    if (!socket || socket.readyState !== WebSocket.OPEN) return Promise.reject(new Error('Codex Desktop is not connected.'));
     this.lastActivity = method;
     const id = `codex-remote:${randomUUID()}`;
     const readOnly = isAllowedRpcMethod(method) && rpcMethods[method] === 'read';
@@ -273,9 +294,8 @@ export class DesktopBridge extends EventEmitter {
           pending.reject(new Error(`Desktop native read timed out: ${method}`));
           return;
         }
-        const socket = this.socket;
-        if (socket) this.disconnectSocket(socket, new Error('Desktop 响应超时，请重新连接后核对状态。'));
-      }, this.responseTimeoutMs);
+        this.disconnectSocket(socket, new Error('Desktop 响应超时，请重新连接后核对状态。'));
+      }, timeoutMs);
       this.requests.set(id, {
         resolve: (value) => { clearTimeout(timer); resolve(value); },
         reject: (error) => { clearTimeout(timer); reject(transportError(method, error)); }
@@ -283,16 +303,22 @@ export class DesktopBridge extends EventEmitter {
       this.requestMethods.set(id, method);
     });
     // Use the desktop's owning App Server for visible and background tasks alike.
-    void this.evaluate(`(window.__codexRemoteAppServerRequest ?? window.electronBridge.sendMessageFromView)(${JSON.stringify({
-      type: 'mcp-request',
+    const input = {
       hostId: 'local',
       request: { id, method, params },
       priority: 'interactive',
       source: 'thread'
-    })})`).catch((error) => {
-      this.requests.get(id)?.reject(error);
+    };
+    const expression = transport === 'app-server'
+      ? `window.__agentRelayAppServer.request(${JSON.stringify(input)})`
+      : `window.electronBridge.sendMessageFromView(${JSON.stringify({ type: 'mcp-request', ...input })})`;
+    void this.evaluate(expression).catch((error) => {
+      this.requests.get(id)?.reject(transportError(method, error));
       this.requests.delete(id);
       this.requestMethods.delete(id);
+      if (this.transport === transport && this.socket === socket) {
+        this.disconnectSocket(socket, new Error('Desktop RPC transport failed.'));
+      }
     });
     return result;
   }
@@ -323,16 +349,19 @@ export class DesktopBridge extends EventEmitter {
     if (!approval) throw new Error('Approval request is no longer active.');
     if (!this.isConnected()) throw new Error('Desktop 未连接，请先恢复连接。');
     if (this.approvalClaims.has(requestId)) throw new Error('这项审批已提交或正在确认，请在 Desktop 核对结果，不要重复操作。');
+    if (this.approvalClaims.size >= 4096) throw new Error('未确认审批过多，请在 Desktop 核对后重新启动网关。');
     // Claim before yielding. An interrupted response must not be replayed by a
     // second viewer or by a restored pending-request snapshot.
     this.approvalClaims.add(requestId);
     try {
-      await this.evaluate(`(window.__codexRemoteAppServerRespond ?? window.electronBridge.sendMessageFromView)(${JSON.stringify({
-        type: 'mcp-response',
+      const input = {
         hostId: 'local',
         threadId: approval.params?.threadId,
         response: { id: approval.nativeId, ...(error ? { error } : { result: result ?? {} }) }
-      })})`);
+      };
+      await this.evaluate(this.transport === 'app-server'
+        ? `window.__agentRelayAppServer.respond(${JSON.stringify(input)})`
+        : `window.electronBridge.sendMessageFromView(${JSON.stringify({ type: 'mcp-response', ...input })})`);
       this.approvals.delete(requestId);
     } catch (cause) {
       throw new Error('审批结果无法确认，请在 Desktop 核对处理，不要重复提交。', { cause });
@@ -384,13 +413,14 @@ export class DesktopBridge extends EventEmitter {
       return { title: document.title, url: location.href, composerFound: Boolean(composer),
         composerText: composer?.innerText || '' };
     })()`);
-    return { available: true, ...state, ...(this.appServerInjectionError ? { appServerInjectionError: this.appServerInjectionError } : {}) };
+    return { available: true, ...state };
   }
 
   shutdown(): void {
     this.closed = true;
     if (this.isConnected()) {
-      void this.evaluate(`window.removeEventListener('message', window.__codexRemoteRelayListener); window.__codexRemoteAppServerDispose?.();`)
+      void this.evaluate(`window.removeEventListener('message', window.__agentRelayListener);
+        window.__agentRelayAppServer?.close()`)
         .finally(() => this.socket?.close()).catch(() => undefined);
     } else {
       this.socket?.close();
@@ -430,6 +460,7 @@ export class DesktopBridge extends EventEmitter {
     close: { code: number; detail: string } | null = null): void {
     if (this.socket !== socket) return;
     this.socket = null;
+    this.transport = null;
     try { socket.close(); } catch { /* Already closed. */ }
     const pendingCommands = this.commands.size;
     const pendingRequests = this.requests.size;
@@ -441,6 +472,7 @@ export class DesktopBridge extends EventEmitter {
     this.completedRelayTransfers.clear();
     this.approvals.clear();
     console.debug('[desktop-bridge] disconnected', {
+      at: new Date().toISOString(),
       message: error.message,
       closeCode: close?.code ?? null,
       closeReason: close?.detail || null,
@@ -474,6 +506,10 @@ export class DesktopBridge extends EventEmitter {
     if (payload === null) return;
     const data = JSON.parse(payload);
     if (!record(data)) throw new Error('Invalid relay payload.');
+    if (data.type === 'app-server-disconnected') {
+      if (this.socket) this.disconnectSocket(this.socket, new Error('Desktop App Server disconnected.'));
+      return;
+    }
     if (data.type === 'mcp-notification') {
       if (typeof data.method !== 'string' || data.params !== undefined && !record(data.params)) throw new Error('Invalid notification.');
       if (data.method === 'serverRequest/resolved') {
@@ -567,6 +603,7 @@ export class DesktopBridge extends EventEmitter {
       !record(request.params)) throw new Error('Invalid approval request.');
     const requestId = `desktop:${request.id}`;
     const alreadyTracked = this.approvals.has(requestId);
+    if (!alreadyTracked && this.approvals.size >= 4096) throw new Error('Too many pending native approvals.');
     this.approvals.set(requestId, { method: request.method, params: request.params, nativeId: request.id });
     if (!alreadyTracked) {
       this.emit('server-request', { requestId, method: request.method, params: request.params });

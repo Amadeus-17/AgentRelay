@@ -1,3 +1,4 @@
+import { mergeStreamText, OrderedTextStream } from './stream-text';
 import type { FileChange } from '../../gateway/src/client/types';
 import type { ServerMessage } from '../../gateway/src/shared/protocol';
 import type { TurnTiming } from '../../gateway/src/shared/turn-timing';
@@ -30,6 +31,8 @@ export interface CodexActivity {
 }
 
 export interface CodexMessage {
+  progressOnly?: boolean;
+  clientUserMessageId?: string;
   liveBody?: boolean;
   images?: HistoryImageSource[];
   key: string;
@@ -64,7 +67,7 @@ interface ItemEntry {
   anchored?: boolean;
   startedAtMs?: number;
   completedAtMs?: number;
-  streams?: Map<string, Map<number, string>>;
+  streams?: Map<string, OrderedTextStream>;
   message?: CodexMessage;
 }
 
@@ -86,15 +89,9 @@ function streamText(entry: ItemEntry, field: string, value: unknown, index?: num
   const base = string(value) ?? '';
   const chunks = entry.streams?.get(index === undefined ? field : `${field}/${index}`);
   if (!chunks?.size || (entry.rank >= TURN_COMPLETED && base)) return base;
-  const delta = [...chunks].sort(([a], [b]) => a - b).map(([, text]) => text).join('');
-  // A history read during streaming can contain some or all of the same text.
-  if (entry.rank === HISTORY_ACTIVE) {
-    if (base.startsWith(delta)) return base;
-    if (delta.startsWith(base)) return delta;
-    for (let overlap = Math.min(base.length, delta.length); overlap > 0; overlap--) {
-      if (base.endsWith(delta.slice(0, overlap))) return base + delta.slice(overlap);
-    }
-  }
+  const delta = chunks.text();
+  // History can already contain some or all of these streamed bytes.
+  if (entry.rank === HISTORY_ACTIVE) return mergeStreamText(base, delta);
   return base + delta;
 }
 
@@ -152,11 +149,13 @@ function projectItem(key: string, entry: ItemEntry): CodexMessage | undefined {
       return [];
     }).filter(Boolean).join('\n');
     return text || images.length ? { ...identity, kind: 'user', label: '你', text,
+      ...(typeof data.clientUserMessageId === 'string' ? { clientUserMessageId: data.clientUserMessageId } : {}),
       ...(images.length ? { images } : {}) } : undefined;
   }
   if (data.type === 'agentMessage') {
     const text = streamText(entry, 'text', data.text);
-    return text || asyncQuestions(data.questions).length ? { ...identity, kind: 'assistant', label: 'Codex', text, liveBody: entry.liveBody } : undefined;
+    return text || asyncQuestions(data.questions).length ? { ...identity, kind: 'assistant', label: 'Codex', text, liveBody: entry.liveBody,
+      ...(data.phase === 'commentary' || data.phase === 'partial_answer' ? { progressOnly: true } : {}) } : undefined;
   }
   if (typeof data.type !== 'string' || !Object.hasOwn(activityLabels, data.type)) return;
   const type = data.type as CodexActivity['type'];
@@ -423,7 +422,7 @@ export class CodexTimeline {
     const index = stream.index ? number(params[stream.index]) ?? 0 : undefined;
     const path = index === undefined ? stream.field : `${stream.field}/${index}`;
     const streams = current.streams ??= new Map();
-    const chunks = streams.get(path) ?? new Map();
+    const chunks = streams.get(path) ?? new OrderedTextStream();
     chunks.set(sequence ?? this.localSequence++, delta);
     streams.set(path, chunks);
     this.placeLive(key, sequence);

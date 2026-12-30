@@ -1202,6 +1202,9 @@ class GatewayClientPlugin : Plugin() {
         if (!historyImageWithinDecodeBounds(bounds.outWidth, bounds.outHeight)) {
             throw HistoryMediaFailure("IMAGE_TOO_LARGE", "图片尺寸太大，请在电脑上查看原图。")
         }
+        if (request.media == HistoryMedia.IMAGE) {
+            return historyImagePreview(data, mime, bounds.outWidth, bounds.outHeight)
+        }
         return JSObject().put("url", "data:$mime;base64," + Base64.encodeToString(data, Base64.NO_WRAP))
     }
 

@@ -11,7 +11,8 @@ export function previewRevision(info: Stats): string {
   ).digest('hex').slice(0, 24);
 }
 
-export function previewWatchRouter(authorized: (req: Request) => boolean): Router {
+export function previewWatchRouter(authorized: (req: Request) => boolean,
+  authorizePath?: (file: string, allowMissing: boolean, req: Request) => Promise<string>): Router {
   const router = Router();
   let connections = 0;
   router.get('/watch', (req, res) => {
@@ -40,6 +41,9 @@ export function previewWatchRouter(authorized: (req: Request) => boolean): Route
       if (checking) { trailing = true; return; }
       checking = true;
       try {
+        if (authorizePath) {
+          try { await authorizePath(filePath, true, req); } catch { close(); return; }
+        }
         const info = await fs.stat(filePath).catch(() => null);
         const revision = info?.isFile() ? previewRevision(info) : 'missing';
         if (!closed && valid() && revision !== previous) {

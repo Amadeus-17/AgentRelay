@@ -143,10 +143,21 @@ export function createDesktopControls({ env = process.env, fetch = globalThis.fe
     return { id, runState, stateToken, root, count, config, executionId, updatedAt, sideConversation: isSideFallback };
   }
 
-  async function stepsFrom(state, offset, timeout) {
-    const { value } = await call('steps', { cascadeId: state.id, stepOffset: offset }, timeout);
-    if (!Array.isArray(value?.steps) || value.steps.length < state.count - offset) return;
-    return value.steps;
+  async function stepsFrom(state, offset, timeout = 8000) {
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset > state.count) return;
+    const needed = state.count - offset;
+    if (needed === 0) return [];
+    const collected = [];
+    let currentOffset = offset;
+    for (let page = 0; page < 64 && collected.length < needed; page++) {
+      const { value } = await call('steps', { cascadeId: state.id, stepOffset: currentOffset }, timeout);
+      if (!Array.isArray(value?.steps) || value.steps.length === 0) return;
+      if (page === 0 && value.steps.length >= needed) return value.steps;
+      for (const step of value.steps) collected.push(step);
+      currentOffset += value.steps.length;
+    }
+    if (collected.length < needed) return;
+    return collected;
   }
 
   async function childApprovals(id) {
@@ -163,8 +174,13 @@ export function createDesktopControls({ env = process.env, fetch = globalThis.fe
 
   async function pending(state, includeWaiting = false) {
     if (!state.count) return { entries: [], waitingApprovals: [] };
-    const offset = Math.max(0, state.count - 80);
-    const steps = await stepsFrom(state, offset, 10_000);
+    // Pending approval can precede the last 80 steps. Read a complete bounded
+    // snapshot up to 10,000 steps; never claim that a truncated scan found no pending approval.
+    if (state.count > 10_000) return;
+    const offset = 0;
+    const steps = Array.isArray(state.root.steps) && state.root.steps.length === state.count
+      ? state.root.steps
+      : await stepsFrom(state, offset, 10_000);
     if (!steps) return;
     const entries = collectPendingInteractions(steps, state.root.trajectoryId, offset);
     if (!includeWaiting) return { entries, steps, offset };

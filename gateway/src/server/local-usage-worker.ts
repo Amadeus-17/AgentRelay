@@ -23,13 +23,13 @@ async function existing(file: string) {
   catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
 }
 
-async function codexFiles(directory: string, out: Source[], depth = 0) {
+async function codexFiles(directory: string, out: Source[], depth = 0, root = directory) {
   if (depth > 4) return;
   for (const entry of await readdir(directory, { withFileTypes: true })) {
     const file = path.join(directory, entry.name);
-    if (entry.isDirectory()) await codexFiles(file, out, depth + 1);
+    if (entry.isDirectory()) await codexFiles(file, out, depth + 1, root);
     else if (entry.isFile() && /^rollout-.*\.jsonl$/i.test(entry.name)) {
-      out.push({ key: 'codex:' + entry.name, file, tool: 'codex' });
+      out.push({ key: 'codex:' + path.relative(root, file).split(path.sep).join('/'), file, tool: 'codex' });
     }
   }
 }
@@ -272,9 +272,11 @@ export class LocalUsageScanner {
         if (seen.has(source.key)) continue;
         seen.add(source.key);
         try {
-          const before = this.cache.files[source.key];
+          const legacyKey = 'codex:' + path.basename(source.file);
+          const legacy = source.tool === 'codex' ? this.cache.files[legacyKey] : undefined;
+          const before = this.cache.files[source.key] ?? (legacy?.file === source.file ? legacy : undefined);
           const next = await readFileUsage(source, before);
-          if (next && before !== next) { this.cache.files[source.key] = next; changed = true; }
+          if (next && this.cache.files[source.key] !== next) { this.cache.files[source.key] = next; changed = true; }
         } catch { unavailable = true; }
         if (Date.now() - lastProgress > 2000 && this.cache.updatedAt === null) {
           lastProgress = Date.now();

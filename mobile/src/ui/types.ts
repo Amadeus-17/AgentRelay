@@ -71,6 +71,8 @@ export interface ThreadSummaryModel {
 export interface ChatMessageModel {
   images?: HistoryImageSource[];
   questionHistory?: { groupId: string; questions: Array<{ title: string; options: string[] | null; answer?: string; open: boolean }> };
+  delivery?: 'sending' | 'accepted' | 'queued' | 'failed' | 'uncertain';
+  progressOnly?: boolean;
   key: string;
   kind: 'user' | 'assistant' | 'activity' | 'thinking' | 'system';
   text: string;
@@ -156,6 +158,7 @@ export interface ChatModel {
   uncertain?: boolean;
   working?: boolean;
   sendFailed?: boolean;
+  externalEcho?: boolean;
   ready?: boolean;
   model?: string;
   effort?: string;

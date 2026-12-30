@@ -1,4 +1,5 @@
 import { createRoot } from 'react-dom/client';
+import { ErrorBoundary } from './ui/ErrorBoundary';
 import { RealApp } from './ui/RealApp';
 
 try {
@@ -6,4 +7,4 @@ try {
 } catch { /* Rendering also works when browser storage is unavailable. */ }
 
 const root = document.getElementById('root');
-if (root) createRoot(root).render(<RealApp />);
+if (root) createRoot(root).render(<ErrorBoundary><RealApp /></ErrorBoundary>);

@@ -1,11 +1,11 @@
-import { appendFile, link, lstat, mkdir, open, readFile, readdir, realpath, rename, rmdir, stat, unlink, writeFile } from 'node:fs/promises';
+import { appendFile, link, lstat, mkdir, open, readFile, readdir, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { pathToFileURL } from 'node:url';
 import { readGlobalNativeMetadata, readNativeConversationMetadata } from './native-metadata.mjs';
+import { isBridgeEntry, withBridgeLock } from './bridge-lock.mjs';
 import { createCatalogueWorker } from './catalog.mjs';
 import { createConversationService, validCreateModel } from './conversation-service.mjs';
 import { createDesktopControls, isDesktopControlMode, validDesktopControlRequest } from './desktop-controls.mjs';
@@ -118,28 +118,7 @@ async function enabled({ state, project, scope, installationId, enabledAt }) {
   }
 }
 
-async function locked(state, action, name = '.bridge-lock') {
-  const lock = path.join(state, name);
-  const staleLockMs = 4_000;
-  const deadline = Date.now() + 5_000;
-  for (;;) {
-    try { await mkdir(lock); break; }
-    catch (error) {
-      if (error.code !== 'EEXIST' || Date.now() >= deadline) throw error;
-      const info = await lstat(lock).catch(err => {
-        if (err.code !== 'ENOENT') throw err;
-      });
-      if (!info) continue;
-      if (info.isDirectory() && Date.now() - info.mtimeMs > staleLockMs) {
-        await rmdir(lock).catch(() => {});
-        continue;
-      }
-      await sleep(12);
-    }
-  }
-  try { return await action(); }
-  finally { await rmdir(lock).catch(() => {}); }
-}
+const locked = withBridgeLock;
 
 async function writeHookDiagnostic(configFile, row) {
   if (process.platform !== 'win32' || typeof configFile !== 'string' || !path.isAbsolute(configFile) ||
@@ -236,6 +215,84 @@ async function readEvents(state) {
   } finally {
     await handle.close();
   }
+}
+
+async function appendEvent(state, info) {
+  const filename = path.join(state, 'events.jsonl');
+  const current = await stat(filename).catch(error => { if (error.code !== 'ENOENT') throw error; });
+  if ((current?.size ?? 0) >= 2 * 1024 * 1024) {
+    // Keep each conversation's last start, stop, execution marker, and active timer/dispatch hints.
+    const rows = await readEvents(state);
+    const retained = new Set();
+    const seen = new Set();
+    for (let i = rows.length - 1; i >= 0; i--) {
+      const row = rows[i];
+      const kinds = [row.kind === 'started' || row.kind === 'stopped' ? row.kind : 'latest'];
+      if (['started', 'stopped', 'step', 'tool'].includes(row.kind)) kinds.push('execution');
+      if (row.tool === 'schedule') kinds.push('schedule');
+      if (row.dispatchedTo) kinds.push('dispatched');
+      for (const kind of kinds) {
+        const key = row.conversationId + ':' + kind;
+        if (!seen.has(key)) { seen.add(key); retained.add(i); }
+      }
+    }
+    const contents = rows.filter((_, i) => retained.has(i)).map(row => JSON.stringify(row) + '\n').join('');
+    if (Buffer.byteLength(contents) > 3 * 1024 * 1024) throw Error('Bridge event index requires maintenance');
+    const temporary = filename + '.' + randomUUID() + '.tmp';
+    try { await writeFile(temporary, contents, { flag: 'wx', mode: 0o600 }); await rename(temporary, filename); }
+    finally { await unlink(temporary).catch(() => {}); }
+    eventsCache.delete(state);
+  }
+  let separator = '';
+  try {
+    const handle = await open(filename, 'r');
+    try {
+      const size = (await handle.stat()).size;
+      if (size) {
+        const tail = Buffer.alloc(1);
+        const { bytesRead } = await handle.read(tail, 0, 1, size - 1);
+        if (bytesRead === 1 && tail[0] !== 10) separator = '\n';
+      }
+    } finally { await handle.close(); }
+  } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  await appendFile(filename, separator + JSON.stringify(info) + '\n');
+  eventsCache.delete(state);
+}
+
+const recentCancels = new Map();
+
+async function reconcileStoppedBoundary(state, enabledAt, conversationId, expectedBoundaryId, expectedLatestId, {
+  requireLatestUnchanged = false,
+  settleMs = 0,
+  now = Date.now,
+} = {}) {
+  if (!expectedBoundaryId) return false;
+  return await locked(state, async () => {
+    const events = await readEvents(state);
+    const boundary = lastBoundary(events, conversationId);
+    if (boundary?.kind !== 'started' || boundary.id !== expectedBoundaryId) return false;
+    const latest = lastExecutionEvent(events, conversationId);
+    if (requireLatestUnchanged && latest?.id !== expectedLatestId) return false;
+    const latestAt = Date.parse(latest?.at ?? boundary.at);
+    if (settleMs > 0 && Number.isFinite(latestAt) && now() - latestAt < settleMs) return false;
+    const info = {
+      id: randomUUID(),
+      conversationId,
+      at: isoNow(),
+      kind: 'stopped',
+      fullyIdle: true,
+      terminationReason: 'USER_CANCELED',
+    };
+    await appendEvent(state, info);
+    const pending = (await readRequests(state, enabledAt)).filter(request =>
+      request.conversationId === conversationId &&
+      (request.mode === 'steer' || request.mode === 'stop_next' ||
+        (request.mode === 'queue' && request.revision === boundary.id)));
+    for (const request of pending) {
+      await rejectRequest(state, request, 'execution_changed');
+    }
+    return true;
+  });
 }
 
 function requestPriority(mode) {
@@ -547,7 +604,7 @@ export async function handleHook(cfg, eventName, payload, sendReply, diagnostic,
       const reason = payload.terminationReason;
       if (typeof reason === 'string' && /^[A-Z_]{1,64}$/.test(reason)) info.terminationReason = reason;
     }
-    await appendFile(path.join(state, 'events.jsonl'), JSON.stringify(info) + '\n');
+    await appendEvent(state, info);
 
     if (kind === 'tool') return;
     const pending = (await readRequests(state, cfg.enabledAt)).filter(request =>
@@ -657,21 +714,23 @@ async function attachHistory(cfg, cli, request, readMetadata) {
     if (!await enabled(cfg)) return;
     const events = await readEvents(state);
     if (!events.some(event => event.conversationId === request.conversationId)) {
-      await appendFile(path.join(state, 'events.jsonl'), JSON.stringify({
+      await appendEvent(state, {
         id: randomUUID(), conversationId: request.conversationId, at: metadata.createdAt ?? isoNow(), kind: 'attached',
-      }) + '\n');
+      });
     }
     await receipt(state, request, 'applied');
   });
 }
 
-export async function idleTick(cfg, cli, send = launch, readMetadata = readNativeConversationMetadata, creation, controls, onCreated) {
+export async function idleTick(cfg, cli, send = launch, readMetadata = readNativeConversationMetadata, creation, controls, onCreated, options = {}) {
   const { state } = cfg;
   const dispatch = await locked(state, async () => {
     if (!await enabled(cfg)) return;
     const events = await readEvents(state);
     let verified;
     for (const item of await readRequests(state, cfg.enabledAt)) {
+      const readOnly = ['native_models', 'native_pending', 'attach'].includes(item.mode);
+      if (options.lane === 'read' && !readOnly || options.lane === 'write' && readOnly) continue;
       if (cfg.qaModelGuard && item.conversationId !== cfg.qaModelGuard.conversationId.toLowerCase()) continue;
       if (item.mode === 'create') {
         if (expired(item)) await rejectRequest(state, item, 'request_expired');
@@ -689,7 +748,15 @@ export async function idleTick(cfg, cli, send = launch, readMetadata = readNativ
       if (isDesktopControlMode(item.mode)) {
         if (expired(item)) await rejectRequest(state, item, 'request_expired');
         else if (cfg.scope !== 'global' || !controls) await rejectRequest(state, item, 'native_unavailable');
-        else if (await claim(state, item.opId)) return { request: item };
+        else if (await claim(state, item.opId)) {
+          const preBoundary = lastBoundary(events, item.conversationId);
+          const preLatest = lastExecutionEvent(events, item.conversationId);
+          return {
+            request: item,
+            preBoundaryId: preBoundary?.kind === 'started' ? preBoundary.id : undefined,
+            preLatestId: preLatest?.id,
+          };
+        }
         continue;
       }
       if (item.mode === 'attach') {
@@ -729,7 +796,7 @@ export async function idleTick(cfg, cli, send = launch, readMetadata = readNativ
     }
   });
   if (!dispatch) return;
-  const { request, command, idleRevision } = dispatch;
+  const { request, command, idleRevision, preBoundaryId, preLatestId } = dispatch;
   if (request.mode === 'attach') return await attachHistory(cfg, cli, request, readMetadata);
   if (request.mode === 'create') {
     const result = await creation.create(request, async () => !expired(request) && await enabled(cfg));
@@ -748,6 +815,33 @@ export async function idleTick(cfg, cli, send = launch, readMetadata = readNativ
     }
     const result = await controls.handle(request, async () => !expired(request) && await enabled(cfg) &&
       (await globalIds(cfg)).has(request.conversationId));
+    const nowFn = options.now ?? Date.now;
+    const idleSyncSettleMs = options.idleSyncSettleMs ?? 2_500;
+    if (request.mode === 'native_cancel' && (result.status === 'accepted' || result.status === 'applied')) {
+      const nowMs = nowFn();
+      if (recentCancels.size >= 64 && !recentCancels.has(request.conversationId)) {
+        recentCancels.delete(recentCancels.keys().next().value);
+      }
+      recentCancels.set(request.conversationId, nowMs);
+      if (result.result?.runState === 'idle') {
+        await reconcileStoppedBoundary(state, cfg.enabledAt, request.conversationId, preBoundaryId, preLatestId, {
+          requireLatestUnchanged: false,
+          settleMs: 0,
+          now: nowFn,
+        }).catch(() => {});
+        recentCancels.delete(request.conversationId);
+      }
+    } else if (request.mode === 'native_pending' && result.status === 'applied' && result.result?.runState === 'idle') {
+      const cancelAt = recentCancels.get(request.conversationId);
+      const recentCancel = cancelAt !== undefined && nowFn() - cancelAt <= 30_000;
+      if (cancelAt !== undefined && !recentCancel) recentCancels.delete(request.conversationId);
+      const reconciled = await reconcileStoppedBoundary(state, cfg.enabledAt, request.conversationId, preBoundaryId, preLatestId, {
+        requireLatestUnchanged: !recentCancel,
+        settleMs: recentCancel ? 0 : idleSyncSettleMs,
+        now: nowFn,
+      }).catch(() => false);
+      if (reconciled && recentCancel) recentCancels.delete(request.conversationId);
+    }
     await receipt(state, request, result.status, result.code, result.dispatchedAt, undefined, result.result);
     // The health check can time out and remove its request before the RPC returns.
     if (request.mode === 'native_pending' && request.healthProbe === true) {
@@ -827,30 +921,39 @@ async function sidecar(cfg) {
   const timer = setInterval(() => { void beat().catch(() => {}); }, 2000);
   let nextPruneAt = Date.now() + 60_000;
   let idleDelayMs = 40;
+  let writing;
   try {
     while (await enabled(cfg)) {
       const hadPending = (await readdir(path.join(cfg.state, 'requests')).catch(() => [])).length > 0;
-      const created = await idleTick(
-        cfg,
-        cli,
-        undefined,
-        undefined,
-        createProjects.length ? creation : undefined,
-        controls,
-        async (createdId, projectId, dispatchedAt) => {
-          const project = createProjects.find(p => p.id === projectId) ?? { id: projectId, name: 'Antigravity' };
-          await catalogue?.registerCreated(createdId, project, dispatchedAt);
-        },
-      );
-      if (created) catalogue?.requestScan(created);
+      // A model send can take 30 seconds. Read-only control requests have an
+      // independent lane, while one writer remains globally serialized.
+      if (!writing) {
+        writing = idleTick(
+          cfg,
+          cli,
+          undefined,
+          undefined,
+          createProjects.length ? creation : undefined,
+          controls,
+          async (createdId, projectId, dispatchedAt) => {
+            const project = createProjects.find(p => p.id === projectId) ?? { id: projectId, name: 'Antigravity' };
+            await catalogue?.registerCreated(createdId, project, dispatchedAt);
+          },
+          { lane: 'write' },
+        ).then(created => {
+          if (created) catalogue?.requestScan(created);
+        }).catch(() => {}).finally(() => { writing = undefined; });
+      }
+      await idleTick(cfg, cli, undefined, undefined, undefined, controls, undefined, { lane: 'read' }).catch(() => {});
       if (catalogue) void catalogue.tick().catch(() => {});
       if (Date.now() >= nextPruneAt) {
         nextPruneAt = Date.now() + 60_000;
         void pruneOldOperations(cfg.state).catch(() => {});
       }
-      idleDelayMs = (created || hadPending) ? 40 : Math.min(200, idleDelayMs + 20);
+      idleDelayMs = hadPending ? 40 : Math.min(200, idleDelayMs + 20);
       await sleep(idleDelayMs);
     }
+    await writing;
   } finally {
     clearInterval(timer);
   }
@@ -906,5 +1009,5 @@ async function main() {
   } else process.exitCode = 2;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await main();
+if (isBridgeEntry(import.meta.url)) await main();
 

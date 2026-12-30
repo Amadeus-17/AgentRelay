@@ -22,7 +22,7 @@ function create() {
 
 function subscription(id = 'device') {
   return {
-    endpoint: `https://push.example.test/${id}`,
+    endpoint: `https://fcm.googleapis.com/fcm/send/${id}`,
     keys: {
       p256dh: webPush.generateVAPIDKeys().publicKey,
       auth: Buffer.alloc(16, 1).toString('base64url')

@@ -77,7 +77,7 @@ internal object BackgroundMonitor {
     private var visibleProvider: String? = null
     private var origin: String? = null
     private var visibleThread: String? = null
-    private var startPending = false
+    private val keepAliveState = KeepAliveStartState()
     @Volatile var foreground = false
         private set
     @Volatile var running = false
@@ -97,7 +97,7 @@ internal object BackgroundMonitor {
 
     fun setEnabled(context: Context, enabled: Boolean) {
         preferences(context).edit().putBoolean("enabled", enabled).apply()
-        if (!enabled) context.stopService(Intent(context, KeepAliveService::class.java))
+        if (!enabled) stopServiceSafely(context.applicationContext)
         reevaluate(context)
     }
 
@@ -119,9 +119,43 @@ internal object BackgroundMonitor {
         synchronized(this) {
             running = value
             connected = online
-            startPending = false
         }
         publish()
+    }
+
+    internal fun restoreKeepAliveRequest(context: Context): Long? = synchronized(this) {
+        keepAliveState.requestSystemRestart(
+            persistent = enabled(context),
+            paired = origin != null,
+            blocked = !hasPermission(context),
+        )
+    }
+
+    internal fun keepAlivePromoted(owner: Any, request: Long): KeepAliveStartState.StartResult = synchronized(this) {
+        keepAliveState.promoted(request, owner)
+    }
+
+    internal fun keepAliveStartFailed(request: Long) {
+        synchronized(this) {
+            keepAliveState.rejected(request)
+            running = false
+            connected = false
+        }
+        publish()
+    }
+
+    internal fun keepAliveDestroyed(owner: Any) {
+        synchronized(this) {
+            keepAliveState.destroyed(owner)
+            running = false
+            connected = false
+        }
+        publish()
+    }
+
+    private fun stopServiceSafely(app: Context) {
+        val mayStop = synchronized(this) { keepAliveState.mayStopNow() }
+        if (mayStop) app.stopService(Intent(app, KeepAliveService::class.java))
     }
 
     fun connection(value: Boolean) {
@@ -152,7 +186,7 @@ internal object BackgroundMonitor {
             }
         }
         if (changed) {
-            context.stopService(Intent(context, KeepAliveService::class.java))
+            stopServiceSafely(context.applicationContext)
             reevaluate(context)
         }
     }
@@ -384,20 +418,25 @@ internal object BackgroundMonitor {
         publish()
         main.post {
             if (!needsService(app)) {
-                app.stopService(Intent(app, KeepAliveService::class.java))
+                stopServiceSafely(app)
                 return@post
             }
-            val start = synchronized(this) {
-                if (running || startPending || !needsService(app)) false
-                else { startPending = true; true }
+            val request = synchronized(this) {
+                if (running || !needsService(app)) null
+                else keepAliveState.requestStart()
             }
-            if (start) {
+            if (request != null) {
                 try {
-                    ContextCompat.startForegroundService(app, Intent(app, KeepAliveService::class.java))
+                    val intent = Intent(app, KeepAliveService::class.java)
+                        .putExtra(KeepAliveStartState.REQUEST_EXTRA, request)
+                    ContextCompat.startForegroundService(app, intent)
+                    main.postDelayed({
+                        synchronized(this) { keepAliveState.timeout(request) }
+                    }, KeepAliveStartState.START_TIMEOUT_MS)
                 } catch (_: IllegalStateException) {
-                    synchronized(this) { startPending = false }
+                    synchronized(this) { keepAliveState.rejected(request) }
                 } catch (_: SecurityException) {
-                    synchronized(this) { startPending = false }
+                    synchronized(this) { keepAliveState.rejected(request) }
                 }
             }
         }

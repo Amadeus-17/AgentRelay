@@ -5,6 +5,7 @@ import path from 'node:path';
 import express from 'express';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { filePreviewRouter, readPreviewFile } from './file-preview.js';
+import { FileAccessPolicy } from './file-access.js';
 import { OfficePreviews, OfficePreviewError } from './office-preview.js';
 import { DocumentPageRenderer } from './document-pages.js';
 
@@ -46,10 +47,11 @@ describe('authenticated local previews', () => {
       pageCount: 2, data: Buffer.from(page === 1 ? 'RIFF....WEBP' : '\x89PNG', 'latin1')
     }));
     const app = express();
+    const policy = new FileAccessPolicy(async () => [directory], path.join(directory, '__private__'));
     app.use('/api/file-preview', filePreviewRouter((req, res, next) => {
       if (req.get('cookie') !== 'preview=test') { res.sendStatus(401); return; }
       next();
-    }, office, undefined, pages));
+    }, office, undefined, pages, policy));
     await fs.writeFile(path.join(directory, 'unavailable.xlsx'), 'fixture');
     await fs.writeFile(path.join(directory, 'encrypted.docx'), 'encrypted fixture');
     server = app.listen(0, '127.0.0.1');
@@ -121,7 +123,7 @@ describe('authenticated local previews', () => {
       const response = await request(`${origin}/api/file-preview/pages?path=${encodeURIComponent(file)}`,
         { headers: { cookie: 'preview=test' } });
       expect(response.status).toBe(status);
-      expect(await response.json()).toEqual({ error: expect.any(String) });
+      expect(await response.json()).toMatchObject({ error: expect.any(String) });
     }
   });
   it('requires authentication for metadata and raw content', async () => {
@@ -208,5 +210,16 @@ describe('authenticated local previews', () => {
       { headers: { cookie: 'preview=test' } })).status).toBe(404);
     expect((await request(`${origin}/api/file-preview/download?path=relative.pdf`,
       { headers: { cookie: 'preview=test' } })).status).toBe(400);
+    // Sensitive files (.env) must be blocked across preview, content, and download routes.
+    expect((await request(`${origin}/api/file-preview?path=${encodeURIComponent(path.join(directory, '.env'))}`,
+      { headers: { cookie: 'preview=test' } })).status).toBe(403);
+    expect((await request(`${origin}/api/file-preview/download?path=${encodeURIComponent(path.join(directory, '.env'))}`,
+      { headers: { cookie: 'preview=test' } })).status).toBe(403);
+    // HTTP byte Range requests return 206 partial content.
+    const report = await readPreviewFile(path.join(directory, 'report.md'));
+    const partial = await request(origin + report.contentUrl, { headers: { cookie: 'preview=test', range: 'bytes=0-7' } });
+    expect(partial.status).toBe(206);
+    expect(partial.headers.get('content-range')).toMatch(/^bytes 0-7\//);
+    expect(await partial.text()).toBe('# Result');
   });
 });

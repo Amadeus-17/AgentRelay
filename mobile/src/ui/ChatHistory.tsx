@@ -1,6 +1,6 @@
 import { elementScroll, observeElementOffset, useVirtualizer, type VirtualizerOptions } from '@tanstack/react-virtual';
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { MarkdownText, type MarkdownLink } from '../../../gateway/src/client/components/MarkdownText';
+import { MarkdownText, type MarkdownLink } from './MarkdownText';
 import { activityGroupSummary, liveReplyUpdates, historyRows, replyPreview, typedReplyLength, typingInterval, type HistoryRow, type LiveReply } from './chat-history';
 import { stamp } from './format';
 import { moveAnchor, nearHistoryStart, prependPosition, thinkingGroupLabel } from './chat-history';
@@ -54,6 +54,16 @@ const Activity = memo(function Activity({ message, open, detail, loadDetails, on
   </div>;
 });
 
+const deliveryLabels = {
+  sending: '发送中…', accepted: '电脑已接收', queued: '已排队',
+  failed: '发送失败', uncertain: '结果未确认，请先核对',
+};
+
+function bottomThreshold(scrollHeight: number, clientHeight: number): number {
+  const scrollable = Math.max(0, scrollHeight - clientHeight);
+  return Math.max(2, Math.min(24, Math.round(Math.min(clientHeight * 0.03, scrollable))));
+}
+
 const Prose = memo(function Prose({ message, revealed, origin, cwd }: {
   message: ChatMessageModel; revealed?: number; origin?: string; cwd?: string;
 }) {
@@ -68,6 +78,10 @@ const Prose = memo(function Prose({ message, revealed, origin, cwd }: {
         alt={'已发送的图片 ' + (index + 1)} />)}
     </div> : null}
     {message.text}
+    {message.delivery && <small className="dd-message-delivery" data-state={message.delivery} role="status">
+      {message.delivery === 'failed' && <b aria-hidden="true">!</b>}
+      {deliveryLabels[message.delivery]}
+    </small>}
   </div></div>;
   if (message.questionHistory) {
     const { groupId, questions } = message.questionHistory;
@@ -201,6 +215,12 @@ export function ChatHistory(props: HistoryProps) {
 function ChatHistoryPanel({ conversationRef, cwd, messages, agent, agentName, hasOlder, loadingOlder, loading, ready, loadOlder, loadDetails }: HistoryProps) {
   const scroller = useRef<HTMLDivElement>(null);
   const following = useRef(true);
+  const [followOnAppend, setFollowOnAppend] = useState(true);
+  const setFollowing = useCallback((next: boolean) => {
+    if (following.current === next) return;
+    following.current = next;
+    setFollowOnAppend(next);
+  }, []);
   const initialPositioned = useRef(false);
   const lastOffset = useRef(0);
   const interacted = useRef(false);
@@ -253,7 +273,7 @@ function ChatHistoryPanel({ conversationRef, cwd, messages, agent, agentName, ha
     scrollToFn: writeOffset,
     overscan: 6,
     anchorTo: 'end',
-    followOnAppend: following.current,
+    followOnAppend,
     scrollEndThreshold: 1,
     directDomUpdates: true,
     useFlushSync: false,
@@ -339,19 +359,25 @@ function ChatHistoryPanel({ conversationRef, cwd, messages, agent, agentName, ha
     previousThinkingGroups.current = thinkingGroups;
   }, [rows]);
 
-  const lastKey = messages.at(-1)?.key;
+  const lastMessage = messages.at(-1);
+  const lastKey = lastMessage?.key;
+  const lastDelivery = lastMessage?.delivery;
+  const lastSentKey = useRef<string | undefined>(undefined);
   useLayoutEffect(() => {
-    if (!lastKey?.startsWith('optimistic:')) return;
-    following.current = initialPositioned.current = true;
+    const isNewSend = Boolean(lastKey?.startsWith('optimistic:')) || (lastDelivery === 'sending' && lastSentKey.current !== lastKey);
+    if (!isNewSend) return;
+    lastSentKey.current = lastKey;
+    initialPositioned.current = true;
+    setFollowing(true);
     virtual.scrollToEnd();
-  }, [lastKey, virtual]);
+  }, [lastKey, lastDelivery, setFollowing, virtual]);
 
   const pinToEnd = useCallback((el: HTMLDivElement) => {
-    following.current = true;
+    setFollowing(true);
     virtual.scrollToEnd();
     el.scrollTop = el.scrollHeight;
     observedTop.current = lastOffset.current = el.scrollTop;
-  }, [virtual]);
+  }, [setFollowing, virtual]);
 
   const totalSize = virtual.getTotalSize();
   useLayoutEffect(() => {
@@ -373,7 +399,7 @@ function ChatHistoryPanel({ conversationRef, cwd, messages, agent, agentName, ha
       if (!initialPositioned.current) return;
       if (!interacted.current) {
         pinToEnd(root);
-      } else if (height !== oldHeight && following.current && root.scrollHeight - oldHeight - root.scrollTop <= 2) {
+      } else if (height !== oldHeight && following.current && root.scrollHeight - oldHeight - root.scrollTop <= bottomThreshold(root.scrollHeight, oldHeight)) {
         virtual.scrollToEnd();
       }
     });
@@ -388,7 +414,15 @@ function ChatHistoryPanel({ conversationRef, cwd, messages, agent, agentName, ha
     pending.current.add(key);
     const show = (state: DetailsState) => setDetails(previous => new Map(previous).set(key, state));
     show('loading');
-    void Promise.resolve().then(() => loadDetails(key)).then(() => show('retry'), () => show('retry')).finally(() => {
+    void Promise.resolve().then(() => loadDetails(key)).then(
+      () => setDetails(previous => {
+        if (!previous.has(key)) return previous;
+        const next = new Map(previous);
+        next.delete(key);
+        return next;
+      }),
+      () => show('retry'),
+    ).finally(() => {
       pending.current.delete(key);
     });
   }, [loadDetails]);
@@ -418,11 +452,11 @@ function ChatHistoryPanel({ conversationRef, cwd, messages, agent, agentName, ha
     const el = event.currentTarget;
     const offset = Math.max(0, el.scrollTop);
     if (!interacted.current) {
-      following.current = true;
+      setFollowing(true);
       lastOffset.current = offset;
       return;
     }
-    following.current = el.scrollHeight - el.clientHeight - offset <= 2;
+    setFollowing(el.scrollHeight - el.clientHeight - offset <= bottomThreshold(el.scrollHeight, el.clientHeight));
     if (prependAnchor.current) moveAnchor(prependAnchor.current, offset - lastOffset.current);
     else captureAnchor(offset);
     if (initialPositioned.current && !following.current && !prependAnchor.current && hasOlder && !loadingOlder &&

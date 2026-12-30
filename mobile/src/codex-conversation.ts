@@ -8,6 +8,7 @@ import type { CodexThread } from './codex-threads';
 import { ChatActionError, type CodexChannel } from './codex-channel';
 import { isCompactCommand } from './codex-commands';
 import { openCodexDraft } from './codex-drafts';
+import { echoBubbles } from './codex-echo';
 import { discardDraftImages, imageTurnInput, importDraftImages, maxImages } from './codex-images';
 import { CodexHistoryPagination } from './codex-history-pagination';
 import { CodexRequests, requestCard, responseFor, type CodexRequestResponse } from './codex-requests';
@@ -55,7 +56,7 @@ function conversationState(channel: CodexChannel, threadId: string, origin?: str
     oldEpochs: new Set<string>(), messages: [] as CodexMessage[], details: new Map<string, Promise<void>>(),
     history: new CodexHistoryPagination(), readToken: null as symbol | null,
     loaded: false, loading: false, readAgain: false, error: '', actionError: '', actionNotice: '',
-    flushTimer: 0, connection: null as symbol | null,
+    flushFrame: 0, flushViaRaf: false, connection: null as symbol | null,
   };
 }
 
@@ -76,15 +77,39 @@ export function useCodexConversation(
   latest.current = context;
   const [, render] = useReducer((version: number) => version + 1, 0);
   const saved = useSyncExternalStore(draft.subscribe, draft.get);
+  const echoRows = useSyncExternalStore(draft.echoes.subscribe, draft.echoes.get);
+  const localBubbles = useMemo(() => echoBubbles(echoRows), [echoRows]);
+
+  const cancelScheduledFlush = useCallback(() => {
+    if (!state.flushFrame) return;
+    if (state.flushViaRaf && typeof window.cancelAnimationFrame === 'function') {
+      window.cancelAnimationFrame(state.flushFrame);
+    } else {
+      window.clearTimeout(state.flushFrame);
+    }
+    state.flushFrame = 0;
+    state.flushViaRaf = false;
+  }, [state]);
 
   const publish = useCallback((change: ConversationChange) => {
-    window.clearTimeout(state.flushTimer);
-    state.flushTimer = 0;
+    cancelScheduledFlush();
     if (latest.current.state !== state) return;
     latest.current.beforeChange?.(change);
     state.messages = timeline.messages();
+    draft.echoes.reconcile(state.messages);
     render();
-  }, [state, timeline]);
+  }, [cancelScheduledFlush, draft.echoes, state, timeline]);
+
+  const scheduleFlush = useCallback(() => {
+    if (state.flushFrame) return;
+    if (typeof window.requestAnimationFrame === 'function') {
+      state.flushViaRaf = true;
+      state.flushFrame = window.requestAnimationFrame(() => publish('live'));
+    } else {
+      state.flushViaRaf = false;
+      state.flushFrame = window.setTimeout(() => publish('live'), 16);
+    }
+  }, [publish, state]);
 
   const read = useCallback(async (before?: string): Promise<void> => {
     if (!latest.current.connected || latest.current.state !== state || state.readToken
@@ -174,7 +199,7 @@ export function useCodexConversation(
     const unsubscribe = channel.subscribe(message => {
       if (latest.current.state !== state) return;
       const delta = message.type === 'event' && liveDeltas.has(message.method);
-      if (message.type !== 'event' && state.flushTimer) publish('live');
+      if (message.type !== 'event' && state.flushFrame) publish('live');
       let requestsChanged = false;
       if (message.epoch && message.epoch !== requestSession.epoch) {
         if (state.oldEpochs.has(message.epoch)) return;
@@ -198,7 +223,7 @@ export function useCodexConversation(
       if (message.type === 'sync.ready' && !message.resumed) refreshHistory();
       if (message.type === 'bridge.status' && message.status === 'ready' && message.epoch) refreshHistory();
       if (message.type === 'event' && message.method === 'thread/tokenUsage/updated') {
-        if (state.flushTimer) publish('live');
+        if (state.flushFrame) publish('live');
         const params = message.params as { threadId?: string; tokenUsage?: unknown } | null;
         const usage = params?.threadId === threadId ? readContextWindow(params.tokenUsage) : undefined;
         if (usage) { state.contextUsage = usage; render(); }
@@ -217,22 +242,23 @@ export function useCodexConversation(
       const beforeQuestions = state.questions.revision;
       state.questions.event(message);
       const timelineChanged = timeline.event(message, state.loaded && channel.isLive(threadId));
-      if (!timelineChanged && beforeQuestions === state.questions.revision && (delta || !state.flushTimer)) return;
+      if (!timelineChanged && beforeQuestions === state.questions.revision && (delta || !state.flushFrame)) return;
       // The timeline buffers ordered deltas until we publish a new React snapshot.
       if (!delta) publish('live');
-      else if (!state.flushTimer) state.flushTimer = window.setTimeout(() => publish('live'), 350);
+      else scheduleFlush();
       if (message.method === 'turn/completed' && state.loaded) refreshHistory();
     });
     void read();
     return () => {
       unsubscribe();
-      if (state.flushTimer) publish('live');
+      if (state.flushFrame) publish('live');
+      cancelScheduledFlush();
       state.connection = null;
       state.readToken = null;
       state.readAgain = false;
       state.snapshot = undefined;
     };
-  }, [channel, connected, publish, read, requestSession, state, timeline]);
+  }, [cancelScheduledFlush, channel, connected, publish, read, requestSession, scheduleFlush, state, timeline]);
 
   const loadActivityDetails = async (message: CodexMessage) => {
     if (!timeline.needsDetails(message)) return;
@@ -328,6 +354,16 @@ export function useCodexConversation(
     const operation = textQueue ? undefined : draft.begin(mode === 'stop' ? undefined : mode === 'queue' ? '' : rawDraft);
     if (!textQueue && !operation) return reject('请等待上次操作完成。');
     const connection = state.connection;
+    const clientMessageId = crypto.randomUUID();
+    const echo = mode !== 'stop' && mode !== 'queue' && !compact
+      ? draft.echoes.begin({
+          id: clientMessageId,
+          mode: mode === 'interrupt' ? 'idle' : mode,
+          text: textInput.trim(),
+          images: attachments.length,
+          turn: mode === 'interrupt' ? null : expected,
+        })
+      : undefined;
     state.actionError = '';
     state.actionNotice = '';
     try {
@@ -388,8 +424,10 @@ export function useCodexConversation(
         else void read();
         return;
       }
-      const message = { threadId, input, clientUserMessageId: crypto.randomUUID() };
+      const message = { threadId, input, clientUserMessageId: clientMessageId };
       operation?.dispatched();
+      echo?.dispatched();
+      let startedTurn: string | undefined;
       if (start) {
         const { model, effort, serviceTierForTurn } = options.nextTurnSettings ?? {};
         const revision = timeline.turnRevision;
@@ -400,6 +438,7 @@ export function useCodexConversation(
           ...(serviceTierForTurn ? { serviceTierForTurn } : {}),
         }, true);
         if (!result.turn?.id) throw new ChatActionError('发送回执缺少轮次，请先核对原会话。', true);
+        startedTurn = result.turn.id;
         if (revision === timeline.turnRevision) timeline.setActiveTurn(result.turn.id);
       } else if (mode === 'queue') {
         await channel.rpc('thread/queue/add', message, true);
@@ -408,9 +447,12 @@ export function useCodexConversation(
         await channel.rpc('turn/steer', { ...message, expectedTurnId: expected }, true);
       }
       operation?.confirmed();
+      echo?.confirmed(startedTurn);
     } catch (failure) {
       state.actionNotice = '';
-      if (failure instanceof ChatActionError && failure.uncertain) operation?.uncertain();
+      const isUncertain = failure instanceof ChatActionError && failure.uncertain;
+      if (isUncertain) operation?.uncertain();
+      echo?.failed(isUncertain);
       if (mode === 'queue') throw failure;
       failAction(detailOf(failure, '发送失败，草稿已保留。'));
     } finally {
@@ -523,7 +565,7 @@ export function useCodexConversation(
   const requests = requestSession.requests.values();
   return {
     asyncQuestions: questions, answerAsyncQuestion, skipAsyncQuestion,
-    messages: state.messages, tokensPerSecond: state.tokensPerSecond, contextUsage: state.contextUsage, loading: state.loading, loaded: state.loaded, hasOlder: Boolean(state.history.cursor),
+    messages: state.messages, localBubbles, tokensPerSecond: state.tokensPerSecond, contextUsage: state.contextUsage, loading: state.loading, loaded: state.loaded, hasOlder: Boolean(state.history.cursor),
     running: turnId !== null, turnId, turnTimings,
     draft: saved.text, draftImages: saved.images, uncertain: saved.uncertain, working: saved.working, writable, requests,
     requestCards: requests.map(request => requestCard(request, requestSession.requests.isUncertain(request.requestId))),
@@ -568,6 +610,7 @@ export function useCodexConversation(
     respondToRequest: (id: string | number, response: CodexRequestResponse) => answer(id, undefined, response),
     acknowledgeDraft(clearDraft?: boolean) {
       draft.acknowledge();
+      draft.echoes.clearProblem();
       if (clearDraft) {
         draft.edit('');
         draft.confirmImages(draft.get().images?.map(image => image.id));

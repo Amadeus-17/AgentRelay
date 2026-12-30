@@ -440,7 +440,7 @@ function Invoke-DeskDuoBridge(
         }
         $worker = Bridge-Path (Join-Path $State 'runtime\bridge.mjs')
         [IO.File]::Copy($Source, $worker, $true)
-        foreach ($dependency in @('native-metadata.mjs','catalog.mjs','conversation-service.mjs','desktop-controls.mjs','native-interactions.mjs','native-models.mjs')) {
+        foreach ($dependency in @('bridge-lock.mjs','native-metadata.mjs','catalog.mjs','conversation-service.mjs','desktop-controls.mjs','native-interactions.mjs','native-models.mjs')) {
             $original = Bridge-Path (Join-Path (Split-Path -Parent $Source) $dependency)
             $target = Bridge-Path (Join-Path $State ('runtime\' + $dependency))
             [IO.File]::Copy($original, $target, $true)

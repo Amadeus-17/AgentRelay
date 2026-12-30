@@ -1,155 +1,64 @@
-import { newMessagePortRpcSession } from 'capnweb';
+import { newMessagePortRpcSession, type RpcStub, type RpcTarget } from 'capnweb';
 
-interface Disposable {
-  [Symbol.dispose]?: () => void;
-  onRpcBroken?: (callback: (error: unknown) => void) => void;
-}
-
-interface NativeAppServer extends Disposable {
-  request(input: {
-    hostId: string;
-    request: { id: string | number; method: string; params?: unknown };
-    priority?: string | undefined;
-    source?: string | undefined;
-    retainResponse?: boolean | undefined;
-  }): Promise<unknown>;
-  respond(input: {
-    hostId: string;
-    threadId?: string | undefined;
-    response: { id: string | number; result?: unknown; error?: unknown };
-  }): Promise<unknown>;
-}
-
-interface RawServerRequest {
-  id: string | number;
-  method: string;
-  params: Record<string, unknown>;
-  completed?: boolean;
-}
-
-interface ThreadStatusRow {
+type RequestId = number | string;
+type ServerRequest = { id: RequestId; method: string; params: { threadId?: string; turnId?: string; itemId?: string } };
+type RequestEvent = { conversationId: string; requestId: RequestId };
+type Notification = { method: string; params: Record<string, unknown> };
+type ThreadStatusRow = {
   conversationId?: string;
   threadRuntimeStatus?: { type?: string; activeFlags?: string[] } | null;
+};
+type Answer = {
+  threadId: string;
+  response: { id: RequestId; result?: { decision?: unknown }; error?: unknown };
+};
+interface AppServer extends RpcTarget {
+  request(input: unknown): unknown;
+  respond(input: Answer): unknown;
 }
-
-interface ThreadListState {
-  requests?: unknown[];
+interface Manager extends RpcTarget {
+  subscribe(input: unknown): RpcTarget;
+  getConversationHistoryMetadata(threadId: string): { requests?: ServerRequest[] } | null;
+  replyWithCommandExecutionApprovalDecision(threadId: string, id: RequestId, decision: unknown): void;
+  replyWithFileChangeApprovalDecision(threadId: string, id: RequestId, decision: unknown): void;
+  replyWithPermissionsRequestApprovalResponse(threadId: string, id: RequestId, result: unknown): void;
+  replyWithUserInputResponse(threadId: string, id: RequestId, result: unknown): void;
+  replyWithOptionPickerResponse(threadId: string, id: RequestId, result: unknown): void;
+  replyWithMcpServerElicitationResponse(threadId: string, id: RequestId, result: unknown): void;
 }
-
-interface RemoteAppServerManager extends Disposable {
-  dup?: () => RemoteAppServerManager;
-  subscribe(options: Record<string, unknown>): Promise<Disposable> & Disposable;
+type ManagerState = { status: string; manager?: Manager; directPortGeneration?: number };
+interface Managers extends RpcTarget {
+  open(hostId: string): ManagerState;
+  subscribe(hostId: string, listener: (state: ManagerState) => void): RpcTarget;
 }
-
-interface AppServerManagersService extends Disposable {
-  subscribe(
-    hostId: string,
-    listener: (state: { status?: string; manager?: RemoteAppServerManager } | null) => void
-  ): Promise<Disposable> & Disposable;
+interface Services {
+  appServer: AppServer | null;
+  appServerManagers: Managers | null;
 }
-
-interface AppServerRequestPayload {
-  type: 'mcp-request';
-  hostId: string;
-  request: { id: string | number; method: string; params?: unknown };
-  priority?: string;
-  source?: string;
+interface DesktopSession {
+  request(input: unknown): Promise<void>;
+  respond(input: Answer): Promise<void>;
+  manages(method: string): boolean;
+  close(): void;
 }
-
-interface AppServerRespondPayload {
-  type: 'mcp-response';
-  hostId: string;
-  threadId?: string;
-  response: { id: string | number; result?: unknown; error?: unknown };
-}
-
-type ManagerRelayEvent =
-  | { type: 'mcp-request'; hostId: 'local'; request: RawServerRequest }
-  | { type: 'mcp-notification'; hostId: 'local'; method: 'serverRequest/resolved'; params: { threadId?: string; requestId: string | number } };
 
 declare global {
   interface Window {
-    electronBridge?: { sendMessageFromView?: (message: unknown) => Promise<unknown> };
-    __codexRemoteAppServerRequest?: (payload: AppServerRequestPayload) => Promise<unknown>;
-    __codexRemoteAppServerRespond?: (payload: AppServerRespondPayload) => Promise<unknown>;
-    __codexRemoteAppServerDispose?: () => void;
-    __codexRemoteSyncManagerRequests?: (onEvent: (event: ManagerRelayEvent) => void) => Promise<RawServerRequest[] | null>;
-    __codexRemotePendingRequests?: Map<string | number, unknown>;
+    __codexRemotePendingRequests: Map<RequestId, ServerRequest>;
+    __agentRelayAppServer?: DesktopSession;
+    __agentRelayConnect: (forward: (frame: unknown) => void) => Promise<boolean>;
   }
 }
 
-let generation = 0;
+// The desktop manager receives the full stream. The window gets a reduced copy
+// which can omit deltas, file changes and completed messages.
+const managedMethods = new Set([
+  'turn/started', 'turn/completed', 'item/started', 'item/completed',
+  'item/agentMessage/delta', 'item/plan/delta', 'item/commandExecution/outputDelta',
+  'item/fileChange/patchUpdated', 'serverRequest/resolved'
+]);
 
-function invalidate(gen: number, error: unknown) {
-  if (gen === generation && /(?:transport|connection|session|message ?port|socket|rpc).*(?:closed|disconnect|broken|disposed|lost)|ECONNRESET|EPIPE/i.test(String(error))) disposeSession();
-}
-
-let activePort: MessagePort | null = null;
-let activeHost: (Disposable & { services: { appServer: NativeAppServer | null; appServerManagers?: AppServerManagersService | null } }) | null = null;
-let activeService: NativeAppServer | null = null;
-let connecting: Promise<NativeAppServer | null> | null = null;
-let managerSyncStop: (() => void) | null = null;
-
-function disposeQuietly(target: Disposable | null | undefined): void {
-  try { target?.[Symbol.dispose]?.(); } catch { /* ignore */ }
-}
-
-function disposeSession(): void {
-  generation++;
-  try { managerSyncStop?.(); } catch { /* ignore */ }
-  managerSyncStop = null;
-  disposeQuietly(activeService);
-  disposeQuietly(activeHost);
-  try { activePort?.close(); } catch { /* ignore */ }
-  activeService = null;
-  activeHost = null;
-  activePort = null;
-  connecting = null;
-}
-
-function ensureHost(): typeof activeHost {
-  if (activeHost) return activeHost;
-  const { port1, port2 } = new MessageChannel();
-  const host = newMessagePortRpcSession<{ services: { appServer: NativeAppServer | null; appServerManagers?: AppServerManagersService | null } }>(port1);
-  activePort = port1;
-  activeHost = host as unknown as typeof activeHost;
-  window.postMessage({ type: 'connect-app-host', port: port2 }, window.location.origin, [port2]);
-  return activeHost;
-}
-
-async function getAppServer(): Promise<NativeAppServer | null> {
-  if (activeService) return activeService;
-  if (connecting) return connecting;
-  const gen = generation;
-  connecting = Promise.resolve().then(async () => {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      const host = ensureHost();
-      if (!host) return null;
-      const service = await Promise.race([
-        Promise.resolve(host.services.appServer),
-        new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 1500); })
-      ]);
-      clearTimeout(timer);
-      if (gen !== generation) return null;
-      if (!service) {
-        disposeSession();
-        return null;
-      }
-      activeService = service as unknown as NativeAppServer;
-      return activeService;
-    } catch {
-      clearTimeout(timer);
-      if (gen === generation) disposeSession();
-      return null;
-    } finally {
-      if (gen === generation) connecting = null;
-    }
-  });
-  return connecting;
-}
-
-function validRawRequest(value: unknown): value is RawServerRequest {
+function validServerRequest(value: unknown): value is ServerRequest {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const candidate = value as Record<string, unknown>;
   const idValid = (typeof candidate.id === 'string' && candidate.id.length > 0 && candidate.id.length <= 1024) ||
@@ -159,375 +68,222 @@ function validRawRequest(value: unknown): value is RawServerRequest {
   return candidate.params !== null && typeof candidate.params === 'object' && !Array.isArray(candidate.params);
 }
 
-function trackSubscription(list: Array<() => void>, sub: (Promise<Disposable> & Disposable) | null | undefined): void {
-  if (!sub) return;
-  let closed = false;
-  let lease: Disposable | null = null;
-  const stop = () => {
-    if (closed) return;
-    closed = true;
-    disposeQuietly(lease);
-    lease = null;
-    disposeQuietly(sub);
-  };
-  list.push(stop);
-  Promise.resolve(sub).then((resolved) => {
-    if (closed) disposeQuietly(resolved);
-    else lease = resolved;
-  }).catch(() => undefined);
+async function pendingRequest(manager: RpcStub<Manager>, threadId: string, id: RequestId) {
+  const metadata = await manager.getConversationHistoryMetadata(threadId);
+  return metadata?.requests?.find(item => validServerRequest(item) && String(item.id) === String(id) && item.params?.threadId === threadId);
+}
+
+async function answerManager(manager: RpcStub<Manager>, { threadId, response }: Answer, expected: ServerRequest) {
+  const current = await pendingRequest(manager, threadId, response.id);
+  if (!current || current.method !== expected.method || threadId !== expected.params.threadId ||
+      current.params.turnId !== expected.params.turnId || current.params.itemId !== expected.params.itemId ||
+      !response.result || response.error) {
+    throw new Error('Desktop approval changed or expired.');
+  }
+  const { id } = current;
+  const { result } = response;
+  switch (current.method) {
+    case 'item/commandExecution/requestApproval':
+      return manager.replyWithCommandExecutionApprovalDecision(threadId, id, result.decision);
+    case 'item/fileChange/requestApproval':
+      return manager.replyWithFileChangeApprovalDecision(threadId, id, result.decision);
+    case 'item/permissions/requestApproval':
+      return manager.replyWithPermissionsRequestApprovalResponse(threadId, id, result);
+    case 'item/tool/requestUserInput':
+      return manager.replyWithUserInputResponse(threadId, id, result);
+    case 'item/tool/requestOptionPicker':
+      return manager.replyWithOptionPickerResponse(threadId, id, result);
+    case 'mcpServer/elicitation/request':
+      return manager.replyWithMcpServerElicitationResponse(threadId, id, result);
+    default:
+      throw new Error('Handle this request in Desktop.');
+  }
 }
 
 /**
- * Newer Codex Desktop builds host AppServerManager in the Electron main process
- * behind `host.services.appServerManagers`, so pending approvals/elicitations/user-input
- * requests no longer emit `{ type: 'mcp-request' }` on `window`.
- * Subscribe to the main-process manager for both initial hydration and live updates.
+ * One-shot hydration of pre-existing waiting approvals across threads that were
+ * already paused on Desktop before the gateway attached. Bounded so attach never stalls.
  */
-async function syncManagerRequests(onEvent: (event: ManagerRelayEvent) => void): Promise<RawServerRequest[] | null> {
-  try { managerSyncStop?.(); } catch { /* ignore */ }
-  managerSyncStop = null;
-  const gen = generation;
-  const host = ensureHost();
-  if (!host) return null;
+async function hydrateWaitingThreads(
+  manager: RpcStub<Manager>,
+  pending: Map<RequestId, ServerRequest>,
+  isClosed: () => boolean,
+): Promise<void> {
+  const waitingThreads = await new Promise<string[]>((resolve) => {
+    let settled = false;
+    let lease: Disposable | null = null;
+    const finish = (ids: string[]) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(readTimer);
+      try { lease?.[Symbol.dispose]?.(); } catch { /* ignore */ }
+      resolve(ids);
+    };
+    const readTimer = setTimeout(() => finish([]), 1000);
+    try {
+      const sub = manager.subscribe({
+        type: 'host',
+        key: { hostId: 'local' },
+        field: 'threadStatuses',
+        listener: (rows: ThreadStatusRow[] | null) => {
+          const ids: string[] = [];
+          for (const row of Array.isArray(rows) ? rows : []) {
+            if (typeof row?.conversationId === 'string' && row.conversationId &&
+                Array.isArray(row.threadRuntimeStatus?.activeFlags) &&
+                row.threadRuntimeStatus.activeFlags.length > 0) {
+              ids.push(row.conversationId);
+            }
+          }
+          finish(ids);
+        },
+      });
+      Promise.resolve(sub).then((resolved) => {
+        if (settled) {
+          try { resolved?.[Symbol.dispose]?.(); } catch { /* ignore */ }
+        } else {
+          lease = resolved;
+        }
+      }).catch(() => finish([]));
+    } catch {
+      finish([]);
+    }
+  });
+  if (isClosed() || waitingThreads.length === 0) return;
+  await Promise.allSettled(waitingThreads.slice(0, 32).map(async (threadId) => {
+    const metadata = await manager.getConversationHistoryMetadata(threadId);
+    if (isClosed() || !Array.isArray(metadata?.requests)) return;
+    for (const item of metadata.requests) {
+      if (validServerRequest(item)) {
+        pending.set(item.id, item);
+      }
+    }
+  }));
+}
+
+window.__agentRelayConnect = async forward => {
+  window.__agentRelayAppServer?.close();
+  const { port1, port2 } = new MessageChannel();
+  const host = newMessagePortRpcSession<{ services: Services }>(port1);
+  const resources: Disposable[] = [];
+  const pending = window.__codexRemotePendingRequests;
+  const loading = new Map<string, RequestEvent>();
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let managers: AppServerManagersService | null = null;
+  let closed = false;
+  function close() {
+    if (closed) return;
+    closed = true;
+    if (window.__agentRelayAppServer?.close === close) delete window.__agentRelayAppServer;
+    for (const resource of resources.reverse()) resource[Symbol.dispose]();
+    host[Symbol.dispose]();
+    port1.close();
+  }
+  function broken() {
+    if (closed) return;
+    close();
+    forward({ type: 'app-server-disconnected' });
+  }
+  function watch<T extends Disposable & { onRpcBroken(callback: () => void): void }>(resource: T): T {
+    if (closed) { resource[Symbol.dispose](); throw new Error('Desktop host disconnected.'); }
+    resources.push(resource);
+    resource.onRpcBroken(broken);
+    return resource;
+  }
+  async function attach() {
+    const service = await host.services.appServer;
+    if (!service) return false;
+    watch(service);
+    const managers = await host.services.appServerManagers;
+    const state = managers ? await watch(managers).open('local') : null;
+    const manager = state?.manager ? watch(state.manager) : null;
+    if (managers && !manager) return false;
+
+    if (manager && managers) {
+      const key = { hostId: 'local' };
+      // The window can survive a restart of Desktop's owning App Server.
+      // Renegotiate the entire stream instead of keeping the old manager's subscriptions.
+      watch(await managers.subscribe('local', next => {
+        if (next.status !== 'ready' || next.directPortGeneration !== state?.directPortGeneration) broken();
+      }));
+      const resolved = (id: RequestId) => {
+        if (closed) return;
+        loading.delete(String(id));
+        const request = pending.get(id) ?? pending.get(String(id));
+        if (!request) return;
+        forward({ type: 'mcp-notification', hostId: 'local', method: 'serverRequest/resolved',
+          params: { threadId: request.params.threadId, requestId: request.id } });
+      };
+      const onRequest = async (event: RequestEvent) => {
+        const { conversationId, requestId } = event;
+        const id = String(requestId);
+        loading.set(id, event);
+        const request = await pendingRequest(manager, conversationId, requestId);
+        if (closed || loading.get(id) !== event) return;
+        loading.delete(id);
+        if (request) forward({ type: 'mcp-request', hostId: 'local', request });
+      };
+      const notification = ({ method, params }: Notification) => {
+        if (closed || !managedMethods.has(method)) return;
+        if (method === 'serverRequest/resolved') loading.delete(String(params.requestId));
+        forward({ type: 'mcp-notification', hostId: 'local', method, params });
+      };
+      const subscriptions = [
+        manager.subscribe({ type: 'notification', key, methods: [...managedMethods], listener: notification }),
+        manager.subscribe({ type: 'event', key, event: 'approval-resolved',
+          listener: ({ requestId }: RequestEvent) => resolved(requestId) }),
+        ...['approval-request', 'user-input-request', 'mcp-elicitation-request'].map(event =>
+          manager.subscribe({ type: 'event', key, event,
+            listener: (request: RequestEvent) => { void onRequest(request).catch(broken); } }))
+      ];
+      await Promise.all(subscriptions.map(async subscription => watch(await subscription)));
+      // A saved card may have been handled on Desktop during a gateway restart.
+      await Promise.all([...pending.values()].map(async request => {
+        const thread = request.params.threadId;
+        if (!thread) return;
+        const current = await pendingRequest(manager, thread, request.id);
+        if (closed || pending.get(request.id) !== request) return;
+        if (current) pending.set(request.id, current);
+        else pending.delete(request.id);
+      }));
+      // Also discover pre-existing waiting approvals that paused before gateway first attached.
+      await hydrateWaitingThreads(manager, pending, () => closed).catch(() => undefined);
+    }
+
+    if (closed) return false;
+    window.__agentRelayAppServer = {
+      async request(input) {
+        const reply = await service.request(input);
+        // Routing errors and locally answered reads may return inline instead.
+        if (!closed && reply != null) forward(reply);
+      },
+      async respond(input) {
+        const id = input.response.id;
+        const request = pending.get(id);
+        if (manager) {
+          if (!request) throw new Error('Desktop approval is no longer active.');
+          await answerManager(manager, input, request);
+        } else {
+          await service.respond(input);
+        }
+        if (pending.get(id) === request) pending.delete(id);
+      },
+      manages: method => manager !== null && managedMethods.has(method),
+      close
+    };
+    return true;
+  }
   try {
-    managers = await Promise.race([
-      Promise.resolve(host.services.appServerManagers ?? null),
-      new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 1500); })
+    host.onRpcBroken(broken);
+    window.postMessage({ type: 'connect-app-host', port: port2 }, window.location.origin, [port2]);
+    const ready = await Promise.race([
+      attach(),
+      new Promise<false>(resolve => { timer = setTimeout(() => resolve(false), 3000); })
     ]);
+    if (!ready) close();
+    return ready;
   } catch {
-    managers = null;
+    close();
+    return false;
   } finally {
     clearTimeout(timer);
   }
-  if (!managers || gen !== generation) {
-    disposeQuietly(managers);
-    return null;
-  }
-
-  let disposed = false;
-  const outerCleanup: Array<() => void> = [];
-  let managerCleanup: Array<() => void> = [];
-  const cleanupManager = () => {
-    for (const fn of managerCleanup.splice(0).reverse()) {
-      try { fn(); } catch { /* ignore */ }
-    }
-  };
-  managerSyncStop = () => {
-    if (disposed) return;
-    disposed = true;
-    cleanupManager();
-    for (const fn of outerCleanup.splice(0).reverse()) {
-      try { fn(); } catch { /* ignore */ }
-    }
-    disposeQuietly(managers);
-  };
-
-  const trackedByThread = new Map<string, Set<string | number>>();
-  const trackedById = new Map<string | number, { threadId: string; request: RawServerRequest }>();
-
-  let resolveInitial: ((requests: RawServerRequest[] | null) => void) | null = null;
-  const initialPromise = new Promise<RawServerRequest[] | null>((resolve) => {
-    resolveInitial = resolve;
-    setTimeout(() => {
-      if (resolveInitial) {
-        const done = resolveInitial;
-        resolveInitial = null;
-        done(null);
-      }
-    }, 2500);
-  });
-  const finishInitial = () => {
-    if (!resolveInitial) return;
-    const done = resolveInitial;
-    resolveInitial = null;
-    done([...trackedById.values()].map(entry => entry.request));
-  };
-
-  const attachManager = (rawManager: RemoteAppServerManager) => {
-    if (disposed || gen !== generation) return;
-    cleanupManager();
-    const manager = typeof rawManager.dup === 'function' ? rawManager.dup() : rawManager;
-    managerCleanup.push(() => disposeQuietly(manager));
-    manager.onRpcBroken?.(() => {
-      if (!disposed && gen === generation) cleanupManager();
-    });
-
-    const inFlight = new Set<string>();
-    const rerun = new Set<string>();
-    const liveWatchers = new Map<string, () => void>();
-
-    const stopLiveWatch = (threadId: string) => {
-      const stop = liveWatchers.get(threadId);
-      if (!stop) return;
-      liveWatchers.delete(threadId);
-      try { stop(); } catch { /* ignore */ }
-    };
-
-    const reconcileRequests = (threadId: string, rawRequests: unknown) => {
-      if (disposed || gen !== generation) return;
-      const active = (Array.isArray(rawRequests) ? rawRequests : []).filter(validRawRequest);
-      const nextIds = new Set<string | number>();
-      for (const req of active) {
-        nextIds.add(req.id);
-        const already = trackedById.has(req.id);
-        trackedById.set(req.id, { threadId, request: req });
-        if (!already) {
-          onEvent({ type: 'mcp-request', hostId: 'local', request: req });
-        }
-      }
-      const prevIds = trackedByThread.get(threadId);
-      if (prevIds) {
-        for (const oldId of prevIds) {
-          if (!nextIds.has(oldId)) {
-            trackedById.delete(oldId);
-            onEvent({
-              type: 'mcp-notification',
-              hostId: 'local',
-              method: 'serverRequest/resolved',
-              params: { threadId, requestId: oldId }
-            });
-          }
-        }
-      }
-      if (nextIds.size > 0) {
-        trackedByThread.set(threadId, nextIds);
-        ensureLiveWatch(threadId);
-      } else {
-        trackedByThread.delete(threadId);
-        stopLiveWatch(threadId);
-      }
-    };
-
-    const ensureLiveWatch = (threadId: string) => {
-      if (!threadId || disposed || gen !== generation || liveWatchers.has(threadId)) return;
-      let closed = false;
-      let lease: Disposable | null = null;
-      let sub: (Promise<Disposable> & Disposable) | null = null;
-      const stop = () => {
-        if (closed) return;
-        closed = true;
-        disposeQuietly(lease);
-        lease = null;
-        disposeQuietly(sub);
-      };
-      liveWatchers.set(threadId, stop);
-      try {
-        sub = manager.subscribe({
-          type: 'thread',
-          key: { hostId: 'local', threadId },
-          field: 'listState',
-          listener: (value: ThreadListState | null) => {
-            if (closed || disposed || gen !== generation || !value) return;
-            reconcileRequests(threadId, value.requests);
-          }
-        });
-        Promise.resolve(sub).then((resolved) => {
-          if (closed) disposeQuietly(resolved);
-          else lease = resolved;
-        }).catch(() => stopLiveWatch(threadId));
-      } catch {
-        stopLiveWatch(threadId);
-      }
-    };
-
-    managerCleanup.push(() => {
-      for (const threadId of [...liveWatchers.keys()]) stopLiveWatch(threadId);
-    });
-
-    const readThreadListState = (threadId: string): Promise<ThreadListState | null> =>
-      new Promise((resolve) => {
-        if (disposed || gen !== generation) { resolve(null); return; }
-        let settled = false;
-        let sub: (Promise<Disposable> & Disposable) | null = null;
-        let lease: Disposable | null = null;
-        const done = (value: ThreadListState | null) => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(readTimer);
-          disposeQuietly(lease);
-          disposeQuietly(sub);
-          resolve(value);
-        };
-        const readTimer = setTimeout(() => done(null), 2000);
-        try {
-          sub = manager.subscribe({
-            type: 'thread',
-            key: { hostId: 'local', threadId },
-            field: 'listState',
-            listener: (value: ThreadListState | null) => done(value ?? null)
-          });
-          Promise.resolve(sub).then((resolved) => {
-            if (settled) disposeQuietly(resolved);
-            else lease = resolved;
-          }).catch(() => done(null));
-        } catch {
-          done(null);
-        }
-      });
-
-    const syncThread = async (threadId: string): Promise<void> => {
-      if (!threadId || disposed || gen !== generation) return;
-      if (inFlight.has(threadId)) {
-        rerun.add(threadId);
-        return;
-      }
-      inFlight.add(threadId);
-      try {
-        const state = await readThreadListState(threadId);
-        if (disposed || gen !== generation || !state) return;
-        reconcileRequests(threadId, state.requests);
-      } finally {
-        inFlight.delete(threadId);
-        if (rerun.delete(threadId) && !disposed && gen === generation) {
-          void syncThread(threadId);
-        }
-      }
-    };
-
-    const resolveOne = (threadId: string | undefined, requestId: string | number | undefined) => {
-      if (requestId == null || disposed || gen !== generation) return;
-      const existing = trackedById.get(requestId);
-      const ownerThread = threadId ?? existing?.threadId;
-      trackedById.delete(requestId);
-      if (ownerThread) {
-        const set = trackedByThread.get(ownerThread);
-        set?.delete(requestId);
-        if (set && set.size === 0) {
-          trackedByThread.delete(ownerThread);
-          stopLiveWatch(ownerThread);
-        }
-      }
-      onEvent({
-        type: 'mcp-notification',
-        hostId: 'local',
-        method: 'serverRequest/resolved',
-        params: { ...(ownerThread ? { threadId: ownerThread } : {}), requestId }
-      });
-    };
-
-    // 1. Hydrate all threads with waiting flags and reconcile when flags change.
-    let initialDone = false;
-    trackSubscription(managerCleanup, manager.subscribe({
-      type: 'host',
-      key: { hostId: 'local' },
-      field: 'threadStatuses',
-      listener: (rows: ThreadStatusRow[] | null) => {
-        if (disposed || gen !== generation) return;
-        const candidates = new Set<string>(trackedByThread.keys());
-        for (const row of Array.isArray(rows) ? rows : []) {
-          if (typeof row?.conversationId === 'string' && row.conversationId &&
-              Array.isArray(row.threadRuntimeStatus?.activeFlags) &&
-              row.threadRuntimeStatus.activeFlags.length > 0) {
-            candidates.add(row.conversationId);
-          }
-        }
-        const tasks = [...candidates].map(id => syncThread(id));
-        if (!initialDone) {
-          initialDone = true;
-          void Promise.allSettled(tasks).finally(finishInitial);
-        }
-      }
-    }));
-
-    // 2. Real-time request & resolution events from Electron main process.
-    for (const eventName of ['approval-request', 'mcp-elicitation-request', 'user-input-request'] as const) {
-      trackSubscription(managerCleanup, manager.subscribe({
-        type: 'event',
-        key: { hostId: 'local' },
-        event: eventName,
-        listener: (payload: { conversationId?: string } | null) => {
-          if (typeof payload?.conversationId === 'string' && payload.conversationId) {
-            void syncThread(payload.conversationId);
-          }
-        }
-      }));
-    }
-
-    trackSubscription(managerCleanup, manager.subscribe({
-      type: 'event',
-      key: { hostId: 'local' },
-      event: 'approval-resolved',
-      listener: (payload: { conversationId?: string; requestId?: string | number } | null) => {
-        if (payload?.requestId != null) {
-          resolveOne(typeof payload.conversationId === 'string' ? payload.conversationId : undefined, payload.requestId);
-        }
-      }
-    }));
-
-    trackSubscription(managerCleanup, manager.subscribe({
-      type: 'event',
-      key: { hostId: 'local' },
-      event: 'turn-completed',
-      listener: (payload: { conversationId?: string } | null) => {
-        if (typeof payload?.conversationId === 'string' && trackedByThread.has(payload.conversationId)) {
-          void syncThread(payload.conversationId);
-        }
-      }
-    }));
-  };
-
-  trackSubscription(outerCleanup, managers.subscribe('local', (state) => {
-    if (disposed || gen !== generation) return;
-    if (state?.status === 'ready' && state.manager) {
-      attachManager(state.manager);
-    } else if (state && state.status !== 'ready') {
-      cleanupManager();
-    }
-  }));
-
-  return initialPromise;
-}
-
-window.__codexRemoteAppServerDispose = disposeSession;
-window.__codexRemoteSyncManagerRequests = syncManagerRequests;
-
-window.__codexRemoteAppServerRequest = async (payload) => {
-  const service = await getAppServer();
-  if (service) {
-    const gen = generation;
-    // Native results arrive via mcp-response. CDP only waits for dispatch.
-    void Promise.resolve().then(() => service.request({
-      hostId: payload.hostId,
-      request: payload.request,
-      ...(payload.priority !== undefined ? { priority: payload.priority } : {}),
-      ...(payload.source !== undefined ? { source: payload.source } : {}),
-      retainResponse: false
-    })).catch(error => {
-      invalidate(gen, error);
-      window.postMessage({ type: 'mcp-response', hostId: payload.hostId,
-        message: { id: payload.request.id, error: { message: String(error) } } }, window.location.origin);
-    });
-    return;
-  }
-  if (!window.electronBridge?.sendMessageFromView) {
-    throw new Error('Codex Desktop RPC bridge is unavailable.');
-  }
-  return window.electronBridge.sendMessageFromView(payload);
-};
-
-window.__codexRemoteAppServerRespond = async (payload) => {
-  const service = await getAppServer();
-  if (service) {
-    const gen = generation;
-    try {
-      const out = await service.respond({
-        hostId: payload.hostId,
-        ...(payload.threadId !== undefined ? { threadId: payload.threadId } : {}),
-        response: payload.response
-      });
-      window.__codexRemotePendingRequests?.delete(payload.response.id);
-      return out;
-    } catch (error) {
-      invalidate(gen, error);
-      throw error;
-    }
-  }
-  if (!window.electronBridge?.sendMessageFromView) {
-    throw new Error('Codex Desktop RPC bridge is unavailable.');
-  }
-  const out = await window.electronBridge.sendMessageFromView(payload);
-  window.__codexRemotePendingRequests?.delete(payload.response.id);
-  return out;
 };

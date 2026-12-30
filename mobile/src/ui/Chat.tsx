@@ -15,6 +15,7 @@ import { isCompactCommand } from '../codex-commands';
 import { PreviewComposerProvider } from './PreviewComposer';
 import { imageLimit } from '../codex-images';
 import { conversationKey } from '../conversation-ref';
+import { readChatHistoryCache, useChatHistoryCacheWriter } from '../history-cache';
 import { buildReferencedConversationsPrompt, flattenReferableConversations } from '../conversation-refs-prompt';
 import { gateway, uploadBrowserAttachmentFile, type UploadedFile } from '../gateway';
 import { ConversationRefSheet } from './ConversationRefSheet';
@@ -205,7 +206,13 @@ function Conversation({ chat, onSwitchConversation, actions, link, agents, threa
     const existing = new Set(chat.messages.slice(-30).map(message => message.key));
     return remaining.map(item => ({ ...item, existing }));
   }, [chat.messages, optimisticMessages]);
-  const displayMessages = useMemo(() => visible.length ? [...chat.messages, ...visible] : chat.messages, [chat.messages, visible]);
+  const cachedMessages = useMemo(
+    () => (!intro && !chat.messages.length && chat.loading ? readChatHistoryCache(chat.thread.ref) : undefined),
+    [intro, chat.messages.length, chat.loading, chat.thread.ref],
+  );
+  useChatHistoryCacheWriter(intro ? undefined : chat.thread.ref, Boolean(!intro && chat.ready && chat.messages.length > 0), chat.messages);
+  const baseMessages = chat.messages.length ? chat.messages : (cachedMessages ?? chat.messages);
+  const displayMessages = useMemo(() => visible.length ? [...baseMessages, ...visible] : baseMessages, [baseMessages, visible]);
   useEffect(() => {
     if (visible.length !== optimisticMessages.length) setOptimisticMessages(visible);
     const deadline = Math.min(...visible.map(item => item.expires ?? Infinity));
@@ -424,7 +431,8 @@ function Conversation({ chat, onSwitchConversation, actions, link, agents, threa
     const key = 'optimistic:' + ++nextId.current;
     const existing = new Set(chat.messages.slice(-30).map(message => message.key));
     const item = { key, kind: 'user' as const, text: label, matchText: text, withImages: !!images.length, at: Date.now(), existing };
-    if (chat.thread.agent !== 'codex' || !isCompactCommand(text, mode === 'interrupt' ? 'idle' : mode, imageIds.length)) {
+    // When externalEcho is wired (e.g. CodexEchoes keyed by clientUserMessageId), skip duplicate optimistic bubbles.
+    if (!chat.externalEcho && (chat.thread.agent !== 'codex' || !isCompactCommand(text, mode === 'interrupt' ? 'idle' : mode, imageIds.length))) {
       setOptimisticMessages(items => [...items, item]);
     }
     try {

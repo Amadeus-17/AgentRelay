@@ -590,3 +590,106 @@
   background: rgba(251, 191, 36, .12);
   color: #fde68a;
 }
+
+.dd-app .dd-code-block {
+  margin: .68em 0;
+  border-radius: 12px;
+  background: rgba(15, 23, 42, .55);
+  border: 1px solid var(--line);
+  overflow: hidden;
+}
+.dd-app .dd-code-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 32px;
+  padding: 4px 8px 4px 12px;
+  background: rgba(255, 255, 255, .04);
+  border-bottom: 1px solid var(--line);
+}
+.dd-app .dd-code-lang {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dd-app .dd-code-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+  min-height: 26px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+.dd-app .dd-code-copy:active { background: rgba(255, 255, 255, .08); color: var(--text); }
+.dd-app .dd-code-copy[data-copied] { color: var(--good); }
+.dd-app .dd-code-copy[data-failed] { color: var(--bad); }
+.dd-app .dd-md .dd-code-block pre {
+  margin: 0;
+  padding: 12px 14px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+.dd-message-delivery {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  margin-top: 4px;
+  font-size: 11px;
+  line-height: 1.3;
+  color: var(--muted);
+  opacity: .9;
+}
+.dd-message-delivery[data-state="accepted"],
+.dd-message-delivery[data-state="queued"] { color: var(--good); }
+.dd-message-delivery[data-state="failed"] { color: var(--bad); }
+.dd-message-delivery[data-state="uncertain"] { color: #fde68a; }
+.dd-message-delivery b {
+  display: inline-grid;
+  place-items: center;
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  background: var(--bad);
+  color: white;
+  font-size: 10px;
+}
+
+.dd-restore {
+  min-height: 100dvh;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+}
+.dd-restore-card {
+  width: min(360px, 100%);
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 20px;
+}
+.dd-restore-badge {
+  width: 40px;
+  height: 40px;
+  border-radius: 12px;
+  display: grid;
+  place-items: center;
+  background: rgba(251, 191, 36, .14);
+  color: #fde68a;
+}
+.dd-restore-card h1 { margin: 0; font-size: 18px; }
+.dd-restore-card p { margin: 0; font-size: 13.5px; line-height: 1.5; color: var(--muted); }

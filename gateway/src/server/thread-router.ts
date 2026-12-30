@@ -15,6 +15,7 @@ import type { ThreadHistoryCache } from './thread-history-cache.js';
 import { withReadDeadline } from './bootstrap.js';
 import { asyncRoute } from './http-route.js';
 import type { ContextWindowUsage } from '../shared/context-usage.js';
+import { assertLocalPath, FileAccessError } from './file-access.js';
 
 interface ThreadServices {
   latestContextUsage?: ReadonlyMap<string, ContextWindowUsage>;
@@ -26,11 +27,12 @@ interface ThreadServices {
   recordQuestions(threadId: string, items: unknown[], position?: QuestionPage): void;
   reportImageFailure(): void;
   config: { codexWorkdir: string };
-  historyCache?: Pick<ThreadHistoryCache, 'historyPage' | 'timingsPage' | 'prewarm' | 'trackForeground'>;
+  authorizeDirectory?: (directory: string) => Promise<unknown>;
+  historyCache?: Pick<ThreadHistoryCache, 'historyPage' | 'headPage' | 'timingsPage' | 'prewarm' | 'trackForeground'>;
 }
 
 export function threadRouter({ requireAuth, codexBridge, workspaceSnapshots,
-  pushNotifications, localImages, recordQuestions, reportImageFailure, config, historyCache, latestContextUsage }: ThreadServices) {
+  pushNotifications, localImages, recordQuestions, reportImageFailure, config, historyCache, latestContextUsage, authorizeDirectory }: ThreadServices) {
   const bridgeRequest = (method: import('../shared/protocol.js').ClientRpcMethod, params: unknown) =>
     codexBridge.request(method, params);
   const foreground = <T>(work: () => Promise<T>): Promise<T> =>
@@ -103,14 +105,18 @@ export function threadRouter({ requireAuth, codexBridge, workspaceSnapshots,
         res.status(400).json({ error: 'A single item anchor and turnId are required.' }); return;
       }
       const conversation = cursor !== null && direction === 'desc' && req.query.conversation === '1';
+      const isHeadPage = typeof item !== 'string' && !cursor && direction === 'desc';
       const result = await withReadDeadline(typeof item === 'string'
         ? readThreadHistoryFromItem(request, threadId, req.query.turnId as string, item, limit, direction)
         : historyCache && cursor && direction === 'desc'
         ? foreground(() => historyCache.historyPage(request, threadId, cursor,
             conversation ? Math.min(limit, 100) : limit, conversation))
+        : historyCache && isHeadPage && limit > 1
+        ? foreground(() => historyCache.headPage(request, threadId, limit))
         : conversation
         ? readConversationHistoryPage(request, threadId, cursor, Math.min(limit, 100))
         : readThreadHistoryPage(request, threadId, cursor, limit, direction));
+      if (historyCache && isHeadPage && limit >= 10) historyCache.prewarm(bridgeRequest, threadId, result.nextCursor);
       const position: QuestionPage = typeof item === 'string' || direction === 'asc' ? 'window' : cursor ? 'older' : 'current';
       recordQuestions(threadId, result.items.map(entry => entry.item), position);
       for (const entry of result.items) void localImages.remember(entry.item).catch(reportImageFailure);
@@ -149,15 +155,33 @@ export function threadRouter({ requireAuth, codexBridge, workspaceSnapshots,
     '/api/permissions',
     requireAuth,
     asyncRoute(async (req, res) => {
-      const cwd = typeof req.query.cwd === 'string' && req.query.cwd ? req.query.cwd : config.codexWorkdir;
+      const explicit = typeof req.query.cwd === 'string' && req.query.cwd ? req.query.cwd : undefined;
+      if (req.query.cwd !== undefined && explicit === undefined) {
+        res.status(400).json({ error: 'cwd is invalid.' });
+        return;
+      }
+      if (explicit) {
+        assertLocalPath(explicit);
+        if (authorizeDirectory) await authorizeDirectory(explicit);
+      }
+      const cwd = explicit ?? config.codexWorkdir;
       const profiles: PermissionProfile[] = [];
       let cursor: string | null = null;
+      const seen = new Set<string>();
+      let pages = 0;
       do {
         const result = await codexBridge.request('permissionProfile/list', { cwd, limit: 100, ...(cursor ? { cursor } : {}) }) as {
           data: PermissionProfile[]; nextCursor?: string | null;
         };
-        profiles.push(...result.data.filter((profile) => profile.allowed));
+        if (!Array.isArray(result.data) || result.data.length > 200) throw new Error('Invalid permission catalog.');
+        profiles.push(...result.data.filter(profile => profile.allowed === true && typeof profile.id === 'string' && profile.id.length <= 512)
+          .map(profile => ({ id: profile.id, allowed: true,
+            ...(typeof profile.description === 'string' ? { description: profile.description.slice(0, 4096) } : {}) })));
         cursor = result.nextCursor ?? null;
+        if (cursor && (++pages >= 20 || seen.has(cursor) || typeof cursor !== 'string' || cursor.length > 4096)) {
+          throw new Error('Permission catalog pagination limit reached.');
+        }
+        if (cursor) seen.add(cursor);
       } while (cursor);
       const result = await codexBridge.request('config/read', { cwd, includeLayers: false }) as {
         config: PermissionSettings & { model?: unknown; model_reasoning_effort?: unknown; service_tier?: unknown };

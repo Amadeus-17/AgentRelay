@@ -62,14 +62,14 @@ const makeFixture = async (t) => {
   return { config, cfg, rows, root, hook, queue, receipt, project, conversationId, below };
 };
 
-test('a hook recovers an abandoned bridge lock', async t => {
+test('a hook uses the OS-backed SQLite lock and ignores an abandoned legacy mkdir lock', async t => {
   const f = await makeFixture(t);
-  const lock = f.below('.bridge-lock');
-  await mkdir(lock);
+  const legacyLock = f.below('.bridge-lock');
+  await mkdir(legacyLock);
   const past = new Date(Date.now() - 30_000);
-  await utimes(lock, past, past);
+  await utimes(legacyLock, past, past);
   await f.hook('PreInvocation', { invocationNum: 0 });
-  assert.equal(existsSync(lock), false);
+  assert.equal(existsSync(f.below('.bridge-lock.sqlite')), true);
   assert.equal((await f.rows())[0].kind, 'started');
 });
 
