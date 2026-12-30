@@ -101,7 +101,8 @@ class _StubBridge extends WorkbenchBridge {
       const AppBrowseResponse(ok: false, cancelled: true);
 
   @override
-  Future<AppSaveBindingResponse> saveAppBinding(Map<String, dynamic> request) async =>
+  Future<AppSaveBindingResponse> saveAppBinding(
+          Map<String, dynamic> request) async =>
       const AppSaveBindingResponse(ok: false);
 
   @override
@@ -175,7 +176,8 @@ WorkbenchController _makeController({
   bool passwordConfigured = true,
   bool phoneLanReady = true,
 }) {
-  final controller = WorkbenchController(bridge: _StubBridge(), autoStart: false);
+  final controller =
+      WorkbenchController(bridge: _StubBridge(), autoStart: false);
   controller.gatewayOnline = online;
   controller.snapshot = WorkbenchSnapshot(
     ok: true,
@@ -203,6 +205,128 @@ Widget _wrap(Widget child) => MaterialApp(
     );
 
 void main() {
+  group('Gateway overview alignment', () {
+    Finder panel(String title) => find.byWidgetPredicate(
+          (widget) => widget is GatewayPanel && widget.title == title,
+          description: 'GatewayPanel $title',
+        );
+
+    WorkbenchController scenario(int count) {
+      final c = _makeController(providers: [
+        for (final agent in WorkbenchAgent.values)
+          {'agent': agent.name, 'status': 'ready', 'statusLabel': '已连接'},
+      ]);
+      c.networkConfig = const {
+        'revision': 1,
+        'lanEnabled': true,
+        'tailscaleEnabled': true,
+        'relayEnabled': true,
+        'preferred': 'lan',
+      };
+      c.snapshot = WorkbenchSnapshot(
+        ok: true,
+        generatedAt: '',
+        gateway: const WorkbenchGatewayInfo(
+          online: true,
+          phoneLanReady: true,
+          passwordConfigured: true,
+          lanUrls: ['https://192.168.1.10:4547'],
+          tailscaleUrls: ['https://100.64.0.2:4546'],
+          relayReady: true,
+          lastMobileReceiptAt: '2026-12-30T08:10:00Z',
+        ),
+        devices: List.generate(
+            count,
+            (i) => WorkbenchDeviceSummary.fromJson({
+                  'id': 'phone-$i',
+                  'name': count == 1
+                      ? 'AgentRelay · Android'
+                      : '办公室的测试手机 $i · ${'Android' * 8}',
+                  'platform': 'Android',
+                  'connected': true,
+                  'transport': '局域网',
+                })),
+        providers: c.snapshot!.providers,
+        tasks: const [],
+        partial: false,
+        warnings: const [],
+      );
+      return c;
+    }
+
+    testWidgets(
+        'equal columns and aligned row edges for zero, one or four devices',
+        (tester) async {
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      for (final count in [0, 1, 4]) {
+        final controller = scenario(count);
+        addTearDown(controller.dispose);
+        for (final width in [830.0, 912.0, 1054.0, 1256.0, 2334.0]) {
+          tester.view.physicalSize = Size(width, 960);
+          await tester
+              .pumpWidget(_wrap(GatewayOverview(controller: controller)));
+          await tester.pumpAndSettle();
+          expect(tester.takeException(), isNull);
+          final devices = tester.getRect(panel('已授权设备'));
+          final apps = tester.getRect(panel('应用状态'));
+          final network = tester.getRect(panel('网络入口'));
+          final maintenance = tester.getRect(panel('运行与维护'));
+          expect(devices.size, apps.size);
+          expect(devices.top, apps.top);
+          expect(network.size, maintenance.size);
+          expect(network.top, maintenance.top);
+          expect(network.bottom, maintenance.bottom);
+          expect(network.left, devices.left);
+          expect(maintenance.right, apps.right);
+          expect(apps.left - devices.right, 16);
+          expect(network.top - devices.bottom, 16);
+          for (final title in ['网络入口', '运行与维护']) {
+            expect(
+                find.descendant(
+                    of: panel(title), matching: find.byType(Divider)),
+                findsNWidgets(2));
+          }
+          double dividerY(String title) => tester
+              .getCenter(
+                find
+                    .descendant(
+                        of: panel(title), matching: find.byType(Divider))
+                    .last,
+              )
+              .dy;
+          expect(dividerY('网络入口'), closeTo(dividerY('运行与维护'), 0.1));
+        }
+      }
+    });
+
+    testWidgets('narrow view keeps every panel in a single scrollable column',
+        (tester) async {
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final controller = scenario(4);
+      addTearDown(controller.dispose);
+      for (final width in [720.0, 510.0, 352.0]) {
+        tester.view.physicalSize = Size(width, 760);
+        await tester.pumpWidget(_wrap(GatewayOverview(controller: controller)));
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        final panels = ['已授权设备', '网络入口', '应用状态', '运行与维护']
+            .map((title) => tester.getRect(panel(title)))
+            .toList();
+        for (var i = 1; i < panels.length; i++) {
+          expect(panels[i].left, panels.first.left);
+          expect(panels[i].right, panels.first.right);
+          expect(panels[i].top - panels[i - 1].bottom, closeTo(16, 0.1));
+        }
+        await tester.ensureVisible(find.text('最近消息回执'));
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        expect(tester.getCenter(find.text('最近消息回执')).dy, lessThan(760));
+      }
+    });
+  });
+
   testWidgets(
       'passive Claude starting ("已配置，连接待核实") hides top warning banner and renders neutral "已配置 · 按需连接"',
       (tester) async {
@@ -290,7 +414,8 @@ void main() {
     await tester.pumpWidget(_wrap(GatewayOverview(controller: controller)));
     await tester.pumpAndSettle();
 
-    expect(find.byKey(const ValueKey('overview-warning-banner')), findsOneWidget);
+    expect(
+        find.byKey(const ValueKey('overview-warning-banner')), findsOneWidget);
     expect(find.text('部分应用尚未就绪，请查看应用状态。'), findsOneWidget);
     final claudeLine = tester.widget<StatusLine>(
         find.byKey(const ValueKey('overview-provider-claude')));
@@ -315,7 +440,8 @@ void main() {
     await tester.pumpWidget(_wrap(GatewayOverview(controller: controller)));
     await tester.pumpAndSettle();
 
-    expect(find.byKey(const ValueKey('overview-warning-banner')), findsOneWidget);
+    expect(
+        find.byKey(const ValueKey('overview-warning-banner')), findsOneWidget);
     expect(find.text('部分应用尚未就绪，请查看应用状态。'), findsOneWidget);
     expect(
       tester
@@ -344,8 +470,7 @@ void main() {
       {'agent': 'codex', 'status': 'ready', 'statusLabel': '已连接'},
     ];
 
-    final cOffline =
-        _makeController(providers: readyProviders, online: false);
+    final cOffline = _makeController(providers: readyProviders, online: false);
     addTearDown(cOffline.dispose);
     await tester.pumpWidget(_wrap(GatewayOverview(controller: cOffline)));
     await tester.pumpAndSettle();

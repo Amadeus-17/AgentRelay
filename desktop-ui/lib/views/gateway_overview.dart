@@ -10,7 +10,8 @@ import 'pair_phone_dialog.dart';
 /// Describes which routes are permitted by the PC network policy, explicitly
 /// distinguishing "auto" preference when only a subset of routes is enabled
 /// (e.g. "自动 · 仅自建中继已启用").
-String describeAllowedRoutes(Map<String, dynamic>? networkConfig) {
+String describeAllowedRoutes(Map<String, dynamic>? networkConfig,
+    {bool compact = false}) {
   if (networkConfig == null) return '待核实';
   final lan = networkConfig['lanEnabled'] == true;
   final ts = networkConfig['tailscaleEnabled'] == true;
@@ -31,6 +32,7 @@ String describeAllowedRoutes(Map<String, dynamic>? networkConfig) {
   if (enabled.length == 1) {
     return '$prefLabel · 仅${enabled.single}已启用';
   }
+  if (compact) return '$prefLabel · ${enabled.length} 条线路';
   return '$prefLabel · ${enabled.join(' / ')}';
 }
 
@@ -39,11 +41,15 @@ String describeAllowedRoutes(Map<String, dynamic>? networkConfig) {
   WorkbenchGatewayInfo gw,
   Map<String, dynamic>? networkConfig, {
   required bool online,
+  bool compact = false,
 }) {
   if (!online) return (label: '待核实', good: null);
-  final lanEnabled = networkConfig == null ? true : networkConfig['lanEnabled'] == true;
-  final tsEnabled = networkConfig == null ? true : networkConfig['tailscaleEnabled'] == true;
-  final relayEnabled = networkConfig == null ? false : networkConfig['relayEnabled'] == true;
+  final lanEnabled =
+      networkConfig == null ? true : networkConfig['lanEnabled'] == true;
+  final tsEnabled =
+      networkConfig == null ? true : networkConfig['tailscaleEnabled'] == true;
+  final relayEnabled =
+      networkConfig == null ? false : networkConfig['relayEnabled'] == true;
   if (!lanEnabled && !tsEnabled && !relayEnabled) {
     return (label: '已关闭（仅本机访问）', good: null);
   }
@@ -53,6 +59,7 @@ String describeAllowedRoutes(Map<String, dynamic>? networkConfig) {
     if (relayEnabled && gw.relayReady) '自建中继',
   ];
   if (readyList.isNotEmpty) {
+    if (compact) return (label: '${readyList.length} 条已就绪', good: true);
     return (label: '已就绪 · ${readyList.join(' / ')}', good: true);
   }
   return (label: '未就绪', good: false);
@@ -298,37 +305,62 @@ class GatewayPanel extends StatelessWidget {
       {super.key,
       required this.title,
       required this.children,
+      this.details = const [],
       this.onTap,
       this.link});
   final String title;
   final String? link;
   final VoidCallback? onTap;
   final List<Widget> children;
+  final List<Widget> details;
+
   @override
   Widget build(BuildContext context) => GlassSurface(
       borderRadius: AppShape.radiusXl,
-      padding: const EdgeInsets.fromLTRB(20, 14, 20, 14),
-      child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-        Row(children: [
-          Expanded(
-              child: Text(title,
-                  style: Theme.of(context)
-                      .textTheme
-                      .titleMedium
-                      ?.copyWith(fontWeight: FontWeight.w700))),
-          if (onTap != null)
-            TextButton(onPressed: onTap, child: Text(link ?? '管理'))
-          else
-            const SizedBox(height: 38)
-        ]),
-        const Divider(height: 14),
-        ...children
-      ]));
+      padding: const EdgeInsets.fromLTRB(20, 12, 20, 12),
+      child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(children: [
+              Expanded(
+                  child: Text(title,
+                      style: Theme.of(context)
+                          .textTheme
+                          .titleMedium
+                          ?.copyWith(fontWeight: FontWeight.w700))),
+              if (onTap != null)
+                TextButton(
+                    style: TextButton.styleFrom(
+                      alignment: Alignment.centerRight,
+                      padding: const EdgeInsets.only(left: 12),
+                    ),
+                    onPressed: onTap,
+                    child: Text(link ?? '管理'))
+              else
+                const SizedBox(height: 38)
+            ]),
+            const Divider(height: 14),
+            if (details.isNotEmpty) ...[
+              ...children,
+              const Divider(height: 12),
+            ],
+            // The table stretches each card to its row. Share any spare height
+            // between the items; a stacked card simply uses its natural height.
+            Flexible(
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: details.isEmpty ? children : details,
+              ),
+            ),
+          ]));
 }
 
 class StatusLine extends StatelessWidget {
   final Widget icon;
   final String title, status;
+  final String? compactStatus;
   final String? subtitle;
   final bool? good;
   const StatusLine(
@@ -336,6 +368,7 @@ class StatusLine extends StatelessWidget {
       required this.icon,
       required this.title,
       required this.status,
+      this.compactStatus,
       this.subtitle,
       this.good});
   @override
@@ -346,9 +379,53 @@ class StatusLine extends StatelessWidget {
         : good!
             ? c.success
             : c.warning;
+    final label = Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(title,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: theme.textTheme.bodyMedium
+                ?.copyWith(fontWeight: FontWeight.w600)),
+        if (subtitle != null) ...[
+          const SizedBox(height: 3),
+          Text(subtitle!,
+              style:
+                  theme.textTheme.bodySmall?.copyWith(color: c.textTertiary)),
+        ],
+      ],
+    );
     return Padding(
-        padding: const EdgeInsets.symmetric(vertical: 10),
-        child: Row(children: [
+      padding: const EdgeInsets.symmetric(vertical: 8),
+      child: LayoutBuilder(builder: (context, box) {
+        final stack = box.maxWidth < 320;
+        final valueStyle = theme.textTheme.bodySmall
+            ?.copyWith(color: color, fontWeight: FontWeight.w600);
+        final statusWidth = box.maxWidth * (subtitle == null ? .64 : .46);
+        var text = status;
+        if (!stack && compactStatus != null && status != compactStatus) {
+          final painter = TextPainter(
+            text: TextSpan(text: status, style: valueStyle),
+            maxLines: 1,
+            textDirection: Directionality.of(context),
+            textScaler: MediaQuery.textScalerOf(context),
+          )..layout(maxWidth: statusWidth - 14);
+          if (painter.didExceedMaxLines) text = compactStatus!;
+          painter.dispose();
+        }
+        final labelText = Text(text,
+            textAlign: stack ? TextAlign.start : TextAlign.end,
+            style: valueStyle);
+        final value = Row(mainAxisSize: MainAxisSize.min, children: [
+          StatusDot(color: color, size: 7),
+          const SizedBox(width: 7),
+          Flexible(
+              child: text == status
+                  ? labelText
+                  : Tooltip(message: status, child: labelText)),
+        ]);
+        return Row(children: [
           SizedBox(
               width: 28,
               child: Align(
@@ -356,32 +433,22 @@ class StatusLine extends StatelessWidget {
                   child: IconTheme(
                       data: IconThemeData(size: 19, color: c.textTertiary),
                       child: icon))),
-          Expanded(
-              flex: 3,
-              child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(title,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: theme.textTheme.bodyMedium
-                            ?.copyWith(fontWeight: FontWeight.w600)),
-                    if (subtitle != null)
-                      Padding(
-                          padding: const EdgeInsets.only(top: 3),
-                          child: Text(subtitle!,
-                              style: theme.textTheme.bodySmall
-                                  ?.copyWith(color: c.textTertiary)))
-                  ])),
-          const SizedBox(width: 10),
-          StatusDot(color: color, size: 7),
-          const SizedBox(width: 7),
-          Flexible(
-              flex: 2,
-              child: Text(status,
-                  style: theme.textTheme.bodySmall
-                      ?.copyWith(color: color, fontWeight: FontWeight.w600))),
-        ]));
+          if (stack)
+            Expanded(
+                child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [label, const SizedBox(height: 4), value],
+            ))
+          else ...[
+            Expanded(child: label),
+            const SizedBox(width: 12),
+            ConstrainedBox(
+                constraints: BoxConstraints(maxWidth: statusWidth),
+                child: value),
+          ],
+        ]);
+      }),
+    );
   }
 }
 
@@ -447,16 +514,6 @@ class GatewayOverview extends StatelessWidget {
                         ?.copyWith(fontWeight: FontWeight.w700))
               ]))
         ]);
-    Widget columns(Widget a, Widget b) => LayoutBuilder(
-        builder: (_, box) => box.maxWidth < 690
-            ? Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [a, const SizedBox(height: 16), b])
-            : Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                Expanded(flex: 11, child: a),
-                const SizedBox(width: 18),
-                Expanded(flex: 10, child: b)
-              ]));
     Widget route(String name, bool ready, bool disabled, IconData icon) =>
         StatusLine(
             icon: Icon(icon),
@@ -469,6 +526,164 @@ class GatewayOverview extends StatelessWidget {
                         ? '已就绪'
                         : '未就绪',
             good: online && !disabled ? ready : null);
+    final allowedText = describeAllowedRoutes(c.networkConfig);
+    final readiness =
+        describeEntryReadiness(gw, c.networkConfig, online: online);
+    final mobileRoute = describeActiveMobileRoutes(devices, online: online);
+    final timing =
+        extractRelayTimingSummary(c.relayNodes, gw.lastMobileReceiptAt);
+    final devicePanel = GatewayPanel(
+        title: '已授权设备',
+        link: '全部设备',
+        onTap: () => c.setSection(DesktopSection.devices),
+        children: [
+          if (devices.isEmpty)
+            Padding(
+                padding: const EdgeInsets.symmetric(vertical: 18),
+                child: Text(!online ? '正在等待设备状态' : '还没有设备，点击右上角配对手机。')),
+          for (final d in devices.take(4))
+            StatusLine(
+                icon: Icon(
+                    d.platform == '浏览器' ? Icons.language : Icons.phone_android),
+                title: display(d),
+                subtitle: !online || !d.connectionKnown
+                    ? '状态待核实'
+                    : d.connected
+                        ? (d.routeLabel.isEmpty ? '连接已建立' : d.routeLabel)
+                        : d.lastSeenAt == null
+                            ? '暂无活动记录'
+                            : '最近活动 ${formatRelativeTime(d.lastSeenAt)}',
+                status: d.access == 'paused'
+                    ? '已暂停'
+                    : !online || !d.connectionKnown
+                        ? '未知'
+                        : d.connected
+                            ? '在线'
+                            : '离线',
+                good: online && d.connected && d.connectionKnown ? true : null)
+        ]);
+    final appPanel = GatewayPanel(
+        title: '应用状态',
+        link: '应用与路径',
+        onTap: () => c.setSection(DesktopSection.apps),
+        children: [
+          for (final a in WorkbenchAgent.values)
+            Builder(builder: (context) {
+              final p = providers.where((p) => p.agent == a).firstOrNull;
+              final status = !online || p == null
+                  ? '待核实'
+                  : healthy(p)
+                      ? '已就绪'
+                      : (p.status == 'starting' && p.statusLabel == '已配置，连接待核实')
+                          ? '已配置 · 按需连接'
+                          : p.statusLabel;
+              final bool? good = !online || p == null
+                  ? null
+                  : healthy(p)
+                      ? true
+                      : (p.status == 'starting' ||
+                              p.status == 'restarting' ||
+                              p.status == 'unconfigured')
+                          ? null
+                          : (p.status == 'offline' || p.status == 'error')
+                              ? false
+                              : null;
+              return StatusLine(
+                  key: ValueKey('overview-provider-${a.name}'),
+                  icon: AssistantMiniIcon(agent: a, size: 20),
+                  title: a.label,
+                  status: status,
+                  good: good);
+            })
+        ]);
+    final networkPanel = GatewayPanel(
+        title: '网络入口',
+        link: '配置连接',
+        onTap: () => c.setSection(DesktopSection.network),
+        children: [
+          StatusLine(
+            key: const ValueKey('overview-allowed-routes'),
+            icon: const Icon(Icons.alt_route_rounded),
+            title: '允许的线路',
+            status: allowedText,
+            compactStatus:
+                describeAllowedRoutes(c.networkConfig, compact: true),
+          ),
+          StatusLine(
+            key: const ValueKey('overview-entry-readiness'),
+            icon: const Icon(Icons.verified_outlined),
+            title: '入口是否就绪',
+            status: readiness.label,
+            compactStatus: describeEntryReadiness(gw, c.networkConfig,
+                    online: online, compact: true)
+                .label,
+            good: readiness.good,
+          ),
+        ],
+        details: [
+          StatusLine(
+            key: const ValueKey('overview-active-mobile-route'),
+            icon: const Icon(Icons.smartphone_rounded),
+            title: '手机正在使用的线路',
+            status: mobileRoute.label,
+            good: mobileRoute.good,
+          ),
+          route('局域网直连', gw.lanUrls.isNotEmpty,
+              c.networkConfig?['lanEnabled'] == false, Icons.lan_outlined),
+          route(
+              'Tailscale',
+              gw.tailscaleUrls.isNotEmpty,
+              c.networkConfig?['tailscaleEnabled'] == false,
+              Icons.hub_outlined),
+          route('自建中继', gw.relayReady, c.networkConfig?['relayEnabled'] != true,
+              Icons.cloud_sync_outlined),
+        ]);
+    final maintenancePanel = GatewayPanel(
+        title: '运行与维护',
+        link: '查看监控',
+        onTap: () => c.setSection(DesktopSection.monitor),
+        children: [
+          StatusLine(
+              icon: const Icon(Icons.verified_user_outlined),
+              title: '访问密码',
+              status: !online
+                  ? '待核实'
+                  : gw.passwordConfigured
+                      ? '已配置'
+                      : '未配置',
+              good: online ? gw.passwordConfigured : null),
+          StatusLine(
+              icon: const Icon(Icons.swap_vert_rounded),
+              title: '活跃连接',
+              status: online && gw.connections != null
+                  ? '${gw.connections!.total} 条'
+                  : '—'),
+        ],
+        details: [
+          StatusLine(
+            key: const ValueKey('overview-timing-connect'),
+            icon: const Icon(Icons.bolt_outlined),
+            title: '控制建连耗时',
+            subtitle: '电脑到中继节点的控制通道建连',
+            status: online ? formatDurationMsOrDash(timing.connectMs) : '—',
+          ),
+          StatusLine(
+            key: const ValueKey('overview-timing-verify'),
+            icon: const Icon(Icons.fact_check_outlined),
+            title: '完整验证总耗时',
+            subtitle: '包含外层 TLS、内层网关与吊销校验',
+            status: online ? formatDurationMsOrDash(timing.verifyTotalMs) : '—',
+          ),
+          StatusLine(
+            key: const ValueKey('overview-timing-receipt'),
+            icon: const Icon(Icons.mark_chat_read_outlined),
+            title: '最近消息回执',
+            subtitle: '手机实际业务写操作确认时间',
+            status: online && timing.mobileReceiptAt != null
+                ? formatExactDateTime(timing.mobileReceiptAt)
+                : '—',
+          ),
+        ]);
     return GatewayPage(
         title: '网关概览',
         subtitle: [
@@ -490,7 +705,7 @@ class GatewayOverview extends StatelessWidget {
         children: [
           GlassSurface(
               borderRadius: AppShape.radiusXl,
-              padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 22),
+              padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 20),
               child: LayoutBuilder(builder: (context, box) {
                 final list = [
                   metric(
@@ -565,208 +780,38 @@ class GatewayOverview extends StatelessWidget {
                           child: const Text('查看详情'))
                     ]))),
           ],
-          const SizedBox(height: 18),
-          columns(
-              Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-                GatewayPanel(
-                    title: '已授权设备',
-                    link: '全部设备',
-                    onTap: () => c.setSection(DesktopSection.devices),
-                    children: [
-                      if (devices.isEmpty)
-                        Padding(
-                            padding: const EdgeInsets.symmetric(vertical: 18),
-                            child: Text(
-                                !online ? '正在等待设备状态' : '还没有设备，点击右上角配对手机。')),
-                      for (final d in devices.take(4))
-                        StatusLine(
-                            icon: Icon(d.platform == '浏览器'
-                                ? Icons.language
-                                : Icons.phone_android),
-                            title: display(d),
-                            subtitle: !online || !d.connectionKnown
-                                ? '状态待核实'
-                                : d.connected
-                                    ? (d.routeLabel.isEmpty
-                                        ? '连接已建立'
-                                        : d.routeLabel)
-                                    : d.lastSeenAt == null
-                                        ? '暂无活动记录'
-                                        : '最近活动 ${formatRelativeTime(d.lastSeenAt)}',
-                            status: d.access == 'paused'
-                                ? '已暂停'
-                                : !online || !d.connectionKnown
-                                    ? '未知'
-                                    : d.connected
-                                        ? '在线'
-                                        : '离线',
-                            good: online && d.connected && d.connectionKnown
-                                ? true
-                                : null)
-                    ]),
-                const SizedBox(height: 16),
-                GatewayPanel(
-                    title: '网络入口',
-                    link: '配置连接',
-                    onTap: () => c.setSection(DesktopSection.network),
-                    children: [
-                      Builder(builder: (context) {
-                        final allowedText =
-                            describeAllowedRoutes(c.networkConfig);
-                        final readiness = describeEntryReadiness(
-                            gw, c.networkConfig,
-                            online: online);
-                        final mobileRoute = describeActiveMobileRoutes(
-                            devices,
-                            online: online);
-                        return Column(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            StatusLine(
-                              key: const ValueKey('overview-allowed-routes'),
-                              icon: const Icon(Icons.alt_route_rounded),
-                              title: '允许的线路',
-                              status: allowedText,
-                              good: online && c.networkConfig != null
-                                  ? null
-                                  : null,
-                            ),
-                            StatusLine(
-                              key: const ValueKey('overview-entry-readiness'),
-                              icon: const Icon(Icons.verified_outlined),
-                              title: '入口是否就绪',
-                              status: readiness.label,
-                              good: readiness.good,
-                            ),
-                            StatusLine(
-                              key: const ValueKey(
-                                  'overview-active-mobile-route'),
-                              icon: const Icon(Icons.smartphone_rounded),
-                              title: '手机正在使用的线路',
-                              status: mobileRoute.label,
-                              good: mobileRoute.good,
-                            ),
-                            const Divider(height: 12),
-                          ],
-                        );
-                      }),
-                      route(
-                          '局域网直连',
-                          gw.lanUrls.isNotEmpty,
-                          c.networkConfig?['lanEnabled'] == false,
-                          Icons.lan_outlined),
-                      route(
-                          'Tailscale',
-                          gw.tailscaleUrls.isNotEmpty,
-                          c.networkConfig?['tailscaleEnabled'] == false,
-                          Icons.hub_outlined),
-                      route(
-                          '自建中继',
-                          gw.relayReady,
-                          c.networkConfig?['relayEnabled'] != true,
-                          Icons.cloud_sync_outlined),
-                    ]),
-              ]),
-              Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-                GatewayPanel(
-                    title: '应用状态',
-                    link: '应用与路径',
-                    onTap: () => c.setSection(DesktopSection.apps),
-                    children: [
-                      for (final a in WorkbenchAgent.values)
-                        Builder(builder: (context) {
-                          final p =
-                              providers.where((p) => p.agent == a).firstOrNull;
-                          final status = !online || p == null
-                              ? '待核实'
-                              : healthy(p)
-                                  ? '已就绪'
-                                  : (p.status == 'starting' &&
-                                          p.statusLabel == '已配置，连接待核实')
-                                      ? '已配置 · 按需连接'
-                                      : p.statusLabel;
-                          final bool? good = !online || p == null
-                              ? null
-                              : healthy(p)
-                                  ? true
-                                  : (p.status == 'starting' ||
-                                          p.status == 'restarting' ||
-                                          p.status == 'unconfigured')
-                                      ? null
-                                      : (p.status == 'offline' ||
-                                              p.status == 'error')
-                                          ? false
-                                          : null;
-                          return StatusLine(
-                              key: ValueKey('overview-provider-${a.name}'),
-                              icon: AssistantMiniIcon(agent: a, size: 20),
-                              title: a.label,
-                              status: status,
-                              good: good);
-                        })
-                    ]),
-                const SizedBox(height: 16),
-                GatewayPanel(
-                    title: '运行与维护',
-                    link: '查看监控',
-                    onTap: () => c.setSection(DesktopSection.monitor),
-                    children: [
-                      StatusLine(
-                          icon: const Icon(Icons.verified_user_outlined),
-                          title: '访问密码',
-                          status: !online
-                              ? '待核实'
-                              : gw.passwordConfigured
-                                  ? '已配置'
-                                  : '未配置',
-                          good: online ? gw.passwordConfigured : null),
-                      StatusLine(
-                          icon: const Icon(Icons.swap_vert_rounded),
-                          title: '活跃连接',
-                          status: online && gw.connections != null
-                              ? '${gw.connections!.total} 条'
-                              : '—'),
-                      Builder(builder: (context) {
-                        final timing = extractRelayTimingSummary(
-                          c.relayNodes,
-                          gw.lastMobileReceiptAt,
-                        );
-                        return Column(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            const Divider(height: 12),
-                            StatusLine(
-                              key: const ValueKey('overview-timing-connect'),
-                              icon: const Icon(Icons.bolt_outlined),
-                              title: '控制建连耗时',
-                              subtitle: '电脑到中继节点的控制通道建连',
-                              status: online
-                                  ? formatDurationMsOrDash(timing.connectMs)
-                                  : '—',
-                            ),
-                            StatusLine(
-                              key: const ValueKey('overview-timing-verify'),
-                              icon: const Icon(Icons.fact_check_outlined),
-                              title: '完整验证总耗时',
-                              subtitle: '包含外层 TLS、内层网关与吊销校验',
-                              status: online
-                                  ? formatDurationMsOrDash(timing.verifyTotalMs)
-                                  : '—',
-                            ),
-                            StatusLine(
-                              key: const ValueKey('overview-timing-receipt'),
-                              icon: const Icon(Icons.mark_chat_read_outlined),
-                              title: '最近消息回执',
-                              subtitle: '手机实际业务写操作确认时间',
-                              status: online && timing.mobileReceiptAt != null
-                                  ? formatExactDateTime(timing.mobileReceiptAt)
-                                  : '—',
-                            ),
-                          ],
-                        );
-                      }),
-                    ]),
-              ]))
+          const SizedBox(height: 16),
+          LayoutBuilder(builder: (context, box) {
+            const gap = 16.0;
+            if (box.maxWidth < 760) {
+              return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    devicePanel,
+                    const SizedBox(height: gap),
+                    networkPanel,
+                    const SizedBox(height: gap),
+                    appPanel,
+                    const SizedBox(height: gap),
+                    maintenancePanel,
+                  ]);
+            }
+            // Let each pair size to the taller card. Position the pairs in
+            // a Column so Flutter Web also reports correct button bounds.
+            Widget pair(Widget left, Widget right) => Table(
+                  defaultVerticalAlignment:
+                      TableCellVerticalAlignment.intrinsicHeight,
+                  columnWidths: const {1: FixedColumnWidth(gap)},
+                  children: [
+                    TableRow(children: [left, const SizedBox(), right]),
+                  ],
+                );
+            return Column(children: [
+              pair(devicePanel, appPanel),
+              const SizedBox(height: gap),
+              pair(networkPanel, maintenancePanel),
+            ]);
+          }),
         ]);
   }
 }

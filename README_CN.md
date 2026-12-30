@@ -8,20 +8,22 @@
 
 打开电脑上已有的会话，跟进运行进度、补充指令、处理审批。管家 V3 可以跨会话查进展，把需要你决定的事放在一起。电脑和手机支持局域网、Tailscale 或自建双层端到端加密中继（`AR-RELAY/1`）连接，无需固定客户端公网 IP，也无需依赖项目方代转服务器。
 
-[![Release](https://img.shields.io/badge/Release-v0.8.2-6D5BD0?style=for-the-badge&logo=github)](https://github.com/QianLei31/AgentRelay/releases/tag/v0.8.2)
+[![Release](https://img.shields.io/badge/Release-v0.8.3-6D5BD0?style=for-the-badge&logo=github)](https://github.com/QianLei31/AgentRelay/releases/tag/v0.8.3)
 [![Platform](https://img.shields.io/badge/Windows%20%E2%86%94%20Android-LAN%20%2F%20Tailscale%20%2F%20%E8%87%AA%E5%BB%BA%E4%B8%AD%E7%BB%A7-2563EB?style=for-the-badge)](#系统架构与安全设计)
 [![Agents](https://img.shields.io/badge/Codex%20%7C%20Antigravity%20%7C%20Claude-%E7%BB%9F%E4%B8%80%E6%8E%A5%E5%8A%9B-10B981?style=for-the-badge)](#多智能体能力矩阵)
 [![Core MIT](https://img.shields.io/badge/Core-MIT-F59E0B?style=for-the-badge)](LICENSE) [![Desktop UI AGPL](https://img.shields.io/badge/Desktop_UI-AGPL_3.0-4064AF?style=for-the-badge)](desktop-ui/LICENSE)
 
-[**English**](README.md) · [**简体中文**](README_CN.md) · [**下载安卓和 Windows 0.8.2**](https://github.com/QianLei31/AgentRelay/releases/tag/v0.8.2) · [**自建加密中继指南**](relay/README.md) · [**Claude CLI 接入说明**](docs/CLAUDE-CLI.md)
+[**English**](README.md) · [**简体中文**](README_CN.md) · [**下载安卓和 Windows 0.8.3**](https://github.com/QianLei31/AgentRelay/releases/tag/v0.8.3) · [**自建加密中继指南**](relay/README.md) · [**Claude CLI 接入说明**](docs/CLAUDE-CLI.md)
 
 </div>
 
-## 0.8.2 有什么新变化
+## 0.8.3 有什么新变化
 
-[安卓 APK](https://github.com/QianLei31/AgentRelay/releases/download/v0.8.2/AgentRelay-Android-0.8.2.apk) · [Windows x64 安装包](https://github.com/QianLei31/AgentRelay/releases/download/v0.8.2/AgentRelay-Windows-0.8.2-x64.exe) · [校验文件](https://github.com/QianLei31/AgentRelay/releases/tag/v0.8.2) · [验证记录](docs/validation/0.8.2.md)
+[安卓 APK](https://github.com/QianLei31/AgentRelay/releases/download/v0.8.3/AgentRelay-Android-0.8.3.apk) · [Windows x64 安装包](https://github.com/QianLei31/AgentRelay/releases/download/v0.8.3/AgentRelay-Windows-0.8.3-x64.exe) · [校验文件](https://github.com/QianLei31/AgentRelay/releases/tag/v0.8.3) · [验证记录](docs/validation/0.8.3.md)
 
-已安装 0.7.8、0.8.0 或 0.8.1 的用户可直接覆盖升级，无需卸载。建议同步更新电脑端与安卓端，以启用自建加密中继及新版选路和重连策略。升级网关期间，在线手机会短暂重连。
+**0.8.3** 修复 Windows 网关概览页的双列卡片错位、右侧状态列对齐及不同窗口宽度下的换行排版；安卓端无功能变化，仅同步版本号至 `0.8.3`（`versionCode 111`）。已安装 `0.7.8`–`0.8.2` 的用户可直接覆盖升级，无需卸载（已装 `0.8.2` 的安卓端亦可继续正常连接）。升级 Windows 网关期间，在线手机会短暂重连。
+
+`0.8.2` 引入并在 `0.8.3` 中继续提供的核心连接能力：
 
 | 想做什么 | 操作 |
 |---|---|
@@ -112,9 +114,9 @@ flowchart LR
 - **Claude Desktop / Claude Code CLI**（可选）：支持 Claude 桌面直连与 Windows 原生 / WSL CLI 模式（安装包已内置 Linux Node 运行时，沿用用户原有 CLI 登录态），详见 [Claude 接入说明](docs/CLAUDE-CLI.md)。
 
 ### 2. 下载安装
-1. 前往 [**GitHub Releases (v0.8.2)**](https://github.com/QianLei31/AgentRelay/releases/tag/v0.8.2) 下载：
-   - Windows 网关与托盘安装包：`AgentRelay-Windows-0.8.2-x64.exe`
-   - Android 手机客户端：`AgentRelay-Android-0.8.2.apk`
+1. 前往 [**GitHub Releases (v0.8.3)**](https://github.com/QianLei31/AgentRelay/releases/tag/v0.8.3) 下载：
+   - Windows 网关与托盘安装包：`AgentRelay-Windows-0.8.3-x64.exe`
+   - Android 手机客户端：`AgentRelay-Android-0.8.3.apk`
 2. 启动 Windows 版，进入 **设备管理 → 配对手机**。首次使用先按提示在本机设置 AgentRelay 访问密码。已解锁电脑上的正式工作台可以直接管理授权，[网页版](http://127.0.0.1:4545/deskduo) 仍需登录。
 3. 手机打开 **AgentRelay**，点击 **「扫码配对」**。手机会记住可用的局域网、Tailscale 与自建中继线路。切换网络后可能需要短暂重连。
 
@@ -123,8 +125,8 @@ flowchart LR
 **核对下载文件**　从同一版 Release 下载对应的 `.sha256` 文件。在下载目录运行下面的命令，把显示的 SHA-256 与校验文件的首列比对。
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\AgentRelay-Android-0.8.2.apk
-Get-FileHash -Algorithm SHA256 .\AgentRelay-Windows-0.8.2-x64.exe
+Get-FileHash -Algorithm SHA256 .\AgentRelay-Android-0.8.3.apk
+Get-FileHash -Algorithm SHA256 .\AgentRelay-Windows-0.8.3-x64.exe
 ```
 
 [历次更新及验证](docs/validation/) · [全部版本](https://github.com/QianLei31/AgentRelay/releases)
@@ -134,7 +136,7 @@ Get-FileHash -Algorithm SHA256 .\AgentRelay-Windows-0.8.2-x64.exe
 ### 构建依赖
 - **Node.js 24** 与 `npm`
 - **Android 端**：JDK 21 + Android SDK（`compileSdk 35`，Build-Tools ≥ 34.0.0），详细版本见 [`mobile/VERSIONS.md`](mobile/VERSIONS.md)
-- **Windows 安装包**：NSIS（`makensis.exe`）、已启用 Web 的 Flutter SDK 和 WebView2 SDK。构建前安装依赖，参见 [构建和验证记录](docs/validation/0.8.2.md)。
+- **Windows 安装包**：NSIS（`makensis.exe`）、已启用 Web 的 Flutter SDK 和 WebView2 SDK。构建前安装依赖，参见 [构建和验证记录](docs/validation/0.8.3.md)。
 - **可选自建中继**：仅需 Python 3.11+ 标准库（`--init-config` 初始化证书需系统 `openssl`）。
 
 ### 1. 启动 Windows 网关（开发模式）

@@ -8,20 +8,22 @@
 
 Follow Codex, Antigravity and Claude as they work. Open an existing conversation, steer a running task or review an approval. RelayButler V3 brings progress and pending decisions from multiple projects into one view. Connect over your LAN, Tailscale, or your own self-hosted end-to-end encrypted relay (`AR-RELAY/1`) without static client IPs or project-operated servers.
 
-[![Release](https://img.shields.io/badge/Release-v0.8.2-6D5BD0?style=for-the-badge&logo=github)](https://github.com/QianLei31/AgentRelay/releases/tag/v0.8.2)
+[![Release](https://img.shields.io/badge/Release-v0.8.3-6D5BD0?style=for-the-badge&logo=github)](https://github.com/QianLei31/AgentRelay/releases/tag/v0.8.3)
 [![Platform](https://img.shields.io/badge/Windows%20%E2%86%94%20Android-LAN%20%2F%20Tailscale%20%2F%20Self--Hosted%20Relay-2563EB?style=for-the-badge)](#architecture--security)
 [![Agents](https://img.shields.io/badge/Codex%20%7C%20Antigravity%20%7C%20Claude-Unified-10B981?style=for-the-badge)](#multi-agent-capability-matrix)
 [![Core MIT](https://img.shields.io/badge/Core-MIT-F59E0B?style=for-the-badge)](LICENSE) [![Desktop UI AGPL](https://img.shields.io/badge/Desktop_UI-AGPL_3.0-4064AF?style=for-the-badge)](desktop-ui/LICENSE)
 
-[**English**](README.md) · [**简体中文**](README_CN.md) · [**Download Android and Windows 0.8.2**](https://github.com/QianLei31/AgentRelay/releases/tag/v0.8.2) · [**Self-Hosted Relay Guide**](relay/README.md) · [**Claude CLI Guide**](docs/CLAUDE-CLI.md)
+[**English**](README.md) · [**简体中文**](README_CN.md) · [**Download Android and Windows 0.8.3**](https://github.com/QianLei31/AgentRelay/releases/tag/v0.8.3) · [**Self-Hosted Relay Guide**](relay/README.md) · [**Claude CLI Guide**](docs/CLAUDE-CLI.md)
 
 </div>
 
-## What's new in 0.8.2
+## What's new in 0.8.3
 
-[Android APK](https://github.com/QianLei31/AgentRelay/releases/download/v0.8.2/AgentRelay-Android-0.8.2.apk) · [Windows x64 installer](https://github.com/QianLei31/AgentRelay/releases/download/v0.8.2/AgentRelay-Windows-0.8.2-x64.exe) · [Checksums](https://github.com/QianLei31/AgentRelay/releases/tag/v0.8.2) · [Validation](docs/validation/0.8.2.md)
+[Android APK](https://github.com/QianLei31/AgentRelay/releases/download/v0.8.3/AgentRelay-Android-0.8.3.apk) · [Windows x64 installer](https://github.com/QianLei31/AgentRelay/releases/download/v0.8.3/AgentRelay-Windows-0.8.3-x64.exe) · [Checksums](https://github.com/QianLei31/AgentRelay/releases/tag/v0.8.3) · [Validation](docs/validation/0.8.3.md)
 
-Upgrade over 0.7.8, 0.8.0 or 0.8.1 without uninstalling. Update both Windows and Android to use self-hosted relay support and the updated route and reconnect policies. Phones may reconnect briefly during the gateway update.
+**0.8.3** fixes card grid alignment, right-column status alignment, and multi-width line wrapping on the Windows Gateway Overview page. The Android package has no functional changes and bumps version metadata to `0.8.3` (`versionCode 111`) in lockstep with Windows. Existing `0.7.8`–`0.8.2` installations can upgrade in place without uninstalling (`0.8.2` Android installs can also continue connecting normally). Phones may reconnect briefly during the Windows gateway update.
+
+Recent capabilities introduced in `0.8.2` and included in `0.8.3`:
 
 | Goal | Steps |
 |---|---|
@@ -112,9 +114,9 @@ Version 0.7.8 removed the inherited Cloudflare Tunnel and reverse SSH management
 - **Claude Desktop / Claude Code CLI** *(optional)*: Supports Claude Desktop direct connect as well as Windows native or WSL CLI mode (bundled Linux Node runtime; uses your existing CLI login). See [`docs/CLAUDE-CLI.md`](docs/CLAUDE-CLI.md).
 
 ### 2. Install both apps
-1. Download both installers from [**GitHub Releases (v0.8.2)**](https://github.com/QianLei31/AgentRelay/releases/tag/v0.8.2):
-   - Windows Gateway & Tray: `AgentRelay-Windows-0.8.2-x64.exe`
-   - Android Client: `AgentRelay-Android-0.8.2.apk`
+1. Download both installers from [**GitHub Releases (v0.8.3)**](https://github.com/QianLei31/AgentRelay/releases/tag/v0.8.3):
+   - Windows Gateway & Tray: `AgentRelay-Windows-0.8.3-x64.exe`
+   - Android Client: `AgentRelay-Android-0.8.3.apk`
 2. In the Windows app, open **Device management → Pair phone**. Follow the first-run prompt to set an AgentRelay password locally. Anyone using your unlocked desktop can manage devices from the installed app. The [local web manager](http://127.0.0.1:4545/deskduo) still requires login.
 3. Tap **Scan QR Code** in AgentRelay on Android. The app remembers paired LAN, Tailscale and self-hosted relay routes. A network change may cause a brief reconnection.
 
@@ -123,8 +125,8 @@ Version 0.7.8 removed the inherited Cloudflare Tunnel and reverse SSH management
 **Verify downloads**　Download both matching `.sha256` files from the release. Run these commands in the download directory and compare each hash with the first field in its checksum file.
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\AgentRelay-Android-0.8.2.apk
-Get-FileHash -Algorithm SHA256 .\AgentRelay-Windows-0.8.2-x64.exe
+Get-FileHash -Algorithm SHA256 .\AgentRelay-Android-0.8.3.apk
+Get-FileHash -Algorithm SHA256 .\AgentRelay-Windows-0.8.3-x64.exe
 ```
 
 [Previous changes and validation](docs/validation/) · [All releases](https://github.com/QianLei31/AgentRelay/releases)
@@ -134,7 +136,7 @@ Get-FileHash -Algorithm SHA256 .\AgentRelay-Windows-0.8.2-x64.exe
 ### Requirements
 - **Node.js 24** & `npm`
 - **Android build**: JDK 21 + Android SDK (`compileSdk 35`, Build-Tools ≥ 34.0.0) — exact versions in [`mobile/VERSIONS.md`](mobile/VERSIONS.md)
-- **Windows installer**: NSIS (`makensis.exe`), Flutter SDK with web support and the WebView2 SDK. See [build and validation notes](docs/validation/0.8.2.md).
+- **Windows installer**: NSIS (`makensis.exe`), Flutter SDK with web support and the WebView2 SDK. See [build and validation notes](docs/validation/0.8.3.md).
 - **Optional self-hosted relay**: Python 3.11+ standard library only (plus `openssl` for `--init-config`).
 
 ### 1. Run Windows Gateway in Dev Mode
