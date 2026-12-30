@@ -174,6 +174,7 @@ export function ImageViewer({ src, title, onClose, fallback }: {
   const [attempt, setAttempt] = useState(0);
   const zoom = Math.round(g.view.scale * 100);
   const center = { x: (g.layout?.width ?? 0) / 2, y: (g.layout?.height ?? 0) / 2 };
+  const isNativeMobile = Capacitor.getPlatform() === 'android' || Capacitor.getPlatform() === 'ios';
   useLayoutEffect(() => {
     const area = window.visualViewport;
     const element = dialog.current;
@@ -189,10 +190,10 @@ export function ImageViewer({ src, title, onClose, fallback }: {
   return createPortal(<dialog ref={dialog} className="dd-image-viewer" aria-label="图片预览"
     onCancel={event => { event.preventDefault(); onClose(); }}>
     <header>
-      <strong>{title || '图片'}{Capacitor.getPlatform() === 'android' && <small> · 预览，原图请在电脑查看</small>}</strong>
+      <strong>{title || '图片'}{isNativeMobile && <small> · 预览，原图请在电脑查看</small>}</strong>
       {g.layout && !failed && <button type="button" className="dd-image-viewer-zoom" onClick={() => g.toggleZoom(center)}
         aria-label={zoom > 100 ? '恢复图片大小' : '放大图片'}>{zoom}%</button>}
-      {src && Capacitor.getPlatform() !== 'android' && <a href={src} download aria-label="下载图片"><DownloadIcon size={19} /></a>}
+      {src && !isNativeMobile && <a href={src} download aria-label="下载图片"><DownloadIcon size={19} /></a>}
       <button type="button" aria-label="关闭图片预览" onClick={onClose} autoFocus><CloseIcon size={22} /></button>
     </header>
     <div ref={g.stage} className="dd-image-viewer-stage" data-zoom={zoom} data-long={g.long || undefined}

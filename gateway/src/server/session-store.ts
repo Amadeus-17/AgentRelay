@@ -14,7 +14,12 @@ interface StoredSession extends DeviceSession { generation: string; appKey?: str
 export const sessionId = (sid: string) => crypto.createHash('sha256').update(sid).digest('hex');
 const directory = (dataDir: string) => path.join(dataDir, 'authenticated-devices');
 const androidAppLabel = 'AgentRelay · Android';
+const iosAppLabel = 'AgentRelay · iOS';
 const legacyAndroidAppLabel = '双窗 · Android';
+
+function mobileAppLabel(agent = ''): string {
+  return /\bAgentRelay-iOS\b/i.test(agent.slice(0, 1024)) ? iosAppLabel : androidAppLabel;
+}
 
 function deviceName(agent = ''): string {
   const text = agent.slice(0, 1024);
@@ -30,7 +35,7 @@ export function registerSession(dataDir: string, sid: string, iat: number, exp: 
   generation: string, agent?: string, appKey?: string): void {
   const folder = directory(dataDir);
   fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
-  const record: StoredSession = { id: sessionId(sid), name: appKey ? androidAppLabel : deviceName(agent),
+  const record: StoredSession = { id: sessionId(sid), name: appKey ? mobileAppLabel(agent) : deviceName(agent),
     createdAt: iat * 1000, lastSeenAt: Date.now(), expiresAt: exp * 1000, generation, ...(appKey ? { appKey } : {}) };
   try {
     fs.writeFileSync(path.join(folder, `${record.id}.json`), JSON.stringify(record), { flag: 'wx', mode: 0o600 });

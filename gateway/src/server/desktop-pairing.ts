@@ -298,7 +298,7 @@ export function desktopPairing({
       if (!current) { res.status(410).json({ error: '配对码已使用或过期，请重新扫码。' }); return; }
       if (!timingSafeEqual(current.digest, digest(code))) { res.status(401).json({ error: '配对码不正确。' }); return; }
       const appKey = digest(install).toString('hex');
-      const token = replaceAppSession(appKey);
+      const token = replaceAppSession(appKey, req.get('user-agent'));
       const pairIds = current.pairIds;
       finish('paired', false);
       paired = true;
@@ -337,7 +337,7 @@ export function desktopPairing({
   router.post('/api/app/renew', (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!nativeRequest(req, ownsPhoneSocket)) { res.status(403).json({ error: '请连接 AgentRelay 网关后续期。' }); return; }
-    const token = renewAppSession(req.headers.cookie);
+    const token = renewAppSession(req.headers.cookie, req.get('user-agent'));
     if (!token) { res.status(401).json({ error: '请重新配对。' }); return; }
     recheck();
     writeCookie(res, token, true);

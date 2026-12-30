@@ -31,7 +31,7 @@ const initial: BackgroundNotificationsState = {
 };
 
 export function useBackgroundNotifications() {
-  const native = Capacitor.getPlatform() === 'android';
+  const native = Capacitor.getPlatform() === 'android' || Capacitor.getPlatform() === 'ios';
   const [state, setState] = useState(initial);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');

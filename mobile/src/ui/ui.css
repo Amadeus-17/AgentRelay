@@ -31,6 +31,52 @@ body,
   height: 100%;
   overflow: hidden;
 }
+html[data-platform="ios"] .dd-app {
+  height: 100%;
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+  -webkit-overflow-scrolling: touch;
+}
+html[data-platform="ios"] .dd-app:has(> .dd-chat) {
+  overflow: hidden;
+}
+html[data-platform="ios"][data-ios-kb="open"] .dd-app,
+html[data-platform="ios"][data-ios-kb="open"] .dd-app:has(> .dd-chat) {
+  height: calc(100dvh - var(--dd-ios-kb-inset, 0px));
+  min-height: 0;
+}
+html[data-platform="ios"][data-ios-kb="open"] .dd-app .dd-chat {
+  height: 100%;
+}
+html[data-platform="ios"][data-ios-kb="open"] .dd-app .dd-dock {
+  padding-bottom: 10px;
+}
+html[data-platform="ios"][data-ios-kb="open"] .dd-app .bl {
+  bottom: var(--dd-ios-kb-inset, 0px);
+}
+html[data-platform="ios"][data-ios-kb="open"] .dd-app .bl .bl-dock {
+  padding-bottom: 10px;
+}
+html[data-platform="ios"][data-ios-kb="open"] .dd-app .dd-drawer {
+  bottom: var(--dd-ios-kb-inset, 0px);
+}
+html[data-platform="ios"][data-ios-kb="open"] .dd-app .dd-drawer-body {
+  padding-bottom: 16px;
+}
+html[data-platform="ios"][data-ios-kb="open"] .dd-app .dd-page {
+  padding-bottom: 16px;
+}
+html[data-platform="ios"][data-ios-kb="open"] .dd-app .dd-pair {
+  min-height: 100%;
+  padding-bottom: 16px;
+}
+html[data-platform="ios"][data-ios-kb="open"] .dd-choice-sheet.dd-sheet {
+  bottom: var(--dd-ios-kb-inset, 0px);
+  max-height: calc(100dvh - var(--dd-ios-kb-inset, 0px) - env(safe-area-inset-top, 0px) - 16px);
+}
+html[data-platform="ios"][data-ios-kb="open"] .dd-choice-sheet.dd-sheet .dd-sheet-body {
+  padding-bottom: 16px;
+}
 :where(.dd-app) *, :where(.dd-app) *::before, :where(.dd-app) *::after { box-sizing: border-box; }
 :where(.dd-app button) { font: inherit; color: inherit; cursor: pointer; }
 :where(.dd-app button:disabled) { cursor: default; opacity: .45; }

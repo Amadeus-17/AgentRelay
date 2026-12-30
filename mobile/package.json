@@ -6,6 +6,8 @@
   "scripts": {
     "build": "tsc --noEmit && vite build",
     "sync:android": "npm run build && cap sync android",
+    "sync:ios": "npm run build && cap sync ios",
+    "copy:ios": "npm run build && cap copy ios",
     "test": "node --import ../gateway/node_modules/tsx/dist/loader.mjs --test tests/*.test.ts tests/*.test.mjs"
   },
   "dependencies": {
@@ -13,6 +15,7 @@
     "@capacitor/android": "7.6.11",
     "@capacitor/app": "7.1.2",
     "@capacitor/core": "7.6.11",
+    "@capacitor/ios": "7.6.11",
     "@capacitor/network": "7.0.4",
     "@tanstack/react-virtual": "3.14.26",
     "react": "19.2.4",

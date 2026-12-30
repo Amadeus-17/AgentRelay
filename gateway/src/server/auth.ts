@@ -291,17 +291,17 @@ export function revokeSessionCookie(cookieHeader: string | undefined): void {
   if (session) revokeDevice(sessionId(session.sid));
 }
 
-export function renewAppSession(cookieHeader: string | undefined): string | null {
+export function renewAppSession(cookieHeader: string | undefined, agent?: string): string | null {
   const session = readSessionCookie(cookieHeader);
   const appKey = session && registeredAppKey(config.dataDir, session.sid);
   // A lost renewal reply must not revoke the only cookie the phone still owns.
   // Prior tokens keep their original expiry/idle bounds; device revocation covers the family.
-  return appKey ? issueSession(undefined, appKey) : null;
+  return appKey ? issueSession(agent, appKey) : null;
 }
 
-export function replaceAppSession(appKey: string): string {
+export function replaceAppSession(appKey: string, agent?: string): string {
   const prior = listDeviceSessions(config.dataDir, sessionGeneration(), appKey);
-  const token = issueSession(undefined, appKey);
+  const token = issueSession(agent, appKey);
   try {
     // Pairing replacement revokes the prior snapshot only, never the new family member.
     for (const { id } of prior) revokeDeviceSession(config.dataDir, id);

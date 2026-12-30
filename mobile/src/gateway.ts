@@ -404,6 +404,7 @@ interface GatewayClientPlugin {
   disconnect(options?: { backgroundOnly?: boolean }): Promise<GatewayState>;
   forget(): Promise<GatewayState>;
   pair(input: { qr: string }): Promise<GatewayState>;
+  scanPairingQr?(): Promise<{ qr?: string }>;
   probeLanAddress(input: { ip: string; port?: number }): Promise<GatewayState>;
   setRouteMode(input: { mode: PhoneRouteMode; origin: string }): Promise<GatewayState>;
   listThreads(options?: { cursor?: string; fresh?: boolean }): Promise<{ data: unknown[]; nextCursor: string | null }>;
@@ -647,7 +648,10 @@ export function subscribeButlerWatch(
     if (handle) void handle.remove().catch(() => {});
   };
 }
-const native = Capacitor.getPlatform() === 'android';
+export function isNativeMobilePlatform(platform = Capacitor.getPlatform()): boolean {
+  return platform === 'android' || platform === 'ios';
+}
+const native = isNativeMobilePlatform();
 export const antigravityNewChatKey = (origin: string) => 'deskduo:antigravity-new-chat:' + origin;
 
 /** A selected thread behind the drawer or a backgrounded WebView is not being read. */
@@ -781,7 +785,7 @@ export function useGateway(foregroundSync?: GatewaySessionDeps['foregroundSync']
     retry = false,
     successMessage?: string | ((next: GatewayState) => string),
   ) {
-    if (!native) { setMessage('请在 AgentRelay 安卓应用里完成配对。'); return; }
+    if (!native) { setMessage('请在 AgentRelay 手机应用里完成配对。'); return; }
     if (pending.current) return;
     pending.current = true;
     actionVersion.current++;
@@ -841,6 +845,11 @@ export function useGateway(foregroundSync?: GatewaySessionDeps['foregroundSync']
       );
     },
     scan: () => perform(async () => {
+      if (Capacitor.getPlatform() === 'ios') {
+        const scanned = await gateway.scanPairingQr?.();
+        const qr = scanned?.qr;
+        return qr ? gateway.pair({ qr }) : undefined;
+      }
       const available = await BarcodeScanner.isGoogleBarcodeScannerModuleAvailable();
       if (!available.available) {
         await BarcodeScanner.installGoogleBarcodeScannerModule();

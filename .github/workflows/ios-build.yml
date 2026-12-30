@@ -1,0 +1,137 @@
+name: iOS Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_simulator:
+        description: "Build iOS Simulator .app (Debug)"
+        required: false
+        type: boolean
+        default: true
+      build_unsigned_ipa:
+        description: "Build unsigned iOS Device .ipa (Release)"
+        required: false
+        type: boolean
+        default: true
+  push:
+    paths:
+      - "mobile/**"
+      - ".github/workflows/ios-build.yml"
+  pull_request:
+    paths:
+      - "mobile/**"
+      - ".github/workflows/ios-build.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  LANG: en_US.UTF-8
+  LC_ALL: en_US.UTF-8
+  IPA_NAME: AgentRelay-iOS-0.8.3-unsigned.ipa
+
+jobs:
+  build-ios:
+    name: Build & Test AgentRelay iOS
+    runs-on: macos-15
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show Xcode & toolchain versions
+        run: |
+          xcode-select -p
+          xcodebuild -version
+          swift --version
+          pod --version
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: |
+            gateway/package-lock.json
+            mobile/package-lock.json
+
+      - name: Install gateway dependencies
+        working-directory: gateway
+        run: npm ci
+
+      - name: Install mobile dependencies, build web bundle, and run JS/TS tests
+        working-directory: mobile
+        run: |
+          npm ci
+          npm run build
+          npm test
+
+      - name: Run pure-Swift AgentRelayCore unit tests
+        working-directory: mobile/ios
+        run: swift test
+
+      - name: Sync Capacitor web assets and CocoaPods dependencies
+        working-directory: mobile
+        run: npx cap sync ios
+
+      - name: Build iOS Simulator .app (Debug)
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_simulator }}
+        working-directory: mobile/ios/App
+        run: |
+          xcodebuild \
+            -workspace App.xcworkspace \
+            -scheme App \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Build unsigned iOS Device .app (Release)
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_unsigned_ipa }}
+        working-directory: mobile/ios/App
+        run: |
+          xcodebuild \
+            -workspace App.xcworkspace \
+            -scheme App \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build/ios-device \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Package unsigned .ipa and SHA-256 checksum
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_unsigned_ipa }}
+        working-directory: mobile/ios/App
+        run: |
+          set -euo pipefail
+          APP_PATH="build/ios-device/Build/Products/Release-iphoneos/App.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "Expected Release-iphoneos App.app not found at $APP_PATH" >&2
+            exit 1
+          fi
+          rm -rf build/ipa-stage build/output
+          mkdir -p build/ipa-stage/Payload build/output
+          cp -R "$APP_PATH" build/ipa-stage/Payload/App.app
+          (cd build/ipa-stage && zip -qry "../output/${IPA_NAME}" Payload)
+          (cd build/output && shasum -a 256 "${IPA_NAME}" > "${IPA_NAME}.sha256")
+          ls -lh build/output
+          cat "build/output/${IPA_NAME}.sha256"
+
+      - name: Upload unsigned .ipa and checksum artifact
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_unsigned_ipa }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: AgentRelay-iOS-0.8.3-unsigned
+          path: |
+            mobile/ios/App/build/output/AgentRelay-iOS-0.8.3-unsigned.ipa
+            mobile/ios/App/build/output/AgentRelay-iOS-0.8.3-unsigned.ipa.sha256
+          if-no-files-found: error
+          retention-days: 30

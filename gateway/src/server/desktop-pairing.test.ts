@@ -51,8 +51,8 @@ async function offer() {
   return data.code as string;
 }
 
-function pair(code: string, install = installId()) {
-  return post('/api/app/pair', { code }, { 'x-deskduo-install': install });
+function pair(code: string, install = installId(), headers: Record<string, string> = {}) {
+  return post('/api/app/pair', { code }, { 'x-deskduo-install': install, ...headers });
 }
 
 async function beginSocket(credential: string) {
@@ -389,6 +389,35 @@ describe('AgentRelay pairing', () => {
     expect(readFileSync(file, 'utf8')).toBe(legacy);
     expect(auth.readSessionCookie(credential)?.sid).toBe(sid);
     expect((await fetch(url + '/api/status', { headers: { cookie: credential } })).status).toBe(200);
+  });
+
+  it('registers AgentRelay · iOS for iOS User-Agent while defaulting other mobile pairings to Android', async () => {
+    const { sessionId } = await import('./session-store.js');
+    const iosResponse = await pair(await offer(), installId(), { 'user-agent': 'AgentRelay-iOS/0.8.3' });
+    expect(iosResponse.status).toBe(200);
+    const iosCookie = cookie(iosResponse);
+    const iosId = sessionId(auth.readSessionCookie(iosCookie)!.sid);
+
+    const defaultResponse = await pair(await offer(), installId());
+    expect(defaultResponse.status).toBe(200);
+    const defaultId = sessionId(auth.readSessionCookie(cookie(defaultResponse))!.sid);
+
+    const state = await fetch(url + '/deskduo/state', { headers: { cookie: adminCookie } });
+    expect(state.status).toBe(200);
+    const { devices } = await state.json();
+    expect(devices).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: iosId, name: 'AgentRelay · iOS' }),
+      expect.objectContaining({ id: defaultId, name: 'AgentRelay · Android' }),
+    ]));
+
+    // Renewing the iOS session with the iOS User-Agent preserves the iOS label.
+    const renewed = await post('/api/app/renew', {}, { cookie: iosCookie, 'user-agent': 'AgentRelay-iOS/0.8.3' });
+    expect(renewed.status).toBe(200);
+    const renewedId = sessionId(auth.readSessionCookie(cookie(renewed))!.sid);
+    const afterRenew = await (await fetch(url + '/deskduo/state', { headers: { cookie: adminCookie } })).json();
+    expect(afterRenew.devices).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: renewedId, name: 'AgentRelay · iOS' }),
+    ]));
   });
 
   it('rotates the session and replaces an existing installation on a new scan', async () => {

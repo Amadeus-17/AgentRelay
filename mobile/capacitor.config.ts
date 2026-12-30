@@ -11,6 +11,14 @@ const config: CapacitorConfig = {
     // never drops IME insets or fights our WebView margins.
     adjustMarginsForEdgeToEdge: 'disable',
   },
+  ios: {
+    contentInset: 'never',
+    scrollEnabled: false,
+    preferredContentMode: 'mobile',
+    backgroundColor: '#1e222a',
+    includePlugins: ['@capacitor/app', '@capacitor/network'],
+    handleApplicationNotifications: false,
+  },
   server: {
     androidScheme: 'https',
   },
