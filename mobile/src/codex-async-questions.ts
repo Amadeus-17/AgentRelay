@@ -9,11 +9,43 @@ export interface MobileQuestionGroup extends QuestionGroup {
 }
 
 const object = (value: unknown) => value && typeof value === 'object' ? value as Record<string, unknown> : undefined;
+const SKIPPED_STORAGE_KEY = 'dd.codex.skippedQuestions';
+const MAX_SKIPPED_IDS = 200;
+
+function readSkippedIds(): Set<string> {
+  try {
+    if (typeof localStorage === 'undefined') return new Set();
+    const raw = localStorage.getItem(SKIPPED_STORAGE_KEY);
+    if (!raw) return new Set();
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return new Set();
+    return new Set(parsed.filter((v): v is string => typeof v === 'string' && v.length > 0).slice(-MAX_SKIPPED_IDS));
+  } catch {
+    return new Set();
+  }
+}
+
+function persistSkippedIds(ids: readonly string[]) {
+  try {
+    if (typeof localStorage === 'undefined' || !ids.length) return;
+    const stored = readSkippedIds();
+    for (const id of ids) {
+      if (!id) continue;
+      stored.delete(id);
+      stored.add(id);
+    }
+    const trimmed = [...stored].slice(-MAX_SKIPPED_IDS);
+    localStorage.setItem(SKIPPED_STORAGE_KEY, JSON.stringify(trimmed));
+  } catch {
+    /* Ignore storage quota or private-mode restrictions. */
+  }
+}
 
 /** Desktop persists asynchronous prompts on agentMessage.questions and replies on userMessage.content. */
 export class AsyncQuestionIndex {
   readonly groups = new Map<string, MobileQuestionGroup>();
   private answers = new Map<string, QuestionReply>();
+  private skipped = readSkippedIds();
   revision = 0;
 
   constructor(readonly threadId: string) {}
@@ -24,6 +56,22 @@ export class AsyncQuestionIndex {
       this.answers.set(reply.questionItemId, reply);
       this.revision++;
     }
+  }
+
+  skip(questionIds: readonly string[]) {
+    const added: string[] = [];
+    for (const id of questionIds) {
+      if (!id || this.skipped.has(id)) continue;
+      this.skipped.add(id);
+      added.push(id);
+    }
+    if (!added.length) return;
+    this.revision++;
+    persistSkippedIds(added);
+  }
+
+  isSkipped(questionId: string): boolean {
+    return this.skipped.has(questionId);
   }
 
   private item(turnId: unknown, raw: unknown) {
@@ -68,7 +116,7 @@ export class AsyncQuestionIndex {
   }
 
   pending(group: MobileQuestionGroup) {
-    return group.questions.filter(q => !this.answerFor(q));
+    return group.questions.filter(q => !this.answerFor(q) && !this.skipped.has(q.id));
   }
 
   validate(group: MobileQuestionGroup, text: string): QuestionReply[] {
@@ -92,7 +140,8 @@ export function questionStates(index: AsyncQuestionIndex, count: number | undefi
     const unanswered = index.pending(group);
     if (count !== 0 && unanswered.length) pending.push({ ...group, questions: unanswered });
     history.set(group.turnId + '/' + group.messageId, group.questions.map(q => ({
-      title: q.title, options: q.options, answer: index.answerFor(q), open: count !== 0 && !index.answerFor(q),
+      title: q.title, options: q.options, answer: index.answerFor(q),
+      open: count !== 0 && !index.answerFor(q) && !index.isSkipped(q.id),
     })));
   }
   return { pending, history };

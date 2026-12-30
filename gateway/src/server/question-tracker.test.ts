@@ -63,4 +63,15 @@ describe('count-only native question summaries', () => {
     expect(entries[0]!.payload).not.toContain('Choose?');
     expect(entries[0]!.payload).not.toContain('Synthetic answer');
   });
+  it('dismisses skipped async questions without resurrecting them on history replay', () => {
+    const tracker = new QuestionTracker();
+    tracker.ingest('chat', [question('q-skip')]);
+    expect(tracker.snapshot()).toEqual({ chat: 2 });
+    const ids = [questionItemId('q-skip', 0), questionItemId('q-skip', 1)];
+    expect(tracker.dismiss('chat', ids)).toBe(true);
+    expect(tracker.snapshot()).toEqual({});
+    expect(tracker.dismiss('chat', ids)).toBe(false);
+    expect(tracker.ingest('chat', [question('q-skip')])).toBe(false);
+    expect(tracker.snapshot()).toEqual({});
+  });
 });

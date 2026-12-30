@@ -40,6 +40,8 @@ function validMessage(value: unknown): value is ClientMessage {
       (message.params === undefined || message.params !== null && typeof message.params === 'object' && !Array.isArray(message.params));
     case 'server.request.respond': return id(message.requestId) || typeof message.requestId === 'number' &&
       Number.isSafeInteger(message.requestId);
+    case 'questions.dismiss': return id(message.threadId) && Array.isArray(message.questionIds) &&
+      message.questionIds.length > 0 && message.questionIds.length <= 50 && message.questionIds.every(id);
     default: return false;
   }
 }
@@ -47,7 +49,7 @@ function validMessage(value: unknown): value is ClientMessage {
 interface PeerServices {
   codexBridge: Pick<CodexBridge, 'getBinary' | 'getStatus' | 'getPendingServerRequests' | 'respondToServerRequest'>;
   eventJournal: EventJournal;
-  recentNotifications?: Pick<RecentNotifications, 'has' | 'resolveCodexApproval'>;
+  recentNotifications?: Pick<RecentNotifications, 'has' | 'resolveCodexApproval'> & Partial<Pick<RecentNotifications, 'resolveCodexQuestion'>>;
   questionTracker: QuestionTracker;
   metadataReader: MetadataReader;
   workspaceSnapshots: Pick<WorkspaceSnapshots, 'action'>;
@@ -196,6 +198,16 @@ export function createPeerHub({ codexBridge, eventJournal, recentNotifications, 
           id: message.id,
           error: nativeRpcFailure(error)
         });
+      }
+      return;
+    }
+
+    if (message.type === 'questions.dismiss') {
+      if (questionTracker.dismiss(message.threadId, message.questionIds)) {
+        broadcast({ type: 'questions.snapshot', counts: questionTracker.snapshot() });
+      }
+      for (const questionId of message.questionIds) {
+        recentNotifications?.resolveCodexQuestion?.(message.threadId, questionId);
       }
       return;
     }

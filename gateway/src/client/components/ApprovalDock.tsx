@@ -352,12 +352,17 @@ function UserInputApproval({
     return list;
   };
 
+  const canCancel = request.params.canCancel === true;
+  const submitDisabled = working || questions.length === 0 || (canCancel
+    ? questions.some(question => answerPayload(question).length === 0)
+    : questions.every(question => answerPayload(question).length === 0));
+
   return (
     <div className="approval-card">
       <ApprovalHeading
         icon={<MessageSquareText size={17} />}
         title={`${agentName} 需要你的选择`}
-        description="回答后任务会继续执行。"
+        description={canCancel ? '回答后任务会继续执行。' : '回答后任务会继续执行，也可直接跳过。'}
       />
       {questions.map((question) => {
         const options = question.options ?? [];
@@ -414,15 +419,22 @@ function UserInputApproval({
       })}
       <div className="approval-actions">
         <button type="button" className="primary-button"
-          disabled={working || questions.length === 0 || questions.some(question => answerPayload(question).length === 0)}
-          onClick={() => void onRespond({
-            answers: Object.fromEntries(questions.map(q => [q.id, { answers: answerPayload(q) }])),
-          })}>
+          disabled={submitDisabled}
+          onClick={() => {
+            const entries = questions
+              .map(q => [q.id, answerPayload(q)] as const)
+              .filter(([, list]) => list.length > 0);
+            void onRespond({
+              answers: Object.fromEntries(entries.map(([id, list]) => [id, { answers: list }])),
+            });
+          }}>
           {working ? <LoaderCircle size={16} className="spin" aria-hidden="true" /> : null}
           提交回答
         </button>
-        {request.params.canCancel === true && <button type="button" className="secondary-button"
-          disabled={working} onClick={() => void onRespond({ cancelled: true })}>取消提问</button>}
+        {canCancel ? <button type="button" className="secondary-button"
+          disabled={working} onClick={() => void onRespond({ cancelled: true })}>取消提问</button>
+          : <button type="button" className="secondary-button"
+            disabled={working} onClick={() => void onRespond({ answers: {} })}>跳过</button>}
       </div>
     </div>
   );

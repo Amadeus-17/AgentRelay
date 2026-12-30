@@ -20,6 +20,27 @@ export class QuestionTracker {
       .map(([threadId, state]) => [threadId, state.pending.size]));
   }
 
+  dismiss(threadId: string, questionIds: readonly string[]): boolean {
+    if (!threadId || !Array.isArray(questionIds) || !questionIds.length) return false;
+    const ids = questionIds.filter(id => typeof id === 'string' && id.length > 0);
+    if (!ids.length) return false;
+    const before = this.snapshot();
+    const state = this.threads.get(threadId) ?? { pending: new Set<string>(), answered: new Set<string>() };
+    this.threads.delete(threadId);
+    this.threads.set(threadId, state);
+    for (const id of ids) {
+      state.answered.add(id);
+      state.pending.delete(id);
+    }
+    for (const set of [state.pending, state.answered]) {
+      while (set.size > this.limits.idsPerThread) set.delete(set.values().next().value!);
+    }
+    while (this.threads.size > this.limits.threads) this.threads.delete(this.threads.keys().next().value!);
+    const after = this.snapshot();
+    return Object.keys(before).length !== Object.keys(after).length ||
+      Object.entries(after).some(([id, count]) => before[id] !== count);
+  }
+
   ingest(threadId: string, values: unknown[]): boolean {
     if (!threadId || !Array.isArray(values)) return false;
     const relevant = values.map(record).filter(item => item &&

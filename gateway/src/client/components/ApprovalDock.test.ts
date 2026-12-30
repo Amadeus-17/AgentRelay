@@ -20,14 +20,49 @@ describe('approval rendering with real React', () => {
     expect(html).not.toContain('<details class="approval-details" open');
   });
 
-  it('starts real native question choices unselected with submission disabled', () => {
+  it('starts real native question choices unselected with submission disabled and skip enabled', () => {
     const html = renderToStaticMarkup(createElement(QuestionCard, {
       group: { id: 'question', questions: [{ id: 'choice', title: 'Choose?', options: ['A', 'B'] }] },
-      disabled: false, onSubmit: vi.fn(), onError: vi.fn()
+      disabled: false, onSubmit: vi.fn(), onSkip: vi.fn(), onError: vi.fn()
     }));
     expect(html.match(/aria-pressed="false"/g)).toHaveLength(2);
     expect(html).not.toContain('aria-pressed="true"');
     expect(html).toContain('class="primary-button" disabled=""');
+    expect(html).toContain('class="secondary-button">跳过</button>');
+  });
+
+  it('renders skip button for Codex item/tool/requestUserInput while preserving cancel for Antigravity', () => {
+    const codexHtml = renderToStaticMarkup(createElement(ApprovalDock, {
+      agentName: 'Codex',
+      requests: [{
+        requestId: 'q-codex',
+        method: 'item/tool/requestUserInput',
+        params: {
+          threadId: 't1',
+          questions: [{ id: 'q1', header: '范围', question: '请选择范围', options: [{ label: '全部' }] }],
+        },
+      }],
+      onRespond: vi.fn(), onError: vi.fn(),
+    }));
+    expect(codexHtml).toContain('提交回答');
+    expect(codexHtml).toContain('class="secondary-button">跳过</button>');
+    expect(codexHtml).not.toContain('取消提问');
+
+    const agyHtml = renderToStaticMarkup(createElement(ApprovalDock, {
+      agentName: 'Antigravity',
+      requests: [{
+        requestId: 'q-agy',
+        method: 'item/tool/requestUserInput',
+        params: {
+          threadId: 't2',
+          canCancel: true,
+          questions: [{ id: 'q1', header: '范围', question: '请选择范围', options: [{ label: '全部' }] }],
+        },
+      }],
+      onRespond: vi.fn(), onError: vi.fn(),
+    }));
+    expect(agyHtml).toContain('取消提问');
+    expect(agyHtml).not.toContain('>跳过<');
   });
 
   it('renders item/tool/requestOptionPicker with selectable options, freeform input and skip button', () => {

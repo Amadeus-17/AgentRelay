@@ -8,32 +8,35 @@ interface QuestionDockProps {
   items: ThreadItem[];
   disabled: boolean;
   onSubmit: (text: string) => Promise<void>;
+  onSkip?: ((group: QuestionGroup) => Promise<void> | void) | undefined;
   onError: (error: unknown) => void;
 }
 
-export function QuestionDock({ items, disabled, onSubmit, onError }: QuestionDockProps) {
+export function QuestionDock({ items, disabled, onSubmit, onSkip, onError }: QuestionDockProps) {
   const groups = useMemo(() => pendingQuestionGroups(items), [items]);
   if (!groups.length) return null;
   return <section className="approval-dock question-dock" aria-label="Codex 等待你的回答">
     {groups.map(group => <QuestionCard key={group.id} group={group} disabled={disabled}
-      onSubmit={onSubmit} onError={onError} />)}
+      onSubmit={onSubmit} onSkip={onSkip ? () => onSkip(group) : undefined} onError={onError} />)}
   </section>;
 }
 
-export function QuestionCard({ group, disabled, onSubmit, onError }: {
+export function QuestionCard({ group, disabled, onSubmit, onSkip, onError }: {
   group: QuestionGroup;
   disabled: boolean;
   onSubmit: (text: string) => Promise<void>;
+  onSkip?: (() => Promise<void> | void) | undefined;
   onError: (error: unknown) => void;
 }) {
   const [answers, setAnswers] = useState<Record<string, string>>({});
   const [working, setWorking] = useState(false);
   const [submitted, setSubmitted] = useState(false);
+  const [skipped, setSkipped] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const submitting = useRef(false);
   const answerFor = (id: string, _options: string[] | null) => answers[id] ?? '';
   const submit = async () => {
-    if (disabled || submitting.current || submitted ||
+    if (disabled || submitting.current || submitted || skipped ||
       group.questions.some(question => !answerFor(question.id, question.options).trim())) return;
     submitting.current = true;
     setWorking(true); setError(null);
@@ -49,10 +52,23 @@ export function QuestionCard({ group, disabled, onSubmit, onError }: {
       onError(error);
     } finally { submitting.current = false; setWorking(false); }
   };
+  const skip = async () => {
+    if (disabled || submitting.current || submitted || skipped) return;
+    submitting.current = true;
+    setWorking(true); setError(null);
+    try {
+      await onSkip?.();
+      setSkipped(true);
+    } catch (error) {
+      setError(error instanceof Error ? error.message : '跳过问题失败，请重试。');
+      onError(error);
+    } finally { submitting.current = false; setWorking(false); }
+  };
+  if (skipped) return null;
   if (submitted) return <div className="approval-card" role="status">回答已提交</div>;
   return <div className="approval-card">
     <div className="approval-heading"><span className="approval-icon"><MessageSquareText size={17} /></span>
-      <div><strong>Codex 需要你的选择</strong><p>选择选项或输入答案，点击提交后发送。</p></div>
+      <div><strong>Codex 需要你的选择</strong><p>选择选项或输入答案后提交，也可直接跳过。</p></div>
     </div>
     {group.questions.map((question, index) => {
       const answer = answerFor(question.id, question.options);
@@ -73,9 +89,14 @@ export function QuestionCard({ group, disabled, onSubmit, onError }: {
       </fieldset>;
     })}
     {error && <p className="question-error" role="alert">{error}</p>}
-    <button type="button" className="primary-button" disabled={disabled || working ||
-      group.questions.some(question => !answerFor(question.id, question.options).trim())} onClick={() => void submit()}>
-      {working && <LoaderCircle size={16} className="spin" aria-hidden="true" />}提交回答
-    </button>
+    <div className="approval-actions">
+      <button type="button" className="primary-button" disabled={disabled || working ||
+        group.questions.some(question => !answerFor(question.id, question.options).trim())} onClick={() => void submit()}>
+        {working && <LoaderCircle size={16} className="spin" aria-hidden="true" />}提交回答
+      </button>
+      <button type="button" className="secondary-button" disabled={disabled || working} onClick={() => void skip()}>
+        跳过
+      </button>
+    </div>
   </div>;
 }

@@ -522,7 +522,9 @@ function Conversation({ chat, onSwitchConversation, actions, link, agents, threa
         <div className="dd-chat-native-requests"><section className="approval-dock" aria-label="等待回答的问题">
           {chat.asyncQuestions!.map(group => <div key={group.id} id={'dd-question-' + group.id} tabIndex={-1}>
             <QuestionCard group={group} disabled={Boolean(blocked)}
-              onSubmit={text => actions.answerAsyncQuestion!(group, text)} onError={report} />
+              onSubmit={text => actions.answerAsyncQuestion!(group, text)}
+              onSkip={actions.skipAsyncQuestion ? () => actions.skipAsyncQuestion!(group) : undefined}
+              onError={report} />
           </div>)}
         </section></div>}
       {showNativeRequests && <fieldset className="dd-chat-native-requests" disabled={nativeRequestBlocked}>

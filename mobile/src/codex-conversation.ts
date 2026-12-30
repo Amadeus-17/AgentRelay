@@ -469,6 +469,18 @@ export function useCodexConversation(
     }
   };
 
+  const skipAsyncQuestion = (group: MobileQuestionGroup) => {
+    const questionIds = group.questions.map(q => q.id).filter(Boolean);
+    if (!questionIds.length) return;
+    state.questions.skip(questionIds);
+    render();
+    if (connected) {
+      void channel.send({ type: 'questions.dismiss', threadId, questionIds }).catch(() => {
+        /* Older gateways without questions.dismiss still respect local skip state. */
+      });
+    }
+  };
+
   const answer = async (requestId: string | number, decision: unknown, typed?: CodexRequestResponse) => {
     const { requests, epoch } = requestSession;
     const request = requests.get(requestId);
@@ -507,7 +519,7 @@ export function useCodexConversation(
   const { activeTurnId: turnId, turnTimings } = timeline;
   const requests = requestSession.requests.values();
   return {
-    asyncQuestions: questions, answerAsyncQuestion,
+    asyncQuestions: questions, answerAsyncQuestion, skipAsyncQuestion,
     messages: state.messages, tokensPerSecond: state.tokensPerSecond, contextUsage: state.contextUsage, loading: state.loading, loaded: state.loaded, hasOlder: Boolean(state.history.cursor),
     running: turnId !== null, turnId, turnTimings,
     draft: saved.text, draftImages: saved.images, uncertain: saved.uncertain, working: saved.working, writable, requests,

@@ -160,6 +160,7 @@ function Conversation({ thread, model, channel, connected, writable, origin, set
     acknowledgeDraft: clearDraft => conv.acknowledgeDraft(clearDraft),
     respond: conv.answer,
     answerAsyncQuestion: conv.answerAsyncQuestion,
+    skipAsyncQuestion: conv.skipAsyncQuestion,
     reportError: conv.reportActionError,
     loadDetails: key => {
       const message = conv.messages.find(m => m.key === key);

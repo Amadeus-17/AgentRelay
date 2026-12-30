@@ -175,6 +175,7 @@ export interface ChatActions {
   reorderQueuedMessages?(ids: string[]): Promise<void>;
   refresh?(): void;
   answerAsyncQuestion?(group: MobileQuestionGroup, text: string): Promise<void>;
+  skipAsyncQuestion?(group: MobileQuestionGroup): Promise<void> | void;
   loadOlder(): void;
   send(text: string, mode: SendMode, queueImageIds?: string[]): Promise<boolean> | boolean;
   interruptAndSend?: (text: string) => Promise<void>;

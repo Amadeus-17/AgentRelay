@@ -28,10 +28,11 @@ function fixture(actionLedger?: ActionLedger) {
   const eventJournal = new EventJournal();
   const ephemeralChats = new EphemeralChats<RemotePeer>(vi.fn());
   const recentNotifications = new RecentNotifications(undefined, undefined, item => hub.broadcast({ type: 'notification.event', item }));
+  const questionTracker = new QuestionTracker();
   const hub = createPeerHub({
     codexBridge: { getBinary: () => 'synthetic', getStatus: () => 'ready',
       getPendingServerRequests: () => [], respondToServerRequest },
-    eventJournal, recentNotifications, questionTracker: new QuestionTracker(), metadataReader: new MetadataReader(native),
+    eventJournal, recentNotifications, questionTracker, metadataReader: new MetadataReader(native),
     workspaceSnapshots: { action: vi.fn() }, ephemeralChats,
     pushNotifications: { watch: vi.fn() }, queueDispatcher: { track: vi.fn() }, sessionConnections,
     ...(actionLedger ? { actionLedger } : {})
@@ -43,7 +44,7 @@ function fixture(actionLedger?: ActionLedger) {
     return { socket, received };
   };
   const send = (socket: RemotePeer, message: ClientMessage) => hub.handleClientMessage(socket, JSON.stringify(message));
-  return { ...hub, native, peer, send, eventJournal, recentNotifications, ephemeralChats, respondToServerRequest };
+  return { ...hub, native, peer, send, eventJournal, recentNotifications, questionTracker, ephemeralChats, respondToServerRequest };
 }
 describe('shared realtime peer policy', () => {
   it('closes a targeted peer before a result can exceed the bounded buffer', async () => {
@@ -230,5 +231,20 @@ describe('shared realtime peer policy', () => {
     expect(peer.socket.close).toHaveBeenCalledWith(1008, 'Authentication expired');
     hub.disconnectClient(peer.socket);
     expect(hub.clients.size).toBe(0);
+  });
+  it('dismisses skipped async questions, broadcasts updated snapshot and resolves notifications', async () => {
+    const hub = fixture(), peer = hub.peer();
+    hub.connectClient(peer.socket);
+    await hub.send(peer.socket, { type: 'thread.watch', threadId: 'task' });
+    const qid = JSON.stringify(['request_user_input_async', 'msg-1', 0]);
+    hub.questionTracker.ingest('task', [{
+      type: 'agentMessage', id: 'msg-1', text: '', questions: [{ title: 'Continue?', options: ['Yes'] }],
+    }]);
+    await hub.recentNotifications.observeCodexQuestions({ threadId: 'task' }, [qid], async id => ({ id, title: 'Task' }));
+    expect(hub.questionTracker.snapshot()).toEqual({ task: 1 });
+    await hub.send(peer.socket, { type: 'questions.dismiss', threadId: 'task', questionIds: [qid] });
+    expect(hub.questionTracker.snapshot()).toEqual({});
+    expect(peer.received).toContainEqual(expect.objectContaining({ type: 'questions.snapshot', counts: {} }));
+    expect(hub.recentNotifications.list().items).toEqual([]);
   });
 });

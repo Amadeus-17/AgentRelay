@@ -4,6 +4,7 @@ export type { ClientRpcMethod } from './rpc-methods.js';
 export type ClientMessage =
   | { type: 'rpc'; id: string; method: ClientRpcMethod; params?: unknown; actionId?: string }
   | { type: 'server.request.respond'; requestId: string | number; result?: unknown; error?: unknown }
+  | { type: 'questions.dismiss'; threadId: string; questionIds: string[] }
   | { type: 'thread.watch'; threadId: string | null; additionalThreadIds?: string[] }
   | { type: 'sync.resume'; epoch: string | null; after: number; threadId: string | null; additionalThreadIds?: string[] }
   | { type: 'ping' };

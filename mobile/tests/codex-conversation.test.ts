@@ -127,6 +127,7 @@ test('request snapshots reconcile live resolutions and normalize documented appr
   assert.throws(() => responseFor(requests.get(2)!, { kind: 'answers', answers: { choice: 'C', text: 'secret' } }));
   assert.deepEqual(responseFor(requests.get(2)!, { kind: 'answers', answers: { choice: 'A', text: 'secret', extra: 'ignore' } }),
     { answers: { choice: { answers: ['A'] }, text: { answers: ['secret'] } } });
+  assert.deepEqual(responseFor(requests.get(2)!, { kind: 'answers', answers: {}, skip: true }), { answers: {} });
   requests.markUncertain('1');
   assert.equal(requestCard(requests.get(1)!, requests.isUncertain(1)).uncertain, true);
   requests.apply({ type: 'server.request.resolved', requestId: '1' });

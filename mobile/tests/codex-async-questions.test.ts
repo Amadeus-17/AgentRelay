@@ -37,3 +37,15 @@ test('only native items in the correct thread create a form; a zero snapshot clo
   assert.equal(questionIntro('前言\n选择水果\n- 苹果\n- 橙子\n补充说明', questions), '前言');
   assert.equal(questionIntro('请阅读原说明。', questions), '请阅读原说明。');
 });
+
+test('skipping an async question group removes it from pending and marks history closed across replay', () => {
+  const index = new AsyncQuestionIndex('chat');
+  index.history([entry(prompt)]);
+  const pending = questionStates(index, 2).pending;
+  assert.equal(pending.length, 1);
+  index.skip(pending[0]!.questions.map(q => q.id));
+  assert.deepEqual(questionStates(index, 2).pending, []);
+  assert.deepEqual(questionStates(index, 2).history.get('turn-A/call-1')?.map(q => q.open), [false, false]);
+  index.history([entry(prompt)]);
+  assert.deepEqual(questionStates(index, 2).pending, []);
+});

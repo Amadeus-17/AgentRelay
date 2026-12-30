@@ -35,7 +35,7 @@ type RequestId = ServerRequest['requestId'];
 type ApprovalOption = ReturnType<typeof commandApprovalOptions>[number];
 export type CodexRequestResponse = { kind: 'approval'; decision: ApprovalOption['decision'] }
   | { kind: 'elicitation'; decision: ElicitationDecision; values?: ElicitationValues }
-  | { kind: 'answers'; answers: Record<string, string> }
+  | { kind: 'answers'; answers: Record<string, string>; skip?: boolean }
   | { kind: 'optionPicker'; action: 'submit' | 'dismiss'; selectedOptions: string[]; freeformAnswer?: string | null };
 
 interface CodexQuestion {
@@ -152,6 +152,7 @@ export function responseFor(request: CodexServerRequest, response: CodexRequestR
     return { action: 'submit', selectedOptions: selected, freeformAnswer: freeform };
   }
   if (card.kind === 'question' && response.kind === 'answers') {
+    if (response.skip === true) return { answers: {} };
     if (!card.questions.length || card.questions.some(question => {
       const answer = Object.hasOwn(response.answers, question.id) ? response.answers[question.id] : undefined;
       return !answer?.trim() || (!question.isOther && question.options.length > 0 && !question.options.some(option => option.label === answer));
