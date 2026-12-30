@@ -1041,6 +1041,50 @@ final class PhoneRouteProbe {
     }
 }
 
+private final class RouteRaceAttempt {
+    let probe: PhoneRouteProbe
+    var finished = false
+    var error: Error?
+    init(probe: PhoneRouteProbe) { self.probe = probe }
+}
+
+private final class RouteRaceState {
+    let condition = NSCondition()
+    let pinGateLock = NSLock()
+    var pinGateError: Error?
+    var pinGateClosed = false
+    var attempts: [RouteRaceAttempt] = []
+    var closed = false
+    var firstSuccess: Int?
+    var preferredLan: Int?
+    var selected: Int?
+    var rejected = false
+
+    func publishPin(_ err: Error) {
+        pinGateLock.lock()
+        if !pinGateClosed && pinGateError == nil {
+            pinGateError = err
+        }
+        pinGateLock.unlock()
+        condition.lock()
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    func checkPinGate() -> Error? {
+        pinGateLock.lock()
+        defer { pinGateLock.unlock() }
+        return pinGateError
+    }
+
+    func closePinGateAndRead() -> Error? {
+        pinGateLock.lock()
+        defer { pinGateLock.unlock() }
+        pinGateClosed = true
+        return pinGateError
+    }
+}
+
 /// Probes candidates in staggered priority order on a concurrent queue.
 /// Returning `false` from `probe` means the endpoint was reachable but rejected auth.
 /// Pin mismatches immediately abort the race and are never replaced by a competing success.
@@ -1059,57 +1103,13 @@ func racePhoneRoutes<T>(
         throw GatewayError("NO_AVAILABLE_ROUTE", "No reachable route")
     }
 
-    final class Attempt {
-        let probe: PhoneRouteProbe
-        var finished = false
-        var error: Error?
-        init(probe: PhoneRouteProbe) { self.probe = probe }
-    }
-
-    final class RaceState {
-        let condition = NSCondition()
-        let pinGateLock = NSLock()
-        var pinGateError: Error?
-        var pinGateClosed = false
-        var attempts: [Attempt] = []
-        var closed = false
-        var firstSuccess: Int?
-        var preferredLan: Int?
-        var selected: Int?
-        var rejected = false
-
-        func publishPin(_ err: Error) {
-            pinGateLock.lock()
-            if !pinGateClosed && pinGateError == nil {
-                pinGateError = err
-            }
-            pinGateLock.unlock()
-            condition.lock()
-            condition.broadcast()
-            condition.unlock()
-        }
-
-        func checkPinGate() -> Error? {
-            pinGateLock.lock()
-            defer { pinGateLock.unlock() }
-            return pinGateError
-        }
-
-        func closePinGateAndRead() -> Error? {
-            pinGateLock.lock()
-            defer { pinGateLock.unlock() }
-            pinGateClosed = true
-            return pinGateError
-        }
-    }
-
-    let state = RaceState()
+    let state = RouteRaceState()
     let staggerNs = UInt64(staggerMs) * 1_000_000
     let firstLaunchNs = DispatchTime.now().uptimeNanoseconds
     let workerQueue = DispatchQueue.global(qos: .userInitiated)
 
     func start(index: Int) {
-        let attempt = Attempt(probe: PhoneRouteProbe(publishPinFailure: { state.publishPin($0) }))
+        let attempt = RouteRaceAttempt(probe: PhoneRouteProbe(publishPinFailure: { state.publishPin($0) }))
         state.attempts.append(attempt)
         let route = candidates[index]
         workerQueue.async {

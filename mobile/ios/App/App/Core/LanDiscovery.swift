@@ -30,7 +30,7 @@ func parseDiscoveredLanUrl(
 /// (`NWBrowser`) for finding the paired AgentRelay desktop on local Wi-Fi without Tailscale.
 /// Discovery only announces candidate private IPv4 origins; authenticity is strictly enforced
 /// by leaf-certificate SHA-256 pinning during the TLS handshake.
-final class LanDiscovery {
+final class LanDiscovery: @unchecked Sendable {
     init() {}
 
     /// Synchronously discovers matching local gateway HTTPS URLs within `timeoutMs`.
