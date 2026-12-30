@@ -192,7 +192,7 @@ internal static class HostUnitProbe
             var serializer = new JavaScriptSerializer();
             File.WriteAllText(Path.Combine(directory,"desktop-workbench.token"), serializer.Serialize(new {token,port}));
             var network = new Dictionary<string,object> {
-                {"revision",1},{"lanEnabled",true},{"tailscaleEnabled",true},{"discoveryEnabled",true},{"preferred","auto"} };
+                {"revision",1},{"lanEnabled",true},{"tailscaleEnabled",true},{"relayEnabled",true},{"discoveryEnabled",true},{"preferred","relay"} };
             var opts = new DesktopWorkbenchOptions {
                 IsPreviewMode=false, SmokeHidden=true, DataDirectory=directory, ClientDirectory=directory, GatewayPort=port
             };
@@ -236,9 +236,10 @@ internal static class HostUnitProbe
                             new string(chars) == serializer.Serialize(request), "only validated settings forwarded");
                         var response = serializer.Serialize(new {
                             ok=op!="conflict", code="revision_conflict", network, access="readonly", affectedDevices=1, requiresConfirmation=op=="validate",
-                            gateway=new { hostname="mock", connections=new {mobile=1,total=1}, lanUrls=new string[0], tailscaleUrls=new string[0]},
+                            gateway=new { hostname="mock", relayReady=true, relayConnectedCount=1, connections=new {mobile=1,total=1}, lanUrls=new string[0], tailscaleUrls=new string[0]},
+                            relayNodes=new [] { new { id="node-1", name="HK", host="relay.example.com", port=443, fingerprint=new string('a',64), gatewayId=new string('b',32), hasSecret=true, enabled=true, connected=true, statusLabel="connected", lastVerifiedAt=1767000000000L, lastVerifyRttMs=38, gatewaySecret="DROP" } },
                             providers=new object[0], devices=new [] { new {id=new string('b',64), access="readonly",path="relay",relayRegion="mock",secret="DROP"} },
-                            diagnostics=new {lanReady=true,tailscaleReady=true,discoveryActive=true,checkedAt=1},
+                            diagnostics=new {lanReady=true,tailscaleReady=true,relayReady=true,discoveryActive=true,checkedAt=1},
                             tasks=new[]{"DROP"}, ignored=op=="badreply"?token:"DROP"
                         });
                         var bytes = Encoding.ASCII.GetBytes("HTTP/1.1 " + (op=="conflict"?"409 Conflict":"200 OK") +
@@ -251,10 +252,98 @@ internal static class HostUnitProbe
                     else
                     {
                         Require(task.Result.Ok && task.Result.Data!=null, "valid network response " + op);
-                        Require(!serializer.Serialize(task.Result.Data).Contains("DROP"), "non-summary data never forwarded");
+                        Require(!serializer.Serialize(task.Result.Data).Contains("DROP"), "non-summary data and gatewaySecret never forwarded");
+                        if (op=="read" || op=="probe")
+                        {
+                            var gwMap = (Dictionary<string,object>)task.Result.Data["gateway"];
+                            Require((bool)gwMap["relayReady"] && (int)gwMap["relayConnectedCount"] == 1, "gateway relayReady and relayConnectedCount preserved");
+                            var nodes = (IList)task.Result.Data["relayNodes"];
+                            Require(nodes.Count == 1, "sanitized relayNodes preserved");
+                            var n0 = (Dictionary<string,object>)nodes[0];
+                            Require((bool)n0["hasSecret"] && !n0.ContainsKey("gatewaySecret"), "relayNode keeps hasSecret and strips gatewaySecret");
+                        }
                         if (op=="probe") Require(task.Result.Data.ContainsKey("diagnostics"),"probe diagnostics preserved");
                     }
                 }
+
+                // Live gateway-backed relay.* routing over PostControl
+                string sampleFp = new string('a', 64);
+                string sampleGid = new string('c', 32);
+                string sampleSecret = "Secret_Token_For_Host_Test_Only_1234567890A";
+                Require(!form.PostRelay("relay.save", new Dictionary<string,object>{
+                    {"name","BadPort"},{"host","relay.example.com"},{"port",22},{"fingerprint",sampleFp},{"gatewayId",sampleGid},{"gatewaySecret",sampleSecret}
+                }).Ok, "PostRelay rejects port 22 locally");
+                Require(!form.PostRelay("relay.save", new Dictionary<string,object>{
+                    {"name","BadKey"},{"host","relay.example.com"},{"port",443},{"fingerprint",sampleFp},{"gatewayId",sampleGid},{"gatewaySecret",sampleSecret},{"extra","nope"}
+                }).Ok, "PostRelay rejects unknown fields locally");
+
+                var relayCases = new[] {
+                    new { Action="relay.list", Endpoint="network/read", Body=new Dictionary<string,object>(), Fail=false, EchoSecret=false },
+                    new { Action="relay.save", Endpoint="network/relay/save", Body=new Dictionary<string,object>{{"name","HK"},{"host","Relay.Example.COM"},{"port",443},{"fingerprint",sampleFp},{"gatewayId",sampleGid},{"gatewaySecret",sampleSecret}}, Fail=false, EchoSecret=false },
+                    new { Action="relay.save", Endpoint="network/relay/save", Body=new Dictionary<string,object>{{"id","node-1"},{"name","HK-Renamed"},{"host","relay2.example.com"},{"port",8443},{"fingerprint",sampleFp},{"gatewayId",sampleGid}}, Fail=false, EchoSecret=false },
+                    new { Action="relay.save", Endpoint="network/relay/save", Body=new Dictionary<string,object>{{"name","EchoTest"},{"host","198.51.100.10"},{"port",443},{"fingerprint",sampleFp},{"gatewayId",sampleGid},{"gatewaySecret",sampleSecret}}, Fail=false, EchoSecret=true },
+                    new { Action="relay.toggle", Endpoint="network/relay/toggle", Body=new Dictionary<string,object>{{"id","node-1"},{"enabled",false}}, Fail=false, EchoSecret=false },
+                    new { Action="relay.verify", Endpoint="network/relay/verify", Body=new Dictionary<string,object>{{"id","node-1"}}, Fail=false, EchoSecret=false },
+                    new { Action="relay.verify", Endpoint="network/relay/verify", Body=new Dictionary<string,object>{{"id","node-1"}}, Fail=true, EchoSecret=false },
+                    new { Action="relay.remove", Endpoint="network/relay/remove", Body=new Dictionary<string,object>{{"id","node-1"}}, Fail=false, EchoSecret=false }
+                };
+                foreach (var rc in relayCases)
+                {
+                    var task = Task.Run(() => form.PostRelay(rc.Action, rc.Body));
+                    var accept = server.AcceptTcpClientAsync();
+                    Require(accept.Wait(4000), "relay control request delivered: " + rc.Action);
+                    using (var client = accept.Result)
+                    using (var stream = client.GetStream())
+                    using (var reader = new StreamReader(stream, Encoding.ASCII))
+                    {
+                        stream.ReadTimeout = 4000;
+                        Require(reader.ReadLine() == "POST /api/desktop-workbench/" + rc.Endpoint + " HTTP/1.1", "fixed relay endpoint " + rc.Endpoint);
+                        var hdr = new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
+                        string line;
+                        while (!String.IsNullOrEmpty(line = reader.ReadLine()))
+                        {
+                            int sep = line.IndexOf(':');
+                            hdr[line.Substring(0,sep)] = line.Substring(sep+1).Trim();
+                        }
+                        Require(hdr["X-AgentRelay-Desktop-Token"] == token, "relay desktop token header");
+                        if (hdr.ContainsKey("Expect"))
+                        {
+                            var reply100 = Encoding.ASCII.GetBytes("HTTP/1.1 100 Continue\r\n\r\n");
+                            stream.Write(reply100,0,reply100.Length);
+                        }
+                        var chars = new char[Int32.Parse(hdr["Content-Length"])];
+                        Require(reader.ReadBlock(chars,0,chars.Length) == chars.Length, "read relay request body");
+                        var nodeRow = new { id="node-1", name="HK", host="relay.example.com", port=443, fingerprint=sampleFp, gatewayId=sampleGid, hasSecret=true, enabled=true, connected=!rc.Fail, statusLabel=rc.Fail?"failed":"connected", lastError=rc.Fail?"timeout":null, gatewaySecret="DROP" };
+                        string response = rc.EchoSecret
+                            ? serializer.Serialize(new { ok=true, relayNodes=new[]{ nodeRow }, leaked=sampleSecret })
+                            : rc.Fail
+                                ? serializer.Serialize(new { ok=false, code="ETIMEDOUT", error="relay timeout", relayNodes=new[]{ nodeRow } })
+                                : serializer.Serialize(new { ok=true, relayNodes=new[]{ nodeRow }, result=new { elapsedMs=41, outerTlsVerified=true, innerTlsVerified=true, revocationVerified=true, checkedAt=1767000000123L } });
+                        var bytes = Encoding.UTF8.GetBytes("HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nConnection: close\r\nContent-Length: " + Encoding.UTF8.GetByteCount(response) + "\r\n\r\n" + response);
+                        stream.Write(bytes,0,bytes.Length);
+                    }
+                    Require(task.Wait(4000), "relay request finished: " + rc.Action);
+                    if (rc.EchoSecret)
+                    {
+                        Require(!task.Result.Ok && task.Result.Data == null, "gatewaySecret echo suppressed");
+                    }
+                    else if (rc.Fail)
+                    {
+                        Require(!task.Result.Ok && task.Result.Code == "ETIMEDOUT" && task.Result.Error == "relay timeout" && task.Result.Data != null, "verify failure preserves error and relayNodes");
+                        Require(!serializer.Serialize(task.Result.Data).Contains("DROP"), "verify failure strips gatewaySecret");
+                    }
+                    else
+                    {
+                        Require(task.Result.Ok && task.Result.Data != null, "relay ok: " + rc.Action);
+                        Require(!serializer.Serialize(task.Result.Data).Contains("DROP"), "relay ok strips gatewaySecret");
+                        if (rc.Action == "relay.verify")
+                        {
+                            var resMap = (Dictionary<string,object>)task.Result.Data["result"];
+                            Require((bool)resMap["outerTlsVerified"] && (bool)resMap["innerTlsVerified"] && (bool)resMap["revocationVerified"], "verify result fields preserved");
+                        }
+                    }
+                }
+
                 File.WriteAllText(Path.Combine(directory,"desktop-workbench.token"), serializer.Serialize(new {token,port=0}));
                 Require(form.PostNetwork("network.read",new Dictionary<string,object>()).Code=="gateway_offline" &&
                     !server.Pending(),"reject old port token before connection");
@@ -399,6 +488,7 @@ internal static class HostUnitProbe
             "host.info","workbench.snapshot","workbench.taskDetail","workbench.logs",
             "host.theme","pairing.offer","pairing.status","pairing.cancel","pairing.revoke",
             "network.read","network.probe","network.validate","network.apply","network.device",
+            "relay.list","relay.add","relay.test","relay.remove","relay.save","relay.toggle","relay.verify",
             "workbench.send","workbench.stop",
             "eventStorage.status","eventStorage.choose","eventStorage.inspect","eventStorage.save",
             "apps.scan","apps.verify","apps.browse","apps.saveBinding","apps.resetAuto",
@@ -441,18 +531,37 @@ internal static class HostUnitProbe
         Require(!DesktopWorkbenchForm.IsAllowedAction("network.config"), "network action allowlist");
         var networkDraft = new Dictionary<string,object> {
             {"revision", 1}, {"lanEnabled",true}, {"tailscaleEnabled",false}, {"discoveryEnabled",true}, {"preferred","auto"} };
-        Require(DesktopWorkbenchForm.ValidNetworkRequest("network.validate", networkDraft), "validate networkDraft");
+        Require(DesktopWorkbenchForm.ValidNetworkRequest("network.validate", networkDraft), "validate networkDraft (backward compat without relayEnabled)");
+        var networkDraftRelay = new Dictionary<string,object> {
+            {"revision", 1}, {"lanEnabled",true}, {"tailscaleEnabled",false}, {"relayEnabled",true}, {"discoveryEnabled",true}, {"preferred","relay"} };
+        Require(DesktopWorkbenchForm.ValidNetworkRequest("network.validate", networkDraftRelay), "validate networkDraft with relayEnabled and preferred=relay");
         Require(DesktopWorkbenchForm.ValidNetworkRequest("network.read", new Dictionary<string,object>()), "empty read");
         Require(!DesktopWorkbenchForm.ValidNetworkRequest("network.probe", networkDraft), "probe cannot change settings");
         networkDraft["confirmDisconnect"] = true;
         Require(DesktopWorkbenchForm.ValidNetworkRequest("network.apply", networkDraft), "confirmed apply");
+        networkDraftRelay["confirmDisconnect"] = true;
+        Require(DesktopWorkbenchForm.ValidNetworkRequest("network.apply", networkDraftRelay), "confirmed apply with relayEnabled");
         foreach (var bad in new Dictionary<string,object> {
-            {"revision",0}, {"lanEnabled","yes"}, {"preferred","elsewhere"}, {"token","unexpected"}, {"confirmDisconnect",1} })
+            {"revision",0}, {"lanEnabled","yes"}, {"relayEnabled","yes"}, {"preferred","elsewhere"}, {"token","unexpected"}, {"confirmDisconnect",1} })
         {
             var testDraft = new Dictionary<string,object>(networkDraft);
             testDraft[bad.Key] = bad.Value;
             Require(!DesktopWorkbenchForm.ValidNetworkRequest("network.apply", testDraft), "reject invalid field " + bad.Key);
         }
+        string normHost, normHostErr;
+        Require(DesktopWorkbenchForm.TryNormalizeRelayHost("Relay.Example.COM", out normHost, out normHostErr) && normHost == "relay.example.com", "accept domain host");
+        Require(DesktopWorkbenchForm.TryNormalizeRelayHost("198.51.100.20", out normHost, out normHostErr) && normHost == "198.51.100.20", "accept unicast ipv4");
+        Require(DesktopWorkbenchForm.TryNormalizeRelayHost("2001:db8::1", out normHost, out normHostErr) && normHost == "2001:db8::1", "accept unicast ipv6");
+        foreach (var badHost in new[] {
+            "", "   ", "https://relay.example.com", "relay.example.com/path", "relay example.com",
+            "relay.example.com:443", "[2001:db8::1]", "fe80::1%eth0", "localhost", "singlelabel", "bad.123",
+            "0.0.0.0", "0.1.2.3", "127.0.0.1", "127.255.255.254", "169.254.4.3",
+            "224.0.0.1", "240.0.0.1", "255.255.255.255",
+            "::", "::1", "0:0:0:0:0:0:0:1", "fe80::1", "febf::1", "ff02::1",
+            "::ffff:127.0.0.1", "::ffff:192.0.2.1", "::ffff:c000:201"
+        })
+            Require(!DesktopWorkbenchForm.TryNormalizeRelayHost(badHost, out normHost, out normHostErr), "reject invalid relay host " + badHost);
+        Require(DesktopWorkbenchForm.PairingFailure("phone_unavailable").Error == "局域网、Tailscale 或自建中继手机入口暂不可用，请检查网关。", "phone_unavailable copy mentions self-hosted relay");
         var policy = new Dictionary<string,object> {{"id",new string('a',64)},{"access","readonly"}};
         Require(DesktopWorkbenchForm.ValidNetworkRequest("network.device", policy), "device access");
         policy["access"] = "admin";

@@ -140,7 +140,7 @@ export function createGatewaySession(deps: GatewaySessionDeps) {
           syncAttempt = new AbortController();
           try {
             if (!foregroundSync?.current) throw new Error('对话同步尚未就绪。');
-            await foregroundSync.current(effective.route === 'tailscale' ? 15_000 : 5000, syncAttempt.signal);
+            await foregroundSync.current(effective.route === 'lan' || effective.routeKind === 'lan' ? 5000 : 15_000, syncAttempt.signal);
           } catch (error) { syncFailed = true; throw error; }
           finally { syncAttempt = undefined; }
           if (!current() || route !== routeVersion || action !== actionVersion.current || pending.current) return;
@@ -157,6 +157,7 @@ export function createGatewaySession(deps: GatewaySessionDeps) {
           setAwaitingForegroundSync(false);
         }
         const resumePending = Boolean(resume && resume !== check);
+        if (phase === 'connected' && !awaitingForegroundSync.current && !resumePending) setMessage('');
         setWritesReady(phase === 'connected' && !awaitingForegroundSync.current && !resumePending);
       }
     } catch (error) {

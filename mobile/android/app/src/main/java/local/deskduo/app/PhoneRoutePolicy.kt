@@ -3,12 +3,28 @@ package local.deskduo.app
 import org.json.JSONObject
 import okhttp3.Response
 
+/** Transport classes supported by AgentRelay phone routing. */
+internal enum class RouteKind { LAN, TAILSCALE, RELAY }
+
 /** The phone can narrow the computer's choices but cannot re-enable a closed listener. */
 internal enum class PhoneRouteMode(val wire: String) {
-    FOLLOW("follow"), AUTO("auto"), LAN_ONLY("lan"), TAILSCALE_ONLY("tailscale"),
-    LAN_FIRST("lan-first"), TAILSCALE_FIRST("tailscale-first");
+    FOLLOW("follow"),
+    AUTO("auto"),
+    LAN_ONLY("lan"),
+    TAILSCALE_ONLY("tailscale"),
+    RELAY_ONLY("relay"),
+    LAN_FIRST("lan-first"),
+    TAILSCALE_FIRST("tailscale-first"),
+    RELAY_FIRST("relay-first");
 
-    fun allows(lan: Boolean) = if (lan) this != TAILSCALE_ONLY else this != LAN_ONLY
+    fun allows(kind: RouteKind): Boolean = when (this) {
+        LAN_ONLY -> kind == RouteKind.LAN
+        TAILSCALE_ONLY -> kind == RouteKind.TAILSCALE
+        RELAY_ONLY -> kind == RouteKind.RELAY
+        else -> true
+    }
+
+    fun allows(lan: Boolean): Boolean = allows(if (lan) RouteKind.LAN else RouteKind.TAILSCALE)
 
     companion object {
         fun parse(value: String?): PhoneRouteMode? = entries.firstOrNull { it.wire == value }
@@ -20,11 +36,25 @@ internal data class ComputerRoutePolicy(
     val lanEnabled: Boolean,
     val tailscaleEnabled: Boolean,
     val preferred: String,
+    val relayEnabled: Boolean = false,
+    val preferredV2: String? = null,
 ) {
-    fun json() = JSONObject().put("revision", revision).put("lanEnabled", lanEnabled)
-        .put("tailscaleEnabled", tailscaleEnabled).put("preferred", preferred)
+    fun effectivePreferred(): String = preferredV2?.ifEmpty { null } ?: preferred
+
+    fun json(): JSONObject = JSONObject()
+        .put("revision", revision)
+        .put("lanEnabled", lanEnabled)
+        .put("tailscaleEnabled", tailscaleEnabled)
+        .put("relayEnabled", relayEnabled)
+        .put("preferred", preferred)
+        .apply {
+            if (!preferredV2.isNullOrEmpty()) put("preferredV2", preferredV2)
+        }
 
     companion object {
+        private fun isValidPreferred(value: String): Boolean =
+            value == "auto" || value == "lan" || value == "tailscale" || value == "relay"
+
         fun from(payload: JSONObject): ComputerRoutePolicy? {
             if (!payload.has("routePolicy")) return null // A gateway predating per-computer settings.
             val json = payload.getJSONObject("routePolicy")
@@ -33,28 +63,61 @@ internal data class ComputerRoutePolicy(
             require((revision as Number).toLong() >= 0)
             val lan = requireNotNull(json.get("lanEnabled") as? Boolean)
             val tailscale = requireNotNull(json.get("tailscaleEnabled") as? Boolean)
+            val relay = if (json.has("relayEnabled") && !json.isNull("relayEnabled")) {
+                requireNotNull(json.get("relayEnabled") as? Boolean)
+            } else false
             val preferred = json.getString("preferred")
-            require(preferred == "auto" || preferred == "lan" || preferred == "tailscale")
-            return ComputerRoutePolicy(revision.toLong(), lan, tailscale, preferred)
+            require(isValidPreferred(preferred))
+            val rawPreferredV2 = if (json.has("preferredV2") && !json.isNull("preferredV2")) {
+                val raw = json.get("preferredV2")
+                require(raw is String)
+                raw.ifEmpty { null }
+            } else null
+            val effective = rawPreferredV2 ?: preferred
+            require(isValidPreferred(effective))
+            return ComputerRoutePolicy(
+                revision = revision.toLong(),
+                lanEnabled = lan,
+                tailscaleEnabled = tailscale,
+                preferred = preferred,
+                relayEnabled = relay,
+                preferredV2 = rawPreferredV2,
+            )
         }
     }
 }
 
+internal val GatewaySession.routeKind: RouteKind
+    get() = when {
+        relayRoute != null -> RouteKind.RELAY
+        lanRoute != null -> RouteKind.LAN
+        else -> RouteKind.TAILSCALE
+    }
+
+internal fun GatewaySession.allowsRoute(kind: RouteKind): Boolean =
+    routeMode.allows(kind) && when (kind) {
+        RouteKind.LAN -> routePolicy?.lanEnabled != false
+        RouteKind.TAILSCALE -> routePolicy?.tailscaleEnabled != false
+        RouteKind.RELAY -> routePolicy?.relayEnabled != false
+    }
+
 internal fun GatewaySession.allowsRoute(lan: Boolean): Boolean =
-    routeMode.allows(lan) && (if (lan) routePolicy?.lanEnabled else routePolicy?.tailscaleEnabled) != false
+    allowsRoute(if (lan) RouteKind.LAN else RouteKind.TAILSCALE)
 
 internal val GatewaySession.preferredRoute: String get() = when (routeMode) {
-    PhoneRouteMode.FOLLOW -> routePolicy?.preferred ?: "auto"
+    PhoneRouteMode.FOLLOW -> routePolicy?.effectivePreferred() ?: "auto"
     PhoneRouteMode.LAN_FIRST, PhoneRouteMode.LAN_ONLY -> "lan"
     PhoneRouteMode.TAILSCALE_FIRST, PhoneRouteMode.TAILSCALE_ONLY -> "tailscale"
+    PhoneRouteMode.RELAY_FIRST, PhoneRouteMode.RELAY_ONLY -> "relay"
     PhoneRouteMode.AUTO -> "auto"
 }
 
 internal fun GatewaySession.needsPolicyReconnect(updated: GatewaySession): Boolean =
-    !updated.allowsRoute(lanRoute != null) || preferredRoute != updated.preferredRoute ||
+    !updated.allowsRoute(routeKind) || preferredRoute != updated.preferredRoute ||
         (routePolicy != updated.routePolicy && when (updated.preferredRoute) {
-            "lan" -> lanRoute == null && updated.allowsRoute(true)
-            "tailscale" -> lanRoute != null && updated.allowsRoute(false)
+            "lan" -> routeKind != RouteKind.LAN && updated.allowsRoute(RouteKind.LAN)
+            "tailscale" -> routeKind != RouteKind.TAILSCALE && updated.allowsRoute(RouteKind.TAILSCALE)
+            "relay" -> routeKind != RouteKind.RELAY && updated.allowsRoute(RouteKind.RELAY)
             else -> false
         })
 

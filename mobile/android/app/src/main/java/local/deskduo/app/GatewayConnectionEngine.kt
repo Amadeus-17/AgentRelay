@@ -135,10 +135,13 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
     private val runningReads = ConcurrentHashMap.newKeySet<Call>()
     private val knownNetworks = ConcurrentHashMap.newKeySet<Network>()
     private val notificationLookup = NotificationThreadLookup()
+    private val phoneClock: PhoneClock = SystemPhoneClock
+    private val reconnectCoordinator = PhoneReconnectCoordinator(phoneClock)
+    private val attemptBinder = PhoneAttemptBinder(reconnectCoordinator)
     private val heartbeat = LinkHeartbeat()
     private val retention = ForegroundSocketRetention()
     private val watchGate = SyncWatchGate()
-    private val recoveryCoalescer = RecoveryCoalescer<GatewaySession>(1_500L) { SystemClock.elapsedRealtime() }
+    private val recoveryCoalescer = RecoveryCoalescer<GatewaySession>(1_500L) { phoneClock.elapsedRealtime() }
 
     @Volatile private var foregroundBridge: ForegroundBridge? = null
     @Volatile private var uiForeground = false
@@ -160,6 +163,7 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
     private var socketSession: GatewaySession? = null
     private var socketOpened = false
     private var connectedRoute: String? = null
+    private var connectedRouteKind: String? = null
     private var accessNotice: String? = null
     private var accessNoticeTimer: ScheduledFuture<*>? = null
     private var disconnectedAt: Long? = null
@@ -171,15 +175,18 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
     private var lanEligibleAt = Long.MAX_VALUE
     private var reconnectCause = "started"
     private var failedRoute: GatewaySession? = null
-    private var backgroundBackoff = 1000L
+    private val backgroundBackoff: Long
+        get() = reconnectCoordinator.backgroundBackoffMs
     private var backgroundSecurityError: GatewayError? = null
     private var resumeCheck: ResumeCheck? = null
     private var networkDebounce: ScheduledFuture<*>? = null
     private var routeVerifyTimer: ScheduledFuture<*>? = null
     private var routeVerifySocket: WebSocket? = null
     private var backgroundRetry: ScheduledFuture<*>? = null
-    private var connectInFlight: MutableList<(GatewaySession?, Throwable?) -> Unit>? = null
+    private var connectInFlight: MutableList<(GatewaySession?, Throwable?, PhoneAttemptBinder.BoundAttempt) -> Unit>? = null
+    private var connectInFlightAttempt: PhoneAttemptBinder.BoundAttempt? = null
     private var connectInFlightTask: Future<*>? = null
+    private var activeSocketAttempt: PhoneAttemptBinder.BoundAttempt? = null
 
     // Unified background watcher state (actor-owned).
     private var backgroundWatcherActive = false
@@ -217,6 +224,7 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
                 if (connectivity.activeNetwork != network) return@submit
                 if (defaultNetworkBlocked == blocked) return@submit
                 defaultNetworkBlocked = blocked
+                reconnectCoordinator.setDefaultNetworkBlocked(blocked)
                 recordNetwork(if (blocked) "network_blocked" else "network_unblocked")
                 if (blocked) {
                     cancelResume()
@@ -225,17 +233,16 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
                     routeVerifySocket = null
                 } else {
                     heartbeat.reset()
-                    backgroundBackoff = 1000L
                     val current = socket
                     if (current != null && connection == "connected") {
-                        val now = SystemClock.elapsedRealtime()
+                        val now = phoneClock.elapsedRealtime()
                         if (sendPing(current, now)) {
                             heartbeat.probed(now)
                         } else {
                             val session = secureStore.session()
                             if (session != null) {
                                 recordNetwork("socket_fail " + routeName(session) + " send_rejected")
-                                endSocket(current, session, false, "send_rejected")
+                                endSocket(current, session, false, "send_rejected", attempt = activeSocketAttempt)
                             }
                         }
                     } else if (current == null && !uiForeground && backgroundActive()) {
@@ -307,6 +314,8 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
 
     private fun parkForeground() {
         foregroundSocketWanted = false
+        reconnectCoordinator.onBackgroundEntered()
+        reconnectCoordinator.setBackgroundActive(backgroundActive())
         cancelResume()
         watchGate.parkPendingSync()
         val now = SystemClock.elapsedRealtime()
@@ -344,13 +353,14 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
             heartbeat.reset()
             backgroundRetry?.cancel(false)
             backgroundRetry = null
-            backgroundBackoff = 1000L
+            reconnectCoordinator.setBackgroundActive(backgroundActive())
+            reconnectCoordinator.onForegroundEntered()
             defaultNetworkBlocked = false
             deactivateBackgroundWatcher()
-            val now = SystemClock.elapsedRealtime()
+            val now = phoneClock.elapsedRealtime()
             val staleFrame = lastSocketFrameAt?.let { now - it > STALE_POOL_MS } == true
             if (backgroundMs >= STALE_POOL_MS || staleFrame) {
-                client.connectionPool.evictAll()
+                phoneNetwork.evictPools()
             }
             val current = socket
             if (current != null && connection == "connected" &&
@@ -379,6 +389,7 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
         backgroundServiceActive = active
         if (active) recordNetwork(if (persistent) "bg_service_messaging" else "bg_service_sync")
         submit {
+            reconnectCoordinator.setBackgroundActive(backgroundActive())
             if (backgroundServiceActive) {
                 onBackgroundMonitorChanged()
             } else {
@@ -471,7 +482,7 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
         recordNetwork(reason)
         checkedRoutesAt = null
         discoveredLanCache = null
-        client.connectionPool.evictAll()
+        phoneNetwork.evictPools()
         val current = socket
         // A Wi-Fi handover must not send the old private IP over cellular while
         // waiting for a heartbeat timeout in explicit LAN-only mode.
@@ -484,7 +495,7 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
         // socket before retiring it, even when Android briefly reports no active VPN.
         if (current != null && connection == "connected") {
             if (defaultNetworkBlocked) return
-            if (connectedRoute == "tailscale") {
+            if (connectedRouteKind != "lan") {
                 lanEligibleAt = SystemClock.elapsedRealtime() + TimeUnit.MINUTES.toMillis(1)
             }
             verifyRouteAfterNetworkChange(current)
@@ -499,7 +510,8 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
         routeVerifyTimer?.cancel(false)
         routeVerifyTimer = null
         routeVerifySocket = null
-        recordNetwork("${connectedRoute}_roam_probe")
+        val routeTag = connectedRouteKind ?: connectedRoute
+        recordNetwork("${routeTag}_roam_probe")
         val now = SystemClock.elapsedRealtime()
         if (!sendPing(current, now)) {
             tearDownAfterNetworkChange()
@@ -507,13 +519,13 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
         }
         routeVerifySocket = current
         updateLinkIndicator()
-        val budget = if (socketSession?.lanRoute == null) ROUTE_VERIFY_TIMEOUT_MS else ForegroundSocketRetention.PING_TIMEOUT_MS
+        val budget = if (socketSession?.routeKind != RouteKind.LAN) ROUTE_VERIFY_TIMEOUT_MS else ForegroundSocketRetention.PING_TIMEOUT_MS
         routeVerifyTimer = scheduleOnActor(budget) {
             if (routeVerifySocket !== current || socket !== current || connection != "connected") return@scheduleOnActor
             routeVerifyTimer = null
             routeVerifySocket = null
             if (defaultNetworkBlocked) return@scheduleOnActor
-            recordNetwork("${connectedRoute}_roam_timeout")
+            recordNetwork("${routeTag}_roam_timeout")
             tearDownAfterNetworkChange()
         }
     }
@@ -528,21 +540,26 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
         failedRoute = null
         lanEligibleAt = Long.MAX_VALUE
         stopSocket(reason)
-        backgroundBackoff = 1000L
+        reconnectCoordinator.setBackgroundActive(backgroundActive())
+        val netDecision = reconnectCoordinator.onNetworkChanged()
         backgroundRetry?.cancel(false)
         backgroundRetry = null
-        scheduleBackgroundConnect(0)
+        if (netDecision is PhoneReconnectDecision.RetryAfter) {
+            scheduleBackgroundConnect(netDecision.delayMs)
+        }
         runningReads.forEach(Call::cancel)
         emitConnectionState()
         emitRouteChanged(JSObject().put("interrupted", true))
     }
 
-    private fun routeName(session: GatewaySession) = if (session.lanRoute != null) "lan" else "tailscale"
+    private fun routeName(session: GatewaySession): String = phoneRouteDisplayName(session)
 
-    private fun probeKind(session: GatewaySession) = when {
-        session.lanRoute != null -> "lan"
-        session.useFallback -> "tailnet_ip"
-        else -> "tailnet_dns"
+    private fun routeKindWire(session: GatewaySession): String = phoneRouteKindWire(session)
+
+    private fun probeKind(session: GatewaySession) = when (session.routeKind) {
+        RouteKind.RELAY -> "relay"
+        RouteKind.LAN -> "lan"
+        RouteKind.TAILSCALE -> if (session.useFallback) "tailnet_ip" else "tailnet_dns"
     }
 
     private fun routeNetworkKey() = phoneRouteNetworkKey(localLinks(lanOnly = true).map { it.address to it.prefixLength })
@@ -566,9 +583,16 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
     private fun linkHistory(): JSONArray =
         runCatching { JSONArray(diagnostics.getString("linkHistory", "[]")) }.getOrDefault(JSONArray())
 
-    private fun recordLink(kind: String, route: String, reason: String, duration: Long?) {
+    private fun recordLink(kind: String, route: String, reason: String, duration: Long?, routeKind: String? = null) {
         val now = SystemClock.elapsedRealtime()
+        val resolvedRouteKind = routeKind ?: when (route) {
+            "lan" -> "lan"
+            "tailscale" -> "tailscale"
+            "自建中继", "relay" -> "relay"
+            else -> ""
+        }
         val entry = JSONObject().put("at", System.currentTimeMillis()).put("kind", kind).put("route", route)
+            .put("routeKind", resolvedRouteKind)
             .put("reason", reason).put("durationMs", duration)
             .put("background", !uiForeground)
         if (kind == "down") {
@@ -599,8 +623,13 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
         val message = failure.message.orEmpty().replace(Regex("https?://[^\\s]+"), "[URL]")
             .replace(Regex("[\\r\\n\\t]"), " ").take(160)
         val endpoint = runCatching { gatewayEndpoint(session).host }.getOrDefault("")
-        val address = if (session.lanRoute == null && session.useFallback) session.fallbackIp ?: endpoint else endpoint
+        val address = when (session.routeKind) {
+            RouteKind.RELAY -> session.relayRoute?.host.orEmpty()
+            RouteKind.TAILSCALE -> if (session.useFallback) session.fallbackIp ?: endpoint else endpoint
+            RouteKind.LAN -> endpoint
+        }
         val entry = JSONObject().put("at", System.currentTimeMillis()).put("route", routeName(session))
+            .put("routeKind", routeKindWire(session))
             .put("reason", reason).put("durationMs", duration).put("type", failure.javaClass.simpleName)
             .put("message", message).put("phone", phone).put("computer", address)
         synchronized(diagnosticsLock) {
@@ -649,6 +678,9 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
 
     private fun failureReason(error: Throwable) = when {
         phonePinMismatch(error) -> "pin"
+        relayAuthUnauthorized(error) -> "relay_auth"
+        generateSequence(error) { it.cause }.any { it is RelayAuthException && it.code == "gateway_offline" } -> "relay_offline"
+        generateSequence(error) { it.cause }.any { it is RelayAuthException && it.code == "rate_limited" } -> "rate_limited"
         error is SocketTimeoutException || error is InterruptedIOException -> "timeout"
         generateSequence(error) { it.cause }.any { it is UnknownHostException } -> "dns"
         error is ConnectException || error is NoRouteToHostException -> "unreachable"
@@ -662,7 +694,7 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
         val routes: GatewaySession
         val code: String
         try {
-            if (raw.length > 2048) throw invalidPairing()
+            if (raw.length > 4096) throw invalidPairing()
             val pairing = try { JSONObject(raw.trim()) } catch (_: Exception) { throw invalidPairing() }
             val name = pairing.optString("name").trim()
             code = pairing.optString("code")
@@ -688,7 +720,12 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
                     val route = chooseRoute(routes, remember = false) { candidate, probe ->
                         val request = Request.Builder()
                             .url(gatewayEndpoint(candidate).newBuilder().addPathSegment("health").build()).build()
-                        val check = probe.newCall(phoneNetwork.forRoute(candidate, probe = true), request)
+                        val transport = phoneNetwork.forRoute(
+                            candidate,
+                            probe = true,
+                            pairing = if (candidate.routeKind == RouteKind.RELAY) true else null,
+                        )
+                        val check = probe.newCall(transport, request)
                         check.execute().use {
                             if (!it.isSuccessful || !JSONObject(it.body?.string().orEmpty()).optBoolean("ok")) {
                                 throw IOException()
@@ -708,6 +745,7 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
                         return@submitOrReject
                     }
                     backgroundSecurityError = null
+                    reconnectCoordinator.resetForNewPairing()
                     watchGate.resetPairing()
                     recoveryCoalescer.reset()
                     cancelConnectInFlight()
@@ -718,6 +756,7 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
                     routeMemory.clear()
                     discoveredLanCache = null
                     stopSocket()
+                    phoneNetwork.evictPools()
                     val session = secureStore.savePairedSession(redeemed)
                     clearAccessRefusal()
                     routeMemory.remember(routeNetworkKey(), phoneRouteKey(session))
@@ -743,7 +782,11 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
             .header("X-DeskDuo-Install", secureStore.installId())
             .post(JSONObject().put("code", code).toString().toRequestBody(json))
             .build()
-        return phoneNetwork.forRoute(route).newCall(request).execute().use { response ->
+        val transport = phoneNetwork.forRoute(
+            route,
+            pairing = if (route.routeKind == RouteKind.RELAY) true else null,
+        )
+        return transport.newCall(request).execute().use { response ->
             if (!response.isSuccessful) {
                 throw when (response.code) {
                     410 -> GatewayError("PAIR_USED", "二维码已使用或过期，请在电脑上生成一个新的。")
@@ -751,7 +794,9 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
                     else -> invalidPairing()
                 }
             }
-            route.copy(cookie = sessionCookie(response), issuedAt = System.currentTimeMillis())
+            val bodyText = response.body?.string().orEmpty()
+            val upgraded = applyRedeemedRelays(route, bodyText)
+            upgraded.copy(cookie = sessionCookie(response), issuedAt = System.currentTimeMillis())
         }
     }
 
@@ -773,7 +818,10 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
     fun connect(call: PluginCall) {
         val reselect = call.getBoolean("reselect", false) == true
         submitOrReject(call) {
-            if (reselect) backgroundSecurityError = null
+            if (reselect) {
+                backgroundSecurityError = null
+                reconnectCoordinator.clearSecurityBlock()
+            }
             backgroundSecurityError?.let {
                 call.reject(it.message, it.kind)
                 return@submitOrReject
@@ -958,7 +1006,7 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
         discoveredLanCache = null
         lastHttpSuccessAt = 0L
         client.dispatcher.cancelAll()
-        client.connectionPool.evictAll()
+        phoneNetwork.evictPools()
         tearDownAfterNetworkChange("route_policy")
     }
 
@@ -980,7 +1028,7 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
             session = secureStore.session()
                 ?: throw GatewayError("SESSION_EXPIRED", "会话已失效，请重新扫码配对。")
             requireSecurePhoneSession(session)
-            if (!session.allowsRoute(true)) throw GatewayError("ROUTE_DISABLED", "当前设置不允许局域网连接。")
+            if (!session.allowsRoute(RouteKind.LAN)) throw GatewayError("ROUTE_DISABLED", "当前设置不允许局域网连接。")
             if (session.routeMode == PhoneRouteMode.LAN_ONLY && routeNetworkKey() == CELLULAR_NETWORK_KEY) {
                 throw GatewayError("OFFLINE", "请先连接电脑所在的局域网。")
             }
@@ -993,6 +1041,7 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
         val stable = session.copy(identityOrigin = displayedGateway(session))
         val candidate = stable.copy(
             lanRoute = lanOrigin,
+            relayRoute = null,
             lanUrls = (listOf(lanOrigin) + stable.lanUrls).distinct().take(12),
         )
         try {
@@ -1046,14 +1095,18 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
                         lanUrls = mergedLanUrls,
                         lanRoute = lanOrigin,
                         routePolicy = refreshed.session.routePolicy,
+                        relays = refreshed.session.relays,
+                        knownRelays = refreshed.session.knownRelays,
+                        relayRoute = null,
                     )
-                    if (!updated.allowsRoute(true)) {
+                    if (!updated.allowsRoute(RouteKind.LAN)) {
                         secureStore.saveSession(updated)
                         reselectForNewPolicy()
                         call.reject("电脑已关闭局域网连接，请调整连接方式。", "ROUTE_DISABLED")
                         return@submitOrReject
                     }
                     backgroundSecurityError = null
+                    reconnectCoordinator.clearSecurityBlock()
                     failedRoute = null
                     if (refreshed.succeeded) {
                         checkedRoutesAt = SystemClock.elapsedRealtime()
@@ -1061,6 +1114,7 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
                     }
                     val pendingCallbacks = connectInFlight
                     connectInFlight = null
+                    connectInFlightAttempt = null
                     connectInFlightTask?.cancel(true)
                     connectInFlightTask = null
                     if (uiForeground) {
@@ -1073,10 +1127,11 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
                         stopSocket(reconnectCause)
                         emitConnectionState(state(updated))
                     }
-                    startSocket(updated, started)
+                    val manualAttempt = attemptBinder.captureAttempt()
+                    startSocket(updated, started, attempt = manualAttempt)
                     val nextState = state(updated)
                     emitConnectionState(nextState)
-                    pendingCallbacks?.forEach { it(updated, null) }
+                    pendingCallbacks?.forEach { it(updated, null, manualAttempt) }
                     call.resolve(nextState)
                 }
             }
@@ -1089,34 +1144,48 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
 
     private fun connectGatewayAsync(
         force: Boolean,
-        attemptStarted: Long = SystemClock.elapsedRealtime(),
+        attemptStarted: Long = phoneClock.elapsedRealtime(),
         allowPolicyRecovery: Boolean = true,
         onComplete: (GatewaySession?, Throwable?) -> Unit,
+    ) = connectGatewayWithAttemptAsync(
+        force = force,
+        attemptStarted = attemptStarted,
+        allowPolicyRecovery = allowPolicyRecovery,
+    ) { session, error, _ ->
+        onComplete(session, error)
+    }
+
+    private fun connectGatewayWithAttemptAsync(
+        force: Boolean,
+        attemptStarted: Long = phoneClock.elapsedRealtime(),
+        allowPolicyRecovery: Boolean = true,
+        onComplete: (GatewaySession?, Throwable?, PhoneAttemptBinder.BoundAttempt) -> Unit,
     ) {
+        val initialAttempt = connectInFlightAttempt ?: attemptBinder.captureAttempt()
         backgroundSecurityError?.let {
-            onComplete(null, it)
+            onComplete(null, it, initialAttempt)
             return
         }
         val saved = try {
             secureStore.session()
         } catch (error: Throwable) {
-            onComplete(null, error)
+            onComplete(null, error, initialAttempt)
             return
         } ?: run {
-            onComplete(null, null)
+            onComplete(null, null, initialAttempt)
             return
         }
         try {
             requireSecurePhoneSession(saved)
         } catch (error: PairingUpgradeRequired) {
-            onComplete(null, error)
+            onComplete(null, error, initialAttempt)
             return
         }
         if (socket != null) {
             // Do not cancel the current handshake when a delayed HTTP failure
             // or a second press of Reconnect arrives during TLS setup.
             if (!force || connection == "connecting") {
-                onComplete(saved, null)
+                onComplete(saved, null, activeSocketAttempt ?: initialAttempt)
                 return
             }
             reconnectCause = "manual_reconnect"
@@ -1127,9 +1196,10 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
             pending.add(onComplete)
             return
         }
+        val attempt = attemptBinder.captureAttempt()
         val stable = saved.copy(identityOrigin = displayedGateway(saved))
         // Start fresh. An idle pooled HTTPS connection may have expired while parked.
-        client.connectionPool.evictAll()
+        phoneNetwork.evictPools()
         if (force) {
             checkedRoutesAt = null
             discoveredLanCache = null
@@ -1137,7 +1207,7 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
         val networkKey = routeNetworkKey()
         val cellular = networkKey == CELLULAR_NETWORK_KEY
         if ((!force || cellular) && (failedRoute == null || (force && cellular)) &&
-            System.currentTimeMillis() - stable.issuedAt < TimeUnit.DAYS.toMillis(1)) {
+            phoneClock.currentTimeMillis() - stable.issuedAt < TimeUnit.DAYS.toMillis(1)) {
             val preferred = routeMemory.remembered(networkKey)
             val ordered = orderPhoneRoutes(
                 phoneCandidates(stable), preferred, stable.lanRoute, failedRoute,
@@ -1146,19 +1216,20 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
             // A paired WebSocket authenticates the same cookie and certificate. On mobile
             // data avoid opening two extra TLS connections just to preflight that socket.
             val direct = directRememberedRoute(ordered, networkKey, preferred) { sameSubnet(gatewayHost(it)) }
-                ?: if (cellular) directTailnetRoute(ordered) else null
+                ?: if (cellular) directRemoteRoute(ordered) else null
             if (direct != null) {
                 recordNetwork("route_direct " + routeName(direct), detail = probeKind(direct))
                 if (direct != saved) secureStore.saveSession(direct)
                 if (socket == null && shouldMaintainSocket()) {
-                    startSocket(direct, attemptStarted, directFallback = true)
+                    startSocket(direct, attemptStarted, directFallback = true, attempt = attempt)
                 }
-                onComplete(direct, null)
+                onComplete(direct, null, attempt)
                 return
             }
         }
         val callbacks = mutableListOf(onComplete)
         connectInFlight = callbacks
+        connectInFlightAttempt = attempt
         val generation = pairingGeneration
         val avoid = failedRoute
         try {
@@ -1170,12 +1241,13 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
                     selected = chooseRoute(stable, avoid) { candidate, probe ->
                         isAuthenticated(candidate, probe = probe)
                     }
-                    if (selected != null && System.currentTimeMillis() - selected.issuedAt >= TimeUnit.DAYS.toMillis(1)) {
+                    if (selected != null && phoneClock.currentTimeMillis() - selected.issuedAt >= TimeUnit.DAYS.toMillis(1)) {
                         selected = renew(selected)
                     }
                 } catch (error: Throwable) {
                     failure = error
-                    if (allowPolicyRecovery && error is IOException && !phonePinMismatch(error) &&
+                    if (allowPolicyRecovery && !phonePinMismatch(error) &&
+                        (error is IOException || (error is GatewayError && error.kind == "RELAY_AUTH_FAILED")) &&
                         !Thread.currentThread().isInterrupted && pairingGeneration == generation
                     ) {
                         try {
@@ -1188,9 +1260,10 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
                 submit {
                     if (connectInFlight !== callbacks) return@submit
                     connectInFlight = null
+                    connectInFlightAttempt = null
                     connectInFlightTask = null
-                    if (pairingGeneration != generation) {
-                        callbacks.forEach { it(null, null) }
+                    if (pairingGeneration != generation || !attempt.isCurrent()) {
+                        callbacks.forEach { it(null, null, attempt) }
                         return@submit
                     }
                     val update = recoveredPolicy
@@ -1198,20 +1271,38 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
                         secureStore.saveSession(update)
                         failedRoute = null
                         emitConnectionState(state(update))
-                        connectGatewayAsync(force = true, attemptStarted = attemptStarted, allowPolicyRecovery = false) { next, error ->
-                            callbacks.forEach { it(next, error) }
+                        connectGatewayWithAttemptAsync(
+                            force = true,
+                            attemptStarted = attemptStarted,
+                            allowPolicyRecovery = false,
+                        ) { next, error, nextAttempt ->
+                            callbacks.forEach { it(next, error, nextAttempt) }
                         }
                         return@submit
                     }
                     if (failure != null) {
-                        callbacks.forEach { it(null, failure) }
+                        callbacks.forEach { it(null, failure, attempt) }
                         return@submit
                     }
                     val resolved = selected
                     if (resolved == null) {
+                        val hadUsableCandidates = runCatching { phoneCandidates(stable).isNotEmpty() }.getOrDefault(false)
+                        if (!hadUsableCandidates) {
+                            callbacks.forEach {
+                                it(
+                                    null,
+                                    GatewayError(
+                                        "NO_AVAILABLE_ROUTE",
+                                        "已配对，暂无可用线路，请更新连接地址或重新扫码。",
+                                    ),
+                                    attempt,
+                                )
+                            }
+                            return@submit
+                        }
                         forgetSession()
                         emitConnectionState(state(null))
-                        callbacks.forEach { it(null, null) }
+                        callbacks.forEach { it(null, null, attempt) }
                         return@submit
                     }
                     val latest = secureStore.session()
@@ -1221,28 +1312,32 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
                     }
                     if (socket == null && shouldMaintainSocket()) {
                         if (discoveredNewLan) checkedRoutesAt = null
-                        startSocket(resolved, attemptStarted)
+                        startSocket(resolved, attemptStarted, attempt = attempt)
                     } else if (force || discoveredNewLan) {
                         scheduleAddressRefresh(resolved)
                     }
-                    callbacks.forEach { it(resolved, null) }
+                    callbacks.forEach { it(resolved, null, attempt) }
                 }
             }
         } catch (error: RejectedExecutionException) {
             if (connectInFlight === callbacks) {
                 connectInFlight = null
+                connectInFlightAttempt = null
                 connectInFlightTask = null
             }
-            callbacks.forEach { it(null, IOException("Route probe pool unavailable", error)) }
+            callbacks.forEach { it(null, IOException("Route probe pool unavailable", error), attempt) }
         }
     }
 
     private fun cancelConnectInFlight(failure: IOException? = null) {
         val callbacks = connectInFlight
+        val cancelledAttempt = connectInFlightAttempt ?: attemptBinder.captureAttempt()
         connectInFlight = null
+        connectInFlightAttempt = null
         connectInFlightTask?.cancel(true)
         connectInFlightTask = null
-        callbacks?.forEach { it(null, failure) }
+        attemptBinder.invalidate()
+        callbacks?.forEach { it(null, failure, cancelledAttempt) }
     }
 
     private fun discoverLanUrlsForNetwork(
@@ -1255,10 +1350,10 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
             key == networkKey && (avoidedLan == null || avoidedLan !in urls)
         }?.let { return it.second }
         return synchronized(lanDiscoveryLock) {
-            // A queued discovery may have been waiting while the user switched to Tailscale only.
+            // A queued discovery may have been waiting while the user switched to Tailscale/Relay only.
             val active = secureStore.session()
             if (Thread.currentThread().isInterrupted ||
-                active?.fingerprint == fingerprint && !active.routeMode.allows(true)
+                active?.fingerprint == fingerprint && !active.routeMode.allows(RouteKind.LAN)
             ) return@synchronized emptyList()
             discoveredLanCache?.takeIf { (key, urls) ->
                 key == networkKey && (avoidedLan == null || avoidedLan !in urls)
@@ -1295,11 +1390,11 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
             phoneCandidates(session), preferred, session.lanRoute, avoid,
             onCellular = !local,
         ) { it in nearby }
-        val discovery: (() -> List<GatewaySession>)? = if (local && session.allowsRoute(true) && session.fingerprint != null) {
+        val discovery: (() -> List<GatewaySession>)? = if (local && session.allowsRoute(RouteKind.LAN) && session.fingerprint != null) {
             {
                 val urls = discoverLanUrlsForNetwork(networkKey, session.fingerprint, avoid)
                 val refreshed = (urls + session.lanUrls).distinct().take(12)
-                urls.filterNot { it in nearby }.map { session.copy(lanRoute = it, lanUrls = refreshed) }
+                urls.filterNot { it in nearby }.map { session.copy(lanRoute = it, relayRoute = null, lanUrls = refreshed) }
             }
         } else null
         val first = ordered.firstOrNull()
@@ -1308,7 +1403,7 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
             selectPairedRoute(
                 ordered,
                 probePool,
-                { it.lanRoute in nearby },
+                { it.routeKind == RouteKind.LAN && it.lanRoute in nearby },
                 discovery,
                 check,
                 observe = { candidate, accepted, error, elapsed ->
@@ -1325,6 +1420,9 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
             if (discoveredLanCache?.first == networkKey) discoveredLanCache = null
             if (phonePinMismatch(error)) {
                 throw GatewayError("LAN_PIN_MISMATCH", "电脑证书指纹不符，连接已拒绝。请核对电脑并重新扫描配对码。", error)
+            }
+            if (relayAuthUnauthorized(error)) {
+                throw GatewayError("RELAY_AUTH_FAILED", "自建中继暂未授权此设备（可能已被电脑暂停或移除），恢复权限后将自动重连。", error)
             }
             throw error
         }
@@ -1381,19 +1479,22 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
     // Re-check the old listener with pinned GET only. Never override a phone-only
     // restriction, send a user action or accept a changed certificate here.
     private fun recoverListenerPolicy(session: GatewaySession, generation: Int): GatewaySession? {
-        val policy = session.routePolicy ?: return null
-        if (policy.lanEnabled && policy.tailscaleEnabled) return null
+        val policy = session.routePolicy
+        val hasPolicyDisabled = policy != null && (!policy.lanEnabled || !policy.tailscaleEnabled || !policy.relayEnabled)
+        val hasKnownRelays = session.knownRelays.isNotEmpty() && session.routeMode.allows(RouteKind.RELAY)
+        if (!hasPolicyDisabled && !hasKnownRelays) return null
         val key = routeNetworkKey()
         val local = key != CELLULAR_NETWORK_KEY
-        val options = policyRefreshCandidates(session).filter { it.lanRoute == null || local }.toMutableList()
-        if (local && !policy.lanEnabled && session.routeMode.allows(true) && session.fingerprint != null) {
+        val options = policyRefreshCandidates(session).filter { it.routeKind != RouteKind.LAN || local }.toMutableList()
+        if (local && policy != null && !policy.lanEnabled && session.routeMode.allows(RouteKind.LAN) && session.fingerprint != null) {
             val found = discoverLanUrlsForNetwork(key, session.fingerprint, null)
-            options.addAll(0, found.map { session.copy(lanRoute = it) })
+            options.addAll(0, found.map { session.copy(lanRoute = it, relayRoute = null) })
         }
         for (candidate in options.distinctBy(::phoneRouteKey)) {
             if (generation != pairingGeneration || Thread.currentThread().isInterrupted) return null
+            val budgetMs = if (candidate.routeKind == RouteKind.RELAY) 10_000L else 3_000L
             val fresh = try {
-                phoneNetwork.forRoute(candidate, probe = true, budgetMs = 3_000L, policyOnly = true)
+                phoneNetwork.forRoute(candidate, probe = true, budgetMs = budgetMs, policyOnly = true)
                     .newCall(gatewayRequest(candidate, "api/app/routes").build()).execute().use {
                         if (!it.isSuccessful) null else parseAddressRefresh(candidate, it).session
                     }
@@ -1401,7 +1502,14 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
                 if (phonePinMismatch(error)) throw error
                 null
             } ?: continue
-            if (fresh.routePolicy != policy && fresh.allowsRoute(candidate.lanRoute != null)) return fresh
+            val relayRestored = candidate.routeKind == RouteKind.RELAY &&
+                candidate.relayRoute != null &&
+                fresh.allowsRoute(RouteKind.RELAY) &&
+                fresh.relays.any { it.id == candidate.relayRoute.id } &&
+                session.relays.none { it.id == candidate.relayRoute.id }
+            if ((policy != null && fresh.routePolicy != policy && fresh.allowsRoute(candidate.routeKind)) || relayRestored) {
+                return fresh
+            }
         }
         return null
     }
@@ -1475,6 +1583,9 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
                         } else saved.useFallback,
                         lanUrls = refreshed.lanUrls,
                         routePolicy = refreshed.routePolicy,
+                        relays = refreshed.relays,
+                        knownRelays = refreshed.knownRelays,
+                        relayRoute = refreshed.relayRoute,
                     )
                     if (updated != saved) {
                         secureStore.saveSession(updated)
@@ -1506,14 +1617,14 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
                 },
                 startRecovery = { done ->
                     failedRoute = session
-                    connectGatewayAsync(force = true) { recovered, error ->
+                    connectGatewayWithAttemptAsync(force = true) { recovered, error, attempt ->
                         if (error != null) {
                             recordNetwork("route_recovery_fail " + failureReason(error))
-                            if (phonePinMismatch(error) || error is PairingUpgradeRequired) {
-                                handleBackgroundConnectError(error)
+                            if (phonePinMismatch(error) || relayAuthUnauthorized(error) || error is PairingUpgradeRequired) {
+                                handleBackgroundConnectError(error, attempt)
                             }
                             emitConnectionState()
-                            if (phonePinMismatch(error)) done(null, error) else done(null, null)
+                            if (phonePinMismatch(error) || relayAuthUnauthorized(error)) done(null, error) else done(null, null)
                         } else {
                             done(recovered, null)
                         }
@@ -1543,7 +1654,7 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
         val generation = pairingGeneration
         fun attemptAsync(route: GatewaySession, retry: Boolean, ok: (T) -> Unit, fail: (Throwable) -> Unit) {
             val httpRequest = try { requestBuilder(route) } catch (error: Throwable) {
-                if (error is IOException && !readOnly) client.connectionPool.evictAll()
+                if (error is IOException && !readOnly) phoneNetwork.evictPools()
                 fail(error)
                 return
             }
@@ -1552,16 +1663,18 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
                 if (modelCall) base.newBuilder().readTimeout(90, TimeUnit.SECONDS)
                     .callTimeout(95, TimeUnit.SECONDS).retryOnConnectionFailure(false).build() else base
             } catch (error: Throwable) {
-                if (error is IOException && !readOnly) client.connectionPool.evictAll()
+                if (error is IOException && !readOnly) phoneNetwork.evictPools()
                 fail(error)
                 return
             }
             enqueuePoolGuardedAttempt(
                 transport = transport,
-                pool = client.connectionPool,
+                pool = transport.connectionPool,
                 httpRequest = httpRequest,
                 readOnly = readOnly,
                 evictIfStaleBeforeSend = !retry,
+                stalePoolMs = writeStalePoolMs(route.routeKind),
+                evictPool = phoneNetwork::evictPools,
                 lastHttpSuccessAt = { lastHttpSuccessAt },
                 recordHttpSuccessAt = { lastHttpSuccessAt = it },
                 clock = SystemClock::elapsedRealtime,
@@ -1709,6 +1822,8 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
                         when {
                             phonePinMismatch(error) ->
                                 AntigravityFailure("LAN_PIN_MISMATCH", "电脑证书指纹不符，操作没有发出。请核对后重新扫码。")
+                            relayAuthUnauthorized(error) ->
+                                AntigravityFailure("RELAY_AUTH_FAILED", "自建中继认证失败，操作没有发出。请检查设备权限或重新扫码。")
                             request.writes && !phoneRequestDefinitelyNotSent(error) -> request.unknownOperation()
                             else -> AntigravityFailure(
                                 "OFFLINE",
@@ -1788,6 +1903,8 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
                         when {
                             phonePinMismatch(error) ->
                                 ClaudeFailure("LAN_PIN_MISMATCH", "电脑证书指纹不符，操作没有发出。请核对后重新扫码。")
+                            relayAuthUnauthorized(error) ->
+                                ClaudeFailure("RELAY_AUTH_FAILED", "自建中继认证失败，操作没有发出。请检查设备权限或重新扫码。")
                             request.writes && !phoneRequestDefinitelyNotSent(error) -> request.unknownOperation()
                             else -> ClaudeFailure("OFFLINE", "暂时无法连接电脑，请确认 AgentRelay 网关在线。")
                         },
@@ -2412,30 +2529,36 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
             if (defaultNetworkBlocked || uiForeground || !backgroundActive() || socket != null ||
                 backgroundSecurityError != null
             ) return@scheduleOnActor
-            connectGatewayAsync(force = false) { _, error ->
-                if (error != null) handleBackgroundConnectError(error)
+            connectGatewayWithAttemptAsync(force = false) { _, error, attempt ->
+                if (error != null) handleBackgroundConnectError(error, attempt)
             }
         }
     }
 
-    private fun handleBackgroundConnectError(error: Throwable) {
-        if (error is GatewayError && error.kind == "LAN_PIN_MISMATCH" ||
-            phonePinMismatch(error) || error is PairingUpgradeRequired
-        ) {
-            val upgrade = error is PairingUpgradeRequired
-            val security = GatewayError(
-                if (upgrade) "PAIRING_UPGRADE_REQUIRED" else "LAN_PIN_MISMATCH",
-                if (upgrade) "请重新扫码配对。" else "电脑证书指纹不符，连接已拒绝。",
-                error,
-            )
-            backgroundSecurityError = security
-            if (!uiForeground && backgroundActive()) {
-                BackgroundMonitor.blockUntilForeground(appContext, security.kind)
-                BackgroundMonitor.reevaluate(appContext)
+    private fun handleBackgroundConnectError(
+        error: Throwable,
+        attempt: PhoneAttemptBinder.BoundAttempt,
+    ) {
+        reconnectCoordinator.setBackgroundActive(backgroundActive())
+        when (val decision = attempt.onConnectError(error)) {
+            is PhoneReconnectDecision.BlockSecurity -> {
+                val security = GatewayError(decision.kind, decision.message, error)
+                backgroundSecurityError = security
+                if (decision.blockBackgroundUntilForeground) {
+                    BackgroundMonitor.blockUntilForeground(appContext, security.kind)
+                    BackgroundMonitor.reevaluate(appContext)
+                }
             }
-        } else {
-            backgroundBackoff = (backgroundBackoff * 2).coerceAtMost(30_000L)
-            scheduleBackgroundConnect()
+            is PhoneReconnectDecision.HoldNoAvailableRoute -> {
+                // Keep pairing intact without spinning tight background reconnect loops.
+            }
+            is PhoneReconnectDecision.RetryAfter -> {
+                scheduleBackgroundConnect(decision.delayMs)
+            }
+            PhoneReconnectDecision.ClearUnauthorizedSession,
+            PhoneReconnectDecision.IgnoreStale,
+            PhoneReconnectDecision.NoAction,
+            -> Unit
         }
     }
 
@@ -2472,7 +2595,7 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
         if (defaultNetworkBlocked || connection != "connected") return
         val now = SystemClock.elapsedRealtime()
         val delay = heartbeat.dueIn(now, lastSocketFrameAt, !uiForeground,
-            connectedRoute == "tailscale", backgroundServiceActive).coerceAtLeast(100L)
+            connectedRouteKind != "lan", backgroundServiceActive).coerceAtLeast(100L)
         val deadline = now + delay
         val generation = probeGeneration
         probeTimer = scheduleOnActor(delay) {
@@ -2492,13 +2615,13 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
     }
 
     private fun checkLink() {
-        val now = SystemClock.elapsedRealtime()
+        val now = phoneClock.elapsedRealtime()
         if (defaultNetworkBlocked) return
         scheduleBackgroundConnect()
         val current = socket ?: return
         if (connection != "connected") return
         if (!uiForeground && backgroundActive() && socketSession?.let {
-                System.currentTimeMillis() - it.issuedAt >= TimeUnit.DAYS.toMillis(1)
+                phoneClock.currentTimeMillis() - it.issuedAt >= TimeUnit.DAYS.toMillis(1)
             } == true
         ) {
             stopSocket("renewal")
@@ -2507,26 +2630,26 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
         }
         val activeSession = socketSession ?: return
         when (heartbeat.check(now, lastSocketFrameAt, !uiForeground, defaultNetworkBlocked,
-            connectedRoute == "tailscale", backgroundServiceActive)) {
+            connectedRouteKind != "lan", backgroundServiceActive)) {
             LinkHeartbeat.Action.SKIP -> Unit
             LinkHeartbeat.Action.PING -> {
                 if (heartbeat.isConfirming()) recordNetwork("heartbeat_retry " + routeName(activeSession))
                 if (!sendPing(current, now)) {
                     recordNetwork("socket_fail " + routeName(activeSession) + " send_rejected")
-                    endSocket(current, activeSession, false, "send_rejected")
+                    endSocket(current, activeSession, false, "send_rejected", attempt = activeSocketAttempt)
                     return
                 }
             }
             LinkHeartbeat.Action.EXPIRED -> {
                 recordNetwork("socket_fail " + routeName(activeSession) + " heartbeat")
-                endSocket(current, activeSession, false, "heartbeat")
+                endSocket(current, activeSession, false, "heartbeat", attempt = activeSocketAttempt)
                 return
             }
         }
         if (checkedRoutesAt == null || now - checkedRoutesAt!! >= 60_000L) {
             checkedRoutesAt = now
             scheduleAddressRefresh(activeSession)
-        } else if (uiForeground && connectedRoute == "tailscale" && now >= lanEligibleAt && activeSession.allowsRoute(true)) {
+        } else if (uiForeground && connectedRouteKind != "lan" && now >= lanEligibleAt && activeSession.allowsRoute(RouteKind.LAN)) {
             refreshNearbyRoutes(activeSession, now)
         }
     }
@@ -2543,44 +2666,48 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
 
     private fun startSocket(
         session: GatewaySession,
-        attemptStarted: Long = SystemClock.elapsedRealtime(),
+        attemptStarted: Long = phoneClock.elapsedRealtime(),
         directFallback: Boolean = false,
+        attempt: PhoneAttemptBinder.BoundAttempt = attemptBinder.captureAttempt(),
     ) {
         BackgroundMonitor.session(appContext, session.origin)
         socketSession = session
         socketOpened = false
+        val boundAttempt = attempt
+        activeSocketAttempt = boundAttempt
         socket = phoneNetwork.forRoute(session).newWebSocket(
             gatewayRequest(session, "ws").build(),
             object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
                     submit {
-                        if (socket !== webSocket) return@submit
+                        if (socket !== webSocket || !boundAttempt.onOpen()) return@submit
                         socketOpened = true
                         clearAccessRefusal()
                         val previousRoute = connectedRoute
                         updateConnection("connected")
                         val route = routeName(session)
+                        val routeKind = routeKindWire(session)
                         connectedRoute = route
+                        connectedRouteKind = routeKind
                         heartbeat.reset()
-                        val now = SystemClock.elapsedRealtime()
+                        val now = phoneClock.elapsedRealtime()
                         lastSocketFrameAt = now
                         maxProbeLagMs = 0L
                         if (!uiForeground) heartbeat.backgroundEntered(now)
                         armProbeTimer()
                         lastPingSentAt = null
                         lastPingSocket = null
-                        backgroundBackoff = 1000L
                         routeMemory.remember(routeNetworkKey(), phoneRouteKey(session))
                         if (!uiForeground && backgroundActive()) {
                             activateBackgroundWatcher()
                         }
-                        if (route == "tailscale" && (previousRoute != route || lanEligibleAt == Long.MAX_VALUE)) {
+                        if (routeKind != "lan" && (previousRoute != route || lanEligibleAt == Long.MAX_VALUE)) {
                             lanEligibleAt = now + TimeUnit.MINUTES.toMillis(1)
                         }
                         if (previousRoute != null && previousRoute != route) {
                             recordNetwork("route_switch $previousRoute $route")
                         }
-                        recordLink("up", route, reconnectCause, disconnectedAt?.let { now - it })
+                        recordLink("up", route, reconnectCause, disconnectedAt?.let { now - it }, routeKind)
                         reconnectCause = "recovered"
                         failedRoute = null
                         connectedAt = now
@@ -2597,7 +2724,7 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
                     if (!phoneFrameWithinLimit(text)) {
                         recordNetwork("frame_too_large")
                         webSocket.close(1009, "Frame exceeds phone limit")
-                        endSocket(webSocket, session, false, "frame_too_large")
+                        endSocket(webSocket, session, false, "frame_too_large", attempt = boundAttempt)
                         return
                     }
                     submit {
@@ -2680,12 +2807,12 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
                         code == 1013 && reason == "Device paused" -> "device_paused"
                         else -> "closed"
                     }
-                    endSocket(webSocket, session, code == 1008, category, directFallback)
+                    endSocket(webSocket, session, code == 1008, category, directFallback, boundAttempt)
                 }
 
                 override fun onFailure(webSocket: WebSocket, error: Throwable, response: Response?) {
                     if (socket === webSocket) recordNetwork("socket_fail " + routeName(session) + " " + failureReason(error))
-                    endSocket(webSocket, session, response?.code == 401, failureReason(error), directFallback)
+                    endSocket(webSocket, session, response?.code == 401, failureReason(error), directFallback, boundAttempt)
                 }
             },
         )
@@ -2698,6 +2825,7 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
         unauthorized: Boolean,
         reason: String,
         directFallback: Boolean = false,
+        attempt: PhoneAttemptBinder.BoundAttempt? = null,
     ) {
         submit {
             if (socket !== openSocket) return@submit
@@ -2707,20 +2835,25 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
             }
             // A late frame, wake-up or network restriction can race a queued expiry.
             if (reason == "heartbeat" && (!heartbeat.isConfirming() || defaultNetworkBlocked)) return@submit
-            val retryImmediately = socketOpened && connectedAt?.let {
-                SystemClock.elapsedRealtime() - it >= LinkHeartbeat.PROBE_INTERVAL_MS
-            } == true
-            val fallbackDirect = directFallback && !socketOpened && !unauthorized && reason != "pin"
+            val wasOpened = socketOpened
+            val fallbackDirect = directFallback && !wasOpened && !unauthorized && reason != "pin"
             reconnectCause = if (unauthorized) "auth" else reason
-            val justResumed = lastReturnAt?.let { SystemClock.elapsedRealtime() - it in 0 until 5_000L } == true
+            reconnectCoordinator.setBackgroundActive(backgroundActive())
+            val decision = attempt?.onSocketClosed(
+                unauthorizedHttp = unauthorized,
+                closeReason = reason,
+                socketWasOpened = wasOpened,
+            ) ?: PhoneReconnectDecision.IgnoreStale
+            if (decision is PhoneReconnectDecision.IgnoreStale) return@submit
             // One established socket going away in the background is not a failed
             // connection attempt. The same pinned route gets a single direct retry.
-            if (fallbackDirect || shouldMarkFailedRoute(reason, !uiForeground || justResumed, socketOpened)) {
+            val markFailed = (decision as? PhoneReconnectDecision.RetryAfter)?.markFailedRoute ?: false
+            if (fallbackDirect || markFailed) {
                 failedRoute = session
             }
             stopSocket(reason)
             if (reason == "device_paused") reportAccessRefusal("paused")
-            if (unauthorized) {
+            if (decision is PhoneReconnectDecision.ClearUnauthorizedSession) {
                 if (secureStore.session()?.cookie == session.cookie) {
                     secureStore.clearSession()
                     routeMemory.clear()
@@ -2731,23 +2864,28 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
             }
             if (fallbackDirect && !defaultNetworkBlocked && shouldMaintainSocket()) {
                 recordNetwork("route_direct_fallback " + routeName(session) + " " + reason)
-                connectGatewayAsync(force = false) { _, error ->
-                    if (error != null) handleBackgroundConnectError(error)
+                connectGatewayWithAttemptAsync(force = false) { _, error, retryAttempt ->
+                    if (error != null) handleBackgroundConnectError(error, retryAttempt)
                     if (socket == null) emitConnectionState()
                 }
                 return@submit
             }
-            if (reason == "pin") {
-                backgroundSecurityError = GatewayError("LAN_PIN_MISMATCH", "电脑证书指纹不符，连接已拒绝。")
-                if (!uiForeground && backgroundActive()) {
-                    BackgroundMonitor.blockUntilForeground(appContext, "LAN_PIN_MISMATCH")
-                    BackgroundMonitor.reevaluate(appContext)
+            when (decision) {
+                is PhoneReconnectDecision.BlockSecurity -> {
+                    backgroundSecurityError = GatewayError(decision.kind, decision.message)
+                    if (decision.blockBackgroundUntilForeground) {
+                        BackgroundMonitor.blockUntilForeground(appContext, decision.kind)
+                        BackgroundMonitor.reevaluate(appContext)
+                    }
                 }
-            } else {
-                if (retryImmediately) scheduleBackgroundConnect(0) else {
-                    backgroundBackoff = (backgroundBackoff * 2).coerceAtMost(30_000L)
-                    scheduleBackgroundConnect()
+                is PhoneReconnectDecision.RetryAfter -> {
+                    scheduleBackgroundConnect(decision.delayMs)
                 }
+                is PhoneReconnectDecision.HoldNoAvailableRoute,
+                PhoneReconnectDecision.ClearUnauthorizedSession,
+                PhoneReconnectDecision.IgnoreStale,
+                PhoneReconnectDecision.NoAction,
+                -> Unit
             }
             emitConnectionState()
             if (reason == "frame_too_large") {
@@ -2761,7 +2899,7 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
             recordNetwork("socket_stop ${connectedRoute ?: "unknown"} $reason")
         }
         if (socket != null && connection == "connected") {
-            recordDisconnection(reason, SystemClock.elapsedRealtime())
+            recordDisconnection(reason, phoneClock.elapsedRealtime())
         }
         deactivateBackgroundWatcher()
         notificationLookup.clear()
@@ -2775,6 +2913,8 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
         socket = null
         socketSession = null
         socketOpened = false
+        activeSocketAttempt = null
+        attemptBinder.invalidate()
         lastPingSentAt = null
         lastPingSocket = null
         watchGate.clear()
@@ -2790,7 +2930,7 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
 
     private fun recordDisconnection(reason: String, at: Long) {
         if (disconnectedAt != null) return
-        recordLink("down", connectedRoute ?: "", reason, connectedAt?.let { (at - it).coerceAtLeast(0) })
+        recordLink("down", connectedRoute ?: "", reason, connectedAt?.let { (at - it).coerceAtLeast(0) }, connectedRouteKind)
         connectedAt = null
         disconnectedAt = at
         maxProbeLagMs = 0
@@ -3068,6 +3208,7 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
         bgWatched.clear()
         stopSocket()
         pairingGeneration++
+        reconnectCoordinator.resetForNewPairing()
         routeMemory.clear()
         secureStore.clearSession(forgetPairing)
         synchronized(diagnosticsLock) { diagnostics.edit().clear().apply() }
@@ -3075,6 +3216,7 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
         NotificationTargets.consume()
         appContext.getSystemService(NotificationManager::class.java).cancelAll()
         connectedRoute = null
+        connectedRouteKind = null
         checkedRoutesAt = null
         discoveredLanCache = null
         lastHttpSuccessAt = 0L
@@ -3094,25 +3236,33 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
             session.routePolicy?.let { put("routePolicy", it.json()) }
             val links = (listOfNotNull(session.origin, session.tailnetOrigin, session.lanRoute) + session.lanUrls).distinct()
             put("linkOrigins", JSONArray(links))
-            put("route", connectedRoute ?: if (session.lanRoute != null) "lan" else "tailscale")
+            put("route", connectedRoute ?: routeName(session))
+            put("routeKind", connectedRouteKind ?: routeKindWire(session))
+            put("hasRelays", session.relays.isNotEmpty())
+            put("quarantinedRelayCount", session.quarantinedRelays.size)
+            val usableCandidates = runCatching { phoneCandidates(session) }.getOrDefault(emptyList())
+            val noAvailableRoutes = usableCandidates.isEmpty()
+            put("noAvailableRoutes", noAvailableRoutes)
             put("needsLanPairing", needsLanPairing)
             if (connection != "connected") {
                 val phoneIps = runCatching {
                     localLinks(lanOnly = true).mapNotNull { it.address.hostAddress }.filter(::isPrivateIp).distinct()
                 }.getOrDefault(emptyList())
                 val hasMatchingLan = session.lanUrls.any { sameSubnet(gatewayHost(it)) }
-                if (phoneIps.isNotEmpty() && !hasMatchingLan && session.allowsRoute(true)) {
+                val hasUsableRelay = session.relays.isNotEmpty() && session.allowsRoute(RouteKind.RELAY)
+                if (phoneIps.isNotEmpty() && !hasMatchingLan && session.allowsRoute(RouteKind.LAN)) {
                     put("lanMismatch", true)
                     put("phoneIp", phoneIps.first())
                     put("savedLanHosts", JSONArray(session.lanUrls.map(::gatewayHost).filter { it.isNotEmpty() }.distinct()))
-                } else if (phoneIps.isEmpty() && session.allowsRoute(false)) {
+                } else if (phoneIps.isEmpty() && !hasUsableRelay && session.allowsRoute(RouteKind.TAILSCALE)) {
                     val active = connectivity.activeNetwork?.let(connectivity::getNetworkCapabilities)
                     val cellular = active?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true ||
                         knownNetworks.any { network ->
                             connectivity.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true
                         }
                     if (cellular) {
-                        val hasTailnet = session.tailnetOrigin != null || !isPrivateIp(gatewayHost(session.origin))
+                        val hasTailnet = session.tailnetOrigin != null ||
+                            (session.origin != RELAY_SYNTHETIC_ORIGIN && !isPrivateIp(gatewayHost(session.origin)))
                         put("cellularStatus", when {
                             !hasTailnet -> "no-route"
                             active?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true -> "vpn"
@@ -3156,10 +3306,12 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
         when (failure) {
             is GatewayError -> call.reject(failure.message, failure.kind)
             is PairingUpgradeRequired -> call.reject(failure.message, "PAIRING_UPGRADE_REQUIRED")
-            is IOException -> if (phonePinMismatch(failure)) {
-                call.reject("电脑证书指纹不符，请核对后重新扫码。", "LAN_PIN_MISMATCH")
-            } else {
-                call.reject("连接正在恢复。", "OFFLINE")
+            is IOException -> when {
+                phonePinMismatch(failure) ->
+                    call.reject("电脑证书指纹不符，请核对后重新扫码。", "LAN_PIN_MISMATCH")
+                relayAuthUnauthorized(failure) ->
+                    call.reject("自建中继暂未授权此设备（可能已被电脑暂停或移除），恢复权限后将自动重连。", "RELAY_AUTH_FAILED")
+                else -> call.reject("连接正在恢复。", "OFFLINE")
             }
             else -> call.reject("无法恢复本机配对，请清除配对后重新扫码。", "LOCAL_STATE")
         }
@@ -3237,6 +3389,43 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
 
 internal class GatewayError(val kind: String, message: String, cause: Throwable? = null) : Exception(message, cause)
 
+internal fun phoneRouteDisplayName(session: GatewaySession): String = when (session.routeKind) {
+    RouteKind.LAN -> "lan"
+    RouteKind.TAILSCALE -> "tailscale"
+    RouteKind.RELAY -> "自建中继"
+}
+
+internal fun phoneRouteKindWire(session: GatewaySession): String = when (session.routeKind) {
+    RouteKind.LAN -> "lan"
+    RouteKind.TAILSCALE -> "tailscale"
+    RouteKind.RELAY -> "relay"
+}
+
+internal fun applyRedeemedRelays(
+    route: GatewaySession,
+    bodyText: String,
+    allowLoopback: Boolean = false,
+): GatewaySession {
+    val payload = runCatching { JSONObject(bodyText) }.getOrNull()
+    val rawRelays = payload?.optJSONArray("relays")
+    if (rawRelays == null) {
+        val cleaned = route.relays.map { it.copy(pairId = null, pairSecret = null) }
+        val cleanedRoute = route.relayRoute?.let { cur -> cleaned.firstOrNull { it.id == cur.id } }
+        return route.copy(relays = cleaned, relayRoute = cleanedRoute)
+    }
+    require(rawRelays.length() <= MAX_RELAYS)
+    val seen = mutableSetOf<String>()
+    val upgradedRelays = (0 until rawRelays.length()).map { index ->
+        val endpoint = RelayEndpoint.fromJson(rawRelays.getJSONObject(index), allowLoopback = allowLoopback)
+        require(seen.add(endpoint.id)) { "Duplicate relay id" }
+        endpoint.copy(pairId = null, pairSecret = null)
+    }
+    val upgradedRoute = route.relayRoute?.let { current ->
+        upgradedRelays.firstOrNull { it.id == current.id }
+    }
+    return route.copy(relays = upgradedRelays, relayRoute = upgradedRoute)
+}
+
 internal const val MAX_CHAT_FRAME_CHARS = 65_536
 internal const val MAX_CLAUDE_TEXT_CHARS = 98_304
 internal const val MAX_CLAUDE_TEXT_BYTES = 131_072
@@ -3277,12 +3466,20 @@ internal fun validateChatFrame(raw: String): JSONObject {
 }
 
 internal const val WRITE_STALE_POOL_MS = 12_000L
+internal const val RELAY_WRITE_STALE_POOL_MS = 45_000L
+
+internal fun writeStalePoolMs(routeKind: RouteKind): Long =
+    if (routeKind == RouteKind.RELAY) RELAY_WRITE_STALE_POOL_MS else WRITE_STALE_POOL_MS
+
+internal fun nextRelayAuthBackgroundBackoff(currentBackoffMs: Long): Long =
+    maxOf(5_000L, (currentBackoffMs * 2).coerceAtMost(60_000L))
 
 internal fun shouldEvictStaleWritePool(
     readOnly: Boolean,
     lastHttpSuccessAt: Long,
     now: Long,
-): Boolean = !readOnly && lastHttpSuccessAt > 0L && now - lastHttpSuccessAt > WRITE_STALE_POOL_MS
+    stalePoolMs: Long = WRITE_STALE_POOL_MS,
+): Boolean = !readOnly && lastHttpSuccessAt > 0L && now - lastHttpSuccessAt > stalePoolMs
 
 internal fun <T> enqueuePoolGuardedAttempt(
     transport: OkHttpClient,
@@ -3290,6 +3487,8 @@ internal fun <T> enqueuePoolGuardedAttempt(
     httpRequest: Request,
     readOnly: Boolean,
     evictIfStaleBeforeSend: Boolean = true,
+    stalePoolMs: Long = WRITE_STALE_POOL_MS,
+    evictPool: () -> Unit = pool::evictAll,
     lastHttpSuccessAt: () -> Long,
     recordHttpSuccessAt: (Long) -> Unit,
     clock: () -> Long,
@@ -3300,8 +3499,8 @@ internal fun <T> enqueuePoolGuardedAttempt(
     ok: (T) -> Unit,
     fail: (Throwable) -> Unit,
 ) {
-    if (evictIfStaleBeforeSend && shouldEvictStaleWritePool(readOnly, lastHttpSuccessAt(), clock())) {
-        pool.evictAll()
+    if (evictIfStaleBeforeSend && shouldEvictStaleWritePool(readOnly, lastHttpSuccessAt(), clock(), stalePoolMs)) {
+        evictPool()
     }
     val exchange = PhoneHttpAttempt(transport, httpRequest)
     val call = exchange.call
@@ -3315,7 +3514,7 @@ internal fun <T> enqueuePoolGuardedAttempt(
                 ok(value)
             } catch (error: Throwable) {
                 if (error is IOException) {
-                    if (!readOnly) pool.evictAll()
+                    if (!readOnly) evictPool()
                     onIoFailure(call, error, started)
                 } else {
                     recordHttpSuccessAt(clock())
@@ -3327,7 +3526,7 @@ internal fun <T> enqueuePoolGuardedAttempt(
         },
         onFailure = { failure ->
             onCallFinished(call)
-            if (!readOnly) pool.evictAll()
+            if (!readOnly) evictPool()
             onIoFailure(call, failure, started)
             fail(failure)
         },

@@ -227,6 +227,7 @@ async function createHarness(overrides: Partial<DesktopWorkbenchOptions> & {
   const router = desktopWorkbenchRouter({
     desktopToken: overrides.desktopToken ?? token,
     network: overrides.network,
+    relay: overrides.relay,
     setDeviceAccess: overrides.setDeviceAccess,
     port: overrides.port ?? 4545,
     version: '0.7.8',
@@ -1282,6 +1283,92 @@ describe('Native network management', () => {
       expect((await h.postJson('/network/' + action, prefs)).status).toBe(200);
       expect(change).toHaveBeenLastCalledWith(prefs, action === 'apply');
     }
+  });
+
+  it('enforces native trust boundary on /network/relay/* routes and returns sanitized relayNodes', async () => {
+    const relayNodes = [{
+      id: 'node-1',
+      name: 'HK Node',
+      host: 'relay.example.com',
+      port: 443,
+      fingerprint: 'a'.repeat(64),
+      gatewayId: 'b'.repeat(32),
+      hasSecret: true,
+      enabled: true,
+      connected: true,
+      statusLabel: '已连接',
+      lastVerifiedAt: 1700000000000,
+      lastVerifyRttMs: 42,
+    }];
+    const relay = {
+      list: vi.fn(() => relayNodes),
+      save: vi.fn(() => ({ ok: true as const, relayNodes })),
+      toggle: vi.fn(() => ({ ok: true as const, relayNodes })),
+      verify: vi.fn(async () => ({
+        ok: true as const,
+        relayNodes,
+        result: {
+          elapsedMs: 42,
+          outerTlsVerified: true,
+          innerTlsVerified: true,
+          revocationVerified: true,
+          checkedAt: 1700000000000,
+        },
+      })),
+      remove: vi.fn(() => ({ ok: true as const, relayNodes: [] })),
+    };
+    const h = await createHarness({
+      network,
+      relay,
+      getNetworkStatus: () => ({
+        phoneLanReady: true,
+        lanUrls: [],
+        tailscaleUrls: [],
+        relayReady: true,
+        relayConnectedCount: 1,
+      }),
+    });
+    const phone = await createHarness({ network, relay, mountPhoneBoundary: true });
+    for (const action of ['relay/save', 'relay/toggle', 'relay/verify', 'relay/remove']) {
+      expect((await h.postJson('/network/' + action, {}, { [DESKTOP_WORKBENCH_TOKEN_HEADER]: 'wrong' })).status).toBe(401);
+      expect((await phone.postJson('/network/' + action, {})).status).toBe(403);
+    }
+
+    const readRes = await h.postJson('/network/read', {});
+    expect(readRes.status).toBe(200);
+    expect(readRes.json()).toMatchObject({
+      ok: true,
+      gateway: { relayReady: true, relayConnectedCount: 1 },
+      relayNodes,
+    });
+
+    const saveRes = await h.postJson('/network/relay/save', {
+      name: 'HK Node',
+      host: 'relay.example.com',
+      port: 443,
+      fingerprint: 'a'.repeat(64),
+      gatewayId: 'b'.repeat(32),
+      gatewaySecret: 'A'.repeat(43),
+    });
+    expect(saveRes.status).toBe(200);
+    expect(saveRes.json()).toMatchObject({ ok: true, relayNodes, network: prefs });
+    expect((await h.postJson('/network/relay/save', { host: 'relay.example.com', unknownField: 1 })).status).toBe(422);
+
+    const toggleRes = await h.postJson('/network/relay/toggle', { id: 'node-1', enabled: false });
+    expect(toggleRes.status).toBe(200);
+    expect(relay.toggle).toHaveBeenCalledWith('node-1', false);
+
+    const verifyRes = await h.postJson('/network/relay/verify', { id: 'node-1' });
+    expect(verifyRes.status).toBe(200);
+    expect(verifyRes.json()).toMatchObject({
+      ok: true,
+      relayNodes,
+      result: { elapsedMs: 42, outerTlsVerified: true, innerTlsVerified: true, revocationVerified: true },
+    });
+
+    const removeRes = await h.postJson('/network/relay/remove', { id: 'node-1' });
+    expect(removeRes.status).toBe(200);
+    expect(removeRes.json()).toEqual({ ok: true, relayNodes: [] });
   });
 });
 

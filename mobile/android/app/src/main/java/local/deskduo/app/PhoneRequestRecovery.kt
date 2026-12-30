@@ -14,18 +14,19 @@ import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 
 internal fun phonePinMismatch(error: Throwable): Boolean =
-    generateSequence(error) { it.cause }.any { it is LanCertificateMismatch }
+    generateSequence(error) { it.cause }.any { it is LanCertificateMismatch || it is RelayPinMismatchException }
 
 internal fun phoneRequestDefinitelyNotSent(error: IOException): Boolean =
-    !phonePinMismatch(error) && (error is UnknownHostException || error is ConnectException ||
-        error is NoRouteToHostException || error is PhonePreSendFailure)
+    !phonePinMismatch(error) && !relayAuthUnauthorized(error) &&
+        (error is UnknownHostException || error is ConnectException ||
+            error is NoRouteToHostException || error is PhonePreSendFailure || error is RelayAuthException)
 
 /** The socket owner decides whether to reselect. A read error alone never invalidates a live link. */
 internal fun <T> recoverPhoneRoute(current: T, reuse: Boolean, reconnect: () -> T?, onFailure: (Exception) -> Unit): T? {
     if (reuse) return current
     return try { reconnect() } catch (failure: Exception) {
         onFailure(failure)
-        if (phonePinMismatch(failure)) throw failure
+        if (phonePinMismatch(failure) || relayAuthUnauthorized(failure)) throw failure
         null
     }
 }
@@ -56,7 +57,7 @@ internal fun <T> recoverPhoneRequest(
 ): T = try {
     attempt()
 } catch (failure: IOException) {
-    if (phonePinMismatch(failure)) throw failure
+    if (phonePinMismatch(failure) || relayAuthUnauthorized(failure)) throw failure
     if (!readOnly && !phoneRequestDefinitelyNotSent(failure)) throw failure
     recover(failure)
 }
@@ -136,7 +137,7 @@ internal fun <Route, Result> recoverPhoneRequestAsync(
             onFailure(failure)
             return
         }
-        if (phonePinMismatch(failure)) {
+        if (phonePinMismatch(failure) || relayAuthUnauthorized(failure)) {
             onFailure(failure)
             return
         }

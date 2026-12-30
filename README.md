@@ -6,34 +6,34 @@
 
 **Continue your Windows coding sessions from Android.**
 
-Follow Codex, Antigravity and Claude as they work. Open an existing conversation, steer a running task or review an approval. RelayButler V3 brings progress and pending decisions from multiple projects into one view. Connect over your LAN or Tailscale without hosting a public server.
+Follow Codex, Antigravity and Claude as they work. Open an existing conversation, steer a running task or review an approval. RelayButler V3 brings progress and pending decisions from multiple projects into one view. Connect over your LAN, Tailscale, or your own self-hosted end-to-end encrypted relay (`AR-RELAY/1`) without static client IPs or project-operated servers.
 
-[![Release](https://img.shields.io/badge/Release-v0.8.0-6D5BD0?style=for-the-badge&logo=github)](https://github.com/QianLei31/AgentRelay/releases/tag/v0.8.0)
-[![Platform](https://img.shields.io/badge/Windows%20%E2%86%94%20Android-LAN%20%2F%20Tailscale-2563EB?style=for-the-badge)](#architecture--security)
+[![Release](https://img.shields.io/badge/Release-v0.8.2-6D5BD0?style=for-the-badge&logo=github)](https://github.com/QianLei31/AgentRelay/releases/tag/v0.8.2)
+[![Platform](https://img.shields.io/badge/Windows%20%E2%86%94%20Android-LAN%20%2F%20Tailscale%20%2F%20Self--Hosted%20Relay-2563EB?style=for-the-badge)](#architecture--security)
 [![Agents](https://img.shields.io/badge/Codex%20%7C%20Antigravity%20%7C%20Claude-Unified-10B981?style=for-the-badge)](#multi-agent-capability-matrix)
 [![Core MIT](https://img.shields.io/badge/Core-MIT-F59E0B?style=for-the-badge)](LICENSE) [![Desktop UI AGPL](https://img.shields.io/badge/Desktop_UI-AGPL_3.0-4064AF?style=for-the-badge)](desktop-ui/LICENSE)
 
-[**English**](README.md) · [**简体中文**](README_CN.md) · [**Download Android and Windows 0.8.0**](https://github.com/QianLei31/AgentRelay/releases/tag/v0.8.0) · [**Claude CLI Guide**](docs/CLAUDE-CLI.md)
+[**English**](README.md) · [**简体中文**](README_CN.md) · [**Download Android and Windows 0.8.2**](https://github.com/QianLei31/AgentRelay/releases/tag/v0.8.2) · [**Self-Hosted Relay Guide**](relay/README.md) · [**Claude CLI Guide**](docs/CLAUDE-CLI.md)
 
 </div>
 
-## What's new in 0.8.0
+## What's new in 0.8.2
 
-[Android APK](https://github.com/QianLei31/AgentRelay/releases/download/v0.8.0/AgentRelay-Android-0.8.0.apk) · [Windows x64 installer](https://github.com/QianLei31/AgentRelay/releases/download/v0.8.0/AgentRelay-Windows-0.8.0-x64.exe) · [Checksums](https://github.com/QianLei31/AgentRelay/releases/tag/v0.8.0) · [Validation](docs/validation/0.8.0.md)
+[Android APK](https://github.com/QianLei31/AgentRelay/releases/download/v0.8.2/AgentRelay-Android-0.8.2.apk) · [Windows x64 installer](https://github.com/QianLei31/AgentRelay/releases/download/v0.8.2/AgentRelay-Windows-0.8.2-x64.exe) · [Checksums](https://github.com/QianLei31/AgentRelay/releases/tag/v0.8.2) · [Validation](docs/validation/0.8.2.md)
 
-Upgrade over 0.7.8 without uninstalling. Update both devices to use all connection settings. Phones may reconnect briefly during the gateway update.
+Upgrade over 0.7.8, 0.8.0 or 0.8.1 without uninstalling. Update both Windows and Android to use self-hosted relay support and the updated route and reconnect policies. Phones may reconnect briefly during the gateway update.
 
 | Goal | Steps |
 |---|---|
-| Check the gateway | Windows opens on the gateway overview with devices, network paths and assistant status. Open the task workspace to load conversations. |
-| Manage phones | Pair, rename locally, set read-only access, pause or revoke a device. Revoking requires pairing again. |
-| Choose a route | Control LAN, discovery and Tailscale on Windows. Under Android settings, choose Follow computer, Automatic, LAN only, Tailscale only, Prefer LAN or Prefer Tailscale per computer. |
-| Recover from a disconnect | The tray retries a failed managed gateway with a limit. Deliberate stops and upgrades are excluded. Tailscale paths show direct, relayed or unconfirmed status. |
+| Run your own encrypted relay (`AR-RELAY/1`) | Deploy [`relay/server.py`](relay/README.md) (Python 3.11+ standard library only, hardened `systemd` unit in `relay/deploy/`), paste the `arrelay://` enrollment string or JSON in Windows **Network Settings → Self-hosted relay**, and stay connected across Wi-Fi, 5G and dynamic IPs without Tailscale or static IP allowlists. |
+| Inspect routes and verify safely | Gateway overview and network settings separate **Allowed routes** (e.g., `Auto · Only self-hosted relay enabled`), **Entry readiness**, and **Phone active route**, with separate metrics for control connect latency, full verification total duration, and latest mobile action receipt (`—` when unmeasured). Relay checks split non-disruptive **Test network** from **Full verification** (double TLS + revocation check without dropping an active control session). |
+| Choose a route | Control LAN, discovery, Tailscale and self-hosted relay entries on Windows. Under Android **Settings → Connection & Devices**, choose `Follow computer`, `Automatic`, `LAN only`, `Tailscale only`, `Relay only`, or route preferences per computer. |
+| Upgrade and reconnect reliably | Android separates pairing identity/session from route candidates so invalid legacy addresses are quarantined without wiping pairing. Windows uses 3-state relay storage (`healthy` / `degraded_legacy_nodes` / `corrupt_readonly`), RFC 5952 IPv6 canonicalization, and single-owner `CONTROL` arbitration. Android recovers across transient and auth errors via generation-bound `PhoneReconnectCoordinator` without letting one bad route abort healthy routes. |
 
-This release does not include a separate self-hosted relay. The Windows installer is not Authenticode-signed. Download it from this repository and check the published digests.
+The Windows installer is not Authenticode-signed. Download it from this repository and check the published SHA-256 digests.
 **RelayButler is optional.** Model features such as summaries require DeepSeek Harness (DSH) and a signed-in WorkBuddy plugin on Windows. Review the destination, message and attachments before forwarding. See [how to disable RelayButler](gateway/docs/guide.md#agentrelay-butler).
 
-**Network paths**　On a LAN, devices can connect directly. Remote access over Tailscale can use encrypted relays. See [how connections and data are handled](#architecture--security).
+**Network paths**　On a LAN, devices connect directly. Remote access works over Tailscale or your own self-hosted double-TLS relay (`AR-RELAY/1`). See [how connections and data are handled](#architecture--security).
 
 ## Live Mobile Interface Showcase
 
@@ -53,7 +53,7 @@ This release does not include a separate self-hosted relay. The Windows installe
     </td>
     <td width="25%" align="center">
       <img src="docs/assets/04_mobile_pairing.png" alt="Pair a phone with a one-time QR code" width="100%" />
-      <br /><b>QR pairing</b><br /><sub>One-time QR with SHA-256 TLS cert pinning over LAN / Tailscale</sub>
+      <br /><b>QR pairing</b><br /><sub>One-time QR with SHA-256 TLS cert pinning over LAN / Tailscale / Relay</sub>
     </td>
   </tr>
 </table>
@@ -79,6 +79,8 @@ flowchart LR
     Phone["Android"] -->|"LAN HTTPS/WSS · 4547"| GW["Your Windows gateway"]
     Phone -->|"Remote HTTPS/WSS · 4546"| TS["Tailscale direct or encrypted relay"]
     TS --> GW
+    Phone <-->|"Self-hosted AR-RELAY/1 · 443 (Double TLS)"| Relay["Your self-hosted relay (optional)"]
+    Relay <--> GW
     GW -->|"Optional"| AI["RelayButler model provider"]
     GW -->|"Local CDP :9229"| Codex["Codex Desktop Bridge"]
     GW -->|"Official Sidecar / Hooks"| AG["Antigravity Sidecar Bridge"]
@@ -88,17 +90,19 @@ flowchart LR
 | Connection or feature | Who can see what |
 | --- | --- |
 | LAN | Android connects to your Windows gateway over HTTPS/WSS on TCP 4547. No public port forwarding or project-operated message server is required. |
-| Remote access | Tailscale reaches the same gateway on TCP 4546. [Direct links are preferred](https://tailscale.com/docs/reference/connection-types). If needed, a DERP relay forwards [WireGuard-encrypted traffic](https://tailscale.com/docs/reference/derp-servers) and cannot decrypt it. The [coordination service](https://tailscale.com/docs/concepts/control-data-planes) processes device and network metadata. |
+| Tailscale | Tailscale reaches the same gateway on TCP 4546. [Direct links are preferred](https://tailscale.com/docs/reference/connection-types). If needed, a DERP relay forwards [WireGuard-encrypted traffic](https://tailscale.com/docs/reference/derp-servers) and cannot decrypt it. The [coordination service](https://tailscale.com/docs/concepts/control-data-planes) processes device and network metadata. |
+| Self-hosted relay (`AR-RELAY/1`) | Both Windows and Android connect outbound to your own [`relay/server.py`](relay/README.md) over outer pinned ECDSA P-256 TLS (`ALPN agentrelay-relay/1`), and run inner end-to-end pinned gateway TLS inside the tunnel. `RecordGate` enforces inner TLS record framing. The relay stores only SHA-256 derived keys (`ar-key-v1\|...`), supports secret rotation and immediate device revocation, sees client IPs, timing and byte counts, and cannot decrypt inner conversations or approvals. |
 | Pairing | The [admin interface](windows/DeskDuoTray.cs) listens on `127.0.0.1:4545`. Android uses a [one-time pairing code](gateway/src/server/desktop-pairing.ts) and [verifies the certificate fingerprint](mobile/android/app/src/main/java/local/deskduo/app/PhoneRoutes.kt). A paired phone can read conversations, give instructions and review approvals. Keep the QR code private and revoke lost devices. |
 | RelayButler and models | The gateway keeps the conversation index and device memories locally. Android transcribes audio locally. Model requests can include questions, persona, recent context, relevant memories and conversation excerpts. Selected images go to an external vision model. Coding agents still use their own model providers. |
 | Computer webpages | The allowlist starts empty. All paired phones can read approved URLs. Grant only needed paths and exclude administration, debug and credential endpoints. [Scope of access](gateway/docs/guide.md#computer-webpages) |
 
-Version 0.7.8 removes the inherited Cloudflare Tunnel and reverse SSH management scripts. Upgrading leaves separately installed proxies, system services and Tailscale settings alone.
+Version 0.7.8 removed the inherited Cloudflare Tunnel and reverse SSH management scripts. Upgrading leaves separately installed proxies, system services and Tailscale settings alone.
 
 ## Install and pair
 
 ### 1. Prerequisites
-- **Windows 10/11 x64 and an Android phone**. Pair on the same LAN. For remote access, join the same [Tailscale network](https://tailscale.com/) and allow the phone to reach TCP 4546 on the computer.
+- **Windows 10/11 x64 and an Android phone**. Pair on the same LAN or through a configured self-hosted relay. For remote access, either join the same [Tailscale network](https://tailscale.com/) (allowing TCP 4546) or deploy your own `AR-RELAY/1` relay on a Linux host you control.
+- **Self-hosted relay** *(optional)*: Run `relay/deploy/install.sh` on a Linux host with Python 3.11+ and `openssl`, then paste the generated `arrelay://` enrollment string (or JSON) into Windows **Network Settings → Self-hosted relay** before or after QR pairing. See [`relay/README.md`](relay/README.md) for hardened `systemd` deployment and rollback instructions.
 - **Codex Desktop** *(optional, Microsoft Store)*: Launch with the local-only debug port enabled (or use the AgentRelay tray action **"Restart Codex & Attach"**):
   ```powershell
   $pkg = Get-AppxPackage -Name "OpenAI.Codex"
@@ -108,19 +112,19 @@ Version 0.7.8 removes the inherited Cloudflare Tunnel and reverse SSH management
 - **Claude Desktop / Claude Code CLI** *(optional)*: Supports Claude Desktop direct connect as well as Windows native or WSL CLI mode (bundled Linux Node runtime; uses your existing CLI login). See [`docs/CLAUDE-CLI.md`](docs/CLAUDE-CLI.md).
 
 ### 2. Install both apps
-1. Download both installers from [**GitHub Releases (v0.8.0)**](https://github.com/QianLei31/AgentRelay/releases/tag/v0.8.0):
-   - Windows Gateway & Tray: `AgentRelay-Windows-0.8.0-x64.exe`
-   - Android Client: `AgentRelay-Android-0.8.0.apk`
+1. Download both installers from [**GitHub Releases (v0.8.2)**](https://github.com/QianLei31/AgentRelay/releases/tag/v0.8.2):
+   - Windows Gateway & Tray: `AgentRelay-Windows-0.8.2-x64.exe`
+   - Android Client: `AgentRelay-Android-0.8.2.apk`
 2. In the Windows app, open **Device management → Pair phone**. Follow the first-run prompt to set an AgentRelay password locally. Anyone using your unlocked desktop can manage devices from the installed app. The [local web manager](http://127.0.0.1:4545/deskduo) still requires login.
-3. Tap **Scan QR Code** in AgentRelay on Android. The app remembers the paired routes. A network change may cause a brief reconnection.
+3. Tap **Scan QR Code** in AgentRelay on Android. The app remembers paired LAN, Tailscale and self-hosted relay routes. A network change may cause a brief reconnection.
 
 > **Firewall note**: If LAN direct connection fails on the same Wi-Fi, allow inbound **TCP 4547** for your local subnet in Windows Defender Firewall (Private profile) and ensure router AP/client isolation is off.
 
 **Verify downloads**　Download both matching `.sha256` files from the release. Run these commands in the download directory and compare each hash with the first field in its checksum file.
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\AgentRelay-Android-0.8.0.apk
-Get-FileHash -Algorithm SHA256 .\AgentRelay-Windows-0.8.0-x64.exe
+Get-FileHash -Algorithm SHA256 .\AgentRelay-Android-0.8.2.apk
+Get-FileHash -Algorithm SHA256 .\AgentRelay-Windows-0.8.2-x64.exe
 ```
 
 [Previous changes and validation](docs/validation/) · [All releases](https://github.com/QianLei31/AgentRelay/releases)
@@ -130,7 +134,8 @@ Get-FileHash -Algorithm SHA256 .\AgentRelay-Windows-0.8.0-x64.exe
 ### Requirements
 - **Node.js 24** & `npm`
 - **Android build**: JDK 21 + Android SDK (`compileSdk 35`, Build-Tools ≥ 34.0.0) — exact versions in [`mobile/VERSIONS.md`](mobile/VERSIONS.md)
-- **Windows installer**: NSIS (`makensis.exe`), Flutter SDK with web support and the WebView2 SDK. See [build and validation notes](docs/validation/0.8.0.md).
+- **Windows installer**: NSIS (`makensis.exe`), Flutter SDK with web support and the WebView2 SDK. See [build and validation notes](docs/validation/0.8.2.md).
+- **Optional self-hosted relay**: Python 3.11+ standard library only (plus `openssl` for `--init-config`).
 
 ### 1. Run Windows Gateway in Dev Mode
 
@@ -180,11 +185,12 @@ AgentRelay/
 ├── gateway/               # HTTPS/WSS Gateway, Codex/Antigravity/Claude bridges & local admin UI
 ├── mobile/                # Capacitor + React 19 Android client & native Kotlin network/Keystore engine
 ├── desktop-ui/            # Flutter gateway dashboard and desktop workspace (AGPL-3.0)
+├── relay/                 # Self-hosted double-TLS encrypted relay (Python 3.11+ stdlib & systemd deploy)
 ├── windows/               # Windows tray app, NSIS installer, verified updater & Codex launcher
 ├── tools/
 │   ├── antigravity/       # Antigravity Sidecar & user-level Hook bridge
 │   └── claude/            # Claude Code CLI Windows / WSL configuration helper
-├── docs/                  # Architecture, Claude CLI guide, brand SVGs, security reviews & assets
+├── docs/                  # Architecture, Claude CLI guide, brand SVGs, validation records & assets
 └── Start-DeskDuo.cmd      # Quick development launcher
 ```
 
@@ -192,6 +198,7 @@ AgentRelay/
 
 ## Risks & Limitations
 
+- **Route preference vs active connection**: When multiple routes (LAN, Tailscale, self-hosted relay) are enabled simultaneously and an authenticated WebSocket is already healthy, changing the route preference does not immediately tear down the working session. Use a single-route mode (`LAN only`, `Tailscale only`, or `Relay only`) on Android—or temporarily enable only one entry on Windows—when you need an immediate switch or an isolated route test.
 - **Antigravity Internal Interfaces**: Model switching on existing threads, interactive approvals, and instant cancel call undocumented Connect RPCs via the Antigravity-authorized Sidecar process. Upstream Antigravity updates may break these endpoints; unavailable actions safely fall back to handling on desktop.
 - **Codex Local Debug Port**: Codex integration relies on `--remote-debugging-port=9229` bound strictly to `127.0.0.1`. Any local process on your Windows host can access localhost ports—do not enable this on untrusted machines.
 - **Platform Scope**: Built for **Windows 10/11 + Android** (no iOS/macOS installer packages at this time).

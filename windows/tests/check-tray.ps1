@@ -41,6 +41,7 @@ try {
     $arguments = @('/nologo','/codepage:65001','/target:exe','/platform:x64','/main:ClaudeConfigRegression',"/out:$program") + $references + $sources
     & $compiler @arguments
     if ($LASTEXITCODE -ne 0) { throw 'Full Windows tray compilation failed.' }
+    $env:AGENTRELAY_CONFORMANCE_FIXTURE = Join-Path $repo 'gateway\src\shared\__fixtures__\relay-conformance-vectors.json'
     & $program
     if ($LASTEXITCODE -ne 0) { throw 'Claude local configuration regression failed.' }
 

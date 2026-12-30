@@ -349,8 +349,8 @@ class _DeviceAccessListState extends State<DeviceAccessList> {
                 ? '正在检查手机连接入口…'
                 : first
                     ? '首次使用时，请先设置 AgentRelay 访问密码。'
-                    : !gw.phoneLanReady
-                        ? '没有可用的手机入口，请检查局域网或 Tailscale。'
+                    : (!gw.phoneLanReady && !gw.relayReady)
+                        ? '没有可用的手机入口，请检查局域网、Tailscale 或自建中继。'
                         : null;
     final active = sorted.where((d) => d.connected && d.connectionKnown).length;
     return GlassSurface(

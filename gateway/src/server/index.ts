@@ -68,6 +68,8 @@ import { deviceAccessStore, allowedDeviceRequest } from './desktop-device-access
 import { networkDiagnostics } from './network-diagnostics.js';
 import { tailnetListener } from './tailnet-listener.js';
 import { generatePhoneLanIdentity, phoneLan } from './phone-lan.js';
+import { createRelayStore } from './relay-store.js';
+import { checkRelayUpgrade, createRelayConnector, createRelayPhoneGuard, type RelayConnector } from './relay-connector.js';
 import { watchGatewayRestartNotice } from './gateway-restart-notice.js';
 import { claudeProvider } from './providers/claude/index.js';
 import { ProviderRpcError } from '../shared/provider-rpc.js';
@@ -92,7 +94,15 @@ installRotatingConsole(config.dataDir);
 const server = http.createServer(app);
 const lifetime = new AbortController();
 const phoneApp = express();
-phoneApp.use(phoneApiBoundary, (req, res, next) => {
+phoneApp.use(phoneApiBoundary, createRelayPhoneGuard({
+  getMeta: socket => relayConnector?.getMeta(socket),
+  getSessionAppKey: req => {
+    const session = readSessionCookie(req.headers.cookie, req.headers['user-agent']);
+    if (!session) return { hasSession: false };
+    const appKey = registeredAppKey(config.dataDir, session.sid);
+    return { hasSession: true, ...(appKey ? { appKey } : {}) };
+  },
+}), (req, res, next) => {
   if (req.path === '/api/threads' || req.path === '/api/thread/history') {
     const stage = req.path === '/api/threads' ? 'threads' : 'history';
     res.once('finish', () => logPhoneLink(stage, res.statusCode));
@@ -121,8 +131,10 @@ const phoneFingerprint = phoneIdentity?.fingerprint;
 server.keepAliveTimeout = 75_000;
 server.headersTimeout = 80_000;
 const devicePermissions = deviceAccessStore(config.dataDir);
+const relayStore = createRelayStore(config.dataDir);
 let phoneEntry: ReturnType<typeof tailnetListener> | undefined;
 let privateLan: ReturnType<typeof phoneLan> | undefined;
+let relayConnector: RelayConnector | undefined;
 const lanStatus = () => ({ ...(privateLan?.status() ?? { lanUrls: [] }), ...(phoneFingerprint ? { fingerprint: phoneFingerprint } : {}) });
 const wss = new WebSocketServer({
   noServer: true,
@@ -170,6 +182,7 @@ let claudeRpc: ((method: string, params: unknown) => Promise<unknown>) | undefin
 let butler: ReturnType<typeof butlerRouter> | undefined;
 let desktopWorkbench: ReturnType<typeof desktopWorkbenchRouter> | undefined;
 let desktopWorkbenchToken: ReturnType<typeof createDesktopWorkbenchToken> | undefined;
+let lastMobileReceiptAt: string | null = null;
 process.once('exit', () => desktopWorkbenchToken?.cleanup());
 const { clients, hasForegroundClients, getConnectionSummary, devicePresence, affectedDevices, tailnetPeers, pauseDevice,
   connectClient, disconnectClient, handleClientMessage, broadcast, sendToAppKey, sendToPeer } = createPeerHub({
@@ -180,6 +193,10 @@ const { clients, hasForegroundClients, getConnectionSummary, devicePresence, aff
   actionLedger,
   onMobileSyncReady: (socket, appKey) => butler?.onMobileSyncReady(socket, appKey),
   onDeviceChange: () => desktopWorkbench?.notifyDeviceChange(),
+  onMobileActionReceipt: at => {
+    lastMobileReceiptAt = at;
+    desktopWorkbench?.notifyDeviceChange();
+  },
   providerRpc: async (method, params) => {
     if (method.startsWith('provider/antigravity/')) {
       if (!antigravityRpc) {
@@ -247,12 +264,19 @@ const peerIdentity = (req: http.IncomingMessage) => {
   const session = readSessionCookie(req.headers.cookie, req.headers['user-agent']);
   if (!session) return { scope: 'mobile' as const, identity: undefined };
   const appKey = session.scope === 'mobile' ? registeredAppKey(config.dataDir, session.sid) : undefined;
+  const relayMeta = relayConnector?.getMeta(req.socket);
   const transport: PeerClientIdentity['transport'] = phoneEntry?.owns(req.socket) ? 'Tailscale'
-    : privateLan?.owns(req.socket) ? '局域网' : undefined;
+    : privateLan?.owns(req.socket) ? '局域网'
+    : relayMeta ? '自建中继' : undefined;
   return {
     scope: session.scope ?? ('mobile' as const),
-    identity: { sid: session.sid, ...(appKey ? { appKey } : {}), ...(transport ? { transport } : {}),
-      ...(transport === 'Tailscale' && req.socket.remoteAddress ? { remoteIp: req.socket.remoteAddress.replace(/^::ffff:/, '') } : {}) },
+    identity: {
+      sid: session.sid,
+      ...(appKey ? { appKey } : {}),
+      ...(transport ? { transport } : {}),
+      ...(transport === '自建中继' && relayMeta?.nodeName ? { relayNodeName: relayMeta.nodeName } : {}),
+      ...(transport === 'Tailscale' && req.socket.remoteAddress ? { remoteIp: req.socket.remoteAddress.replace(/^::ffff:/, '') } : {}),
+    },
   };
 };
 const unsubRevocationRecheck = onAuthRevocation(event => {
@@ -286,7 +310,10 @@ app.use('/api/providers/antigravity', express.json({ limit: '2mb' }), antigravit
 const claude = claudeProvider({ dataDir: config.dataDir, publish: dispatchBroadcast,
   checkWriteOrigin: origin => assertTrustedOrigin(origin, allowedOrigins()) });
 claudeRpc = claude.rpc;
-const ownsPhoneSocket = (req: Request) => phoneEntry?.owns(req.socket) === true || privateLan?.owns(req.socket) === true;
+const ownsPhoneSocket = (req: Request) =>
+  phoneEntry?.owns(req.socket) === true ||
+  privateLan?.owns(req.socket) === true ||
+  relayConnector?.owns(req.socket) === true;
 const readCodex = (method: import('../shared/protocol.js').ClientRpcMethod, params: unknown) => codexBridge.request(method, params);
 const claudeHeadReads = new Map<string, { limit: number; promise: Promise<unknown> }>();
 const readClaudeHead = (id: string, limit: number): Promise<unknown> => {
@@ -497,10 +524,13 @@ const networkPolicy = createNetworkPolicy({
   directory: config.dataDir,
   lanConfigured: Boolean(config.phoneHttpsPort),
   tailscaleConfigured: Boolean(config.lanPort && config.lanHost === 'tailscale'),
+  relayConfigured: Boolean(phoneIdentity),
   affected: affectedDevices,
   changed: (next, previous) => {
     configurePhoneNetwork(next);
-    if (next.lanEnabled !== previous.lanEnabled || next.tailscaleEnabled !== previous.tailscaleEnabled ||
+    if (next.lanEnabled !== previous.lanEnabled ||
+        next.tailscaleEnabled !== previous.tailscaleEnabled ||
+        next.relayEnabled !== previous.relayEnabled ||
         next.preferred !== previous.preferred) pairing.workbench.routesChanged?.();
     desktopWorkbench?.notifyDeviceChange();
   },
@@ -514,9 +544,24 @@ const pairing = desktopPairing({
   entry: () => {
     const tailnet = phoneEntry?.status();
     const lan = lanStatus();
-    return { urls: tailnet?.urls ?? [], ...lan, routePolicy: phonePolicy(networkPolicy.read()),
-      ready: Boolean(tailnet?.ready || lan.lanUrls.length),
-      label: '等待局域网或 Tailscale 地址' };
+    const relayStatus = relayConnector?.status();
+    const relayReady = Boolean(relayStatus?.relayReady);
+    return {
+      urls: tailnet?.urls ?? [],
+      ...lan,
+      relayReady,
+      routePolicy: phonePolicy(networkPolicy.read()),
+      ready: Boolean(tailnet?.ready || lan.lanUrls.length || relayReady),
+      label: '等待局域网、Tailscale 或自建中继连接',
+    };
+  },
+  relay: {
+    issuePairTickets: ttlMs => relayConnector ? relayConnector.issuePairTickets(ttlMs) : Promise.resolve([]),
+    clearPairTickets: opts => relayConnector?.clearPairTickets(opts),
+    grantDevice: appKey => relayConnector ? relayConnector.grantDevice(appKey) : Promise.resolve([]),
+    getDeviceRelays: appKey => relayConnector ? relayConnector.getDeviceRelays(appKey) : Promise.resolve([]),
+    getDisabledRelayIds: appKey => relayConnector ? relayConnector.getDisabledRelayIds(appKey) : [],
+    isPairSocket: req => relayConnector?.getMeta(req.socket)?.kind === 'PAIR',
   },
   ownsPhoneSocket,
   version: gatewayVersion,
@@ -543,19 +588,65 @@ desktopWorkbench = desktopWorkbenchRouter({
           new Promise<void>(resolve => { timer = setTimeout(resolve, 3000); }),
         ]);
       } finally { clearTimeout(timer); }
+      const relayStatus = relayConnector?.status();
       return {
         lanReady: Boolean(privateLan?.status().lanUrls.length),
         tailscaleReady: Boolean(phoneEntry?.status().ready),
+        relayReady: Boolean(relayStatus?.relayReady),
+        relayConnectedCount: relayStatus?.relayConnectedCount ?? 0,
         discoveryActive: privateLan?.discoveryActive() ?? false, checkedAt: Date.now(),
       };
     },
+  },
+  relay: {
+    list: () => relayConnector?.listSanitizedNodes() ?? [],
+    save: input => relayConnector
+      ? relayConnector.saveNode(input as Parameters<RelayConnector['saveNode']>[0])
+      : { ok: false, code: 'relay_unavailable', error: '自建中继服务暂不可用。' },
+    toggle: (id, enabled) => relayConnector
+      ? relayConnector.toggleNode(id, enabled)
+      : { ok: false, code: 'relay_unavailable', error: '自建中继服务暂不可用。' },
+    verify: async (id, mode) => {
+      if (!relayConnector) {
+        return { ok: false, code: 'relay_unavailable', error: '自建中继服务暂不可用。' };
+      }
+      const res = await relayConnector.verifyNode(id, mode ? { mode } : undefined);
+      const relayNodes = relayConnector.listSanitizedNodes();
+      const summary = {
+        elapsedMs: res.elapsedMs,
+        outerTlsVerified: res.outerTlsVerified,
+        innerTlsVerified: res.innerTlsVerified,
+        revocationVerified: res.revocationVerified,
+        checkedAt: res.checkedAt,
+        ...(res.verificationLevel ? { verificationLevel: res.verificationLevel } : {}),
+        ...(res.connectMs !== undefined ? { connectMs: res.connectMs } : {}),
+        ...(res.note ? { note: res.note } : {}),
+      };
+      if (!res.ok) {
+        return {
+          ok: false,
+          ...(res.code ? { code: res.code } : {}),
+          error: res.error ?? '中继节点验证失败。',
+          ...(res.code !== 'not_found' ? { relayNodes, result: summary } : {}),
+        };
+      }
+      return { ok: true, relayNodes, result: summary };
+    },
+    remove: id => relayConnector
+      ? relayConnector.removeNode(id)
+      : { ok: false, code: 'relay_unavailable', error: '自建中继服务暂不可用。' },
   },
   setDeviceAccess(id, access) {
     if (!authenticatedDevices().devices.some(device => device.id === id)) return false;
     const appKey = appKeyForDevice(config.dataDir, id);
     if (!appKey) return false;
     devicePermissions.set(appKey, access);
-    if (access === 'paused') pauseDevice(appKey);
+    if (access === 'paused') {
+      pauseDevice(appKey);
+      void relayConnector?.suspendAppKey(appKey);
+    } else {
+      void relayConnector?.resumeAppKey(appKey);
+    }
     desktopWorkbench?.notifyDeviceChange();
     return true;
   },
@@ -568,13 +659,17 @@ desktopWorkbench = desktopWorkbenchRouter({
   readSession: req => authenticatedSession(req),
   isPasswordConfigured,
   getConnections: getConnectionSummary,
+  getLastMobileReceiptAt: () => lastMobileReceiptAt,
   getNetworkStatus: () => {
     const tailnet = phoneEntry?.status();
     const lan = lanStatus();
+    const relayStatus = relayConnector?.status();
     return {
-      phoneLanReady: Boolean(tailnet?.ready || lan.lanUrls.length),
+      phoneLanReady: Boolean(tailnet?.ready || lan.lanUrls.length || relayStatus?.relayReady),
       lanUrls: lan.lanUrls,
       tailscaleUrls: tailnet?.urls ?? [],
+      relayReady: Boolean(relayStatus?.relayReady),
+      relayConnectedCount: relayStatus?.relayConnectedCount ?? 0,
     };
   },
   getDevices: () => {
@@ -654,7 +749,16 @@ function allowedOrigins(): string[] {
     `http://localhost:${config.port}`,
     ...(process.env.NODE_ENV === 'development' ? ['http://127.0.0.1:5173', 'http://localhost:5173'] : [])
   ];
-  return [...new Set([...(origin ? [origin] : []), ...config.allowedOrigins, ...lanStatus().lanUrls, ...(phoneEntry?.status().urls ?? []), ...defaults])];
+  return [
+    ...new Set([
+      ...(origin ? [origin] : []),
+      ...config.allowedOrigins,
+      ...lanStatus().lanUrls,
+      ...(phoneEntry?.status().urls ?? []),
+      ...(networkPolicy.read().relayEnabled ? ['https://agentrelay.local'] : []),
+      ...defaults,
+    ]),
+  ];
 }
 
 function requireAuth(req: Request, res: Response, next: NextFunction): void {
@@ -917,17 +1021,37 @@ const handleUpgrade = (req: http.IncomingMessage, socket: Duplex, head: Buffer, 
       return;
     }
 
+    const rejectUpgrade = (statusLine: string) => {
+      socket.end(`${statusLine}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+      setTimeout(() => { if (!socket.destroyed) socket.destroy(); }, 250).unref();
+    };
+
+    const relayMeta = phoneSocket ? relayConnector?.getMeta(req.socket) : undefined;
+    if (relayMeta && relayMeta.kind !== 'DEVICE') {
+      logPhoneLink('ws-rejected', 403);
+      rejectUpgrade('HTTP/1.1 403 Forbidden');
+      return;
+    }
+
     const session = readSessionCookie(req.headers.cookie, req.headers['user-agent']);
     if (!session) {
       if (phoneSocket) logPhoneLink('ws-rejected', 401);
-      socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
-      socket.destroy();
+      rejectUpgrade('HTTP/1.1 401 Unauthorized');
       return;
+    }
+    if (relayMeta) {
+      const cookieAppKey = registeredAppKey(config.dataDir, session.sid);
+      if (!checkRelayUpgrade(relayMeta, cookieAppKey).allowed) {
+        logPhoneLink('ws-rejected', 403);
+        rejectUpgrade('HTTP/1.1 403 Forbidden');
+        return;
+      }
     }
     if ((phoneSocket && session.scope !== 'mobile') || (url.pathname === '/ws/terminal' && session.scope !== 'web') ||
         (session.scope === 'mobile' && sessionAccess(session.sid) === 'paused')) {
       if (phoneSocket) logPhoneLink('ws-rejected', 403);
-      socket.write('HTTP/1.1 403 Forbidden\r\n\r\n'); socket.destroy(); return;
+      rejectUpgrade('HTTP/1.1 403 Forbidden');
+      return;
     }
     if (url.pathname === '/ws/terminal' && req.socket.localPort !== config.port) {
       socket.write('HTTP/1.1 403 Forbidden\r\n\r\n'); socket.destroy(); return;
@@ -947,6 +1071,18 @@ const handleUpgrade = (req: http.IncomingMessage, socket: Duplex, head: Buffer, 
 };
 server.on('upgrade', handleUpgrade);
 const handlePhoneUpgrade = (req: http.IncomingMessage, socket: Duplex, head: Buffer) => handleUpgrade(req, socket, head, true);
+if (phoneIdentity) {
+  relayConnector = createRelayConnector({
+    store: relayStore,
+    phoneIdentity,
+    requestListener: phoneApp,
+    upgradeHandler: handlePhoneUpgrade,
+    getActiveMobileAppKeys,
+    isDevicePaused: appKey => devicePermissions.get(appKey) === 'paused',
+    subscribeAuthRevocation: onAuthRevocation,
+    onStatusChange: () => desktopWorkbench?.notifyDeviceChange(),
+  });
+}
 function configurePhoneNetwork(settings: NetworkPreferences) {
   if (!phoneIdentity) return;
   if (!settings.lanEnabled) {
@@ -971,6 +1107,7 @@ function configurePhoneNetwork(settings: NetworkPreferences) {
     tailnetServer.headersTimeout = 80_000;
     phoneEntry = tailnetListener(tailnetServer, config.lanPort);
   }
+  relayConnector?.setEnabled(settings.relayEnabled);
 }
 configurePhoneNetwork(networkPolicy.read());
 
@@ -1093,6 +1230,7 @@ function shutdown(): void {
   for (const client of clients) client.close();
   codexBridge.shutdown();
   const closingClaude = claude.close();
+  void relayConnector?.close();
   void phoneEntry?.close();
   privateLan?.close();
   server.close(() => { void closingClaude.finally(() => process.exit(0)); });

@@ -2,16 +2,29 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
+export type NetworkPreferred = 'auto' | 'lan' | 'tailscale' | 'relay';
+
 export type PhoneRoutePolicy = {
   revision: number;
   lanEnabled: boolean;
   tailscaleEnabled: boolean;
+  relayEnabled?: boolean;
   preferred: 'auto' | 'lan' | 'tailscale';
+  preferredV2?: 'relay';
 };
-export type NetworkPreferences = PhoneRoutePolicy & { discoveryEnabled: boolean };
+export type NetworkPreferences = {
+  revision: number;
+  lanEnabled: boolean;
+  tailscaleEnabled: boolean;
+  relayEnabled: boolean;
+  preferred: NetworkPreferred;
+  discoveryEnabled: boolean;
+};
 export type NetworkDiagnostics = {
   lanReady: boolean;
   tailscaleReady: boolean;
+  relayReady?: boolean;
+  relayConnectedCount?: number;
   discoveryActive: boolean;
   checkedAt: number;
 };
@@ -28,21 +41,30 @@ type NetworkResult = NetworkError | {
   affectedDevices: number;
 };
 
-export function phonePolicy({ revision, lanEnabled, tailscaleEnabled, preferred }: NetworkPreferences): PhoneRoutePolicy {
-  return { revision, lanEnabled, tailscaleEnabled, preferred };
+export function phonePolicy({ revision, lanEnabled, tailscaleEnabled, relayEnabled, preferred }: NetworkPreferences): PhoneRoutePolicy {
+  return {
+    revision,
+    lanEnabled,
+    tailscaleEnabled,
+    relayEnabled,
+    preferred: preferred === 'relay' ? 'auto' : preferred,
+    ...(preferred === 'relay' ? { preferredV2: 'relay' as const } : {}),
+  };
 }
 
-function parseNetwork(value: unknown, fromRequest: boolean): NetworkPreferences | null {
+function parseNetwork(value: unknown, fromRequest: boolean, fallbackRelayEnabled = false): NetworkPreferences | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const raw = value as Record<string, unknown>;
   const { revision, lanEnabled, tailscaleEnabled, discoveryEnabled, preferred } = raw;
-  const allowed = ['revision', 'lanEnabled', 'tailscaleEnabled', 'discoveryEnabled', 'preferred'];
+  const relayEnabled = raw.relayEnabled === undefined ? fallbackRelayEnabled : raw.relayEnabled;
+  const allowed = ['revision', 'lanEnabled', 'tailscaleEnabled', 'relayEnabled', 'discoveryEnabled', 'preferred'];
   if (fromRequest && typeof raw.confirmDisconnect === 'boolean') allowed.push('confirmDisconnect');
   if (Object.keys(raw).some(k => !allowed.includes(k)) ||
       typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 1 || revision >= Number.MAX_SAFE_INTEGER ||
-      typeof lanEnabled !== 'boolean' || typeof tailscaleEnabled !== 'boolean' || typeof discoveryEnabled !== 'boolean' ||
-      (preferred !== 'auto' && preferred !== 'lan' && preferred !== 'tailscale')) return null;
-  return { revision, lanEnabled, tailscaleEnabled, discoveryEnabled, preferred };
+      typeof lanEnabled !== 'boolean' || typeof tailscaleEnabled !== 'boolean' ||
+      typeof relayEnabled !== 'boolean' || typeof discoveryEnabled !== 'boolean' ||
+      (preferred !== 'auto' && preferred !== 'lan' && preferred !== 'tailscale' && preferred !== 'relay')) return null;
+  return { revision, lanEnabled, tailscaleEnabled, relayEnabled, discoveryEnabled, preferred };
 }
 
 // Use the same durable private directory as the pairing identity, never a build or GUI cache.
@@ -64,45 +86,54 @@ export function createNetworkPolicy(options: {
   directory: string;
   lanConfigured: boolean;
   tailscaleConfigured: boolean;
-  affected: (disableLan: boolean, disableTailscale: boolean) => number;
+  relayConfigured?: boolean;
+  affected: (disableLan: boolean, disableTailscale: boolean, disableRelay?: boolean) => number;
   changed: (next: NetworkPreferences, previous: NetworkPreferences) => void;
 }) {
   const filename = 'phone-network-policy.json';
+  const relayConfigured = options.relayConfigured ?? true;
   const defaults: NetworkPreferences = {
     revision: 1, preferred: 'auto', lanEnabled: options.lanConfigured,
-    tailscaleEnabled: options.tailscaleConfigured, discoveryEnabled: options.lanConfigured,
+    tailscaleEnabled: options.tailscaleConfigured, relayEnabled: false, discoveryEnabled: options.lanConfigured,
   };
   let current = defaults;
   try {
-    const parsed = parseNetwork(JSON.parse(readFileSync(path.join(options.directory, filename), 'utf8')), false);
+    const parsed = parseNetwork(JSON.parse(readFileSync(path.join(options.directory, filename), 'utf8')), false, false);
     if (!parsed) throw Error('invalid settings');
     current = parsed;
     // A disabled deployment port may never be re-enabled by the preference file.
     if (!options.lanConfigured) current.lanEnabled = false;
     if (!options.tailscaleConfigured) current.tailscaleEnabled = false;
-    if (current.preferred === 'lan' && !current.lanEnabled ||
-        current.preferred === 'tailscale' && !current.tailscaleEnabled) current.preferred = 'auto';
+    if (!relayConfigured) current.relayEnabled = false;
+    if ((current.preferred === 'lan' && !current.lanEnabled) ||
+        (current.preferred === 'tailscale' && !current.tailscaleEnabled) ||
+        (current.preferred === 'relay' && !current.relayEnabled)) current.preferred = 'auto';
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-      current = { ...defaults, lanEnabled: false, tailscaleEnabled: false, discoveryEnabled: false };
+      current = { ...defaults, lanEnabled: false, tailscaleEnabled: false, relayEnabled: false, discoveryEnabled: false };
       console.warn('[AgentRelay] 手机网络配置无法读取，手机入口已关闭。请在桌面工作台重新保存设置。');
     }
   }
   function change(input: unknown, apply: boolean): NetworkResult {
-    const next = parseNetwork(input, true);
+    const next = parseNetwork(input, true, current.relayEnabled);
     if (!next) return { ok: false, code: 'invalid_request', error: '网络参数无效，请刷新后重试。' };
     if (current.revision !== next.revision) {
       return { ok: false, code: 'revision_conflict', error: '设置已更新，请刷新后再试。' };
     }
-    if ((next.lanEnabled && !options.lanConfigured) || (next.tailscaleEnabled && !options.tailscaleConfigured)) {
-      return { ok: false, code: 'invalid_request', error: '该入口未配置 HTTPS 端口，请先检查网关启动设置。' };
+    if ((next.lanEnabled && !options.lanConfigured) ||
+        (next.tailscaleEnabled && !options.tailscaleConfigured) ||
+        (next.relayEnabled && !relayConfigured)) {
+      return { ok: false, code: 'invalid_request', error: '该入口未配置 HTTPS 端口或证书，请先检查网关启动设置。' };
     }
-    if ((next.preferred === 'lan' && !next.lanEnabled) || (next.preferred === 'tailscale' && !next.tailscaleEnabled)) {
+    if ((next.preferred === 'lan' && !next.lanEnabled) ||
+        (next.preferred === 'tailscale' && !next.tailscaleEnabled) ||
+        (next.preferred === 'relay' && !next.relayEnabled)) {
       return { ok: false, code: 'invalid_request', error: '请选择已启用的网络入口，或选择自动。' };
     }
     const dropLan = current.lanEnabled && !next.lanEnabled;
     const dropTail = current.tailscaleEnabled && !next.tailscaleEnabled;
-    const affectedDevices = dropLan || dropTail ? options.affected(dropLan, dropTail) : 0;
+    const dropRelay = current.relayEnabled && !next.relayEnabled;
+    const affectedDevices = dropLan || dropTail || dropRelay ? options.affected(dropLan, dropTail, dropRelay) : 0;
     const requiresConfirmation = affectedDevices > 0;
     if (!apply) return { ok: true, network: next, requiresConfirmation, affectedDevices };
     if (requiresConfirmation && (input as Record<string, unknown>).confirmDisconnect !== true) {

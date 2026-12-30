@@ -10,7 +10,7 @@ param(
     [switch]$AllowWebView2Download,
     [switch]$KeepStaging,
     [switch]$StageOnly,
-    [ValidatePattern('^\d+\.\d+\.\d+$')] [string]$Version = '0.8.0'
+    [ValidatePattern('^\d+\.\d+\.\d+$')] [string]$Version = '0.8.2'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -206,7 +206,7 @@ foreach ($entry in @('bridge.mjs','catalog.mjs','native-metadata.mjs','conversat
     'native-models.mjs','native-queue.mjs','loopback-fetch.mjs','bridge-lock.mjs','MULTIGRAVITY-LICENSE.txt','windows-setup.ps1','README.md')) {
     Copy-Item -LiteralPath (Join-Path $workspace ("tools\antigravity\" + $entry)) -Destination $bridgePayload
 }
-foreach ($entry in @('AgentRelayUpdate.ps1','CodexDesktop.ps1','CodexDesktopTasks.mjs','Protect-GatewayData.ps1')) {
+foreach ($entry in @('AgentRelayUpdate.ps1','CodexDesktop.ps1','CodexDesktopTasks.mjs','RelayCheck.mjs','Protect-GatewayData.ps1')) {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot $entry) -Destination $windowsPayload
 }
 foreach ($entry in @('configure.mjs','check-wsl.mjs','README.md','desktop-presence.mjs',

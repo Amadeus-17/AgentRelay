@@ -359,7 +359,10 @@ export function claudeOfflineLink(message?: string): AgentLink {
 }
 
 export function linkFrom(state: GatewayState): LinkInfo {
-  const via = state.route === 'lan' ? '局域网' : state.route === 'tailscale' ? 'Tailscale' : undefined;
+  const via = state.route === 'lan' || state.routeKind === 'lan' ? '局域网'
+    : state.route === 'tailscale' || state.routeKind === 'tailscale' ? 'Tailscale'
+    : state.route === 'relay' || state.route === '自建中继' || state.routeKind === 'relay' ? '自建中继'
+    : undefined;
   return {
     phase: state.phase,
     computer: state.name,
@@ -369,6 +372,8 @@ export function linkFrom(state: GatewayState): LinkInfo {
     ...(state.routePolicy ? { routePolicy: state.routePolicy } : {}),
     ...(state.cellularStatus ? { cellularStatus: state.cellularStatus } : {}),
     needsLanPairing: state.needsLanPairing,
+    ...(state.noAvailableRoutes !== undefined ? { noAvailableRoutes: state.noAvailableRoutes } : {}),
+    ...(state.quarantinedRelayCount !== undefined ? { quarantinedRelayCount: state.quarantinedRelayCount } : {}),
     lanMismatch: state.lanMismatch,
     phoneIp: state.phoneIp,
     savedLanHosts: state.savedLanHosts,

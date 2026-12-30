@@ -255,7 +255,11 @@ export interface GatewayState {
   name?: string;
   origin?: string;
   linkOrigins?: string[];
-  route?: 'lan' | 'tailscale';
+  route?: 'lan' | 'tailscale' | 'relay' | '自建中继';
+  routeKind?: 'lan' | 'tailscale' | 'relay';
+  hasRelays?: boolean;
+  quarantinedRelayCount?: number;
+  noAvailableRoutes?: boolean;
   routeMode?: PhoneRouteMode;
   accessNotice?: AccessNotice;
   routePolicy?: ComputerRoutePolicy;
@@ -673,6 +677,29 @@ export function useVisibleNotificationConversation(ref: ConversationRef | null) 
 
 export { createGatewaySession, type GatewaySessionApp, type GatewaySessionDeps, type GatewaySessionPlugin } from './gateway-session';
 
+export const RELAY_AUTH_RETRY_MESSAGE =
+  '自建中继暂未授权此设备（可能已被电脑暂停或移除），恢复权限后将自动重连。';
+
+export function handleGatewaySecurityError(
+  error: unknown,
+  securityBlocked: { current: boolean },
+  setMessage: (value: string) => void,
+): boolean {
+  const code = (error as { code?: string })?.code;
+  if (code === 'RELAY_AUTH_FAILED') {
+    setMessage(RELAY_AUTH_RETRY_MESSAGE);
+    return false;
+  }
+  if (code !== 'LAN_PIN_MISMATCH' && code !== 'PAIRING_UPGRADE_REQUIRED') return false;
+  securityBlocked.current = true;
+  setMessage(
+    code === 'LAN_PIN_MISMATCH'
+      ? '电脑证书与配对指纹不符，已停止自动连接。请在电脑核对后重新配对。'
+      : '旧版配对缺少安全传输信息，请升级电脑端后重新扫码。',
+  );
+  return true;
+}
+
 export function useGateway(foregroundSync?: GatewaySessionDeps['foregroundSync']) {
   const [state, setState] = useState<GatewayState>({ phase: native ? 'restoring' : 'unpaired' });
   const [writesReady, setWritesReady] = useState(false);
@@ -708,16 +735,17 @@ export function useGateway(foregroundSync?: GatewaySessionDeps['foregroundSync']
   }
 
   function report(error: unknown) {
+    const code = (error as { code?: string })?.code;
+    if (code === 'RELAY_AUTH_FAILED') {
+      setMessage(RELAY_AUTH_RETRY_MESSAGE);
+      return;
+    }
     const detail = error instanceof Error ? error.message : (error as { message?: string })?.message;
     setMessage(detail || '无法完成连接，请重试。');
   }
 
   function blockSecurityError(error: unknown): boolean {
-    const code = (error as { code?: string })?.code;
-    if (code !== 'LAN_PIN_MISMATCH' && code !== 'PAIRING_UPGRADE_REQUIRED') return false;
-    securityBlocked.current = true;
-    setMessage(code === 'LAN_PIN_MISMATCH' ? '电脑证书与配对指纹不符，已停止自动连接。请在电脑核对后重新配对。' : '旧版配对缺少安全传输信息，请升级电脑端后重新扫码。');
-    return true;
+    return handleGatewaySecurityError(error, securityBlocked, setMessage);
   }
 
   useEffect(() => {

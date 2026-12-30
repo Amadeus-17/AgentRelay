@@ -11,6 +11,8 @@ import type { SessionScope } from './access-policy.js';
 import type { ActionLedger } from './action-ledger.js';
 import type { WorkbenchPairing } from './desktop-pairing.js';
 import type { WorkbenchNetwork } from './desktop-network.js';
+import type { RelayVerifyResult } from './relay-connector.js';
+import type { SanitizedRelayNode } from './relay-store.js';
 import { validAccess, type DeviceAccess } from './desktop-device-access.js';
 import { asyncRoute } from './http-route.js';
 import { localSetupRequest } from './request-security.js';
@@ -71,6 +73,9 @@ export interface WorkbenchGatewaySummary {
   phoneLanReady: boolean;
   lanUrls: string[];
   tailscaleUrls: string[];
+  relayReady?: boolean;
+  relayConnectedCount?: number;
+  lastMobileReceiptAt?: string | null;
   connections: WorkbenchGatewayConnections;
   passwordConfigured: boolean;
 }
@@ -197,13 +202,29 @@ export interface WorkbenchDeviceSummary {
   connected?: boolean;
   platform?: string;
   deviceKey?: string;
-  transport?: 'Tailscale' | '局域网';
+  transport?: 'Tailscale' | '局域网' | '自建中继';
   access?: DeviceAccess;
   path?: 'direct' | 'relay' | 'peer-relay' | 'unknown';
   relayRegion?: string;
   createdAt: number;
   lastSeenAt: number;
   expiresAt: number;
+}
+
+export type WorkbenchRelayVerifySummary = Pick<
+  RelayVerifyResult,
+  'elapsedMs' | 'outerTlsVerified' | 'innerTlsVerified' | 'revocationVerified' | 'checkedAt' | 'verificationLevel' | 'connectMs' | 'note'
+>;
+
+export interface WorkbenchRelayService {
+  list(): SanitizedRelayNode[];
+  save(input: unknown): Promise<{ ok: true; relayNodes: SanitizedRelayNode[] } | { ok: false; code?: string; error: string }> | { ok: true; relayNodes: SanitizedRelayNode[] } | { ok: false; code?: string; error: string };
+  toggle(id: string, enabled: boolean): Promise<{ ok: true; relayNodes: SanitizedRelayNode[] } | { ok: false; code?: string; error: string }> | { ok: true; relayNodes: SanitizedRelayNode[] } | { ok: false; code?: string; error: string };
+  verify(id: string, mode?: 'full' | 'connectivity'): Promise<
+    | { ok: true; relayNodes: SanitizedRelayNode[]; result: WorkbenchRelayVerifySummary }
+    | { ok: false; code?: string; error: string; relayNodes?: SanitizedRelayNode[]; result?: WorkbenchRelayVerifySummary }
+  >;
+  remove(id: string): Promise<{ ok: true; relayNodes: SanitizedRelayNode[] } | { ok: false; code?: string; error: string }> | { ok: true; relayNodes: SanitizedRelayNode[] } | { ok: false; code?: string; error: string };
 }
 
 export interface WorkbenchOptionalCapabilities {
@@ -291,6 +312,7 @@ export interface DesktopWorkbenchOptions {
   desktopToken: string | (() => string);
   pairing?: WorkbenchPairing;
   network?: WorkbenchNetwork;
+  relay?: WorkbenchRelayService;
   setDeviceAccess?: (id: string, access: DeviceAccess) => boolean;
   port: number | (() => number);
   version: string;
@@ -301,7 +323,14 @@ export interface DesktopWorkbenchOptions {
   readSession: (req: Request) => WorkbenchSessionInfo | null;
   isPasswordConfigured: () => boolean;
   getConnections: () => WorkbenchGatewayConnections;
-  getNetworkStatus: () => { phoneLanReady: boolean; lanUrls: string[]; tailscaleUrls: string[] };
+  getLastMobileReceiptAt?: () => string | null;
+  getNetworkStatus: () => {
+    phoneLanReady: boolean;
+    lanUrls: string[];
+    tailscaleUrls: string[];
+    relayReady?: boolean;
+    relayConnectedCount?: number;
+  };
   getDevices: () => WorkbenchDeviceSummary[];
   readRecentLogs: () => Promise<{ lines: string[]; files: string[] }>;
   optionalCapabilities?: () => WorkbenchOptionalCapabilities;
@@ -5340,6 +5369,9 @@ export function desktopWorkbenchRouter(options: DesktopWorkbenchOptions): Deskto
       phoneLanReady: network.phoneLanReady,
       lanUrls: [...network.lanUrls],
       tailscaleUrls: [...network.tailscaleUrls],
+      relayReady: network.relayReady ?? false,
+      relayConnectedCount: network.relayConnectedCount ?? 0,
+      lastMobileReceiptAt: options.getLastMobileReceiptAt?.() ?? null,
       connections: options.getConnections(),
       passwordConfigured: options.isPasswordConfigured(),
     };
@@ -5388,8 +5420,15 @@ export function desktopWorkbenchRouter(options: DesktopWorkbenchOptions): Deskto
       const [providers, diagnostics] = await Promise.all([
         providerHealth(), req.path === '/probe' ? service.probe() : undefined,
       ]);
-      res.json({ ok: true, gateway: gatewaySummary(), devices: deviceSummary(), providers, network: service.read(),
-        ...(diagnostics ? { diagnostics } : {}) });
+      res.json({
+        ok: true,
+        gateway: gatewaySummary(),
+        devices: deviceSummary(),
+        providers,
+        network: service.read(),
+        relayNodes: options.relay?.list() ?? [],
+        ...(diagnostics ? { diagnostics } : {}),
+      });
       return;
     }
     if (req.path === '/validate' || req.path === '/apply') {
@@ -5410,6 +5449,80 @@ export function desktopWorkbenchRouter(options: DesktopWorkbenchOptions): Deskto
         res.status(503).json({ ok: false, code: 'save_failed', error: '无法保存设备权限，请检查数据目录。' }); return;
       }
       res.json({ ok: true, access }); return;
+    }
+    if (req.path === '/relay/save' || req.path === '/relay/toggle' || req.path === '/relay/verify' || req.path === '/relay/test' || req.path === '/relay/remove') {
+      const relayService = options.relay;
+      if (!relayService) {
+        res.status(503).json({ ok: false, code: 'relay_unavailable', error: '自建中继服务暂不可用。' }); return;
+      }
+      const body = req.body as Record<string, unknown>;
+      const keys = Object.keys(body);
+      if (req.path === '/relay/save') {
+        const allowedKeys = new Set(['id', 'name', 'host', 'port', 'fingerprint', 'gatewayId', 'gatewaySecret', 'enabled']);
+        if (keys.length === 0 || keys.some(k => !allowedKeys.has(k))) { invalid(); return; }
+        const result = await relayService.save(body);
+        if (!result.ok) {
+          const status = result.code === 'not_found' ? 404 : result.code === 'save_failed' ? 503 : 422;
+          res.status(status).json({ ok: false, code: result.code ?? 'invalid_request', error: result.error }); return;
+        }
+        scheduleSseChange('devices/changed');
+        res.json({ ok: true, relayNodes: result.relayNodes, network: service.read() }); return;
+      }
+      if (req.path === '/relay/toggle') {
+        const id = body.id;
+        const enabled = body.enabled;
+        if (keys.length !== 2 || typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(id) || typeof enabled !== 'boolean') {
+          invalid(); return;
+        }
+        const result = await relayService.toggle(id, enabled);
+        if (!result.ok) {
+          const status = result.code === 'not_found' ? 404 : result.code === 'save_failed' ? 503 : 422;
+          res.status(status).json({ ok: false, code: result.code ?? 'invalid_request', error: result.error }); return;
+        }
+        scheduleSseChange('devices/changed');
+        res.json({ ok: true, relayNodes: result.relayNodes }); return;
+      }
+      if (req.path === '/relay/verify' || req.path === '/relay/test') {
+        const id = body.id;
+        const rawMode = body.mode;
+        const allowedVerifyKeys = req.path === '/relay/verify' ? new Set(['id', 'mode']) : new Set(['id']);
+        if (keys.length === 0 || keys.some(k => !allowedVerifyKeys.has(k)) || typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(id)) {
+          invalid(); return;
+        }
+        let mode: 'full' | 'connectivity' = req.path === '/relay/test' ? 'connectivity' : 'full';
+        if (rawMode !== undefined) {
+          if (rawMode !== 'full' && rawMode !== 'connectivity') { invalid(); return; }
+          mode = rawMode;
+        }
+        const result = await relayService.verify(id, mode);
+        scheduleSseChange('devices/changed');
+        if (!result.ok) {
+          if (result.code === 'not_found') {
+            res.status(404).json({ ok: false, code: 'not_found', error: result.error }); return;
+          }
+          res.json({
+            ok: false,
+            code: result.code ?? 'verify_failed',
+            error: result.error,
+            ...(result.relayNodes ? { relayNodes: result.relayNodes } : {}),
+            ...(result.result ? { result: result.result } : {}),
+          }); return;
+        }
+        res.json({ ok: true, relayNodes: result.relayNodes, result: result.result }); return;
+      }
+      if (req.path === '/relay/remove') {
+        const id = body.id;
+        if (keys.length !== 1 || typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(id)) {
+          invalid(); return;
+        }
+        const result = await relayService.remove(id);
+        if (!result.ok) {
+          const status = result.code === 'not_found' ? 404 : result.code === 'save_failed' ? 503 : 422;
+          res.status(status).json({ ok: false, code: result.code ?? 'invalid_request', error: result.error }); return;
+        }
+        scheduleSseChange('devices/changed');
+        res.json({ ok: true, relayNodes: result.relayNodes }); return;
+      }
     }
     res.status(404).json({ ok: false, code: 'not_found', error: '网络操作不存在。' });
   }

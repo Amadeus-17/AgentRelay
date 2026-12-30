@@ -6,34 +6,34 @@
 
 **在安卓手机上接着用 Windows 上的 Codex、Antigravity 和 Claude。**
 
-打开电脑上已有的会话，跟进运行进度、补充指令、处理审批。管家 V3 可以跨会话查进展，把需要你决定的事放在一起。电脑和手机通过局域网或 Tailscale 连接，无需租用公网服务器。
+打开电脑上已有的会话，跟进运行进度、补充指令、处理审批。管家 V3 可以跨会话查进展，把需要你决定的事放在一起。电脑和手机支持局域网、Tailscale 或自建双层端到端加密中继（`AR-RELAY/1`）连接，无需固定客户端公网 IP，也无需依赖项目方代转服务器。
 
-[![Release](https://img.shields.io/badge/Release-v0.8.0-6D5BD0?style=for-the-badge&logo=github)](https://github.com/QianLei31/AgentRelay/releases/tag/v0.8.0)
-[![Platform](https://img.shields.io/badge/Windows%20%E2%86%94%20Android-LAN%20%2F%20Tailscale-2563EB?style=for-the-badge)](#系统架构与安全设计)
+[![Release](https://img.shields.io/badge/Release-v0.8.2-6D5BD0?style=for-the-badge&logo=github)](https://github.com/QianLei31/AgentRelay/releases/tag/v0.8.2)
+[![Platform](https://img.shields.io/badge/Windows%20%E2%86%94%20Android-LAN%20%2F%20Tailscale%20%2F%20%E8%87%AA%E5%BB%BA%E4%B8%AD%E7%BB%A7-2563EB?style=for-the-badge)](#系统架构与安全设计)
 [![Agents](https://img.shields.io/badge/Codex%20%7C%20Antigravity%20%7C%20Claude-%E7%BB%9F%E4%B8%80%E6%8E%A5%E5%8A%9B-10B981?style=for-the-badge)](#多智能体能力矩阵)
 [![Core MIT](https://img.shields.io/badge/Core-MIT-F59E0B?style=for-the-badge)](LICENSE) [![Desktop UI AGPL](https://img.shields.io/badge/Desktop_UI-AGPL_3.0-4064AF?style=for-the-badge)](desktop-ui/LICENSE)
 
-[**English**](README.md) · [**简体中文**](README_CN.md) · [**下载安卓和 Windows 0.8.0**](https://github.com/QianLei31/AgentRelay/releases/tag/v0.8.0) · [**Claude CLI 接入说明**](docs/CLAUDE-CLI.md)
+[**English**](README.md) · [**简体中文**](README_CN.md) · [**下载安卓和 Windows 0.8.2**](https://github.com/QianLei31/AgentRelay/releases/tag/v0.8.2) · [**自建加密中继指南**](relay/README.md) · [**Claude CLI 接入说明**](docs/CLAUDE-CLI.md)
 
 </div>
 
-## 0.8.0 有什么新变化
+## 0.8.2 有什么新变化
 
-[安卓 APK](https://github.com/QianLei31/AgentRelay/releases/download/v0.8.0/AgentRelay-Android-0.8.0.apk) · [Windows x64 安装包](https://github.com/QianLei31/AgentRelay/releases/download/v0.8.0/AgentRelay-Windows-0.8.0-x64.exe) · [校验文件](https://github.com/QianLei31/AgentRelay/releases/tag/v0.8.0) · [验证记录](docs/validation/0.8.0.md)
+[安卓 APK](https://github.com/QianLei31/AgentRelay/releases/download/v0.8.2/AgentRelay-Android-0.8.2.apk) · [Windows x64 安装包](https://github.com/QianLei31/AgentRelay/releases/download/v0.8.2/AgentRelay-Windows-0.8.2-x64.exe) · [校验文件](https://github.com/QianLei31/AgentRelay/releases/tag/v0.8.2) · [验证记录](docs/validation/0.8.2.md)
 
-已安装 0.7.8 的用户可直接覆盖升级。建议同时更新电脑和手机。升级网关时，在线手机会短暂重连。
+已安装 0.7.8、0.8.0 或 0.8.1 的用户可直接覆盖升级，无需卸载。建议同步更新电脑端与安卓端，以启用自建加密中继及新版选路和重连策略。升级网关期间，在线手机会短暂重连。
 
 | 想做什么 | 操作 |
 |---|---|
-| 看网关状态 | Windows 默认打开网关概览，显示已连接设备、实际线路和各助手状态。点击左下角“任务工作台”才加载会话。 |
-| 管理设备 | 在“设备管理”里配对、修改本机备注、设为只读、暂停或撤销。撤销后需要重新配对。 |
-| 选择网络 | 电脑端可单独开关局域网、自动发现与 Tailscale 入口。手机在“设置 → 连接与设备 → 连接偏好”按电脑选择跟随、智能、仅局域网、仅 Tailscale、局域网优先或 Tailscale 优先。 |
-| 保持连接 | 托盘会在自管网关异常退出后有限重试。主动停止或升级不会触发重启。Tailscale 路径可显示直连、中继或待确认。 |
+| 搭建自建加密中继（`AR-RELAY/1`） | 在自己的 Linux 主机部署 [`relay/server.py`](relay/README.md)（仅依赖 Python 3.11+ 标准库，`relay/deploy/` 含非特权 `systemd` 安装与回滚脚本），将生成的 `arrelay://` 接入串或 JSON 粘贴进 Windows **网络与连接 → 自建中继**，电脑与手机均支持动态 IP 及 Wi-Fi / 5G 漫游，无需 Tailscale 或公网 IP 白名单。 |
+| 查看三路状态与无损检测 | 网关概览与网络设置区分 **允许接入线路**（如「自动 · 仅自建中继已启用」）、**入口就绪** 与 **手机实际在线线路**，并将控制连接耗时、完整验证总耗时与最近一次手机操作回执独立展示（未测量时显示 `—`）。中继检测拆分轻量 **测网络** 与 **完整验证**（双层 TLS + 吊销核验，不挤掉当前在线控制连接）。 |
+| 选择网络线路 | 电脑端可独立控制局域网、自动发现、Tailscale 与自建中继节点；安卓端在 **设置 → 连接与设备 → 连接偏好** 按电脑选择「跟随电脑」「自动」「仅局域网」「仅 Tailscale」「仅自建中继」或指定优先线路。 |
+| 平稳升级与断线重连 | 安卓端隔离配对身份/会话与候选线路，含无效旧地址的配置会被单条隔离而保留配对；Windows 端采用三态存储保护（`healthy` / `degraded_legacy_nodes` / `corrupt_readonly`）、RFC 5952 IPv6 规范化与单主控制连接仲裁；安卓端通过代次绑定的 `PhoneReconnectCoordinator` 恢复临时或认证中断，避免单条坏线路拖垮正常线路。 |
 
-本版不提供独立的自建中转服务。Windows 安装包未做 Authenticode 签名，请从本项目发布页下载并核对校验文件。
+Windows 安装包未做 Authenticode 签名，请从本项目发布页下载并核对发布的 SHA-256 校验文件。
 **管家可选。** 进度总结等模型功能需要电脑上已登录的 DeepSeek Harness（DSH）和 WorkBuddy 插件。转达指令前请核对目标、文字和图片。可在电脑端[停用管家](gateway/docs/guide.zh-CN.md#agentrelay-管家)。
 
-**关于中继**　同一局域网可以直连。异地使用 Tailscale 时，连接可能经过加密中继。详见[连接方式与数据去向](#系统架构与安全设计)。
+**关于中继**　同一局域网可以直接连接；异地访问可使用 Tailscale，或在自己的 Linux 主机部署 `AR-RELAY/1` 双层端到端加密中继。详见[连接方式与数据去向](#系统架构与安全设计)。
 
 ## 移动端实机界面一览
 
@@ -53,7 +53,7 @@
     </td>
     <td width="25%" align="center">
       <img src="docs/assets/04_mobile_pairing.png" alt="扫码加密配对引导页" width="100%" />
-      <br /><b>扫码加密配对</b><br /><sub>一次性二维码 + 证书指纹锁定，支持 LAN 与 Tailscale 自动切换</sub>
+      <br /><b>扫码加密配对</b><br /><sub>一次性二维码 + 证书指纹锁定，支持 LAN、Tailscale 与自建中继</sub>
     </td>
   </tr>
 </table>
@@ -79,6 +79,8 @@ flowchart LR
     Phone["安卓手机"] -->|"局域网 HTTPS/WSS · 4547"| GW["自己的 Windows 网关"]
     Phone -->|"异地 HTTPS/WSS · 4546"| TS["Tailscale 直连或加密中继"]
     TS --> GW
+    Phone <-->|"自建 AR-RELAY/1 · 443（双层 TLS）"| Relay["自己的自建中继（可选）"]
+    Relay <--> GW
     GW -->|"按需调用"| AI["管家外部模型"]
     GW -->|"本机调试端口 :9229"| Codex["Codex Desktop Bridge"]
     GW -->|"官方 Sidecar / Hooks"| AG["Antigravity Sidecar Bridge"]
@@ -88,7 +90,8 @@ flowchart LR
 | 连接或功能 | 谁能接触什么数据 |
 | --- | --- |
 | 局域网 | 手机通过 HTTPS/WSS 连接自己的 Windows 网关（TCP 4547）。无需向路由器申请公网端口，也无需项目方代转聊天。 |
-| 异地访问 | 手机通过 Tailscale 访问同一台电脑（TCP 4546）。[能直连时优先直连](https://tailscale.com/docs/reference/connection-types)，必要时可经中继。DERP 转发 [WireGuard 加密数据](https://tailscale.com/docs/reference/derp-servers)，仅凭转发无法解密正文。[协调服务](https://tailscale.com/docs/concepts/control-data-planes)会处理设备、地址等元数据。 |
+| Tailscale | 手机通过 Tailscale 访问同一台电脑（TCP 4546）。[能直连时优先直连](https://tailscale.com/docs/reference/connection-types)，必要时可经中继。DERP 转发 [WireGuard 加密数据](https://tailscale.com/docs/reference/derp-servers)，仅凭转发无法解密正文。[协调服务](https://tailscale.com/docs/concepts/control-data-planes)会处理设备、地址等元数据。 |
+| 自建加密中继（`AR-RELAY/1`） | Windows 网关与安卓端均主动出站连接你自己的 [`relay/server.py`](relay/README.md)，外层采用固定 ECDSA P-256 证书指纹的 TLS（`ALPN agentrelay-relay/1`），隧道内透传手机与电脑端到端固定指纹的内层 TLS；`RecordGate` 强制校验内层 TLS 帧头。服务端仅存 `SHA-256` 派生密钥（`ar-key-v1\|...`），支持轮换密钥与即时吊销设备；中继节点仅可见客户端 IP、连接时间与流量大小，无法解密对话与审批内容。 |
 | 配对和权限 | [本机管理页](windows/DeskDuoTray.cs)仅监听 `127.0.0.1:4545`。手机用[一次性配对码](gateway/src/server/desktop-pairing.ts)建立会话并[核对证书指纹](mobile/android/app/src/main/java/local/deskduo/app/PhoneRoutes.kt)。已配对手机能读取会话、下达指令和处理审批。请勿分享配对二维码，设备丢失后及时撤销。 |
 | 管家和模型 | 网关在本机维护会话索引和设备记忆。语音在安卓端转写。使用模型时，提问、角色、近期上下文、相关记忆和对话片段可能发给模型服务。选中的图片交给外部视觉模型。各编程助手仍使用各自的模型服务。 |
 | 电脑网页 | 默认没有允许访问的页面。托盘中添加的只读地址可供所有已配对手机查看。请只授权需要的路径，避免添加管理、调试或凭据页面。[授权范围](gateway/docs/guide.zh-CN.md#电脑网页预览) |
@@ -98,7 +101,8 @@ flowchart LR
 ## 安装与配对
 
 ### 1. 环境准备
-- **Windows 10/11 x64 和安卓手机**。同一局域网可以直接配对。异地访问时，请让电脑和手机加入同一个 [Tailscale 私有网络](https://tailscale.com/)，并允许手机访问电脑的 TCP 4546。
+- **Windows 10/11 x64 和安卓手机**。同一局域网可直接配对，也可通过已配置的自建中继配对。异地访问时，可让电脑和手机加入同一个 [Tailscale 私有网络](https://tailscale.com/)（放行电脑 TCP 4546），或在自己的 Linux 主机部署 `AR-RELAY/1` 自建中继。
+- **自建加密中继**（可选）：在装有 Python 3.11+ 与 `openssl` 的 Linux 主机运行 `relay/deploy/install.sh`，再将生成的 `arrelay://` 接入串（或 JSON）粘贴到 Windows 端 **网络与连接 → 自建中继**（配对前后均可添加）。安装、配置与一键回滚说明见 [`relay/README.md`](relay/README.md)。
 - **Codex 桌面版**（可选，Microsoft Store 版）：需开启仅限本机的调试端口（或直接使用 AgentRelay 托盘菜单中的 **「重启 Codex 并接入」**）：
   ```powershell
   $pkg = Get-AppxPackage -Name "OpenAI.Codex"
@@ -108,19 +112,19 @@ flowchart LR
 - **Claude Desktop / Claude Code CLI**（可选）：支持 Claude 桌面直连与 Windows 原生 / WSL CLI 模式（安装包已内置 Linux Node 运行时，沿用用户原有 CLI 登录态），详见 [Claude 接入说明](docs/CLAUDE-CLI.md)。
 
 ### 2. 下载安装
-1. 前往 [**GitHub Releases (v0.8.0)**](https://github.com/QianLei31/AgentRelay/releases/tag/v0.8.0) 下载：
-   - Windows 网关与托盘安装包：`AgentRelay-Windows-0.8.0-x64.exe`
-   - Android 手机客户端：`AgentRelay-Android-0.8.0.apk`
+1. 前往 [**GitHub Releases (v0.8.2)**](https://github.com/QianLei31/AgentRelay/releases/tag/v0.8.2) 下载：
+   - Windows 网关与托盘安装包：`AgentRelay-Windows-0.8.2-x64.exe`
+   - Android 手机客户端：`AgentRelay-Android-0.8.2.apk`
 2. 启动 Windows 版，进入 **设备管理 → 配对手机**。首次使用先按提示在本机设置 AgentRelay 访问密码。已解锁电脑上的正式工作台可以直接管理授权，[网页版](http://127.0.0.1:4545/deskduo) 仍需登录。
-3. 手机打开 **AgentRelay**，点击 **「扫码配对」**。手机会记住可用的连接地址。切换网络后可能需要短暂重连。
+3. 手机打开 **AgentRelay**，点击 **「扫码配对」**。手机会记住可用的局域网、Tailscale 与自建中继线路。切换网络后可能需要短暂重连。
 
 > **局域网排障提示**：若同 Wi-Fi 下手机连不上电脑，请检查路由器是否开启访客/AP 隔离，并在 Windows 防火墙「专用网络」中为本地子网放行 **TCP 4547**。
 
 **核对下载文件**　从同一版 Release 下载对应的 `.sha256` 文件。在下载目录运行下面的命令，把显示的 SHA-256 与校验文件的首列比对。
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\AgentRelay-Android-0.8.0.apk
-Get-FileHash -Algorithm SHA256 .\AgentRelay-Windows-0.8.0-x64.exe
+Get-FileHash -Algorithm SHA256 .\AgentRelay-Android-0.8.2.apk
+Get-FileHash -Algorithm SHA256 .\AgentRelay-Windows-0.8.2-x64.exe
 ```
 
 [历次更新及验证](docs/validation/) · [全部版本](https://github.com/QianLei31/AgentRelay/releases)
@@ -130,7 +134,8 @@ Get-FileHash -Algorithm SHA256 .\AgentRelay-Windows-0.8.0-x64.exe
 ### 构建依赖
 - **Node.js 24** 与 `npm`
 - **Android 端**：JDK 21 + Android SDK（`compileSdk 35`，Build-Tools ≥ 34.0.0），详细版本见 [`mobile/VERSIONS.md`](mobile/VERSIONS.md)
-- **Windows 安装包**：NSIS（`makensis.exe`）、已启用 Web 的 Flutter SDK 和 WebView2 SDK。构建前安装依赖，参见 [构建和验证记录](docs/validation/0.8.0.md)。
+- **Windows 安装包**：NSIS（`makensis.exe`）、已启用 Web 的 Flutter SDK 和 WebView2 SDK。构建前安装依赖，参见 [构建和验证记录](docs/validation/0.8.2.md)。
+- **可选自建中继**：仅需 Python 3.11+ 标准库（`--init-config` 初始化证书需系统 `openssl`）。
 
 ### 1. 启动 Windows 网关（开发模式）
 
@@ -180,11 +185,12 @@ AgentRelay/
 ├── gateway/               # HTTPS/WSS 网关、Codex/Antigravity/Claude 桥接与本机管理页
 ├── mobile/                # Capacitor + React 19 安卓客户端与原生 Kotlin 网络/Keystore 引擎
 ├── desktop-ui/            # Flutter 桌面工作台与网关管理界面（AGPL-3.0）
+├── relay/                 # 自建双层 TLS 加密中继服务端（Python 3.11+ 标准库与 systemd 部署）
 ├── windows/               # Windows 托盘程序、NSIS 安装包、自动更新器与 Codex 启动辅助
 ├── tools/
 │   ├── antigravity/       # Antigravity Sidecar 与用户级 Hook 桥接
 │   └── claude/            # Claude Code CLI 本机与 WSL 配置工具
-├── docs/                  # 架构文档、Claude 接入指南、品牌图标、安全核验报告与展示图集
+├── docs/                  # 架构文档、Claude 接入指南、品牌图标、验证记录与展示图集
 └── Start-DeskDuo.cmd      # 开发模式一键启动脚本
 ```
 
@@ -192,6 +198,7 @@ AgentRelay/
 
 ## 风险与限制说明
 
+- **多线路并存时的优先偏好与当前连接**：当同时启用多条线路（局域网、Tailscale、自建中继）且已有已认证的健康 WebSocket 连接时，调整线路优先级不会立即掐断当前工作连接。如需立即切换或单独验证某一条线路，请在安卓端选择单一线路模式（如「仅局域网」「仅 Tailscale」「仅自建中继」），或在 Windows 端临时仅启用目标入口。
 - **Antigravity 部分接口为未公开实现**：切换已有对话模型、审批、回答提问与立即停止由官方 Sidecar 授权进程调用内部 Connect RPC 实现，Antigravity 后续版本升级可能导致失效；不可用时将安全回退为「在电脑上处理」。
 - **Codex 本机调试端口**：仅绑定 `127.0.0.1:9229`，但本机任意进程均可连接回环端口，请勿在不信任的多用户主机环境开启。
 - **平台支持范围**：当前提供 Windows 10/11 与 Android 成品安装包，暂不提供 iOS / macOS 安装包。

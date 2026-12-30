@@ -7,6 +7,134 @@ import '../theme/theme.dart';
 import 'brand_mark.dart';
 import 'pair_phone_dialog.dart';
 
+/// Describes which routes are permitted by the PC network policy, explicitly
+/// distinguishing "auto" preference when only a subset of routes is enabled
+/// (e.g. "自动 · 仅自建中继已启用").
+String describeAllowedRoutes(Map<String, dynamic>? networkConfig) {
+  if (networkConfig == null) return '待核实';
+  final lan = networkConfig['lanEnabled'] == true;
+  final ts = networkConfig['tailscaleEnabled'] == true;
+  final relay = networkConfig['relayEnabled'] == true;
+  final enabled = <String>[
+    if (lan) '局域网直连',
+    if (ts) 'Tailscale',
+    if (relay) '自建中继',
+  ];
+  if (enabled.isEmpty) return '仅本机访问 · 未启用手机入口';
+  final pref = networkConfig['preferred']?.toString() ?? 'auto';
+  final prefLabel = switch (pref) {
+    'lan' => '局域网优先',
+    'tailscale' => 'Tailscale 优先',
+    'relay' => '自建中继优先',
+    _ => '自动',
+  };
+  if (enabled.length == 1) {
+    return '$prefLabel · 仅${enabled.single}已启用';
+  }
+  return '$prefLabel · ${enabled.join(' / ')}';
+}
+
+/// Summarizes whether at least one enabled phone entry is currently ready.
+({String label, bool? good}) describeEntryReadiness(
+  WorkbenchGatewayInfo gw,
+  Map<String, dynamic>? networkConfig, {
+  required bool online,
+}) {
+  if (!online) return (label: '待核实', good: null);
+  final lanEnabled = networkConfig == null ? true : networkConfig['lanEnabled'] == true;
+  final tsEnabled = networkConfig == null ? true : networkConfig['tailscaleEnabled'] == true;
+  final relayEnabled = networkConfig == null ? false : networkConfig['relayEnabled'] == true;
+  if (!lanEnabled && !tsEnabled && !relayEnabled) {
+    return (label: '已关闭（仅本机访问）', good: null);
+  }
+  final readyList = <String>[
+    if (lanEnabled && gw.lanUrls.isNotEmpty) '局域网直连',
+    if (tsEnabled && gw.tailscaleUrls.isNotEmpty) 'Tailscale',
+    if (relayEnabled && gw.relayReady) '自建中继',
+  ];
+  if (readyList.isNotEmpty) {
+    return (label: '已就绪 · ${readyList.join(' / ')}', good: true);
+  }
+  return (label: '未就绪', good: false);
+}
+
+/// Summarizes the live transport route(s) currently used by connected mobile devices.
+({String label, bool? good}) describeActiveMobileRoutes(
+  List<WorkbenchDeviceSummary> devices, {
+  required bool online,
+}) {
+  if (!online) return (label: '待核实', good: null);
+  final active = devices
+      .where((d) => d.connectionKnown && d.connected && d.platform != '浏览器')
+      .toList();
+  if (active.isEmpty) {
+    return (label: '暂无在线手机', good: null);
+  }
+  final labels = <String>[];
+  for (final d in active) {
+    final route = d.routeLabel.trim();
+    final text = route.isNotEmpty ? route : '已连接';
+    if (!labels.contains(text)) labels.add(text);
+  }
+  return (label: '经由 ${labels.join(' / ')}', good: true);
+}
+
+/// Extracts three strictly separate timing measurements (connect latency,
+/// multi-step full verification total duration, and actual mobile message receipt time).
+/// Any unmeasured metric stays null and must be displayed blank / "—".
+({num? connectMs, num? verifyTotalMs, int? verifiedAt, String? mobileReceiptAt})
+    extractRelayTimingSummary(
+  List<Map<String, dynamic>> relayNodes,
+  String? lastMobileReceiptAt,
+) {
+  num? connectMs;
+  num? verifyTotalMs;
+  int? verifiedAt;
+
+  for (final node in relayNodes) {
+    if (node['enabled'] != false && node['connected'] == true) {
+      final cm = node['lastConnectMs'];
+      if (cm is num && cm.isFinite && cm >= 0) {
+        connectMs = cm;
+        break;
+      }
+    }
+  }
+  if (connectMs == null) {
+    for (final node in relayNodes) {
+      final cm = node['lastConnectMs'];
+      if (cm is num && cm.isFinite && cm >= 0) {
+        connectMs = cm;
+        break;
+      }
+    }
+  }
+
+  for (final node in relayNodes) {
+    final at = node['lastVerifiedAt'];
+    final ms = node['lastVerifyRttMs'];
+    if (at is int && at > 0 && ms is num && ms.isFinite && ms >= 0) {
+      if (verifiedAt == null || at > verifiedAt) {
+        verifiedAt = at;
+        verifyTotalMs = ms;
+      }
+    }
+  }
+
+  final receipt = lastMobileReceiptAt?.trim();
+  return (
+    connectMs: connectMs,
+    verifyTotalMs: verifyTotalMs,
+    verifiedAt: verifiedAt,
+    mobileReceiptAt: (receipt != null && receipt.isNotEmpty) ? receipt : null,
+  );
+}
+
+String formatDurationMsOrDash(num? ms) {
+  if (ms == null || !ms.isFinite || ms < 0) return '—';
+  return '${ms.toStringAsFixed(ms % 1 == 0 ? 0 : 1)} ms';
+}
+
 /// A separate navigation tree. No session list, not even offstage.
 class GatewayNav extends StatelessWidget {
   final WorkbenchController controller;
@@ -275,6 +403,10 @@ class GatewayOverview extends StatelessWidget {
     bool healthy(WorkbenchProviderSummary p) =>
         p.status == 'ready' || p.status == 'online';
     final ok = providers.where(healthy).length;
+    final hasProviderIssue = providers.any((p) => p.status == 'error') ||
+        (providers.isNotEmpty &&
+            ok == 0 &&
+            providers.any((p) => p.status == 'offline'));
     final connected =
         devices.where((e) => e.connectionKnown && e.connected).length;
     final version = gw.version ?? c.hostInfo.hostVersion;
@@ -399,9 +531,10 @@ class GatewayOverview extends StatelessWidget {
               (!online ||
                   !gw.phoneLanReady ||
                   !gw.passwordConfigured ||
-                  providers.any((p) => !healthy(p)))) ...[
+                  hasProviderIssue)) ...[
             const SizedBox(height: 14),
             Material(
+                key: const ValueKey('overview-warning-banner'),
                 color: colors.warningContainer,
                 borderRadius: BorderRadius.circular(16),
                 child: Padding(
@@ -477,6 +610,46 @@ class GatewayOverview extends StatelessWidget {
                     link: '配置连接',
                     onTap: () => c.setSection(DesktopSection.network),
                     children: [
+                      Builder(builder: (context) {
+                        final allowedText =
+                            describeAllowedRoutes(c.networkConfig);
+                        final readiness = describeEntryReadiness(
+                            gw, c.networkConfig,
+                            online: online);
+                        final mobileRoute = describeActiveMobileRoutes(
+                            devices,
+                            online: online);
+                        return Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            StatusLine(
+                              key: const ValueKey('overview-allowed-routes'),
+                              icon: const Icon(Icons.alt_route_rounded),
+                              title: '允许的线路',
+                              status: allowedText,
+                              good: online && c.networkConfig != null
+                                  ? null
+                                  : null,
+                            ),
+                            StatusLine(
+                              key: const ValueKey('overview-entry-readiness'),
+                              icon: const Icon(Icons.verified_outlined),
+                              title: '入口是否就绪',
+                              status: readiness.label,
+                              good: readiness.good,
+                            ),
+                            StatusLine(
+                              key: const ValueKey(
+                                  'overview-active-mobile-route'),
+                              icon: const Icon(Icons.smartphone_rounded),
+                              title: '手机正在使用的线路',
+                              status: mobileRoute.label,
+                              good: mobileRoute.good,
+                            ),
+                            const Divider(height: 12),
+                          ],
+                        );
+                      }),
                       route(
                           '局域网直连',
                           gw.lanUrls.isNotEmpty,
@@ -487,6 +660,11 @@ class GatewayOverview extends StatelessWidget {
                           gw.tailscaleUrls.isNotEmpty,
                           c.networkConfig?['tailscaleEnabled'] == false,
                           Icons.hub_outlined),
+                      route(
+                          '自建中继',
+                          gw.relayReady,
+                          c.networkConfig?['relayEnabled'] != true,
+                          Icons.cloud_sync_outlined),
                     ]),
               ]),
               Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
@@ -499,15 +677,32 @@ class GatewayOverview extends StatelessWidget {
                         Builder(builder: (context) {
                           final p =
                               providers.where((p) => p.agent == a).firstOrNull;
+                          final status = !online || p == null
+                              ? '待核实'
+                              : healthy(p)
+                                  ? '已就绪'
+                                  : (p.status == 'starting' &&
+                                          p.statusLabel == '已配置，连接待核实')
+                                      ? '已配置 · 按需连接'
+                                      : p.statusLabel;
+                          final bool? good = !online || p == null
+                              ? null
+                              : healthy(p)
+                                  ? true
+                                  : (p.status == 'starting' ||
+                                          p.status == 'restarting' ||
+                                          p.status == 'unconfigured')
+                                      ? null
+                                      : (p.status == 'offline' ||
+                                              p.status == 'error')
+                                          ? false
+                                          : null;
                           return StatusLine(
+                              key: ValueKey('overview-provider-${a.name}'),
                               icon: AssistantMiniIcon(agent: a, size: 20),
                               title: a.label,
-                              status: !online || p == null
-                                  ? '待核实'
-                                  : healthy(p)
-                                      ? '已就绪'
-                                      : p.statusLabel,
-                              good: !online || p == null ? null : healthy(p));
+                              status: status,
+                              good: good);
                         })
                     ]),
                 const SizedBox(height: 16),
@@ -531,6 +726,45 @@ class GatewayOverview extends StatelessWidget {
                           status: online && gw.connections != null
                               ? '${gw.connections!.total} 条'
                               : '—'),
+                      Builder(builder: (context) {
+                        final timing = extractRelayTimingSummary(
+                          c.relayNodes,
+                          gw.lastMobileReceiptAt,
+                        );
+                        return Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            const Divider(height: 12),
+                            StatusLine(
+                              key: const ValueKey('overview-timing-connect'),
+                              icon: const Icon(Icons.bolt_outlined),
+                              title: '控制建连耗时',
+                              subtitle: '电脑到中继节点的控制通道建连',
+                              status: online
+                                  ? formatDurationMsOrDash(timing.connectMs)
+                                  : '—',
+                            ),
+                            StatusLine(
+                              key: const ValueKey('overview-timing-verify'),
+                              icon: const Icon(Icons.fact_check_outlined),
+                              title: '完整验证总耗时',
+                              subtitle: '包含外层 TLS、内层网关与吊销校验',
+                              status: online
+                                  ? formatDurationMsOrDash(timing.verifyTotalMs)
+                                  : '—',
+                            ),
+                            StatusLine(
+                              key: const ValueKey('overview-timing-receipt'),
+                              icon: const Icon(Icons.mark_chat_read_outlined),
+                              title: '最近消息回执',
+                              subtitle: '手机实际业务写操作确认时间',
+                              status: online && timing.mobileReceiptAt != null
+                                  ? formatExactDateTime(timing.mobileReceiptAt)
+                                  : '—',
+                            ),
+                          ],
+                        );
+                      }),
                     ]),
               ]))
         ]);

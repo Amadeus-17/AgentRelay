@@ -6,6 +6,7 @@ import { createNetworkPolicy, phonePolicy } from './desktop-network.js';
 import { allowedDeviceRequest, allowedDeviceRpc, deviceAccessStore } from './desktop-device-access.js';
 import { activePaths, networkDiagnostics } from './network-diagnostics.js';
 import { claudeProvider } from './providers/claude/index.js';
+import { ClaudeError } from './providers/claude/state.js';
 
 const temporary: string[] = [];
 function fixture() {
@@ -30,11 +31,73 @@ describe('desktop phone network policy', () => {
     expect(manager.list).not.toHaveBeenCalled();
     provider.close();
   });
+  it('retains verified Claude ready status past 15s for passive connectionStatus and resets immediately on disable, runtime switch, or 503', async () => {
+    const opts = fixture();
+    mkdirSync(path.join(opts.directory, 'claude'), { recursive: true });
+    const configPath = path.join(opts.directory, 'claude', 'config.json');
+    writeFileSync(configPath, JSON.stringify({ enabled: true, runtime: 'native' }));
+
+    let nowMs = 1_700_000_000_000;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
+    try {
+      const manager = {
+        status: vi.fn(async () => ({
+          status: 'ready' as const,
+          runtime: { kind: 'native' as const, label: '本机 CLI' },
+          capabilities: { list: true, send: true },
+        })),
+        list: vi.fn(async () => ({ data: [], nextCursor: null })),
+        close: vi.fn(),
+      };
+      const provider = claudeProvider({ dataDir: opts.directory, manager: manager as never });
+
+      // 1. Cold unprobed connectionStatus stays 'starting' without probing manager.
+      expect(await provider.connectionStatus()).toEqual({ status: 'starting', label: '已配置，连接待核实' });
+      expect(manager.status).not.toHaveBeenCalled();
+      expect(manager.list).not.toHaveBeenCalled();
+
+      // 2. Active statusSnapshot marks ready; passive connectionStatus stays 'ready' past 15s (+60s).
+      expect(await provider.statusSnapshot()).toMatchObject({ status: 'ready', label: '已就绪' });
+      nowMs += 60_000;
+      expect(await provider.connectionStatus()).toMatchObject({ status: 'ready', label: '已就绪' });
+      expect(manager.status).toHaveBeenCalledTimes(1);
+
+      // 3. Switching runtime in config immediately clears cache and returns 'starting'.
+      writeFileSync(configPath, JSON.stringify({
+        enabled: true,
+        runtime: 'wsl',
+        wsl: { distribution: 'Ubuntu', user: 'dev' },
+        projects: [],
+        defaultPermissionMode: 'default',
+      }));
+      expect(await provider.connectionStatus()).toEqual({ status: 'starting', label: '已配置，连接待核实' });
+
+      // 4. Successful reads.list() refreshes cachedStatus to ready ('WSL 已就绪') and holds past 15s (+60s).
+      await provider.reads.list(10);
+      nowMs += 60_000;
+      expect(await provider.connectionStatus()).toMatchObject({ status: 'ready', label: 'WSL 已就绪' });
+
+      // 5. ClaudeError(503) clears cachedStatus back to 'starting'.
+      manager.list.mockRejectedValueOnce(new ClaudeError(503, 'provider_unavailable', 'offline'));
+      await expect(provider.reads.list(10)).rejects.toThrow('offline');
+      expect(await provider.connectionStatus()).toEqual({ status: 'starting', label: '已配置，连接待核实' });
+
+      // 6. Re-populate via reads.list(), then disable Claude -> immediately returns 'unconfigured'.
+      await provider.reads.list(10);
+      expect(await provider.connectionStatus()).toMatchObject({ status: 'ready', label: 'WSL 已就绪' });
+      writeFileSync(configPath, JSON.stringify({ enabled: false, runtime: 'native' }));
+      expect(await provider.connectionStatus()).toEqual({ status: 'unconfigured', label: '未启用' });
+
+      provider.close();
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
   it('keeps existing ports by default, validates without saving, then persists and rejects stale apply', () => {
     const opts = fixture();
     const policy = createNetworkPolicy(opts);
-    expect(policy.read()).toEqual({ revision: 1, lanEnabled: true, tailscaleEnabled: true, preferred: 'auto', discoveryEnabled: true });
-    const draft = { ...policy.read(), discoveryEnabled: false, preferred: 'tailscale' };
+    expect(policy.read()).toEqual({ revision: 1, lanEnabled: true, tailscaleEnabled: true, relayEnabled: false, preferred: 'auto', discoveryEnabled: true });
+    const draft = { ...policy.read(), discoveryEnabled: false, preferred: 'tailscale' as const };
     expect(policy.change(draft, false)).toMatchObject({ ok: true, requiresConfirmation: false });
     expect(createNetworkPolicy(opts).read().discoveryEnabled).toBe(true);
     expect(opts.changed).not.toHaveBeenCalled();
@@ -43,7 +106,28 @@ describe('desktop phone network policy', () => {
     expect(policy.change(draft, true)).toMatchObject({ ok: false, code: 'revision_conflict' });
     expect(opts.changed).toHaveBeenCalledOnce();
     expect(opts.affected).not.toHaveBeenCalled();
-    expect(phonePolicy(policy.read())).toEqual({ revision: 2, lanEnabled: true, tailscaleEnabled: true, preferred: 'tailscale' });
+    expect(phonePolicy(policy.read())).toEqual({ revision: 2, lanEnabled: true, tailscaleEnabled: true, relayEnabled: false, preferred: 'tailscale' });
+  });
+  it('supports relayEnabled and preferred relay with backward-compatible preferredV2 in phonePolicy', () => {
+    const opts = fixture();
+    const policy = createNetworkPolicy(opts);
+    expect(policy.change({ ...policy.read(), preferred: 'relay' }, true)).toMatchObject({ ok: false, code: 'invalid_request' });
+    const enabled = policy.change({ ...policy.read(), relayEnabled: true, preferred: 'relay' }, true);
+    expect(enabled).toMatchObject({ ok: true, network: { revision: 2, relayEnabled: true, preferred: 'relay' } });
+    expect(phonePolicy(policy.read())).toEqual({
+      revision: 2,
+      lanEnabled: true,
+      tailscaleEnabled: true,
+      relayEnabled: true,
+      preferred: 'auto',
+      preferredV2: 'relay',
+    });
+    opts.affected.mockReturnValue(1);
+    expect(policy.change({ ...policy.read(), relayEnabled: false, preferred: 'auto' }, true))
+      .toMatchObject({ ok: false, code: 'confirm_disconnect', affectedDevices: 1 });
+    expect(opts.affected).toHaveBeenLastCalledWith(false, false, true);
+    expect(policy.change({ ...policy.read(), relayEnabled: false, preferred: 'auto', confirmDisconnect: true }, true))
+      .toMatchObject({ ok: true, network: { revision: 3, relayEnabled: false, preferred: 'auto' }, affectedDevices: 1 });
   });
   it('rechecks live peers on apply, only confirmed changes close an active route', () => {
     const opts = fixture();
@@ -53,13 +137,13 @@ describe('desktop phone network policy', () => {
     opts.affected.mockReturnValue(2);
     expect(policy.change(draft, true)).toMatchObject({ ok: false, code: 'confirm_disconnect', affectedDevices: 2 });
     expect(policy.change(draft, false)).toMatchObject({ ok: true, requiresConfirmation: true, affectedDevices: 2 });
-    expect(opts.affected).toHaveBeenCalledWith(true, false);
+    expect(opts.affected).toHaveBeenCalledWith(true, false, false);
     expect(opts.changed).not.toHaveBeenCalled();
     expect(policy.change({ ...draft, confirmDisconnect: true }, true)).toMatchObject({ ok: true, affectedDevices: 2 });
     expect(opts.changed).toHaveBeenCalledOnce();
     expect(createNetworkPolicy(opts).read().lanEnabled).toBe(false);
     expect(policy.change({ ...policy.read(), tailscaleEnabled: false, confirmDisconnect: true }, true)).toMatchObject({ ok: true });
-    expect(opts.affected).toHaveBeenLastCalledWith(false, true);
+    expect(opts.affected).toHaveBeenLastCalledWith(false, true, false);
     expect(createNetworkPolicy(opts).read()).toMatchObject({ lanEnabled: false, tailscaleEnabled: false });
   });
   it('rejects ambiguous settings, disabled deployment ports, or a disabled preferred route', () => {

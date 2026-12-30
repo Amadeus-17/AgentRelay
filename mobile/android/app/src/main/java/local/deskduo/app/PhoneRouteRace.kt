@@ -90,12 +90,14 @@ internal fun <T : Any> racePhoneRoutes(
                 val completedAt = System.nanoTime()
                 val failure = result.exceptionOrNull()
                 val mismatch = failure?.let(attempt.probe::reportPinFailure) == true
+                val relayUnauthorized = !mismatch && failure != null && relayAuthUnauthorized(failure)
                 lock.withLock {
                     if (closed) return@withLock
                     attempt.finished = true
                     val accepted = result.getOrNull()
                     when {
                         mismatch -> Unit
+                        relayUnauthorized -> attempt.error = failure as? IOException ?: IOException(failure)
                         failure is IOException -> attempt.error = failure
                         failure != null -> if (unexpectedFailure == null) unexpectedFailure = failure
                         accepted == true -> {
@@ -146,7 +148,8 @@ internal fun <T : Any> racePhoneRoutes(
                         if (untilLaunch <= 0) start(next) else changed.awaitNanos(untilLaunch)
                     } else if (attempts.all { it.finished }) {
                         if (rejected) return null
-                        throw attempts.lastOrNull { it.error != null }?.error ?: IOException("No reachable route")
+                        val authError = attempts.firstOrNull { it.error?.let(::relayAuthUnauthorized) == true }?.error
+                        throw authError ?: attempts.lastOrNull { it.error != null }?.error ?: IOException("No reachable route")
                     } else {
                         changed.await()
                     }

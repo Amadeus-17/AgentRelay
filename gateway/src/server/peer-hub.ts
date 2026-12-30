@@ -64,7 +64,8 @@ export interface PeerConnectionSummary {
 export interface PeerClientIdentity {
   sid?: string;
   appKey?: string;
-  transport?: 'Tailscale' | '局域网';
+  transport?: 'Tailscale' | '局域网' | '自建中继';
+  relayNodeName?: string;
   remoteIp?: string;
 }
 
@@ -85,12 +86,34 @@ interface PeerServices {
   capabilities?: GatewayCapabilities;
   onMobileSyncReady?: (socket: RemotePeer, appKey: string) => void;
   onDeviceChange?: () => void;
+  onMobileActionReceipt?: (atIso: string) => void;
   deviceAccess?: (appKey: string) => DeviceAccess;
+}
+
+const MOBILE_WRITE_PROVIDER_METHODS = new Set<string>([
+  'provider/antigravity/send',
+  'provider/antigravity/queue/update',
+  'provider/antigravity/stopNext',
+  'provider/antigravity/create',
+  'provider/antigravity/control/submit',
+  'provider/claude/create',
+  'provider/claude/send',
+  'provider/claude/stop',
+  'provider/claude/respond',
+  'provider/claude/desktop',
+  'provider/claude/release',
+]);
+
+function isConfirmedMobileWriteReceipt(result: unknown): boolean {
+  if (!result || typeof result !== 'object') return true;
+  const status = (result as { status?: unknown }).status;
+  if (status === 'failed' || status === 'unknown' || status === 'state_changed') return false;
+  return true;
 }
 
 export function createPeerHub({ codexBridge, eventJournal, questionTracker, metadataReader,
   workspaceSnapshots, historyCache, ephemeralChats, pushNotifications, queueDispatcher, sessionConnections, actionLedger,
-  authorizeMobileDirectory, providerRpc, capabilities, onMobileSyncReady, onDeviceChange, deviceAccess }: PeerServices) {
+  authorizeMobileDirectory, providerRpc, capabilities, onMobileSyncReady, onDeviceChange, onMobileActionReceipt, deviceAccess }: PeerServices) {
   const advertisedCapabilities: GatewayCapabilities | undefined = capabilities
     ?? (providerRpc ? { providerRpc: true, antigravityImageUpload: true } : undefined);
   const clients = new Set<RemotePeer>();
@@ -114,6 +137,7 @@ export function createPeerHub({ codexBridge, eventJournal, questionTracker, meta
         ...(identity.sid ? { sid: identity.sid } : {}),
         ...(identity.appKey ? { appKey: identity.appKey } : {}),
         ...(identity.transport ? { transport: identity.transport } : {}),
+        ...(identity.relayNodeName ? { relayNodeName: identity.relayNodeName } : {}),
         ...(identity.remoteIp ? { remoteIp: identity.remoteIp } : {}),
       });
     } else {
@@ -265,6 +289,13 @@ export function createPeerHub({ codexBridge, eventJournal, questionTracker, meta
           }
           const result = await providerRpc(message.method, message.params ?? {});
           send(socket, { type: 'rpc.result', id: message.id, result });
+          if (
+            (scopes.get(socket) ?? 'mobile') === 'mobile' &&
+            MOBILE_WRITE_PROVIDER_METHODS.has(message.method) &&
+            isConfirmedMobileWriteReceipt(result)
+          ) {
+            onMobileActionReceipt?.(new Date().toISOString());
+          }
           return;
         }
         if (actionLedger && needsActionIdentity(message.method) && !message.actionId) {
@@ -314,6 +345,9 @@ export function createPeerHub({ codexBridge, eventJournal, questionTracker, meta
         if (message.method === 'thread/unsubscribe' && params?.threadId) ephemeralChats.remove(params.threadId);
         if (message.method === 'thread/queue/add' && params?.threadId) void queueDispatcher.track(params.threadId);
         send(socket, { type: 'rpc.result', id: message.id, result });
+        if ((scopes.get(socket) ?? 'mobile') === 'mobile' && needsActionIdentity(message.method)) {
+          onMobileActionReceipt?.(new Date().toISOString());
+        }
       } catch (error) {
         send(socket, {
           type: 'rpc.error',
@@ -330,6 +364,9 @@ export function createPeerHub({ codexBridge, eventJournal, questionTracker, meta
         if (approvalUnavailable.has(socket)) throw new Error('审批详情超过传输上限，本次答复未发送；请在电脑端处理。');
         await codexBridge.respondToServerRequest(message.requestId, message.result, message.error);
         broadcast({ type: 'server.request.resolved', requestId: message.requestId });
+        if ((scopes.get(socket) ?? 'mobile') === 'mobile') {
+          onMobileActionReceipt?.(new Date().toISOString());
+        }
       } catch (error) {
         send(socket, {
           type: 'server.request.failed',
@@ -410,6 +447,7 @@ export function createPeerHub({ codexBridge, eventJournal, questionTracker, meta
   function devicePresence(id: string, appKey?: string) {
     let connected = false;
     let transport: PeerClientIdentity['transport'];
+    let relayNodeName: string | undefined;
     for (const peer of clients) {
       if (peer.readyState !== WebSocket.OPEN) continue;
       const identity = identities.get(peer);
@@ -422,19 +460,26 @@ export function createPeerHub({ codexBridge, eventJournal, questionTracker, meta
       // During a handover the more recently connected peer wins. Never
       // infer transport from an available listener or a stale address.
       transport = identity.transport;
+      relayNodeName = identity.transport === '自建中继' ? identity.relayNodeName : undefined;
     }
-    return { connected, ...(transport ? { transport } : {}) };
+    return {
+      connected,
+      ...(transport ? { transport } : {}),
+      ...(transport === '自建中继' ? { path: 'relay' as const, ...(relayNodeName ? { relayRegion: relayNodeName } : {}) } : {}),
+    };
   }
 
   // Never send socket addresses or credentials to the desktop. Only matching
   // authenticated phone peers contribute to a path lookup or disconnect warning.
-  function affectedDevices(lan: boolean, tailscale: boolean): number {
+  function affectedDevices(lan: boolean, tailscale: boolean, relay = false): number {
     const devices = new Set<string>();
     for (const peer of clients) {
       const identity = identities.get(peer);
       if (scopes.get(peer) !== 'mobile' || !identity || peer.readyState !== WebSocket.OPEN ||
           !sessionConnections.allowed(peer, false)) continue;
-      if ((lan && identity.transport === '局域网') || (tailscale && identity.transport === 'Tailscale')) {
+      if ((lan && identity.transport === '局域网') ||
+          (tailscale && identity.transport === 'Tailscale') ||
+          (relay && identity.transport === '自建中继')) {
         const id = identity.appKey ?? identity.sid;
         if (id) devices.add(id);
       }

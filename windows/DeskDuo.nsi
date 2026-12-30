@@ -177,6 +177,7 @@ antigravity_cleanup_done:
   Delete "$INSTDIR\tools\windows\AgentRelayUpdate.ps1"
   Delete "$INSTDIR\tools\windows\CodexDesktop.ps1"
   Delete "$INSTDIR\tools\windows\CodexDesktopTasks.mjs"
+  Delete "$INSTDIR\tools\windows\RelayCheck.mjs"
   Delete "$INSTDIR\tools\windows\Protect-GatewayData.ps1"
   Delete "$INSTDIR\tools\claude\configure.mjs"
   Delete "$INSTDIR\tools\claude\check-wsl.mjs"

@@ -4,14 +4,32 @@ import { Router, type Request, type Response } from 'express';
 import QRCode from 'qrcode';
 
 import { authenticatedDevices, readSessionCookie, renewAppSession, replaceAppSession, revokeDevice, sessionCookie } from './auth.js';
+import { config } from './config.js';
 import { managerClient, managerPage } from './desktop-pairing-ui.js';
 import { asyncRoute } from './http-route.js';
 import { LoginBudget, localSetupRequest } from './request-security.js';
+import { registeredAppKey } from './session-store.js';
 import type { PhoneEntry } from './tailnet-listener.js';
 import type { PhoneRoutePolicy } from './desktop-network.js';
+import type { RelayDeviceEndpoint, RelayPairEndpoint } from './relay-connector.js';
 
 const pairLifetime = 10 * 60_000;
-type ConnectionAddresses = { urls: string[]; lanUrls?: string[]; fingerprint?: string; routePolicy?: PhoneRoutePolicy };
+type ConnectionAddresses = {
+  urls: string[];
+  lanUrls?: string[];
+  fingerprint?: string;
+  routePolicy?: PhoneRoutePolicy;
+  relayReady?: boolean;
+};
+
+export interface DesktopPairingRelayHooks {
+  issuePairTickets(ttlMs: number): Promise<RelayPairEndpoint[]>;
+  clearPairTickets(options?: { pairIds?: string[]; destroySockets?: boolean }): Promise<void> | void;
+  grantDevice(appKey: string): Promise<RelayDeviceEndpoint[]>;
+  getDeviceRelays(appKey: string): Promise<RelayDeviceEndpoint[]> | RelayDeviceEndpoint[];
+  getDisabledRelayIds?(appKey: string): Promise<string[]> | string[];
+  isPairSocket?(req: Request): boolean;
+}
 
 // For local UI labels only. Revocation always uses the current registered id.
 export function workbenchDeviceKey(id: string, appKey?: string): string {
@@ -77,7 +95,7 @@ export interface DesktopPairingConnectionSummary {
 
 export function desktopPairing({
   codexStatus, recheck, entry, ownsPhoneSocket, now = Date.now,
-  version, startedAt, providerStatus, connectionSummary, readRecentLogs,
+  version, startedAt, providerStatus, connectionSummary, readRecentLogs, relay,
 }: {
   codexStatus: () => string;
   recheck: () => void;
@@ -89,19 +107,28 @@ export function desktopPairing({
   providerStatus?: () => Promise<DesktopPairingProviderStatus>;
   connectionSummary?: () => DesktopPairingConnectionSummary;
   readRecentLogs?: () => Promise<{ lines: string[]; files: string[] }>;
+  relay?: DesktopPairingRelayHooks;
 }): Router & { workbench: WorkbenchPairing } {
   const router = Router();
   const attempts = new LoginBudget();
-  let offer: { digest: Buffer; expiresAt: number; id: string } | undefined;
+  let offer: { digest: Buffer; expiresAt: number; id: string; pairIds?: string[]; expiryTimer?: ReturnType<typeof setTimeout> } | undefined;
   let generation = 0;
   // A workbench polling handle can only observe state. Keep no QR contents, device ids or
   // credentials in the bounded list of terminal states.
   const settled = new Map<string, Exclude<OfferState, 'active'>>();
-  function finish(state: Exclude<OfferState, 'active'>) {
+  function finish(state: Exclude<OfferState, 'active'>, clearRelayTickets = true) {
     if (!offer) return;
-    settled.set(offer.id, state);
+    const prev = offer;
+    if (prev.expiryTimer) clearTimeout(prev.expiryTimer);
+    settled.set(prev.id, state);
     offer = undefined;
     if (settled.size > 64) settled.delete(settled.keys().next().value!);
+    if (clearRelayTickets && relay && prev.pairIds?.length) {
+      void Promise.resolve(relay.clearPairTickets({
+        pairIds: prev.pairIds,
+        destroySockets: state !== 'paired',
+      })).catch(() => {});
+    }
   }
   function active() {
     if (offer && offer.expiresAt <= now()) finish('expired');
@@ -119,7 +146,7 @@ export function desktopPairing({
     return true;
   }
   const digest = (input: string) => createHash('sha256').update(input).digest();
-  const addresses = (mapping: ReturnType<typeof entry>): ConnectionAddresses => ({
+  const addresses = (mapping: ReturnType<typeof entry>): Omit<ConnectionAddresses, 'relayReady'> => ({
     ...(mapping.routePolicy ? { routePolicy: mapping.routePolicy } : {}),
     urls: mapping.urls.filter(url => url.startsWith('https://')),
     ...(mapping.fingerprint ? { lanUrls: mapping.lanUrls?.filter(url => url.startsWith('https://')) ?? [], fingerprint: mapping.fingerprint } : {}),
@@ -128,19 +155,67 @@ export function desktopPairing({
   async function issue(): Promise<(OfferResult & { ok: true; pairingText: string }) | (OfferResult & { ok: false })> {
     const mapping = entry();
     const routes = addresses(mapping);
-    if (!mapping.ready || !mapping.fingerprint || !(routes.urls.length || routes.lanUrls?.length)) {
+    if (!mapping.ready || !mapping.fingerprint || !(routes.urls.length || routes.lanUrls?.length || mapping.relayReady)) {
       return { ok: false, code: 'phone_unavailable' };
     }
     const request = ++generation;
     if (active()) finish('replaced');
+    const relayTickets = relay && mapping.relayReady ? await relay.issuePairTickets(pairLifetime) : [];
+    const ticketIds: string[] = [];
+    let image = '';
+    let pairingText = '';
     const code = randomBytes(24).toString('base64url');
-    const pairingText = JSON.stringify({ v: 1, name: hostname(), ...routes, code });
-    const image = await QRCode.toDataURL(pairingText, { width: 336, margin: 3 });
-    // A slower, older QR render must never replace the most recently requested code.
-    if (request !== generation) return { ok: false, code: 'replaced' };
+    try {
+      if (request !== generation) return { ok: false, code: 'replaced' };
+      // The invitation contains one bootstrap ticket. Reserve UTF-8 capacity
+      // for it before adding optional LAN paths (including virtual adapters).
+      const budget = 1800;
+      const candidates: (RelayPairEndpoint | undefined)[] = [...relayTickets];
+      if (routes.urls.length || routes.lanUrls?.length) candidates.push(undefined);
+      for (const ticket of candidates) {
+        const lanUrls: string[] = [];
+        const build = () => JSON.stringify({
+          v: 1, name: Array.from(hostname()).slice(0, 63).join(''), ...routes,
+          lanUrls, ...(ticket ? { relays: [ticket] } : {}), code,
+        });
+        if (Buffer.byteLength(build()) > budget) continue;
+        for (const address of (routes.lanUrls ?? []).slice(0, 12)) {
+          lanUrls.push(address);
+          if (Buffer.byteLength(build()) > budget) lanUrls.pop();
+        }
+        if (!ticket && !routes.urls.length && !lanUrls.length) continue;
+        pairingText = build();
+        try {
+          image = await QRCode.toDataURL(pairingText, { width: 336, margin: 3 });
+        } catch {
+          if (request !== generation) return { ok: false, code: 'replaced' };
+          continue;
+        }
+        if (request !== generation) return { ok: false, code: 'replaced' };
+        if (ticket) ticketIds.push(ticket.pairId);
+        break;
+      }
+      if (!image) return { ok: false, code: 'phone_unavailable' };
+    } finally {
+      const unused = relayTickets.map(t => t.pairId).filter(id => !ticketIds.includes(id));
+      if (relay && unused.length) {
+        void Promise.resolve().then(() => relay.clearPairTickets({
+          pairIds: unused, destroySockets: true,
+        })).catch(() => {});
+      }
+    }
     const expiresAt = now() + pairLifetime;
     const offerId = randomUUID();
-    offer = { id: offerId, digest: digest(code), expiresAt };
+    const expiryTimer = ticketIds.length > 0
+      ? setTimeout(() => { active(); }, pairLifetime + 50).unref()
+      : undefined;
+    offer = {
+      id: offerId,
+      digest: digest(code),
+      expiresAt,
+      ...(ticketIds.length ? { pairIds: ticketIds } : {}),
+      ...(expiryTimer ? { expiryTimer } : {}),
+    };
     return { ok: true, image, expiresAt, pairingText, offerId };
   }
 
@@ -205,7 +280,7 @@ export function desktopPairing({
     res.json({ ok: true });
   });
 
-  router.post('/api/app/pair', (req, res) => {
+  router.post('/api/app/pair', asyncRoute(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!nativeRequest(req, ownsPhoneSocket)) { res.status(403).json({ error: '请使用 AgentRelay 安卓 App 扫码配对。' }); return; }
     const budget = attempts.begin(req.ip ?? req.socket.remoteAddress ?? 'unknown', now());
@@ -222,19 +297,43 @@ export function desktopPairing({
       const current = active();
       if (!current) { res.status(410).json({ error: '配对码已使用或过期，请重新扫码。' }); return; }
       if (!timingSafeEqual(current.digest, digest(code))) { res.status(401).json({ error: '配对码不正确。' }); return; }
-      const token = replaceAppSession(digest(install).toString('hex'));
-      finish('paired');
+      const appKey = digest(install).toString('hex');
+      const token = replaceAppSession(appKey);
+      const pairIds = current.pairIds;
+      finish('paired', false);
       paired = true;
+      let relays: RelayDeviceEndpoint[] | undefined;
+      if (relay) {
+        if (pairIds?.length) {
+          await Promise.resolve(relay.clearPairTickets({ pairIds, destroySockets: false })).catch(() => {});
+        }
+        relays = await relay.grantDevice(appKey).catch(() => []);
+        if (relay.isPairSocket?.(req)) {
+          res.setHeader('Connection', 'close');
+        }
+      }
       recheck();
-      writeCookie(res, token, true);
+      res.setHeader('Set-Cookie', sessionCookie(token, true));
+      res.json({ ok: true, ...(relays !== undefined ? { relays } : {}) });
     } finally { budget.finish(paired); }
-  });
-  router.get('/api/app/routes', (req, res) => {
+  }));
+  router.get('/api/app/routes', asyncRoute(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     if (req.get('origin') || !req.secure) { res.sendStatus(403); return; }
-    if (!readSessionCookie(req.headers.cookie)) { res.sendStatus(401); return; }
-    res.json(addresses(entry()));
-  });
+    const session = readSessionCookie(req.headers.cookie);
+    if (!session) { res.sendStatus(401); return; }
+    const base = addresses(entry());
+    if (relay) {
+      const appKey = registeredAppKey(config.dataDir, session.sid);
+      const relays = appKey ? await Promise.resolve(relay.getDeviceRelays(appKey)).catch(() => []) : [];
+      const disabledRelayIds = appKey && relay.getDisabledRelayIds
+        ? await Promise.resolve(relay.getDisabledRelayIds(appKey)).catch(() => [])
+        : [];
+      res.json({ ...base, relays, disabledRelayIds });
+      return;
+    }
+    res.json(base);
+  }));
   router.post('/api/app/renew', (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!nativeRequest(req, ownsPhoneSocket)) { res.status(403).json({ error: '请连接 AgentRelay 网关后续期。' }); return; }

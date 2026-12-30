@@ -1,7 +1,11 @@
 using System;
+using System.Collections;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Web.Script.Serialization;
+using DeskDuoTray;
 
 internal static class ClaudeConfigRegression
 {
@@ -9,6 +13,88 @@ internal static class ClaudeConfigRegression
     private static void Refuses(Action action, string label) {
         try { action(); } catch (IOException) { return; }
         throw new Exception(label);
+    }
+
+    private static void VerifySharedRelayHostConformance()
+    {
+        var candidates = new[]
+        {
+            Environment.GetEnvironmentVariable("AGENTRELAY_CONFORMANCE_FIXTURE"),
+            Path.Combine(Environment.CurrentDirectory, "gateway", "src", "shared", "__fixtures__", "relay-conformance-vectors.json"),
+            Path.Combine(Environment.CurrentDirectory, "..", "gateway", "src", "shared", "__fixtures__", "relay-conformance-vectors.json"),
+            Path.Combine(Environment.CurrentDirectory, "..", "..", "gateway", "src", "shared", "__fixtures__", "relay-conformance-vectors.json"),
+        };
+        string fixturePath = candidates.FirstOrDefault(p => !String.IsNullOrEmpty(p) && File.Exists(p));
+        Expect(!String.IsNullOrEmpty(fixturePath), "Missing shared relay-conformance-vectors.json for C# conformance test");
+
+        var serializer = new JavaScriptSerializer();
+        var root = serializer.Deserialize<Dictionary<string, object>>(File.ReadAllText(fixturePath, Encoding.UTF8));
+        var vectors = root["hostValidation"] as IList;
+        Expect(vectors != null && vectors.Count >= 20, "Expected at least 20 hostValidation vectors");
+
+        foreach (Dictionary<string, object> row in vectors)
+        {
+            string host = (string)row["host"];
+            bool expectedProd = (bool)row["expectedProd"];
+            string normalized;
+            string error;
+            bool ok = DesktopWorkbenchForm.TryNormalizeRelayHost(host, out normalized, out error);
+            Expect(ok == expectedProd, "C# TryNormalizeRelayHost mismatch for '" + host + "' (expected=" + expectedProd + ", actual=" + ok + ", err=" + error + ")");
+        }
+
+        // RFC 5952 IPv6 canonicalization parity
+        string normExpanded;
+        string normShort;
+        string err1;
+        string err2;
+        Expect(DesktopWorkbenchForm.TryNormalizeRelayHost("2001:0db8:0000:0000:0000:0000:0000:0001", out normExpanded, out err1), "C# accepts expanded IPv6");
+        Expect(DesktopWorkbenchForm.TryNormalizeRelayHost("2001:db8::01", out normShort, out err2), "C# accepts leading-zero IPv6");
+        Expect(normExpanded == "2001:db8::1" && normShort == "2001:db8::1", "C# canonicalizes IPv6 variants to 2001:db8::1");
+
+        // AR-REF-UI-PASS: verify WebView2 gateway summary projection preserves lastMobileReceiptAt and relay timing fields
+        var sampleGateway = new Dictionary<string, object>
+        {
+            { "version", "0.8.2" },
+            { "startedAt", "2026-12-30T06:00:00.000Z" },
+            { "hostname", "test-pc" },
+            { "port", 4545 },
+            { "phoneLanReady", true },
+            { "passwordConfigured", true },
+            { "relayReady", true },
+            { "relayConnectedCount", 1 },
+            { "lastMobileReceiptAt", "2026-12-30T06:30:00.000Z" },
+            { "secretShouldBeDropped", "nope" },
+            { "connections", new Dictionary<string, object> { { "total", 1 }, { "mobile", 1 }, { "web", 0 }, { "foreground", 1 }, { "providerRpc", true } } },
+            { "lanUrls", new object[0] },
+            { "tailscaleUrls", new object[0] }
+        };
+        var projectedGw = DesktopWorkbenchForm.BuildSanitizedNetworkGatewaySummary(sampleGateway);
+        Expect(projectedGw.ContainsKey("lastMobileReceiptAt") && Equals(projectedGw["lastMobileReceiptAt"], "2026-12-30T06:30:00.000Z"),
+            "C# WebView2 gateway summary preserves lastMobileReceiptAt");
+        Expect(!projectedGw.ContainsKey("secretShouldBeDropped"), "C# WebView2 gateway summary still strips unknown fields");
+
+        var unmeasuredGw = DesktopWorkbenchForm.BuildSanitizedNetworkGatewaySummary(new Dictionary<string, object>
+        {
+            { "version", "0.8.2" },
+            { "lastMobileReceiptAt", null }
+        });
+        Expect(!unmeasuredGw.ContainsKey("lastMobileReceiptAt") || unmeasuredGw["lastMobileReceiptAt"] == null,
+            "C# WebView2 gateway summary keeps unmeasured lastMobileReceiptAt null/absent");
+
+        var projectedNodes = DesktopWorkbenchForm.SanitizeRelayNodes(new Dictionary<string, object>
+        {
+            { "relayNodes", new object[] {
+                new Dictionary<string, object> {
+                    { "id", "hk-1" }, { "name", "HK" }, { "host", "198.51.100.10" }, { "port", 443 },
+                    { "fingerprint", new String('a', 64) }, { "gatewayId", new String('b', 32) },
+                    { "hasSecret", true }, { "enabled", true }, { "connected", true },
+                    { "lastConnectMs", 236 }, { "lastVerifyRttMs", 4343 }, { "lastVerifiedAt", 1767076080000L },
+                    { "gatewaySecret", "must-never-pass" }
+                }
+            } }
+        }, "relayNodes");
+        Expect(projectedNodes.Count == 1 && Equals(projectedNodes[0]["lastConnectMs"], 236) && Equals(projectedNodes[0]["lastVerifyRttMs"], 4343) && !projectedNodes[0].ContainsKey("gatewaySecret"),
+            "C# WebView2 SanitizeRelayNodes preserves lastConnectMs and lastVerifyRttMs while stripping gatewaySecret");
     }
 
     private static int Main()
@@ -101,7 +187,8 @@ internal static class ClaudeConfigRegression
             var failed = false;
             try { ClaudeConfiguration.Load(data); } catch (ArgumentException) { failed = true; }
             Expect(failed && File.ReadAllText(filename) == "not JSON", "malformed config is not silently replaced");
-            Console.WriteLine("PASS: C# native/WSL defaults, schema, atomic persistence, concurrent edit guard, Linux case-sensitive paths, explicit WSL identity, safe login arguments.");
+            VerifySharedRelayHostConformance();
+            Console.WriteLine("PASS: C# native/WSL defaults, schema, atomic persistence, concurrent edit guard, Linux case-sensitive paths, explicit WSL identity, safe login arguments, and 20-vector shared relay host conformance.");
             return 0;
         }
         finally { Directory.Delete(root, true); }

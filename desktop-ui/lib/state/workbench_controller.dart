@@ -38,6 +38,9 @@ class WorkbenchController extends ChangeNotifier {
   DesktopSection section = DesktopSection.tasks;
   bool get managing => section != DesktopSection.tasks;
   Map<String, dynamic>? networkConfig;
+  List<Map<String, dynamic>> relayNodes = const [];
+  bool get relayReady => snapshot?.gateway.relayReady == true;
+  int get relayConnectedCount => snapshot?.gateway.relayConnectedCount ?? 0;
   WorkbenchSnapshot? _taskCache;
   WorkbenchSnapshot? _statusCache;
   int _viewGeneration = 0;
@@ -64,6 +67,16 @@ class WorkbenchController extends ChangeNotifier {
     }
     final snap=WorkbenchSnapshot.fromJson(data);
     networkConfig=Map<String,dynamic>.unmodifiable(data['network'] as Map);
+    final rawRelays = data['relayNodes'];
+    relayNodes = rawRelays is List
+        ? List<Map<String, dynamic>>.unmodifiable(
+            rawRelays.whereType<Map>().map(
+                  (e) => Map<String, dynamic>.unmodifiable(
+                    e.map((k, v) => MapEntry(k.toString(), v)),
+                  ),
+                ),
+          )
+        : const [];
     return snap;
   }
 
@@ -254,6 +267,11 @@ class WorkbenchController extends ChangeNotifier {
       final info = await bridge.getHostInfo();
       if (_disposed) return;
       hostInfo = info;
+      if (info.relayCheckOnly) {
+        bridge.setStreamActive(false);
+        notifyListeners();
+        return;
+      }
       if (info.openDevices || (info.defaultDevices && section == DesktopSection.gateway)) {
         setSection(DesktopSection.devices);
       }
@@ -271,6 +289,7 @@ class WorkbenchController extends ChangeNotifier {
 
   void _onPushEvent(HostPushEvent event) {
     if (_disposed) return;
+    if (hostInfo.relayCheckOnly) return;
     switch (event.event) {
       case 'open_gateway':
         setSection(DesktopSection.gateway);
@@ -290,6 +309,7 @@ class WorkbenchController extends ChangeNotifier {
             'hostVersion': hostInfo.hostVersion,
             'gatewayPort': hostInfo.gatewayPort,
             'gatewayOwned': hostInfo.gatewayOwned,
+            'supportsRelayCheck': hostInfo.supportsRelayCheck,
             'gatewayRunning': hostInfo.gatewayRunning,
             'gatewayOnline': hostInfo.gatewayOnline,
             'gatewayError': hostInfo.gatewayError,

@@ -13,6 +13,11 @@ enum EventStorageAction { status, choose, inspect, save }
 // The privileged pairing channel is intentionally absent from the HTTP client.
 enum PairingAction { offer, status, cancel, revoke }
 
+enum RelayAction { list, add, save, toggle, verify, test, remove }
+abstract interface class RelayBridge {
+  Future<Map<String, dynamic>> relay(RelayAction action, [Map<String, dynamic> payload = const {}]);
+}
+
 enum NetworkAction { read, validate, apply, probe, device }
 
 abstract interface class NetworkBridge {

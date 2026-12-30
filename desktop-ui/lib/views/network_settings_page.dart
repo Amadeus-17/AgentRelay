@@ -1,8 +1,10 @@
 import 'package:flutter/material.dart';
 import '../bridge/workbench_bridge.dart';
+import '../models/workbench_models.dart';
 import '../state/workbench_controller.dart';
 import '../theme/theme.dart';
 import 'gateway_overview.dart';
+import 'relay_servers.dart';
 
 class NetworkSettingsPage extends StatefulWidget {
   const NetworkSettingsPage({super.key, required this.controller});
@@ -20,21 +22,34 @@ class _NetworkSettingsState extends State<NetworkSettingsPage> {
 
   void edit(String key, Object value) {
     setState(() {
-      final data = draft ??= Map.of(c.networkConfig!);
+      final data = draft ??= <String, dynamic>{
+        'relayEnabled': false,
+        ...c.networkConfig!,
+      };
       data[key] = value;
       if (data['lanEnabled'] == false) data['discoveryEnabled'] = false;
-      if (data['lanEnabled'] == false || data['tailscaleEnabled'] == false)
+      final lan = data['lanEnabled'] == true;
+      final ts = data['tailscaleEnabled'] == true;
+      final relay = data['relayEnabled'] == true;
+      final enabledCount = (lan ? 1 : 0) + (ts ? 1 : 0) + (relay ? 1 : 0);
+      final pref = data['preferred']?.toString() ?? 'auto';
+      final prefDisabled = (pref == 'lan' && !lan) ||
+          (pref == 'tailscale' && !ts) ||
+          (pref == 'relay' && !relay);
+      if (enabledCount < 2 || prefDisabled) {
         data['preferred'] = 'auto';
+      }
       notice = null;
     });
   }
 
   void message(String value, {bool error = false}) {
-    if (mounted)
+    if (mounted) {
       setState(() {
         notice = value;
         warning = error;
       });
+    }
   }
 
   Future<void> probe() async {
@@ -51,8 +66,11 @@ class _NetworkSettingsState extends State<NetworkSettingsPage> {
       }
       c.triggerSnapshotRefresh(immediate: true);
       String state(String k) => d[k] == true ? '已就绪' : '未就绪';
+      final relayReadyText = d.containsKey('relayReady')
+          ? state('relayReady')
+          : (c.snapshot?.gateway.relayReady == true ? '已就绪' : '未就绪');
       message(
-          '本机检测　局域网 ${state('lanReady')}　·　Tailscale ${state('tailscaleReady')}　·　自动发现 ${d['discoveryActive'] == true ? '已开启' : '未运行'}。手机端可达性需单独验证。');
+          '本机检测　局域网 ${state('lanReady')}　·　Tailscale ${state('tailscaleReady')}　·　自建中继 $relayReadyText　·　自动发现 ${d['discoveryActive'] == true ? '已开启' : '未运行'}。手机端可达性需单独验证。');
     } finally {
       if (mounted) setState(() => busy = false);
     }
@@ -61,15 +79,13 @@ class _NetworkSettingsState extends State<NetworkSettingsPage> {
   bool currentValue(String k) => c.networkConfig?[k] == true;
   Future<void> save() async {
     if (draft == null || busy) return;
-    final data = {
-      for (final key in [
-        'revision',
-        'lanEnabled',
-        'tailscaleEnabled',
-        'discoveryEnabled',
-        'preferred'
-      ])
-        key: draft![key]
+    final data = <String, dynamic>{
+      'revision': draft!['revision'],
+      'lanEnabled': draft!['lanEnabled'] == true,
+      'tailscaleEnabled': draft!['tailscaleEnabled'] == true,
+      'relayEnabled': draft!['relayEnabled'] == true,
+      'discoveryEnabled': draft!['discoveryEnabled'] == true,
+      'preferred': draft!['preferred']?.toString() ?? 'auto',
     };
     setState(() {
       busy = true;
@@ -82,12 +98,14 @@ class _NetworkSettingsState extends State<NetworkSettingsPage> {
         message(check['error']?.toString() ?? '检查失败，未修改。', error: true);
         return;
       }
-      final onlyLocal =
-          data['lanEnabled'] != true && data['tailscaleEnabled'] != true;
+      final onlyLocal = data['lanEnabled'] != true &&
+          data['tailscaleEnabled'] != true &&
+          data['relayEnabled'] != true;
       final disabling =
           (currentValue('lanEnabled') && data['lanEnabled'] == false) ||
               (currentValue('tailscaleEnabled') &&
-                  data['tailscaleEnabled'] == false);
+                  data['tailscaleEnabled'] == false) ||
+              (currentValue('relayEnabled') && data['relayEnabled'] == false);
       if (check['requiresConfirmation'] == true || onlyLocal || disabling) {
         final confirmed = await showDialog<bool>(
             context: context,
@@ -134,8 +152,10 @@ class _NetworkSettingsState extends State<NetworkSettingsPage> {
     final g = c.snapshot?.gateway,
         colors = DshColors.of(context),
         t = Theme.of(context);
-    final lan = settings?['lanEnabled'] == true,
-        ts = settings?['tailscaleEnabled'] == true;
+    final lan = settings?['lanEnabled'] == true;
+    final ts = settings?['tailscaleEnabled'] == true;
+    final relay = settings?['relayEnabled'] == true;
+    final enabledCount = (lan ? 1 : 0) + (ts ? 1 : 0) + (relay ? 1 : 0);
     final pref = settings?['preferred']?.toString() ?? 'auto';
     Widget toggle(IconData icon, String title, String key, String info,
         {bool enabled = true}) {
@@ -168,13 +188,46 @@ class _NetworkSettingsState extends State<NetworkSettingsPage> {
           ]));
     }
 
-    String state(bool ready, String field) => !c.gatewayOnline
-        ? '待核实'
-        : current?[field] == false
-            ? '已关闭'
-            : ready
-                ? '已就绪'
-                : '未就绪';
+    String state(bool ready, String field, {bool defaultEnabled = true}) {
+      if (!c.gatewayOnline) return '待核实';
+      final enabled = current?[field] == null
+          ? defaultEnabled
+          : current?[field] == true;
+      if (!enabled) return '已关闭';
+      return ready ? '已就绪' : '未就绪';
+    }
+
+    bool canSelectPreferred(String mode) {
+      if (!can || enabledCount < 2) return false;
+      return switch (mode) {
+        'auto' => true,
+        'lan' => lan,
+        'tailscale' => ts,
+        'relay' => relay,
+        _ => false,
+      };
+    }
+
+    final relayCountSuffix = (g?.relayConnectedCount ?? 0) > 0
+        ? '（已连 ${g!.relayConnectedCount} 节点）'
+        : '';
+    final effectiveGateway =
+        g ?? const WorkbenchGatewayInfo(online: false);
+    final allowedSummary = describeAllowedRoutes(current);
+    final readinessSummary = describeEntryReadiness(
+      effectiveGateway,
+      current,
+      online: c.gatewayOnline && effectiveGateway.online,
+    );
+    final activeMobileSummary = describeActiveMobileRoutes(
+      c.snapshot?.devices ?? const [],
+      online: c.gatewayOnline && effectiveGateway.online,
+    );
+    final timingSummary = extractRelayTimingSummary(
+      c.relayNodes,
+      effectiveGateway.lastMobileReceiptAt,
+    );
+
     return GatewayPage(
         title: '网络与连接',
         subtitle: '入口决定手机能否访问，实际使用的线路在设备详情中显示。',
@@ -190,6 +243,50 @@ class _NetworkSettingsState extends State<NetworkSettingsPage> {
                 child: Text(c.hostInfo.previewMode
                     ? '隔离预览中不更改本机网络。'
                     : '等待本机网关提供网络配置。')),
+          GatewayPanel(title: '连接状态与独立耗时', children: [
+            StatusLine(
+              key: const ValueKey('network-summary-allowed'),
+              icon: const Icon(Icons.alt_route_rounded),
+              title: '允许的线路',
+              status: allowedSummary,
+            ),
+            StatusLine(
+              key: const ValueKey('network-summary-readiness'),
+              icon: const Icon(Icons.verified_outlined),
+              title: '入口是否就绪',
+              status: readinessSummary.label,
+              good: readinessSummary.good,
+            ),
+            StatusLine(
+              key: const ValueKey('network-summary-mobile-route'),
+              icon: const Icon(Icons.smartphone_rounded),
+              title: '手机正在使用的线路',
+              status: activeMobileSummary.label,
+              good: activeMobileSummary.good,
+            ),
+            const Divider(height: 12),
+            StatusLine(
+              key: const ValueKey('network-timing-connect'),
+              icon: const Icon(Icons.bolt_outlined),
+              title: '控制建连耗时',
+              status: formatDurationMsOrDash(timingSummary.connectMs),
+            ),
+            StatusLine(
+              key: const ValueKey('network-timing-verify'),
+              icon: const Icon(Icons.fact_check_outlined),
+              title: '完整验证总耗时',
+              status: formatDurationMsOrDash(timingSummary.verifyTotalMs),
+            ),
+            StatusLine(
+              key: const ValueKey('network-timing-receipt'),
+              icon: const Icon(Icons.mark_chat_read_outlined),
+              title: '最近消息回执',
+              status: timingSummary.mobileReceiptAt != null
+                  ? timingSummary.mobileReceiptAt!
+                  : '—',
+            ),
+          ]),
+          const SizedBox(height: 16),
           GatewayPanel(title: '手机连接入口', children: [
             toggle(Icons.lan_outlined, '局域网直连', 'lanEnabled',
                 '${state(g?.lanUrls.isNotEmpty == true, 'lanEnabled')}　·　同一可达网络内连接，无需额外软件'),
@@ -199,6 +296,9 @@ class _NetworkSettingsState extends State<NetworkSettingsPage> {
             const Divider(height: 10),
             toggle(Icons.hub_outlined, 'Tailscale', 'tailscaleEnabled',
                 '${state(g?.tailscaleUrls.isNotEmpty == true, 'tailscaleEnabled')}　·　只控制本机网关入口，不会退出系统 VPN'),
+            const Divider(height: 10),
+            toggle(Icons.cloud_sync_outlined, '自建中继', 'relayEnabled',
+                '${state(g?.relayReady == true, 'relayEnabled', defaultEnabled: false)}$relayCountSuffix　·　通过自建双层加密中继跨网连接，无需 Tailscale'),
           ]),
           const SizedBox(height: 16),
           GatewayPanel(title: '默认连接策略', children: [
@@ -207,18 +307,20 @@ class _NetworkSettingsState extends State<NetworkSettingsPage> {
               for (final pair in [
                 ('auto', '智能选择'),
                 ('lan', '局域网优先'),
-                ('tailscale', 'Tailscale 优先')
+                ('tailscale', 'Tailscale 优先'),
+                ('relay', '自建中继优先'),
               ])
                 ChoiceChip(
+                    key: ValueKey('network-preferred-${pair.$1}'),
                     label: Text(pair.$2),
                     selected: settings != null && pref == pair.$1,
-                    onSelected: can && lan && ts
+                    onSelected: canSelectPreferred(pair.$1)
                         ? (_) => edit('preferred', pair.$1)
                         : null)
             ]),
             const SizedBox(height: 10),
             Text(
-                !lan && !ts && settings != null
+                !lan && !ts && !relay && settings != null
                     ? '保存后仅本机可访问。'
                     : '仅在手机跟随电脑设置时使用。优先线路不可用时会尝试其他已允许的入口。',
                 style: t.textTheme.bodyMedium
@@ -247,7 +349,17 @@ class _NetworkSettingsState extends State<NetworkSettingsPage> {
                 key: const ValueKey('network-save'),
                 onPressed: can && draft != null ? save : null,
                 child: Text(busy ? '正在检查…' : '保存设置'))
-          ])
+          ]),
+          if (c.hostInfo.supportsRelayCheck &&
+              !c.hostInfo.previewMode &&
+              c.bridge is RelayBridge) ...[
+            const SizedBox(height: 16),
+            RelayCheckPanel(
+              bridge: c.bridge as RelayBridge,
+              onChanged: () =>
+                  c.triggerSnapshotRefresh(fresh: true, immediate: true),
+            )
+          ]
         ]);
   }
 }

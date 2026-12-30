@@ -21,10 +21,17 @@ export function lanMismatchDetailText(phoneIp?: string, savedLanHosts?: readonly
 }
 
 const cellularNotice = {
-  'no-vpn': '正在使用移动数据。请在手机上连接 Tailscale，再返回 AgentRelay。',
-  'vpn': '正在使用移动数据。其他 VPN 可能会断开 Tailscale，请确认 Tailscale 已连接，并检查电脑是否在线。',
-  'no-route': '已保存的配对只有局域网地址。请在电脑开启 Tailscale 后重新扫码配对。',
+  'no-vpn': '正在使用移动数据。请连接 Tailscale，或在电脑端开启自建中继后再试。',
+  'vpn': '正在使用移动数据。其他 VPN 可能会断开 Tailscale，请确认 Tailscale 已连接或使用自建中继，并检查电脑是否在线。',
+  'no-route': '已保存的配对只有局域网地址。请在电脑开启自建中继或 Tailscale 后重新扫码配对。',
 };
+
+function routeDisplayLabel(route?: string): string {
+  if (route === 'lan') return '局域网';
+  if (route === 'tailscale') return 'Tailscale';
+  if (route === 'relay' || route === '自建中继') return '自建中继';
+  return '';
+}
 
 const themeModeOptions: ReadonlyArray<{ id: ThemeMode; label: string }> = [
   { id: 'light', label: '浅色' },
@@ -197,18 +204,27 @@ function MiniPetPreviewSvg({ avatar, size, customPortrait }: { avatar: ComposerP
 
 export function LanMismatchNotice({ shown, link, onOpenSettings }: {
   shown: LinkDisplay;
-  link: Pick<LinkInfo, 'lanMismatch' | 'phoneIp' | 'cellularStatus' | 'routeMode' | 'routePolicy' | 'accessNotice'>;
+  link: Pick<LinkInfo, 'lanMismatch' | 'phoneIp' | 'cellularStatus' | 'routeMode' | 'routePolicy' | 'accessNotice' | 'noAvailableRoutes' | 'quarantinedRelayCount'>;
   onOpenSettings: () => void;
 }) {
-  const restricted = link.routeMode === 'lan' || link.routeMode === 'tailscale' ||
-    link.routePolicy?.lanEnabled === false || link.routePolicy?.tailscaleEnabled === false;
-  if (shown !== 'offline' || (!link.accessNotice && !restricted && !link.cellularStatus && !link.lanMismatch)) return null;
+  const relayOnly = link.routeMode === 'relay';
+  const relayEnabled = link.routePolicy?.relayEnabled === true;
+  const restricted = link.routeMode === 'lan' || link.routeMode === 'tailscale' || relayOnly ||
+    link.routePolicy?.lanEnabled === false ||
+    (link.routePolicy?.tailscaleEnabled === false && !relayEnabled);
+  const showCellular = Boolean(link.cellularStatus) && !relayOnly && !relayEnabled;
+  const noRoutes = Boolean(link.noAvailableRoutes);
+  if (shown !== 'offline' || (!link.accessNotice && !noRoutes && !restricted && !showCellular && !link.lanMismatch)) return null;
+  const noRoutesText = (link.quarantinedRelayCount ?? 0) > 0
+    ? '已配对，暂无可用线路（旧中继地址不兼容已隔离），请更新地址或重新扫码更新线路。'
+    : '已配对，暂无可用线路，请更新连接地址或重新扫码更新线路。';
   return <div className="dd-notice dd-lan-mismatch-notice" role="status">
     <span>{link.accessNotice ? accessNoticeText(link.accessNotice) :
+      noRoutes ? noRoutesText :
       restricted ? phoneRouteHint(link.routeMode ?? 'follow', link.routePolicy) :
-      link.cellularStatus ? cellularNotice[link.cellularStatus] : lanMismatchNoticeText(link.phoneIp)}</span>
+      showCellular && link.cellularStatus ? cellularNotice[link.cellularStatus] : lanMismatchNoticeText(link.phoneIp)}</span>
     <button type="button" className="dd-link-btn dd-lan-mismatch-action" onClick={onOpenSettings}>
-      去设置连接<ChevronRight size={15} />
+      {noRoutes ? '更新连接地址' : '去设置连接'}<ChevronRight size={15} />
     </button>
   </div>;
 }
@@ -249,7 +265,7 @@ export function Pairing({ actions }: { actions: PairingActions }) {
       </div>
       <div className="dd-pair-footer">
         <section className="dd-card dd-steps-hint" aria-label="配对步骤">
-          <div className="dd-step-item"><b>1</b><span>让电脑和手机连上同一局域网，或加入同一个 Tailscale 网络。</span></div>
+          <div className="dd-step-item"><b>1</b><span>让电脑和手机连上同一局域网、加入同一个 Tailscale 网络，或在电脑端开启自建中继。</span></div>
           <div className="dd-step-item"><b>2</b><span>在电脑上运行 AgentRelay，打开管理页显示配对二维码。</span></div>
           <div className="dd-step-item"><b>3</b><span>点下面的按钮扫码，二维码 10 分钟内有效。</span></div>
         </section>
@@ -258,7 +274,7 @@ export function Pairing({ actions }: { actions: PairingActions }) {
         </button>
         {!paste ? <button type="button" className="dd-link-btn dd-pair-alt" onClick={() => setPaste(true)}>改为粘贴配对信息</button>
           : <section className="dd-card dd-paste">
-            <textarea value={text} spellCheck={false} autoComplete="off" maxLength={2048}
+            <textarea value={text} spellCheck={false} autoComplete="off" maxLength={4096}
               placeholder="粘贴电脑管理页复制的配对信息" onChange={event => setText(event.currentTarget.value)} />
             <div className="dd-paste-actions">
               <button type="button" className="dd-secondary" disabled={actions.busy} onClick={() => { setPaste(false); setText(''); }}>取消</button>
@@ -287,7 +303,7 @@ export function Settings({ link, actions, onBack }: { link: LinkInfo; actions: S
   const [confirm, setConfirm] = useState(false);
   const [lanOpen, setLanOpen] = useState(Boolean(link.lanMismatch));
   const [lanIp, setLanIp] = useState('');
-  const lanAllowed = link.routeMode !== 'tailscale' && link.routePolicy?.lanEnabled !== false;
+  const lanAllowed = link.routeMode !== 'tailscale' && link.routeMode !== 'relay' && link.routePolicy?.lanEnabled !== false;
   const [networkCounts, setNetworkCounts] = useState<Record<string, number>>();
   const [networkEvents, setNetworkEvents] = useState<GatewayConnectionEvent[]>();
   const [readFailures, setReadFailures] = useState<GatewayReadFailure[]>();
@@ -314,7 +330,8 @@ export function Settings({ link, actions, onBack }: { link: LinkInfo; actions: S
     void actions.probeLanAddress?.(lanIp);
   };
   const linkReasons: Record<string, string> = { started: '首次连接', recovered: '连接恢复', timeout: '等待超时',
-    dns: '域名解析失败', unreachable: '地址不可达', pin: '证书指纹不符', io: '网络错误',
+    dns: '域名解析失败', unreachable: '地址不可达', pin: '证书指纹不符', relay_auth: '自建中继认证失败',
+    relay_offline: '电脑未连接到自建中继', rate_limited: '中继连接过于频繁', io: '网络错误',
     closed: '网关关闭连接', auth: '登录状态失效', route_switch: '切换线路', background: 'App 进入后台', manual_reconnect: '手动重新连接',
     network_changed: '默认网络变化', transport_lost: '当前网络断开',
     route_policy: '连接偏好已更新',
@@ -559,8 +576,15 @@ export function Settings({ link, actions, onBack }: { link: LinkInfo; actions: S
         <small id="dd-route-hint" role="status">{phoneRouteHint(link.routeMode, link.routePolicy)}</small>
       </div>}
       {link.accessNotice && <p className="dd-notice" role="status">{accessNoticeText(link.accessNotice)}</p>}
-      {!link.accessNotice && link.phase === 'offline' && link.routeMode && <p className="dd-notice">{staleRouteHint}</p>}
-      {!link.accessNotice && link.cellularStatus && link.phase === 'offline' && link.routeMode !== 'lan' && link.routePolicy?.tailscaleEnabled !== false &&
+      {!link.accessNotice && link.noAvailableRoutes && link.phase === 'offline' && <p className="dd-notice" role="status">
+        {(link.quarantinedRelayCount ?? 0) > 0
+          ? '已配对，暂无可用线路（检测到不兼容的旧中继地址已隔离）。请点击下方“重新扫码配对”更新线路，或输入局域网地址，原有配对与草稿会保留。'
+          : '已配对，暂无可用线路。请点击下方“重新扫码配对”更新地址，原有配对与草稿会保留。'}
+      </p>}
+      {!link.accessNotice && !link.noAvailableRoutes && link.phase === 'offline' && link.routeMode && <p className="dd-notice">{staleRouteHint}</p>}
+      {!link.accessNotice && link.cellularStatus && link.phase === 'offline' &&
+        link.routeMode !== 'lan' && link.routeMode !== 'relay' &&
+        link.routePolicy?.tailscaleEnabled !== false && !link.routePolicy?.relayEnabled &&
         <p className="dd-notice">{cellularNotice[link.cellularStatus]}</p>}
       {lanAllowed && link.needsLanPairing && <p className="dd-notice">重新配对以启用局域网直连。</p>}
       {actions.connectionMessage && <p role="status" className="dd-notice">{actions.connectionMessage}</p>}
@@ -676,7 +700,7 @@ export function Settings({ link, actions, onBack }: { link: LinkInfo; actions: S
           {networkEvents?.length ? <ol className="dd-link-history">
             {[...networkEvents].reverse().map((entry, index) => <li key={entry.at + ':' + index}>
               <div><b>{entry.kind === 'up' ? '已连接' : '断开'}</b>
-                <span>{entry.route === 'lan' ? '局域网' : entry.route === 'tailscale' ? 'Tailscale' : ''}</span></div>
+                <span>{routeDisplayLabel(entry.route)}</span></div>
               <small><time dateTime={new Date(entry.at).toISOString()}>{new Date(entry.at).toLocaleString('zh-CN', { hour12: false })}</time>
                 {' · '}{linkReasons[entry.reason] ?? '状态变化'}{entry.durationMs !== undefined &&
                   ` · ${entry.kind === 'up' ? '重连耗时' : '检测前连接时长'} ${(entry.durationMs / 1000).toFixed(1)} 秒`}
@@ -705,7 +729,7 @@ export function Settings({ link, actions, onBack }: { link: LinkInfo; actions: S
         <div className="dd-disclosure-body">
           {readFailures?.length ? <ol className="dd-link-history">
             {[...readFailures].reverse().map((entry, index) => <li key={entry.at + ':' + index}>
-              <div><b>{entry.route === 'lan' ? '局域网' : 'Tailscale'}</b>
+              <div><b>{routeDisplayLabel(entry.route) || 'Tailscale'}</b>
                 <span>{entry.type} · {(entry.durationMs / 1000).toFixed(1)} 秒</span></div>
               <small>{new Date(entry.at).toLocaleString('zh-CN', { hour12: false })} · {entry.message || linkReasons[entry.reason]}</small>
               <p className="dd-desktop-action">手机 {entry.phone || '未知'} · 电脑 {entry.computer}</p>
@@ -742,10 +766,11 @@ export function Settings({ link, actions, onBack }: { link: LinkInfo; actions: S
               network_blocked: '系统暂时限制联网', network_unblocked: '联网限制解除',
               bg_service_messaging: '保活服务启动', bg_service_sync: '任务通知服务启动' };
             const reasonLabel: Record<string, string> = { timeout: '超时', dns: '地址解析失败',
-              unreachable: '不可达', pin: '证书指纹不符', io: '网络错误', network_change: '切网取消', manual_reconnect: '手动重新连接' };
+              unreachable: '不可达', pin: '证书指纹不符', relay_auth: '中继认证失败', relay_offline: '电脑中继离线',
+              rate_limited: '中继限流', io: '网络错误', network_change: '切网取消', manual_reconnect: '手动重新连接' };
             return <div className="dd-set-row dd-set-diag-row" key={key} aria-label={key + ' = ' + count}>
-              <small>{[route === 'lan' ? '局域网' : route === 'tailscale' ? 'Tailscale' : '', eventLabel[event],
-                event === 'route_switch' ? (reason === 'lan' ? '转到局域网' : '转到 Tailscale') : reasonLabel[reason]]
+              <small>{[routeDisplayLabel(route), eventLabel[event],
+                event === 'route_switch' ? (reason === 'lan' ? '转到局域网' : (reason === 'relay' || reason === '自建中继') ? '转到自建中继' : '转到 Tailscale') : reasonLabel[reason]]
                 .filter(Boolean).join(' · ')}</small><span>{count}</span>
             </div>;
           })}

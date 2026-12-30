@@ -119,6 +119,11 @@ it('reports the authenticated socket transport during handover without guessing 
   expect(hub.devicePresence(id,key)).toEqual({connected:true,transport:'局域网'});
   hub.connectClient(tail.socket,()=>true,'mobile',{sid:'renewed',appKey:key,transport:'Tailscale'});
   expect(hub.devicePresence(id,key)).toEqual({connected:true,transport:'Tailscale'});
+  const relayPeer = hub.peer();
+  hub.connectClient(relayPeer.socket,()=>true,'mobile',{sid:'relay',appKey:key,transport:'自建中继',relayNodeName:'HK-Relay'});
+  expect(hub.devicePresence(id,key)).toEqual({connected:true,transport:'自建中继',path:'relay',relayRegion:'HK-Relay'});
+  expect(hub.affectedDevices(false,false,true)).toBe(1);
+  hub.disconnectClient(relayPeer.socket);
   hub.disconnectClient(tail.socket);
   expect(hub.devicePresence(id,key)).toEqual({connected:true,transport:'局域网'});
   hub.disconnectClient(lan.socket);

@@ -11,6 +11,7 @@ private const val MEMORY_KEY = "routes_by_network"
 internal const val CELLULAR_NETWORK_KEY = "cellular"
 private const val CELLULAR_KEY = CELLULAR_NETWORK_KEY
 private val localKey = Regex("local:[a-fA-F0-9:.]+/[0-9]{1,3}(?:,[a-fA-F0-9:.]+/[0-9]{1,3})*")
+private val relayRouteKey = Regex("relay:[A-Za-z0-9._-]{1,64}")
 private val nonRouteFailureReasons = setOf("heartbeat", "background", "resume_reselect", "closed", "timeout")
 
 /** The caller passes only Wi-Fi/Ethernet links. Mobile leases never contribute to the key. */
@@ -31,7 +32,11 @@ internal fun phoneRouteNetworkKey(wifiEthernet: Iterable<Pair<InetAddress, Int>>
     return if (subnets.isEmpty()) CELLULAR_KEY else subnets.joinToString(",", prefix = "local:")
 }
 
-internal fun phoneRouteKey(session: GatewaySession): String = session.lanRoute ?: "tailnet:${session.useFallback}"
+internal fun phoneRouteKey(session: GatewaySession): String = when {
+    session.relayRoute != null -> "relay:${session.relayRoute.id}"
+    session.lanRoute != null -> session.lanRoute
+    else -> "tailnet:${session.useFallback}"
+}
 
 internal fun orderPhoneRoutes(
     candidates: List<GatewaySession>,
@@ -41,35 +46,60 @@ internal fun orderPhoneRoutes(
     onCellular: Boolean = false,
     isOnLocalSubnet: (String) -> Boolean,
 ): List<GatewaySession> {
-    val unique = candidates.filter { it.allowsRoute(it.lanRoute != null) &&
-        !(onCellular && it.routeMode == PhoneRouteMode.LAN_ONLY) }.distinctBy(::phoneRouteKey)
+    val unique = candidates.filter {
+        it.allowsRoute(it.routeKind) &&
+            !(onCellular && it.routeMode == PhoneRouteMode.LAN_ONLY)
+    }.distinctBy(::phoneRouteKey)
     val avoidKey = avoid?.let(::phoneRouteKey)
-    if (onCellular && unique.any { it.lanRoute == null }) {
-        val tailnetOnly = unique.filter { it.lanRoute == null }
-        val (deferred, available) = tailnetOnly.partition { phoneRouteKey(it) == avoidKey }
-        val sortedTailnet = available.sortedByDescending { it.useFallback }
-        val (first, rest) = sortedTailnet.partition { phoneRouteKey(it) == remembered }
-        return first + rest + deferred
+    val preferred = unique.firstOrNull()?.preferredRoute
+    if (onCellular && unique.any { it.routeKind != RouteKind.LAN }) {
+        val remoteOnly = unique.filter { it.routeKind != RouteKind.LAN }
+        val (deferred, available) = remoteOnly.partition { phoneRouteKey(it) == avoidKey }
+        val (relay, tailnet) = available.partition { it.routeKind == RouteKind.RELAY }
+        val sortedRelay = relay.sortedByDescending { phoneRouteKey(it) == remembered }
+        val sortedTailnet = tailnet.sortedWith(
+            compareByDescending<GatewaySession> { phoneRouteKey(it) == remembered }
+                .thenByDescending { it.useFallback },
+        )
+        return when (preferred) {
+            "relay" -> sortedRelay + sortedTailnet + deferred
+            "tailscale" -> sortedTailnet + sortedRelay + deferred
+            else -> if (remembered?.startsWith("relay:") == true) {
+                sortedRelay + sortedTailnet + deferred
+            } else {
+                sortedTailnet + sortedRelay + deferred
+            }
+        }
     }
     val (deferred, available) = unique.partition { phoneRouteKey(it) == avoidKey }
-    val (lan, tailnet) = available.partition { it.lanRoute != null }
+    val lan = available.filter { it.routeKind == RouteKind.LAN }
+    val tailnet = available.filter { it.routeKind == RouteKind.TAILSCALE }
+    val relay = available.filter { it.routeKind == RouteKind.RELAY }
     val (nearby, other) = lan.partition { isOnLocalSubnet(requireNotNull(it.lanRoute)) }
     val sortedLan = nearby.sortedWith(compareByDescending<GatewaySession> { phoneRouteKey(it) == remembered }
         .thenByDescending { it.lanRoute == preferredLan })
     val sortedTailnet = tailnet.sortedWith(compareByDescending<GatewaySession> { phoneRouteKey(it) == remembered }
         .thenByDescending { it.useFallback })
+    val sortedRelay = relay.sortedByDescending { phoneRouteKey(it) == remembered }
     // A remembered address is a hint inside its route class. An unrelated Wi-Fi
     // with the same private numbering can never authenticate without the paired cert.
-    return when (unique.firstOrNull()?.preferredRoute) {
-        "tailscale" -> sortedTailnet + sortedLan + other + deferred
-        "lan" -> (sortedLan + other).let { it.take(1) + sortedTailnet + it.drop(1) + deferred }
-        else -> sortedLan.take(1) + sortedTailnet + sortedLan.drop(1) + other + deferred
+    return when (preferred) {
+        "relay" -> sortedRelay + sortedLan + sortedTailnet + other + deferred
+        "tailscale" -> sortedTailnet + sortedLan + sortedRelay + other + deferred
+        "lan" -> (sortedLan + other).let { it.take(1) + sortedTailnet + sortedRelay + it.drop(1) + deferred }
+        else -> sortedLan.take(1) + sortedTailnet + sortedRelay + sortedLan.drop(1) + other + deferred
     }
 }
 
 internal fun directTailnetRoute(ordered: List<GatewaySession>): GatewaySession? =
-    ordered.firstOrNull { it.lanRoute == null && it.useFallback }
-        ?: ordered.firstOrNull { it.lanRoute == null }
+    ordered.firstOrNull { it.routeKind == RouteKind.TAILSCALE && it.useFallback }
+        ?: ordered.firstOrNull { it.routeKind == RouteKind.TAILSCALE }
+
+internal fun directRemoteRoute(ordered: List<GatewaySession>): GatewaySession? = when (ordered.firstOrNull()?.routeKind) {
+    RouteKind.RELAY -> ordered.first()
+    RouteKind.TAILSCALE -> directTailnetRoute(ordered)
+    else -> directTailnetRoute(ordered) ?: ordered.firstOrNull { it.routeKind == RouteKind.RELAY }
+}
 
 internal fun directRememberedRoute(
     ordered: List<GatewaySession>,
@@ -79,12 +109,17 @@ internal fun directRememberedRoute(
 ): GatewaySession? {
     if (remembered == null) return null
     val candidate = ordered.firstOrNull { phoneRouteKey(it) == remembered } ?: return null
-    if (!candidate.allowsRoute(candidate.lanRoute != null) ||
-        candidate.preferredRoute == "tailscale" && candidate.lanRoute != null && ordered.any { it.lanRoute == null }
+    if (!candidate.allowsRoute(candidate.routeKind)) return null
+    if (candidate.preferredRoute == "tailscale" && candidate.routeKind != RouteKind.TAILSCALE &&
+        ordered.any { it.routeKind == RouteKind.TAILSCALE }
+    ) return null
+    if (candidate.preferredRoute == "relay" && candidate.routeKind != RouteKind.RELAY &&
+        ordered.any { it.routeKind == RouteKind.RELAY }
     ) return null
     return when {
-        networkKey == CELLULAR_NETWORK_KEY -> candidate.takeIf { it.lanRoute == null }
-        candidate.lanRoute != null && isOnLocalSubnet(candidate.lanRoute) -> candidate
+        networkKey == CELLULAR_NETWORK_KEY -> candidate.takeIf { it.routeKind != RouteKind.LAN }
+        candidate.routeKind == RouteKind.LAN && isOnLocalSubnet(requireNotNull(candidate.lanRoute)) -> candidate
+        candidate.routeKind == RouteKind.RELAY && candidate.preferredRoute == "relay" -> candidate
         else -> null
     }
 }
@@ -99,6 +134,7 @@ private fun validNetworkKey(value: String): Boolean = value == CELLULAR_KEY ||
 
 private fun validRouteKey(value: String): Boolean {
     if (value == "tailnet:true" || value == "tailnet:false") return true
+    if (relayRouteKey.matches(value)) return true
     if (value.length > 128) return false
     val url = value.toHttpUrlOrNull() ?: return false
     return value == url.toString() && url.isHttps && isPrivateIp(url.host) && url.username.isEmpty() && url.password.isEmpty() &&

@@ -179,6 +179,9 @@ class WorkbenchGatewayInfo {
     this.hostname,
     this.port,
     this.phoneLanReady = false,
+    this.relayReady = false,
+    this.relayConnectedCount = 0,
+    this.lastMobileReceiptAt,
     this.lanUrls = const [],
     this.tailscaleUrls = const [],
     this.connections,
@@ -192,6 +195,9 @@ class WorkbenchGatewayInfo {
   final String? hostname;
   final int? port;
   final bool phoneLanReady;
+  final bool relayReady;
+  final int relayConnectedCount;
+  final String? lastMobileReceiptAt;
   final List<String> lanUrls;
   final List<String> tailscaleUrls;
   final WorkbenchGatewayConnections? connections;
@@ -207,6 +213,9 @@ class WorkbenchGatewayInfo {
       hostname: _str(map['hostname']),
       port: map['port'] is num ? (map['port'] as num).toInt() : null,
       phoneLanReady: _bool(map['phoneLanReady']),
+      relayReady: _bool(map['relayReady']),
+      relayConnectedCount: _int(map['relayConnectedCount']),
+      lastMobileReceiptAt: _str(map['lastMobileReceiptAt']),
       lanUrls: _strList(map['lanUrls']),
       tailscaleUrls: _strList(map['tailscaleUrls']),
       connections: (map.containsKey('connections') || map.containsKey('connectionsDetail'))
@@ -642,6 +651,11 @@ class WorkbenchDeviceSummary {
   final String? access;
   String get routeLabel {
     final via = transport ?? '';
+    if (via == '自建中继') {
+      return relayRegion == null || relayRegion!.isEmpty
+          ? '自建中继'
+          : '自建中继 · $relayRegion';
+    }
     if (via != 'Tailscale') return via;
     return switch(path) {
       'direct' => 'Tailscale · 直连',
@@ -1449,6 +1463,8 @@ class HostInfoPayload {
     required this.mode,
     this.gatewayOwned,
     this.defaultDevices=false,
+    this.relayCheckOnly=false,
+    this.supportsRelayCheck=false,
     this.openDevices=false,
     this.hostVersion,
     this.gatewayPort,
@@ -1478,6 +1494,8 @@ class HostInfoPayload {
   final bool previewMode;
   final bool? gatewayOwned;
   final bool defaultDevices;
+  final bool relayCheckOnly;
+  final bool supportsRelayCheck;
   final bool openDevices;
   final String uiEngine;
 
@@ -1496,6 +1514,8 @@ class HostInfoPayload {
     previewMode: _bool(map['previewMode']),
     gatewayOwned: map['gatewayOwned'] as bool?,
     defaultDevices: _bool(map['defaultDevices']),
+    relayCheckOnly: _bool(map['relayCheckOnly']),
+    supportsRelayCheck: _bool(map['supportsRelayCheck']),
     openDevices: _bool(map['openDevices']),
     uiEngine: _str(map['uiEngine']) ?? 'flutter-dsh',
   );

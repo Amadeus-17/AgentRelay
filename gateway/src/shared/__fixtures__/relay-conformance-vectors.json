@@ -1,0 +1,51 @@
+{
+  "version": 1,
+  "description": "Shared cross-layer conformance vectors for Gateway, Android, Windows C#, Flutter Desktop UI, and standalone RelayCheck.",
+  "storeIsolation": {
+    "production": "relay-nodes.json",
+    "standaloneCheck": "relay-servers.json"
+  },
+  "hostValidation": [
+    { "host": "relay.example.com", "category": "valid_fqdn", "expectedProd": true, "expectedAllowLoopback": true },
+    { "host": "test.example", "category": "valid_fqdn", "expectedProd": true, "expectedAllowLoopback": true },
+    { "host": "198.51.100.20", "category": "valid_ipv4", "expectedProd": true, "expectedAllowLoopback": true },
+    { "host": "192.0.2.34", "category": "valid_ipv4", "expectedProd": true, "expectedAllowLoopback": true },
+    { "host": "2001:db8::1", "category": "valid_ipv6", "expectedProd": true, "expectedAllowLoopback": true },
+    { "host": "169.254.4.3", "category": "link_local_ipv4", "expectedProd": false, "expectedAllowLoopback": false },
+    { "host": "fe80::1", "category": "link_local_ipv6", "expectedProd": false, "expectedAllowLoopback": false },
+    { "host": "127.0.0.1", "category": "loopback_ipv4", "expectedProd": false, "expectedAllowLoopback": true },
+    { "host": "127.0.0.2", "category": "loopback_ipv4", "expectedProd": false, "expectedAllowLoopback": true },
+    { "host": "::1", "category": "loopback_ipv6", "expectedProd": false, "expectedAllowLoopback": true },
+    { "host": "0.0.0.0", "category": "unspecified_ipv4", "expectedProd": false, "expectedAllowLoopback": false },
+    { "host": "224.0.0.1", "category": "multicast_ipv4", "expectedProd": false, "expectedAllowLoopback": false },
+    { "host": "::", "category": "unspecified_ipv6", "expectedProd": false, "expectedAllowLoopback": false },
+    { "host": "ff02::1", "category": "multicast_ipv6", "expectedProd": false, "expectedAllowLoopback": false },
+    { "host": "::ffff:192.0.2.1", "category": "ipv4_mapped_dotted", "expectedProd": false, "expectedAllowLoopback": false },
+    { "host": "::ffff:c000:201", "category": "ipv4_mapped_hex", "expectedProd": false, "expectedAllowLoopback": false },
+    { "host": "::ffff:127.0.0.1", "category": "ipv4_mapped_loopback", "expectedProd": false, "expectedAllowLoopback": false },
+    { "host": "localhost", "category": "single_label", "expectedProd": false, "expectedAllowLoopback": false },
+    { "host": "relay.example.com:443", "category": "host_with_port", "expectedProd": false, "expectedAllowLoopback": false },
+    { "host": "fe80::1%eth0", "category": "ipv6_zone_id", "expectedProd": false, "expectedAllowLoopback": false }
+  ],
+  "legacyMigration": {
+    "controlValidHost": "192.0.2.34",
+    "quarantinedLegacyHosts": [
+      "169.254.4.3",
+      "fe80::1",
+      "127.0.0.1",
+      "::1"
+    ],
+    "corruptPayloads": [
+      "{not-json",
+      "{\"version\":99,\"nodes\":[],\"deviceGrants\":{}}",
+      "{\"version\":1,\"nodes\":\"bad\",\"deviceGrants\":{}}"
+    ]
+  },
+  "errorClassification": [
+    { "code": "pin_mismatch", "autoReconnect": false, "preservePairing": true, "blockUntilUserAction": true },
+    { "code": "unauthorized", "autoReconnect": true, "preservePairing": true, "blockUntilUserAction": false },
+    { "code": "gateway_offline", "autoReconnect": true, "preservePairing": true, "blockUntilUserAction": false },
+    { "code": "corrupt_store", "autoReconnect": false, "preservePairing": true, "readOnlyPreserveFile": true },
+    { "code": "legacy_invalid_host", "autoReconnect": false, "preservePairing": true, "quarantineEntryOnly": true }
+  ]
+}

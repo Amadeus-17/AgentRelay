@@ -21,6 +21,116 @@ internal static partial class Program
     static partial void TryRunWorkbenchPreview(string[] args, ref bool handled, ref int exitCode)
     {
         if (args == null || args.Length == 0) return;
+        bool isRelayCheck = false;
+        for (int i = 0; i < args.Length; i++)
+        {
+            if (String.Equals(args[i], "--relay-check", StringComparison.OrdinalIgnoreCase))
+            {
+                isRelayCheck = true;
+                break;
+            }
+        }
+        if (isRelayCheck)
+        {
+            handled = true;
+            string relayRootDir = null;
+            string relayClientDir = null;
+            int relayExitAfterMs = 0;
+            bool relaySmokeHidden = false;
+            bool relayDevTools = false;
+            try
+            {
+                for (int i = 0; i < args.Length; i++)
+                {
+                    var arg = args[i] ?? "";
+                    if (String.Equals(arg, "--relay-check", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (String.Equals(arg, "--devtools", StringComparison.OrdinalIgnoreCase)) { relayDevTools = true; continue; }
+                    if (String.Equals(arg, "--smoke-hidden", StringComparison.OrdinalIgnoreCase) ||
+                        String.Equals(arg, "--no-activate", StringComparison.OrdinalIgnoreCase))
+                    {
+                        relaySmokeHidden = true;
+                        continue;
+                    }
+                    if (String.Equals(arg, "--data-dir", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (i + 1 >= args.Length) throw new ArgumentException("Missing value for --data-dir.");
+                        relayRootDir = args[++i];
+                        continue;
+                    }
+                    if (String.Equals(arg, "--client-dir", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (i + 1 >= args.Length) throw new ArgumentException("Missing value for --client-dir.");
+                        relayClientDir = args[++i];
+                        continue;
+                    }
+                    if (String.Equals(arg, "--exit-after-ms", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (i + 1 >= args.Length) throw new ArgumentException("Missing value for --exit-after-ms.");
+                        int parsedMs;
+                        if (!Int32.TryParse(args[++i], NumberStyles.Integer, CultureInfo.InvariantCulture, out parsedMs) || parsedMs < 100 || parsedMs > 600000)
+                            throw new ArgumentException("Invalid --exit-after-ms (expected 100..600000).");
+                        relayExitAfterMs = parsedMs;
+                        continue;
+                    }
+                    throw new ArgumentException("Unknown --relay-check argument: " + arg);
+                }
+
+                string effectiveRelayRoot;
+                if (!String.IsNullOrWhiteSpace(relayRootDir))
+                {
+                    if (!Path.IsPathRooted(relayRootDir))
+                        throw new ArgumentException("--data-dir must be an absolute path.");
+                    effectiveRelayRoot = Path.GetFullPath(relayRootDir);
+                }
+                else
+                {
+                    effectiveRelayRoot = Path.Combine(
+                        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                        "AgentRelay", "RelayChecks");
+                }
+                var uiDir = Path.Combine(effectiveRelayRoot, "ui");
+                Directory.CreateDirectory(effectiveRelayRoot);
+                Directory.CreateDirectory(uiDir);
+                string resolvedRelayClient = !String.IsNullOrWhiteSpace(relayClientDir)
+                    ? Path.GetFullPath(relayClientDir)
+                    : Path.Combine(Root, "gateway", "dist", "client");
+
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                Icon appIcon = null;
+                try { appIcon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
+                try
+                {
+                    var isolated = new DeskDuoTray.DesktopWorkbenchOptions
+                    {
+                        RelayCheckOnly = true,
+                        SmokeHidden = relaySmokeHidden,
+                        ExitAfterMs = relayExitAfterMs,
+                        AllowDevTools = relayDevTools,
+                        InstallRoot = Root,
+                        DataDirectory = uiDir,
+                        RelayDataDirectory = effectiveRelayRoot,
+                        GatewayPort = 0,
+                        ClientDirectory = resolvedRelayClient,
+                        HostVersion = TrayManager.CurrentInstalledVersion(),
+                        BrandIcon = appIcon
+                    };
+                    using (var window = new DeskDuoTray.DesktopWorkbenchForm(isolated, null))
+                        Application.Run(window);
+                    exitCode = 0;
+                }
+                finally
+                {
+                    if (appIcon != null) appIcon.Dispose();
+                }
+            }
+            catch (Exception ex)
+            {
+                try { Console.Error.WriteLine("Relay check error: " + ex.Message); } catch { }
+                exitCode = 2;
+            }
+            return;
+        }
         bool isPreview = false;
         for (int i = 0; i < args.Length; i++)
         {
@@ -334,11 +444,13 @@ namespace DeskDuoTray
 {
     public sealed class DesktopWorkbenchOptions
     {
+        public bool RelayCheckOnly;
         public bool IsPreviewMode;
         public bool UseLegacyUi;
         public bool SmokeHidden;
         public string InstallRoot = "";
         public string DataDirectory = "";
+        public string RelayDataDirectory;
         public string DataDirectoryError;
         public string ClientDirectory = "";
         public int GatewayPort = 4545;
@@ -403,6 +515,8 @@ namespace DeskDuoTray
             "network.apply",
             "network.probe",
             "network.device",
+            "relay.list", "relay.add", "relay.test", "relay.remove",
+            "relay.save", "relay.toggle", "relay.verify",
             "apps.scan",
             "apps.verify",
             "apps.browse",
@@ -530,7 +644,7 @@ namespace DeskDuoTray
             this.trayHasOwnedGateway = callbacks != null && callbacks.HasOwnedGateway;
             this.trayGatewayVersion = callbacks != null ? callbacks.GatewayVersion : null;
 
-            Text = options.IsPreviewMode ? "AgentRelay 工作台（隔离预览）" : "AgentRelay 工作台";
+            Text = options.RelayCheckOnly ? "AgentRelay · 自定义中继验证" : options.IsPreviewMode ? "AgentRelay 工作台（隔离预览）" : "AgentRelay 工作台";
             StartPosition = FormStartPosition.Manual;
             AutoScaleMode = AutoScaleMode.Dpi;
             WindowState = FormWindowState.Normal;
@@ -731,7 +845,7 @@ namespace DeskDuoTray
 
         private void StartPreviewAutoExitIfConfigured()
         {
-            if (!options.IsPreviewMode || options.ExitAfterMs <= 0 || previewExitTimer != null) return;
+            if ((!options.IsPreviewMode && !options.SmokeHidden) || options.ExitAfterMs <= 0 || previewExitTimer != null) return;
             previewExitTimer = new System.Windows.Forms.Timer { Interval = options.ExitAfterMs };
             previewExitTimer.Tick += (sender, args) =>
             {
@@ -862,7 +976,7 @@ namespace DeskDuoTray
 
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
-            if (!options.IsPreviewMode && !forceClosing && e.CloseReason == CloseReason.UserClosing)
+            if (!options.RelayCheckOnly && !options.IsPreviewMode && !forceClosing && e.CloseReason == CloseReason.UserClosing)
             {
                 // Closing the workbench window hides ONLY the window; gateway, assistants, and tray keep running.
                 e.Cancel = true;
@@ -939,6 +1053,11 @@ namespace DeskDuoTray
                 ClearFallbackPanel();
 
                 string startUrl = ResolveStartUrl(options.ClientDirectory, options.UseLegacyUi);
+                if (options.RelayCheckOnly && startUrl != PrimaryDesktopUiUrl)
+                {
+                    ShowFallbackPanel("缺少中继验证界面", "请完整解压验证工具，保留目录结构，再点击“重试加载”。");
+                    return;
+                }
                 if (String.IsNullOrEmpty(startUrl))
                 {
                     string expectedPrimary = Path.Combine(options.ClientDirectory ?? "", "desktop-ui", "index.html");
@@ -1194,7 +1313,7 @@ namespace DeskDuoTray
                 return;
             }
 
-            if (options.IsPreviewMode)
+            if (options.IsPreviewMode || options.SmokeHidden)
             {
                 lock (previewDiagLock)
                 {
@@ -1204,6 +1323,40 @@ namespace DeskDuoTray
                 WritePreviewDiagnosticsIfNeeded();
             }
 
+            if (action.StartsWith("relay.", StringComparison.Ordinal))
+            {
+                if (options.IsPreviewMode || !String.IsNullOrEmpty(options.MockFilePath) || !isUiVisible ||
+                    !hostInfoDelivered || activeUiEngine != "flutter-dsh" || !IsAllowedLocalWorkbenchUri(e.Source)
+                    || ReadMap(envelope, "payload") == null)
+                {
+                    SendRpcError(id, "unavailable", "请在本机中继验证窗口操作。");
+                    return;
+                }
+                if (relayBusy) { SendRpcError(id, "busy", "验证尚未结束，请稍后重试。"); return; }
+                relayBusy = true;
+                try
+                {
+                    if (!options.RelayCheckOnly && options.GatewayPort > 0)
+                    {
+                        SendProxyResult(id, await Task.Run(() => PostRelay(action, payload)));
+                    }
+                    else
+                    {
+                        SendRpcOk(id, await Task.Run(() => RelayOperation(action, payload)));
+                    }
+                }
+                catch (TimeoutException) { SendRpcError(id, "timeout", "中继验证超时，请检查目标地址、端口和防火墙规则。"); }
+                catch (ArgumentException ex) { SendRpcError(id, "invalid_request", String.IsNullOrWhiteSpace(ex.Message) ? "无效的中继验证参数。" : ex.Message); }
+                catch (FileNotFoundException) { SendRpcError(id, "relay_missing", "中继验证组件缺失，请检查运行目录中的 node.exe 与 RelayCheck.mjs。"); }
+                catch { SendRpcError(id, "relay_error", "中继验证组件未就绪，请检查安装目录。"); }
+                finally { relayBusy = false; }
+                return;
+            }
+            if (options.RelayCheckOnly && action != "host.theme" && action != "host.info")
+            {
+                SendRpcError(id, "isolated", "验证窗口不连接工作网关。");
+                return;
+            }
             if (action.StartsWith("network.", StringComparison.Ordinal))
             {
                 if (!IsAllowedLocalWorkbenchUri(e.Source) || activeUiEngine != "flutter-dsh" || !hostInfoDelivered ||
@@ -1606,7 +1759,7 @@ namespace DeskDuoTray
         internal Dictionary<string, object> TakeHostInfo()
         {
             var info = BuildHostInfoPayload();
-            if (!hostInfoDelivered && !devicesRequested && !options.IsPreviewMode && !options.UseLegacyUi && activeUiEngine == "flutter-dsh")
+            if (!hostInfoDelivered && !devicesRequested && !options.RelayCheckOnly && !options.IsPreviewMode && !options.UseLegacyUi && activeUiEngine == "flutter-dsh")
                 info["defaultGateway"] = true;
             if (devicesRequested) info["openDevices"] = true;
             devicesRequested = false;
@@ -1634,9 +1787,11 @@ namespace DeskDuoTray
                 { "gatewayError", String.IsNullOrEmpty(options.DataDirectoryError) ? trayGatewayError : options.DataDirectoryError },
                 { "managerUrl", managerUrl },
                 { "phonePreviewUrl", null },
-                { "supportsNativeDialogs", !options.IsPreviewMode },
-                { "supportsAppLaunch", !options.IsPreviewMode },
+                { "supportsNativeDialogs", !options.IsPreviewMode && !options.RelayCheckOnly },
+                { "supportsAppLaunch", !options.IsPreviewMode && !options.RelayCheckOnly },
                 { "platform", "win32-x64" },
+                { "relayCheckOnly", options.RelayCheckOnly },
+                { "supportsRelayCheck", !options.IsPreviewMode && String.IsNullOrEmpty(options.MockFilePath) },
                 { "previewMode", options.IsPreviewMode }
             };
         }
@@ -1695,13 +1850,13 @@ namespace DeskDuoTray
             }
         }
 
-        private static ProxyResult PairingFailure(string code)
+        internal static ProxyResult PairingFailure(string code)
         {
             string error;
             switch (code)
             {
                 case "setup_required": error = "请先在网页版管理中设置访问密码。"; break;
-                case "phone_unavailable": error = "局域网或 Tailscale 手机入口暂不可用，请检查网关。"; break;
+                case "phone_unavailable": error = "局域网、Tailscale 或自建中继手机入口暂不可用，请检查网关。"; break;
                 case "replaced": error = "配对码已被替换，请重新生成。"; break;
                 case "not_found": error = "设备信息已变化，请刷新设备列表。"; break;
                 case "invalid_request": error = "无效的配对请求，请刷新设备状态。"; break;
@@ -1750,7 +1905,9 @@ namespace DeskDuoTray
 
         // Only called with an operation that passed its strict action + payload allowlist.
         private ProxyResult PostControl(string operation, Dictionary<string, object> payload,
-            Func<string, ProxyResult> failure, Func<Dictionary<string, object>, ProxyResult> parseReply)
+            Func<string, ProxyResult> failure, Func<Dictionary<string, object>, ProxyResult> parseReply,
+            int timeoutMs = 8000, string secretToRedact = null,
+            Func<Dictionary<string, object>, string, ProxyResult> parseError = null)
         {
             if (options.IsPreviewMode || !String.IsNullOrEmpty(options.MockFilePath)) return failure("preview_disabled");
             var token = ReadDesktopToken();
@@ -1765,8 +1922,8 @@ namespace DeskDuoTray
                 req.Method = "POST";
                 req.Proxy = null;
                 req.AllowAutoRedirect = false;
-                req.Timeout = 8000;
-                req.ReadWriteTimeout = 8000;
+                req.Timeout = timeoutMs;
+                req.ReadWriteTimeout = timeoutMs;
                 req.ContentType = "application/json; charset=utf-8";
                 req.ContentLength = data.Length;
                 req.Headers[DesktopTokenHeader] = token.Token;
@@ -1775,6 +1932,7 @@ namespace DeskDuoTray
                 try { response = (HttpWebResponse)req.GetResponse(); }
                 catch (WebException ex)
                 {
+                    if (ex.Status == WebExceptionStatus.Timeout) return failure("timeout");
                     response = ex.Response as HttpWebResponse;
                     if (response == null) return failure(null);
                 }
@@ -1783,9 +1941,15 @@ namespace DeskDuoTray
                 {
                     var body = ReadBoundedText(reader, json.MaxJsonLength);
                     if (reader.Peek() != -1 || body.IndexOf(token.Token, StringComparison.Ordinal) >= 0) return failure(null);
+                    if (!String.IsNullOrEmpty(secretToRedact) && body.IndexOf(secretToRedact, StringComparison.Ordinal) >= 0)
+                        return failure(null);
                     var map = json.Deserialize<Dictionary<string, object>>(body);
                     if ((int)response.StatusCode != 200 || map == null || !(map.ContainsKey("ok") && map["ok"] is bool && (bool)map["ok"]))
-                        return failure(ReadString(map, "code"));
+                    {
+                        string errCode = ReadString(map, "code");
+                        if (parseError != null && map != null) return parseError(map, errCode);
+                        return failure(errCode);
+                    }
                     return parseReply(map);
                 }
             }
@@ -1824,6 +1988,534 @@ namespace DeskDuoTray
             return access == "full" || access == "readonly" || access == "paused";
         }
 
+        private bool relayBusy;
+        private static readonly string RelayFolder = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AgentRelay", "RelayChecks");
+
+        private static bool IsValidRelayNodeId(string id)
+        {
+            return !String.IsNullOrEmpty(id) && id.Length <= 64 &&
+                System.Text.RegularExpressions.Regex.IsMatch(id, "^[A-Za-z0-9_-]{1,64}$");
+        }
+
+        private static bool IsValidHex(string value, int length)
+        {
+            if (value == null || value.Length != length) return false;
+            for (int i = 0; i < value.Length; i++)
+            {
+                char c = value[i];
+                bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+                if (!ok) return false;
+            }
+            return true;
+        }
+
+        private static bool IsValidRelaySecret(string secret)
+        {
+            return !String.IsNullOrEmpty(secret) && secret.Length >= 32 && secret.Length <= 64 &&
+                System.Text.RegularExpressions.Regex.IsMatch(secret, "^[A-Za-z0-9_-]{32,64}$");
+        }
+
+        internal static bool TryNormalizeRelayHost(string raw, out string normalized, out string error)
+        {
+            normalized = null;
+            error = "请输入有效的域名或单播 IPv4 / IPv6 地址，不含协议、端口或路径。";
+            if (raw == null) return false;
+            string trimmed = raw.Trim();
+            if (trimmed.Length == 0 || trimmed.Length > 253) return false;
+            if (trimmed.IndexOf("://", StringComparison.Ordinal) >= 0) return false;
+            for (int i = 0; i < trimmed.Length; i++)
+            {
+                char c = trimmed[i];
+                if (c <= 0x20 || c == 0x7f || c == '/' || c == '\\' || c == '?' || c == '#' ||
+                    c == '@' || c == '%' || c == '[' || c == ']')
+                    return false;
+            }
+            if (trimmed.IndexOf(':') >= 0)
+            {
+                IPAddress ip6;
+                if (!IPAddress.TryParse(trimmed, out ip6) || ip6.AddressFamily != System.Net.Sockets.AddressFamily.InterNetworkV6)
+                {
+                    error = "请输入有效的单播 IPv6 地址（不要在地址中包含端口）。";
+                    return false;
+                }
+                byte[] b = ip6.GetAddressBytes();
+                bool allZero = true;
+                for (int i = 0; i < b.Length; i++) if (b[i] != 0) { allZero = false; break; }
+                bool loopback = b[15] == 1;
+                for (int i = 0; i < 15 && loopback; i++) if (b[i] != 0) loopback = false;
+                bool multicast = b[0] == 0xff;
+                bool linkLocal = b[0] == 0xfe && (b[1] & 0xc0) == 0x80;
+                bool v4Mapped = b[10] == 0xff && b[11] == 0xff;
+                for (int i = 0; i < 10 && v4Mapped; i++) if (b[i] != 0) v4Mapped = false;
+                if (allZero || loopback || multicast || linkLocal || v4Mapped)
+                {
+                    error = "请输入有效的单播 IPv6 地址，不能使用 ::、回环、链路本地、组播或 IPv4 映射地址。";
+                    return false;
+                }
+                normalized = ip6.ToString().ToLowerInvariant();
+                error = null;
+                return true;
+            }
+            if (System.Text.RegularExpressions.Regex.IsMatch(trimmed, "^[0-9.]+$"))
+            {
+                if (!System.Text.RegularExpressions.Regex.IsMatch(trimmed, "^(?:0|[1-9][0-9]{0,2})(?:\\.(?:0|[1-9][0-9]{0,2})){3}$"))
+                {
+                    error = "IPv4 地址格式无效。";
+                    return false;
+                }
+                string[] parts = trimmed.Split('.');
+                int[] octets = new int[4];
+                for (int i = 0; i < 4; i++)
+                {
+                    if (!Int32.TryParse(parts[i], NumberStyles.None, CultureInfo.InvariantCulture, out octets[i]) || octets[i] < 0 || octets[i] > 255)
+                    {
+                        error = "IPv4 地址格式无效。";
+                        return false;
+                    }
+                }
+                bool isZeroNet = octets[0] == 0;
+                bool isLoopback = octets[0] == 127;
+                bool isLinkLocal = octets[0] == 169 && octets[1] == 254;
+                bool isMulticastOrReserved = octets[0] >= 224;
+                if (isZeroNet || isLoopback || isLinkLocal || isMulticastOrReserved)
+                {
+                    error = "请输入有效的单播 IPv4 地址，不能使用 0.0.0.0/8、回环、链路本地、广播或组播地址。";
+                    return false;
+                }
+                normalized = String.Format(CultureInfo.InvariantCulture, "{0}.{1}.{2}.{3}", octets[0], octets[1], octets[2], octets[3]);
+                error = null;
+                return true;
+            }
+            string lower = trimmed.ToLowerInvariant();
+            if (lower.StartsWith(".", StringComparison.Ordinal) || lower.EndsWith(".", StringComparison.Ordinal) || lower.IndexOf("..", StringComparison.Ordinal) >= 0)
+                return false;
+            string[] labels = lower.Split('.');
+            if (labels.Length < 2)
+            {
+                error = "请输入完整域名（如 relay.example.com）或单播 IP 地址。";
+                return false;
+            }
+            for (int i = 0; i < labels.Length; i++)
+            {
+                if (!System.Text.RegularExpressions.Regex.IsMatch(labels[i], "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"))
+                    return false;
+            }
+            if (System.Text.RegularExpressions.Regex.IsMatch(labels[labels.Length - 1], "^[0-9]+$"))
+                return false;
+            normalized = lower;
+            error = null;
+            return true;
+        }
+
+        private static bool TryConvertNumeric(object raw, out object normalized)
+        {
+            normalized = null;
+            if (raw is int || raw is long) { normalized = raw; return true; }
+            if (raw is double)
+            {
+                double d = (double)raw;
+                if (Double.IsNaN(d) || Double.IsInfinity(d)) return false;
+                normalized = d;
+                return true;
+            }
+            if (raw is decimal)
+            {
+                normalized = Convert.ToDouble((decimal)raw, CultureInfo.InvariantCulture);
+                return true;
+            }
+            return false;
+        }
+
+        private static bool TryReadPort(Dictionary<string, object> payload, out int portVal)
+        {
+            portVal = 0;
+            object portObj;
+            if (!payload.TryGetValue("port", out portObj)) return false;
+            if (portObj is int) { portVal = (int)portObj; return true; }
+            if (portObj is long)
+            {
+                long l = (long)portObj;
+                if (l < 1 || l > 65535) return false;
+                portVal = (int)l;
+                return true;
+            }
+            return false;
+        }
+
+        private static bool TryBuildRelayPayload(string action, Dictionary<string, object> payload,
+            out string normalizedOp, out Dictionary<string, object> cleanPayload, out string secretValue, out string error)
+        {
+            normalizedOp = null;
+            cleanPayload = null;
+            secretValue = null;
+            error = "无效的中继请求参数。";
+            if (payload == null || !IsAllowedAction(action) || !action.StartsWith("relay.", StringComparison.Ordinal))
+                return false;
+
+            string op = action.Substring("relay.".Length);
+            if (op == "list")
+            {
+                if (payload.Count != 0) { error = "刷新列表不接受额外参数。"; return false; }
+                normalizedOp = "list";
+                cleanPayload = new Dictionary<string, object>();
+                error = null;
+                return true;
+            }
+            if (op == "save" || op == "add")
+            {
+                foreach (var k in payload.Keys)
+                {
+                    if (k != "id" && k != "name" && k != "host" && k != "port" &&
+                        k != "fingerprint" && k != "gatewayId" && k != "gatewaySecret")
+                    {
+                        error = "中继配置包含不允许的字段。";
+                        return false;
+                    }
+                }
+                string idVal = null;
+                object idObj;
+                if (payload.TryGetValue("id", out idObj) && idObj != null)
+                {
+                    if (!(idObj is string)) { error = "无效的服务器编号。"; return false; }
+                    string s = ((string)idObj).Trim();
+                    if (s.Length > 0)
+                    {
+                        if (!IsValidRelayNodeId(s)) { error = "无效的服务器编号。"; return false; }
+                        idVal = s;
+                    }
+                }
+                object nameObj, hostObj, fpObj, gidObj;
+                int portVal;
+                if (!payload.TryGetValue("name", out nameObj) || !(nameObj is string) ||
+                    !payload.TryGetValue("host", out hostObj) || !(hostObj is string) ||
+                    !TryReadPort(payload, out portVal) ||
+                    !payload.TryGetValue("fingerprint", out fpObj) || !(fpObj is string) ||
+                    !payload.TryGetValue("gatewayId", out gidObj) || !(gidObj is string))
+                {
+                    error = "请完整填写名称、地址、端口、证书指纹和 Gateway ID。";
+                    return false;
+                }
+                string nameVal = ((string)nameObj).Trim();
+                if (nameVal.Length == 0 || nameVal.Length > 48)
+                {
+                    error = "请填写服务器名称，最长 48 字。";
+                    return false;
+                }
+                for (int i = 0; i < nameVal.Length; i++)
+                {
+                    if (nameVal[i] < 0x20 || nameVal[i] == 0x7f)
+                    {
+                        error = "服务器名称不能包含控制字符。";
+                        return false;
+                    }
+                }
+                string hostNorm, hostErr;
+                if (!TryNormalizeRelayHost((string)hostObj, out hostNorm, out hostErr))
+                {
+                    error = hostErr;
+                    return false;
+                }
+                if (portVal < 1 || portVal > 65535)
+                {
+                    error = "端口范围为 1 至 65535。";
+                    return false;
+                }
+                if (portVal == 22)
+                {
+                    error = "不能使用 SSH 22 端口，请填写独立的自建中继端口。";
+                    return false;
+                }
+                string fpNorm = ((string)fpObj).Trim().ToLowerInvariant();
+                if (!IsValidHex(fpNorm, 64))
+                {
+                    error = "证书指纹必须是 64 位十六进制 SHA-256。";
+                    return false;
+                }
+                string gidNorm = ((string)gidObj).Trim().ToLowerInvariant();
+                if (!IsValidHex(gidNorm, 32))
+                {
+                    error = "Gateway ID 必须是 32 位十六进制字符串。";
+                    return false;
+                }
+                object secObj;
+                if (payload.TryGetValue("gatewaySecret", out secObj) && secObj != null)
+                {
+                    if (!(secObj is string)) { error = "网关密钥格式无效。"; return false; }
+                    string secStr = ((string)secObj).Trim();
+                    if (secStr.Length > 0)
+                    {
+                        if (!IsValidRelaySecret(secStr))
+                        {
+                            error = "网关密钥格式无效（需 32-64 位 base64url 字符）。";
+                            return false;
+                        }
+                        secretValue = secStr;
+                    }
+                }
+                if (idVal == null && secretValue == null)
+                {
+                    error = "新增自建中继节点必须填写网关密钥。";
+                    return false;
+                }
+
+                cleanPayload = new Dictionary<string, object>
+                {
+                    { "name", nameVal },
+                    { "host", hostNorm },
+                    { "port", portVal },
+                    { "fingerprint", fpNorm },
+                    { "gatewayId", gidNorm }
+                };
+                if (idVal != null) cleanPayload["id"] = idVal;
+                if (secretValue != null) cleanPayload["gatewaySecret"] = secretValue;
+                normalizedOp = "save";
+                error = null;
+                return true;
+            }
+            if (op == "toggle")
+            {
+                object idObj, enabledObj;
+                if (payload.Count != 2 ||
+                    !payload.TryGetValue("id", out idObj) || !(idObj is string) || !IsValidRelayNodeId((string)idObj) ||
+                    !payload.TryGetValue("enabled", out enabledObj) || !(enabledObj is bool))
+                {
+                    error = "无效的中继开关参数。";
+                    return false;
+                }
+                normalizedOp = "toggle";
+                cleanPayload = new Dictionary<string, object>
+                {
+                    { "id", (string)idObj },
+                    { "enabled", (bool)enabledObj }
+                };
+                error = null;
+                return true;
+            }
+            if (op == "verify" || op == "test" || op == "remove")
+            {
+                object idObj;
+                if (payload.Count != 1 ||
+                    !payload.TryGetValue("id", out idObj) || !(idObj is string) || !IsValidRelayNodeId((string)idObj))
+                {
+                    error = "无效的服务器编号。";
+                    return false;
+                }
+                normalizedOp = op;
+                cleanPayload = new Dictionary<string, object> { { "id", (string)idObj } };
+                error = null;
+                return true;
+            }
+            error = "不支持的中继操作。";
+            return false;
+        }
+
+        internal static List<Dictionary<string, object>> SanitizeRelayNodes(Dictionary<string, object> data, string key)
+        {
+            var rows = new List<Dictionary<string, object>>();
+            if (data == null) return rows;
+            object items;
+            if (!data.TryGetValue(key, out items) || !(items is IList)) return rows;
+            foreach (var row in (IList)items)
+            {
+                var obj = row as Dictionary<string, object>;
+                if (obj == null) continue;
+                string id = ReadString(obj, "id");
+                if (String.IsNullOrEmpty(id)) continue;
+                var clean = SummaryFields(obj, "id", "name", "host", "port", "fingerprint", "gatewayId",
+                    "hasSecret", "enabled", "connected", "statusLabel", "quarantined", "quarantineReason",
+                    "conflictOwnerName", "lastVerifiedAt", "lastError");
+                object rttObj, rttNorm;
+                if (obj.TryGetValue("lastVerifyRttMs", out rttObj) && TryConvertNumeric(rttObj, out rttNorm))
+                    clean["lastVerifyRttMs"] = rttNorm;
+                object connObj, connNorm;
+                if (obj.TryGetValue("lastConnectMs", out connObj) && TryConvertNumeric(connObj, out connNorm))
+                    clean["lastConnectMs"] = connNorm;
+                rows.Add(clean);
+            }
+            return rows;
+        }
+
+        private static Dictionary<string, object> SanitizeRelayVerifyResult(Dictionary<string, object> result)
+        {
+            if (result == null) return null;
+            object elapsedRaw, elapsedNorm, checkedAtRaw;
+            long checkedAt;
+            if (!result.TryGetValue("elapsedMs", out elapsedRaw) || !TryConvertNumeric(elapsedRaw, out elapsedNorm)) return null;
+            if (!result.TryGetValue("checkedAt", out checkedAtRaw) || !TryConvertInt64(checkedAtRaw, out checkedAt) || checkedAt <= 0) return null;
+            object outerObj, innerObj, revObj;
+            if (!result.TryGetValue("outerTlsVerified", out outerObj) || !(outerObj is bool)) return null;
+            if (!result.TryGetValue("innerTlsVerified", out innerObj) || !(innerObj is bool)) return null;
+            if (!result.TryGetValue("revocationVerified", out revObj) || !(revObj is bool)) return null;
+            var clean = new Dictionary<string, object>
+            {
+                { "elapsedMs", elapsedNorm },
+                { "outerTlsVerified", (bool)outerObj },
+                { "innerTlsVerified", (bool)innerObj },
+                { "revocationVerified", (bool)revObj },
+                { "checkedAt", checkedAt }
+            };
+            string level = ReadString(result, "verificationLevel");
+            if (level == "full" || level == "connectivity_only")
+                clean["verificationLevel"] = level;
+            object connectRaw, connectNorm;
+            if (result.TryGetValue("connectMs", out connectRaw) && TryConvertNumeric(connectRaw, out connectNorm))
+                clean["connectMs"] = connectNorm;
+            string note = SanitizeRelayErrorText(ReadString(result, "note"));
+            if (!String.IsNullOrEmpty(note))
+                clean["note"] = note;
+            return clean;
+        }
+
+        private static ProxyResult RelayFailure(string code)
+        {
+            string error;
+            switch (code)
+            {
+                case "invalid_request": error = "请核对中继服务器地址、端口、指纹与凭据格式。"; break;
+                case "not_found": error = "该中继节点不存在或已被移除，请刷新列表。"; break;
+                case "timeout": error = "中继验证超时，请检查目标地址、端口和网络状态。"; break;
+                case "desktop_token_required":
+                case "forbidden": error = "桌面连接已失效，请重新打开工作台。"; break;
+                case "gateway_offline": error = "请先启动本机网关。"; break;
+                case "preview_disabled": error = "隔离预览不管理真实自建中继节点。"; break;
+                default: code = String.IsNullOrEmpty(code) ? "relay_error" : code; error = "未能完成自建中继操作，请稍后重试。"; break;
+            }
+            return new ProxyResult { Ok = false, Code = code, Error = error };
+        }
+
+        private static string SanitizeRelayErrorText(string raw)
+        {
+            if (String.IsNullOrWhiteSpace(raw)) return null;
+            var sb = new StringBuilder(Math.Min(raw.Length, 240));
+            for (int i = 0; i < raw.Length && sb.Length < 240; i++)
+            {
+                char c = raw[i];
+                if (c >= 0x20 && c != 0x7f) sb.Append(c);
+            }
+            string s = sb.ToString().Trim();
+            return s.Length > 0 ? s : null;
+        }
+
+        private static ProxyResult ParseRelayError(Dictionary<string, object> map, string errCode)
+        {
+            string safeCode = !String.IsNullOrEmpty(errCode) && errCode.Length <= 64 &&
+                System.Text.RegularExpressions.Regex.IsMatch(errCode, "^[A-Za-z0-9_.-]{1,64}$")
+                ? errCode
+                : "relay_error";
+            string safeError = SanitizeRelayErrorText(ReadString(map, "error")) ?? RelayFailure(safeCode).Error;
+            Dictionary<string, object> data = null;
+            if (map != null && map.ContainsKey("relayNodes") && map["relayNodes"] is IList)
+            {
+                var nodes = SanitizeRelayNodes(map, "relayNodes");
+                data = new Dictionary<string, object>
+                {
+                    { "ok", false },
+                    { "relayNodes", nodes },
+                    { "items", nodes }
+                };
+            }
+            return new ProxyResult { Ok = false, Code = safeCode, Error = safeError, Data = data };
+        }
+
+        private static ProxyResult ParseRelayReply(string op, Dictionary<string, object> map)
+        {
+            if (map == null || !map.ContainsKey("relayNodes") || !(map["relayNodes"] is IList))
+                return RelayFailure("relay_error");
+            var nodes = SanitizeRelayNodes(map, "relayNodes");
+            var clean = new Dictionary<string, object>
+            {
+                { "ok", true },
+                { "relayNodes", nodes },
+                { "items", nodes }
+            };
+            if (map.ContainsKey("network"))
+            {
+                var net = SummaryFields(ReadMap(map, "network"), "revision", "lanEnabled", "tailscaleEnabled", "relayEnabled", "discoveryEnabled", "preferred");
+                if (ValidNetworkRequest("network.validate", net)) clean["network"] = net;
+            }
+            if (op == "verify" || op == "test")
+            {
+                var verifyResult = SanitizeRelayVerifyResult(ReadMap(map, "result"));
+                if (verifyResult == null) return RelayFailure("relay_error");
+                clean["result"] = verifyResult;
+            }
+            return new ProxyResult { Ok = true, Data = clean };
+        }
+
+        internal ProxyResult PostRelay(string action, Dictionary<string, object> payload)
+        {
+            if (options.IsPreviewMode || !String.IsNullOrEmpty(options.MockFilePath)) return RelayFailure("preview_disabled");
+            string op;
+            Dictionary<string, object> cleanPayload;
+            string secretValue, validationError;
+            if (!TryBuildRelayPayload(action, payload, out op, out cleanPayload, out secretValue, out validationError))
+            {
+                return new ProxyResult { Ok = false, Code = "invalid_request", Error = validationError };
+            }
+            string endpoint = op == "list" ? "network/read" : "network/relay/" + op;
+            int timeoutMs = (op == "verify" || op == "test") ? 25000 : 10000;
+            return PostControl(endpoint, cleanPayload, RelayFailure,
+                map => ParseRelayReply(op, map), timeoutMs, secretValue, ParseRelayError);
+        }
+
+        // No URL, command line, SSH credentials or private-key path can be supplied by the WebView.
+        // In standalone --relay-check mode, delegates AR-RELAY/1 outer-TLS probe cleanly to RelayCheck.mjs.
+        internal Dictionary<string, object> RelayOperation(string action, Dictionary<string, object> payload)
+        {
+            if (options.IsPreviewMode || !String.IsNullOrEmpty(options.MockFilePath) || !IsAllowedAction(action)
+                || !action.StartsWith("relay.", StringComparison.Ordinal) || payload == null)
+                throw new InvalidOperationException();
+            string op;
+            Dictionary<string, object> cleanPayload;
+            string secretValue, validationError;
+            if (!TryBuildRelayPayload(action, payload, out op, out cleanPayload, out secretValue, out validationError))
+                throw new ArgumentException(validationError);
+            var request = new Dictionary<string, object>(cleanPayload);
+            request["action"] = op;
+            var codec = new JavaScriptSerializer { MaxJsonLength = 131072 };
+            string encoded = codec.Serialize(request);
+            if (Encoding.UTF8.GetByteCount(encoded) > 4096) throw new ArgumentException("请求内容过长。");
+            var runtime = Path.Combine(options.InstallRoot, "runtime", "node.exe");
+            var helper = Path.Combine(options.InstallRoot, "tools", "windows", "RelayCheck.mjs");
+            if (!File.Exists(runtime) || !File.Exists(helper)) throw new FileNotFoundException();
+            string relayDir = !String.IsNullOrWhiteSpace(options.RelayDataDirectory)
+                ? Path.GetFullPath(options.RelayDataDirectory)
+                : RelayFolder;
+            if (helper.IndexOf('"') >= 0 || relayDir.IndexOf('"') >= 0) throw new InvalidOperationException();
+            Directory.CreateDirectory(relayDir);
+            string safeRelayDir = relayDir.TrimEnd('\\');
+            var utf8NoBom = new UTF8Encoding(false);
+            var proc = new ProcessStartInfo(runtime, "\"" + helper + "\" \"" + safeRelayDir + "\"") {
+                WorkingDirectory = options.InstallRoot, UseShellExecute = false, CreateNoWindow = true,
+                WindowStyle = ProcessWindowStyle.Hidden, RedirectStandardInput = true, RedirectStandardOutput = true,
+                RedirectStandardError = true, StandardOutputEncoding = utf8NoBom, StandardErrorEncoding = utf8NoBom
+            };
+            proc.EnvironmentVariables.Remove("NODE_OPTIONS");
+            proc.EnvironmentVariables.Remove("NODE_PATH");
+            proc.EnvironmentVariables.Remove("AGENTRELAY_ALLOW_LOOPBACK_RELAY");
+            using (var child = Process.Start(proc))
+            {
+                if (child == null) throw new InvalidOperationException();
+                var stdout = child.StandardOutput.ReadToEndAsync();
+                var stderr = child.StandardError.ReadToEndAsync();
+                var bytes = utf8NoBom.GetBytes(encoded);
+                child.StandardInput.BaseStream.Write(bytes, 0, bytes.Length);
+                child.StandardInput.BaseStream.Flush();
+                child.StandardInput.BaseStream.Close();
+                if (!child.WaitForExit(28500))
+                {
+                    try { child.Kill(); } catch { }
+                    throw new TimeoutException();
+                }
+                if (child.ExitCode != 0 || !Task.WaitAll(new Task[] { stdout, stderr }, 1000)) throw new IOException();
+                string rawOut = stdout.Result;
+                if (!String.IsNullOrEmpty(secretValue) && rawOut.IndexOf(secretValue, StringComparison.Ordinal) >= 0)
+                    throw new IOException();
+                return codec.Deserialize<Dictionary<string, object>>(rawOut);
+            }
+        }
+
         internal static bool ValidNetworkRequest(string action, Dictionary<string, object> payload)
         {
             if (payload == null) return false;
@@ -1841,8 +2533,19 @@ namespace DeskDuoTray
             foreach (var key in new[] { "lanEnabled", "tailscaleEnabled", "discoveryEnabled" })
                 if (!payload.TryGetValue(key, out value) || !(value is bool)) return false;
             string pref = ReadString(payload, "preferred");
-            if (pref != "auto" && pref != "lan" && pref != "tailscale") return false;
-            return payload.Count == 5 || (payload.Count == 6 && payload.TryGetValue("confirmDisconnect", out value) && value is bool);
+            if (pref != "auto" && pref != "lan" && pref != "tailscale" && pref != "relay") return false;
+            int expectedCount = 5;
+            if (payload.ContainsKey("relayEnabled"))
+            {
+                if (!payload.TryGetValue("relayEnabled", out value) || !(value is bool)) return false;
+                expectedCount++;
+            }
+            if (payload.ContainsKey("confirmDisconnect"))
+            {
+                if (!payload.TryGetValue("confirmDisconnect", out value) || !(value is bool)) return false;
+                expectedCount++;
+            }
+            return payload.Count == expectedCount;
         }
 
         private static ProxyResult NetworkFailure(string code)
@@ -1891,6 +2594,22 @@ namespace DeskDuoTray
             return rows;
         }
 
+        internal static Dictionary<string, object> BuildSanitizedNetworkGatewaySummary(Dictionary<string, object> gateway)
+        {
+            var summary = SummaryFields(gateway, "version", "startedAt", "hostname", "port", "phoneLanReady",
+                "passwordConfigured", "relayReady", "relayConnectedCount", "lastMobileReceiptAt");
+            summary["connections"] = SummaryFields(ReadMap(gateway, "connections"), "total", "mobile", "web", "foreground", "providerRpc");
+            foreach (string field in new[] { "lanUrls", "tailscaleUrls" })
+            {
+                object urls;
+                var list = new List<string>();
+                if (gateway.TryGetValue(field, out urls) && urls is IList)
+                    foreach (var url in (IList)urls) if (url is string) list.Add((string)url);
+                summary[field] = list;
+            }
+            return summary;
+        }
+
         private ProxyResult ParseNetworkReply(string action, Dictionary<string, object> data)
         {
             var clean = new Dictionary<string, object> { { "ok", true } };
@@ -1901,7 +2620,7 @@ namespace DeskDuoTray
                 clean["access"] = access;
                 return new ProxyResult { Ok = true, Data = clean };
             }
-            var network = SummaryFields(ReadMap(data, "network"), "revision", "lanEnabled", "tailscaleEnabled", "discoveryEnabled", "preferred");
+            var network = SummaryFields(ReadMap(data, "network"), "revision", "lanEnabled", "tailscaleEnabled", "relayEnabled", "discoveryEnabled", "preferred");
             if (!ValidNetworkRequest("network.validate", network)) return NetworkFailure(null);
             clean["network"] = network;
             if (action == "network.validate" || action == "network.apply")
@@ -1914,17 +2633,8 @@ namespace DeskDuoTray
             }
             var gateway = ReadMap(data, "gateway");
             if (gateway == null || !(data["devices"] is IList) || !(data["providers"] is IList)) return NetworkFailure(null);
-            var summary = SummaryFields(gateway, "version", "startedAt", "hostname", "port", "phoneLanReady", "passwordConfigured");
-            summary["connections"] = SummaryFields(ReadMap(gateway, "connections"), "total", "mobile", "web", "foreground", "providerRpc");
-            foreach (string field in new[] { "lanUrls", "tailscaleUrls" })
-            {
-                object urls;
-                var list = new List<string>();
-                if (gateway.TryGetValue(field, out urls) && urls is IList)
-                    foreach (var url in (IList)urls) if (url is string) list.Add((string)url);
-                summary[field] = list;
-            }
-            clean["gateway"] = summary;
+            clean["gateway"] = BuildSanitizedNetworkGatewaySummary(gateway);
+            clean["relayNodes"] = SanitizeRelayNodes(data, "relayNodes");
             clean["devices"] = SummaryRows(data, "devices", "id", "name", "connected", "platform", "deviceKey", "transport",
                 "createdAt", "lastSeenAt", "expiresAt", "path", "relayRegion", "access");
             clean["providers"] = SummaryRows(data, "providers", "agent", "label", "status", "statusLabel", "runtimeLabel",
@@ -1932,8 +2642,10 @@ namespace DeskDuoTray
                 "partial", "partialReason", "error", "lastSuccessAt");
             if (action == "network.probe")
             {
-                var diag = SummaryFields(ReadMap(data, "diagnostics"), "lanReady", "tailscaleReady", "discoveryActive", "checkedAt");
-                if (diag.Count != 4) return NetworkFailure(null);
+                var diag = SummaryFields(ReadMap(data, "diagnostics"), "lanReady", "tailscaleReady", "discoveryActive", "checkedAt", "relayReady");
+                if (!diag.ContainsKey("lanReady") || !diag.ContainsKey("tailscaleReady") ||
+                    !diag.ContainsKey("discoveryActive") || !diag.ContainsKey("checkedAt"))
+                    return NetworkFailure(null);
                 clean["diagnostics"] = diag;
             }
             SetCachedGatewaySnapshotJson(BuildCompactProviderStatusJson(clean));
@@ -1958,15 +2670,17 @@ namespace DeskDuoTray
                 if (!EnsureMockStateLoadedLocked() || ReadBool(mockDocState, "gatewayOffline", false)) return NetworkFailure("gateway_offline");
                 var snap = ReadMap(mockDocState, "snapshot") ?? mockDocState;
                 var current = ReadMap(snap, "network") ?? new Dictionary<string, object> {
-                    { "revision", 1 }, { "lanEnabled", true }, { "tailscaleEnabled", true }, { "discoveryEnabled", true }, { "preferred", "auto" }
+                    { "revision", 1 }, { "lanEnabled", true }, { "tailscaleEnabled", true }, { "relayEnabled", false }, { "discoveryEnabled", true }, { "preferred", "auto" }
                 };
                 var read = new Dictionary<string, object>(snap);
                 read["network"] = current;
                 if (!read.ContainsKey("devices")) read["devices"] = new object[0];
                 if (!read.ContainsKey("gateway")) read["gateway"] = new Dictionary<string, object>();
                 if (!read.ContainsKey("providers")) read["providers"] = new object[0];
+                if (!read.ContainsKey("relayNodes")) read["relayNodes"] = new object[0];
                 if (!read.ContainsKey("diagnostics")) read["diagnostics"] = new Dictionary<string, object> {
                     { "lanReady", current["lanEnabled"] }, { "tailscaleReady", current["tailscaleEnabled"] },
+                    { "relayReady", false },
                     { "discoveryActive", ReadBool(current, "lanEnabled", false) && ReadBool(current, "discoveryEnabled", false) },
                     { "checkedAt", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() }
                 };
@@ -4020,7 +4734,12 @@ namespace DeskDuoTray
             };
             btnRetry.Click += (s, a) => InitializeWebViewIfNeeded();
 
-            actions.Controls.AddRange(new Control[] { btnDownload, btnManager, btnApps, btnRetry });
+            // The stand-alone checker never offers provider discovery or
+            // gateway management, including when native fallback is needed.
+            actions.Controls.Add(btnDownload);
+            if (!options.RelayCheckOnly) actions.Controls.AddRange(new Control[] { btnManager, btnApps });
+            else { btnManager.Dispose(); btnApps.Dispose(); }
+            actions.Controls.Add(btnRetry);
             card.Controls.Add(titleLabel, 0, 0);
             card.Controls.Add(descLabel, 0, 1);
             card.Controls.Add(actions, 0, 2);
@@ -4258,7 +4977,7 @@ namespace DeskDuoTray
 
         private void WritePreviewDiagnosticsIfNeeded()
         {
-            if (!options.IsPreviewMode || String.IsNullOrWhiteSpace(options.DataDirectory)) return;
+            if ((!options.IsPreviewMode && !options.SmokeHidden) || String.IsNullOrWhiteSpace(options.DataDirectory)) return;
             try
             {
                 string[] actionsCopy;
@@ -4270,7 +4989,8 @@ namespace DeskDuoTray
                 int cachedProvidersBytes = String.IsNullOrEmpty(cachedProviders) ? 0 : Encoding.UTF8.GetByteCount(cachedProviders);
                 var payload = new Dictionary<string, object>
                 {
-                    { "previewMode", true },
+                    { "previewMode", options.IsPreviewMode },
+                    { "relayCheckOnly", options.RelayCheckOnly },
                     { "useLegacyUi", options.UseLegacyUi },
                     { "uiEngine", activeUiEngine },
                     { "startUrl", previewStartUrl ?? "" },

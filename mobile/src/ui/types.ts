@@ -34,6 +34,8 @@ export interface LinkInfo {
   routePolicy?: ComputerRoutePolicy;
   cellularStatus?: 'vpn' | 'no-vpn' | 'no-route';
   needsLanPairing?: boolean;
+  noAvailableRoutes?: boolean;
+  quarantinedRelayCount?: number;
   lanMismatch?: boolean;
   phoneIp?: string;
   savedLanHosts?: string[];

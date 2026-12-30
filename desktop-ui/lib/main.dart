@@ -6,6 +6,7 @@ import 'package:flutter_localizations/flutter_localizations.dart';
 
 import 'bridge/workbench_bridge.dart';
 import 'desktop/desktop_frame.dart';
+import 'views/relay_servers.dart';
 import 'state/workbench_controller.dart';
 import 'theme/theme.dart';
 
@@ -75,7 +76,9 @@ class _AgentRelayDesktopAppState extends State<AgentRelayDesktopApp> {
       theme: buildLightTheme(accent: _controller.accent),
       darkTheme: buildDarkTheme(accent: _controller.accent),
       home: Scaffold(
-        body: DesktopFrame(controller: _controller),
+        body: _controller.hostInfo.relayCheckOnly
+            ? RelayCheckPanel(bridge: _controller.bridge as RelayBridge,standalone:true)
+            : DesktopFrame(controller: _controller),
       ),
     );
   }

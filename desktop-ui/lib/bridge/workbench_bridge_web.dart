@@ -30,7 +30,7 @@ extension type _JsNativeBridge(JSObject _) implements JSObject {
 
 WorkbenchBridge createPlatformBridge() => _WebWorkbenchBridge();
 
-class _WebWorkbenchBridge implements WorkbenchBridge, EventStorageBridge, DesktopGatewayBridge, NetworkBridge {
+class _WebWorkbenchBridge implements WorkbenchBridge, EventStorageBridge, DesktopGatewayBridge, NetworkBridge, RelayBridge {
   _WebWorkbenchBridge() {
     final b = _jsBridge;
     if (b != null) {
@@ -52,6 +52,12 @@ class _WebWorkbenchBridge implements WorkbenchBridge, EventStorageBridge, Deskto
   bool _disposed = false;
 
   bool get _isWebView => _mode == 'webview2';
+
+  @override
+  Future<Map<String, dynamic>> relay(RelayAction action, [Map<String, dynamic> payload = const {}]) async {
+    if (!_isWebView || _disposed) return {'ok': false, 'error': '请在本机 Windows 工作台中管理自建中继。'};
+    return _callWebView('relay.${action.name}', payload, 32000);
+  }
 
   @override
   Future<Map<String,dynamic>> network(NetworkAction action, {Map<String,dynamic> payload = const {}}) {
