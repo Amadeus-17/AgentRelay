@@ -471,7 +471,7 @@ public func historyImagePreview(data: Data, mime: String, width: Int, height: In
         kCGImageSourceShouldCacheImmediately: true,
         kCGImageSourceThumbnailMaxPixelSize: targetMaxSide,
     ]
-    guard var cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions)
+    guard var cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary)
             ?? CGImageSourceCreateImageAtIndex(source, 0, nil) else {
         throw HistoryMediaFailure(code: "IMAGE_FORMAT", message: "无法解码图片。")
     }
