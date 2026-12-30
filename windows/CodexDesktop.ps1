@@ -1,16 +1,41 @@
 [CmdletBinding()]
 param(
     [ValidateSet('Inspect','LaunchIfAbsent','Restart')] [string]$Action = 'Inspect',
-    [ValidatePattern('^[0-9a-f]{64}$')] [string]$ExpectedInstance
+    [ValidatePattern('^[0-9a-f]{64}$')] [string]$ExpectedInstance,
+    [string]$DataDirectory
 )
 
 $ErrorActionPreference = 'Stop'
 $script:CodexDesktopFamily = 'OpenAI.Codex_2p2nqsd0c76g0'
 $script:CodexDebugPort = 9229
+$script:CodexBindingMaxBytes = 131072
+$script:CodexHelperOriginalNames = @(
+    'chrome_proxy.exe','chrome_pwa_launcher.exe','elevated_tracing_service.exe',
+    'elevation_service.exe','codex-command-runner.exe','codex-code-mode-host.exe',
+    'codex-windows-sandbox-service.exe','codex-windows-sandbox-setup.exe','rg.exe','node.exe'
+)
+
+function Test-CodexDesktopPathInput([string]$Path) {
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+    if ($Path -match '[\x00-\x1f\x7f]') { return $false }
+    if ($Path -match '["|;&><`$]') { return $false }
+    if ($Path -match '^(?:\\\\|//)') { return $false }
+    if ($Path -notmatch '^[A-Za-z]:[\\/]') { return $false }
+    if ($Path.IndexOf(':', 2) -ge 0) { return $false }
+    if ($Path -match '\.(?:exe|cmd|bat|ps1|lnk|js)\s+\S') { return $false }
+    foreach ($segment in ($Path -split '[\\/]')) {
+        if ($segment -eq '.' -or $segment -eq '..') { return $false }
+    }
+    $leaf = [IO.Path]::GetFileName($Path)
+    if ($leaf -ine 'Codex.exe' -and $leaf -ine 'ChatGPT.exe') { return $false }
+    return $true
+}
 
 function Resolve-DesktopPath([string]$Path) {
     if (-not $Path -or -not [IO.Path]::IsPathRooted($Path)) { return }
-    $full = [IO.Path]::GetFullPath(($Path -replace '^\\\\\?\\',''))
+    $cleaned = ($Path -replace '^\\\\\?\\','')
+    if ($cleaned -notmatch '^[A-Za-z]:[\\/]') { return }
+    $full = [IO.Path]::GetFullPath($cleaned)
     $cursor = $full
     while ($cursor) {
         if (Test-Path -LiteralPath $cursor) {
@@ -24,16 +49,34 @@ function Resolve-DesktopPath([string]$Path) {
 function Test-OpenAIDesktopSignature([string]$Path) {
     if (-not (Resolve-DesktopPath $Path)) { return $false }
     $signature = Get-AuthenticodeSignature -LiteralPath $Path
+    if ($null -eq $signature -or $signature.Status -ne 'Valid' -or $null -eq $signature.SignerCertificate) { return $false }
     $organization = $signature.SignerCertificate.Subject -match '(?:^|,\s*)O=(?:"OpenAI(?: OpCo)?, (?:L\.L\.C\.|LLC)"|OpenAI)(?:,|$)'
     $codeSigning = @($signature.SignerCertificate.Extensions | Where-Object { $_.Oid.Value -eq '2.5.29.37' } | ForEach-Object { $_.EnhancedKeyUsages } | Where-Object Value -eq '1.3.6.1.5.5.7.3.3').Count -gt 0
-    return $signature.Status -eq 'Valid' -and $null -ne $signature.SignerCertificate -and $organization -and $codeSigning -and
+    return $organization -and $codeSigning -and
         $signature.SignerCertificate.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName,$false) -in @('OpenAI','OpenAI, L.L.C.','OpenAI OpCo, LLC')
 }
 
-function Get-CodexDesktopApplications {
+function Test-CodexDesktopMetadata([string]$Path) {
+    if (-not (Resolve-DesktopPath $Path) -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
+    try { $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($Path) } catch { return $false }
+    $product = if ($info.ProductName) { $info.ProductName.Trim() } else { '' }
+    $desc = if ($info.FileDescription) { $info.FileDescription.Trim() } else { '' }
+    $orig = if ($info.OriginalFilename) { $info.OriginalFilename.Trim() } else { '' }
+    # Reject CLI binaries (e.g. resources\codex.exe) that share OpenAI's signature but lack Desktop ProductName.
+    if (-not $product) { return $false }
+    if ($orig -and ($script:CodexHelperOriginalNames -contains $orig.ToLowerInvariant())) { return $false }
+    if ($product -match '(?i)\bcli\b' -or $desc -match '(?i)\bcli\b|command\s*line') { return $false }
+    return ($product -match '(?i)Codex|ChatGPT')
+}
+
+function Test-OpenAIDesktopExecutable([string]$Path) {
+    return (Test-OpenAIDesktopSignature $Path) -and (Test-CodexDesktopMetadata $Path)
+}
+
+function Get-CodexStoreApplications([string]$PackageFamilyName = $script:CodexDesktopFamily) {
     $seen = @{}
     $packages = @(Get-AppxPackage -Name 'OpenAI.Codex' | Where-Object {
-        $_.PackageFamilyName -eq $script:CodexDesktopFamily -and $_.Status -eq 'Ok' -and
+        $_.PackageFamilyName -eq $PackageFamilyName -and $_.Status -eq 'Ok' -and
         $_.SignatureKind -in @('Store','System')
     } | Sort-Object { [version]$_.Version } -Descending)
     foreach ($package in $packages) {
@@ -44,7 +87,109 @@ function Get-CodexDesktopApplications {
             $exe = Resolve-DesktopPath (Join-Path $package.InstallLocation $application.Executable)
             if (-not $exe -or $seen.ContainsKey($exe) -or -not (Test-Path -LiteralPath $exe -PathType Leaf)) { continue }
             $seen[$exe] = $true
-            [pscustomobject]@{ Executable=$exe; Launch=$exe; Aumid=($package.PackageFamilyName + '!' + $application.Id) }
+            [pscustomobject]@{ Executable=$exe; Launch=$exe; Aumid=($package.PackageFamilyName + '!' + $application.Id); PackageFamilyName=$package.PackageFamilyName; Version=$package.Version }
+        }
+    }
+}
+
+function Get-CodexDesktopBinding([string]$DataDirectory) {
+    if ([string]::IsNullOrWhiteSpace($DataDirectory)) { return $null }
+    if ($DataDirectory -match '^(?:\\\\|//)' -or $DataDirectory -notmatch '^[A-Za-z]:[\\/]') {
+        return [pscustomobject]@{ Mode='invalid'; Reason='binding-data-dir-invalid' }
+    }
+    $resolvedDir = Resolve-DesktopPath $DataDirectory
+    if (-not $resolvedDir) {
+        return [pscustomobject]@{ Mode='invalid'; Reason='binding-data-dir-reparse' }
+    }
+    $bindingFile = Join-Path $resolvedDir 'desktop-bindings.json'
+    if (-not (Test-Path -LiteralPath $bindingFile -PathType Leaf)) { return $null }
+    if (-not (Resolve-DesktopPath $bindingFile)) {
+        return [pscustomobject]@{ Mode='invalid'; Reason='binding-config-reparse' }
+    }
+    try {
+        $item = Get-Item -LiteralPath $bindingFile -Force -ErrorAction Stop
+        if ($item.Length -gt $script:CodexBindingMaxBytes) {
+            return [pscustomobject]@{ Mode='invalid'; Reason='binding-config-corrupt' }
+        }
+        $raw = [IO.File]::ReadAllText($bindingFile, [Text.Encoding]::UTF8)
+        if ([string]::IsNullOrWhiteSpace($raw) -or $raw.TrimStart() -notmatch '^\{') {
+            return [pscustomobject]@{ Mode='invalid'; Reason='binding-config-corrupt' }
+        }
+        $doc = ConvertFrom-Json -InputObject $raw -ErrorAction Stop
+        if ($null -eq $doc -or $doc.version -ne 1) {
+            return [pscustomobject]@{ Mode='invalid'; Reason='binding-config-corrupt' }
+        }
+    } catch {
+        # Never overwrite or wipe a corrupt binding config.
+        return [pscustomobject]@{ Mode='invalid'; Reason='binding-config-corrupt' }
+    }
+
+    $codex = $doc.codex
+    if ($null -eq $codex -or -not $codex.mode -or $codex.mode -ceq 'auto') { return $null }
+    if ($codex.mode -cne 'manual') {
+        return [pscustomobject]@{ Mode='invalid'; Reason='binding-mode-invalid' }
+    }
+    return [pscustomobject]@{
+        Mode = 'manual'
+        Kind = if ($null -ne $codex.kind) { [string]$codex.kind } else { '' }
+        PackageFamilyName = if ($null -ne $codex.packageFamilyName) { [string]$codex.packageFamilyName } else { '' }
+        Aumid = if ($null -ne $codex.aumid) { [string]$codex.aumid } else { '' }
+        ExecutablePath = if ($null -ne $codex.executablePath) { [string]$codex.executablePath } else { '' }
+    }
+}
+
+function Resolve-CodexBoundApplications($Binding) {
+    if (-not $Binding -or $Binding.Mode -cne 'manual') {
+        return [ordered]@{ valid=$false; reason='binding-mode-invalid' }
+    }
+    if ($Binding.Kind -ceq 'appx') {
+        $expectedAumid = $script:CodexDesktopFamily + '!App'
+        if ($Binding.PackageFamilyName -cne $script:CodexDesktopFamily -or
+            ($Binding.Aumid -and $Binding.Aumid -cne $expectedAumid)) {
+            return [ordered]@{ valid=$false; reason='bound-appx-identity-invalid' }
+        }
+        $storeApps = @(Get-CodexStoreApplications $Binding.PackageFamilyName)
+        if ($Binding.Aumid) {
+            $storeApps = @($storeApps | Where-Object { $_.Aumid -ieq $Binding.Aumid })
+        }
+        if ($storeApps.Count -eq 0) {
+            # Do not silently fall back to another install when bound Store package is missing.
+            return [ordered]@{ valid=$false; reason='bound-appx-missing' }
+        }
+        return [ordered]@{ valid=$true; apps=@($storeApps[0]) }
+    }
+    if ($Binding.Kind -ceq 'exe') {
+        $rawPath = $Binding.ExecutablePath
+        if (-not (Test-CodexDesktopPathInput $rawPath)) {
+            return [ordered]@{ valid=$false; reason='bound-path-invalid' }
+        }
+        if (Test-Path -LiteralPath $rawPath -PathType Container) {
+            return [ordered]@{ valid=$false; reason='bound-path-invalid' }
+        }
+        if (-not (Test-Path -LiteralPath $rawPath -PathType Leaf)) {
+            return [ordered]@{ valid=$false; reason='bound-file-missing' }
+        }
+        $resolved = Resolve-DesktopPath $rawPath
+        if (-not $resolved) {
+            return [ordered]@{ valid=$false; reason='bound-reparse-rejected' }
+        }
+        if (-not (Test-OpenAIDesktopSignature $resolved)) {
+            return [ordered]@{ valid=$false; reason='bound-signature-invalid' }
+        }
+        if (-not (Test-CodexDesktopMetadata $resolved)) {
+            return [ordered]@{ valid=$false; reason='bound-cli-or-product-mismatch' }
+        }
+        return [ordered]@{ valid=$true; apps=@([pscustomobject]@{ Executable=$resolved; Launch=$resolved; Aumid=$null }) }
+    }
+    return [ordered]@{ valid=$false; reason='bound-kind-invalid' }
+}
+
+function Get-CodexDesktopApplications {
+    $seen = @{}
+    foreach ($storeApp in @(Get-CodexStoreApplications)) {
+        if ($storeApp.Executable -and -not $seen.ContainsKey($storeApp.Executable)) {
+            $seen[$storeApp.Executable] = $true
+            $storeApp
         }
     }
 
@@ -59,7 +204,7 @@ function Get-CodexDesktopApplications {
         foreach ($name in @('Codex\Codex.exe','Codex\ChatGPT.exe')) {
             $exe = Resolve-DesktopPath (Join-Path $location $name)
             if (-not $exe -or $seen.ContainsKey($exe) -or -not (Test-Path -LiteralPath $exe -PathType Leaf) -or
-                -not (Test-OpenAIDesktopSignature $exe)) { continue }
+                -not (Test-OpenAIDesktopExecutable $exe)) { continue }
             $seen[$exe] = $true
             [pscustomobject]@{ Executable=$exe; Launch=$exe; Aumid=$null }
         }
@@ -291,8 +436,24 @@ function Stop-ConfirmedCodexDesktop($State) {
     finally { $process.Dispose() }
 }
 
-function Invoke-CodexDesktopAction([string]$Mode,[string]$Instance) {
-    $apps = @(Get-CodexDesktopApplications)
+function Invoke-CodexDesktopAction([string]$Mode,[string]$Instance,[string]$DataDirectory = '') {
+    $apps = $null
+    if (-not [string]::IsNullOrWhiteSpace($DataDirectory)) {
+        $binding = Get-CodexDesktopBinding $DataDirectory
+        if ($binding) {
+            if ($binding.Mode -ceq 'invalid') {
+                return [ordered]@{ status='binding-invalid'; reason=$binding.Reason }
+            }
+            if ($binding.Mode -ceq 'manual') {
+                $resolvedBinding = Resolve-CodexBoundApplications $binding
+                if (-not $resolvedBinding.valid) {
+                    return [ordered]@{ status='binding-invalid'; reason=$resolvedBinding.reason }
+                }
+                $apps = @($resolvedBinding.apps)
+            }
+        }
+    }
+    if ($null -eq $apps) { $apps = @(Get-CodexDesktopApplications) }
     $state = Get-CodexDesktopState $apps
     if ($Mode -eq 'Inspect') { $state.Remove('desktop'); return $state }
     if ($Mode -eq 'Restart') {
@@ -326,6 +487,6 @@ function Invoke-CodexDesktopAction([string]$Mode,[string]$Instance) {
 
 if ($MyInvocation.InvocationName -ne '.') {
     [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-    try { Invoke-CodexDesktopAction $Action $ExpectedInstance | ConvertTo-Json -Depth 5 -Compress }
+    try { Invoke-CodexDesktopAction $Action $ExpectedInstance $DataDirectory | ConvertTo-Json -Depth 5 -Compress }
     catch { [ordered]@{ status='error'; reason='desktop-operation-failed' } | ConvertTo-Json -Compress }
 }

@@ -15,6 +15,9 @@ if (-not $DistDirectory) {
 }
 $script:RelayRegKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\DeskDuo'
 $script:Utf8NoBom = [Text.UTF8Encoding]::new($false)
+# Allow the tray's 60 s data ACL check, process startup, and phone interface
+# discovery. The same bounded budget applies when restoring the prior version.
+$script:RelayStartupTimeoutSeconds = 120
 $script:RelayVersionPattern = '(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})'
 
 function Get-RelayPath ([string]$LiteralPath) {
@@ -213,7 +216,9 @@ function Get-OwnedRelayProcesses ([string]$Root, [int]$ManagerId, [int]$ChildId)
         throw 'The active gateway listeners do not belong to this AgentRelay tray.'
     }
     return [pscustomobject]@{ Manager = $manager; Child = $child; PhoneListeners = @(
-        $listeners | Where-Object { $_.LocalPort -eq 4546 } | ForEach-Object LocalAddress
+        # Remember each enabled endpoint. A healthy loopback API or a Tailscale
+        # listener alone says nothing about the LAN HTTPS entry point.
+        $listeners | Where-Object { $_.LocalPort -in @(4546,4547) } | Select-Object LocalAddress, LocalPort
     ) }
 }
 
@@ -268,8 +273,8 @@ function Start-RelayTray ([string]$Root) {
     return Start-Process -FilePath (Join-Path $Root 'DeskDuo.exe') -WorkingDirectory $Root -WindowStyle Normal -PassThru
 }
 
-function Wait-RelayReady ([string]$Root, $Tray, [bool]$RequireCodex, [string[]]$PhoneListeners) {
-    $deadline = [DateTime]::UtcNow.AddSeconds(40)
+function Wait-RelayReady ([string]$Root, $Tray, [bool]$RequireCodex, [object[]]$PhoneListeners) {
+    $startup = [Diagnostics.Stopwatch]::StartNew()
     do {
         if ($Tray.HasExited) { throw 'The installed AgentRelay tray exited during startup.' }
         $ports = @(Get-RelayListeners)
@@ -283,13 +288,16 @@ function Wait-RelayReady ([string]$Root, $Tray, [bool]$RequireCodex, [string[]]$
                     (-not $RequireCodex -or ($healthy.codex -eq 'ready' -and $healthy.transport -eq 'desktop'))
                 $missing = @($PhoneListeners | Where-Object {
                     $wanted = $_
-                    -not ($ports | Where-Object { $_.LocalPort -eq 4546 -and $_.LocalAddress -eq $wanted -and $_.OwningProcess -eq $main.OwningProcess })
+                    -not ($ports | Where-Object {
+                        $_.LocalPort -eq $wanted.LocalPort -and $_.LocalAddress -eq $wanted.LocalAddress -and
+                        $_.OwningProcess -eq $main.OwningProcess
+                    })
                 })
                 if ($ready -and -not $missing.Count) { return }
             }
         }
         Start-Sleep -Milliseconds 400
-    } while ([DateTime]::UtcNow -lt $deadline)
+    } while ($startup.Elapsed.TotalSeconds -lt $script:RelayStartupTimeoutSeconds)
     throw 'AgentRelay did not restore the expected gateway listeners in time.'
 }
 
@@ -393,6 +401,9 @@ function Invoke-RelayUpdate {
                 $confirmed = Get-OwnedRelayProcesses $root $TrayPid $GatewayPid
                 if ($confirmed.Manager.CreationDate -ne $owner.Manager.CreationDate -or
                     $confirmed.Child.CreationDate -ne $owner.Child.CreationDate) { throw 'The gateway restarted before the updater could switch it.' }
+                # A user may have changed the active routes during the backup.
+                # Verify the last confirmed set for both upgrade and rollback.
+                $owner = $confirmed
                 if ($currentNow -ge [version]'0.6.41') {
                     $stopStarted = $true
                     Request-RelayGracefulStop $owner.Child $dataDirectory $uuid

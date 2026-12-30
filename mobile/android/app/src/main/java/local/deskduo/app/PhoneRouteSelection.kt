@@ -15,12 +15,24 @@ internal fun selectPairedRoute(
     check: (GatewaySession, PhoneRouteProbe) -> Boolean,
     observe: (GatewaySession, Boolean?, IOException?, Long) -> Unit = { _, _, _, _ -> },
 ): GatewaySession? {
-    val targets = ordered.map { Candidate(it) }.toMutableList()
-    val preferDiscovery = discover != null && ordered.none(nearby)
-    if (discover != null) targets.add(if (preferDiscovery) 0 else minOf(1, targets.size), Candidate(null))
+    val allowed = ordered.filter { it.allowsRoute(it.lanRoute != null) }
+    val targets = allowed.map { Candidate(it) }.toMutableList()
+    val preferred = allowed.firstOrNull()?.preferredRoute
+    val tailFirst = preferred == "tailscale" && allowed.firstOrNull()?.lanRoute == null
+    val canDiscover = discover != null && ordered.firstOrNull()?.allowsRoute(true) != false
+    val preferDiscovery = canDiscover && !tailFirst && allowed.none(nearby)
+    if (canDiscover) {
+        val index = if (tailFirst) allowed.takeWhile { it.lanRoute == null }.size
+            else if (preferDiscovery) 0 else minOf(1, targets.size)
+        targets.add(index, Candidate(null))
+    }
     val winner = racePhoneRoutes(
         targets, executor,
-        isLan = { it.discovery || it.session?.let(nearby) == true },
+        isLan = { candidate -> when (preferred) {
+            "tailscale" -> !candidate.discovery && candidate.session?.lanRoute == null
+            "lan" -> candidate.discovery || candidate.session?.lanRoute != null
+            else -> candidate.discovery || candidate.session?.let(nearby) == true
+        } },
         probe = { candidate, probe ->
             val known = candidate.session
             if (known != null) {
@@ -31,6 +43,7 @@ internal fun selectPairedRoute(
                 var rejected = false
                 val found = live.firstOrNull { route ->
                     if (Thread.currentThread().isInterrupted) throw IOException("Discovery cancelled")
+                    if (route.lanRoute == null || !route.allowsRoute(true)) return@firstOrNull false
                     try {
                         check(route, probe).also { if (!it) rejected = true }
                     } catch (failure: IOException) {
@@ -45,7 +58,7 @@ internal fun selectPairedRoute(
             }
         },
         onProbeFinished = { target, ok, error, elapsed -> target.session?.let { observe(it, ok, error, elapsed) } },
-        startFirstPairTogether = discover != null,
+        startFirstPairTogether = canDiscover && !tailFirst,
     )
     return winner?.session
 }

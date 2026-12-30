@@ -3,6 +3,32 @@ import type { Server } from 'node:http';
 import { expect, it, vi } from 'vitest';
 import { isTailnetIPv4, probeUnavailable, tailnetListener } from './tailnet-listener.js';
 
+it('shuts down immediately during a pending probe and ignores its late result', async () => {
+  class Listener extends EventEmitter {
+    listening = false;
+    listen = vi.fn(() => { this.listening = true; queueMicrotask(() => this.emit('listening')); });
+    close(callback: () => void) { this.listening = false; callback(); }
+  }
+  const server = new Listener();
+  const entry = { ip:'100.64.0.8' };
+  let resolve!: (entry: {ip:string}) => void;
+  const lookup = vi.fn().mockResolvedValueOnce(entry).mockImplementationOnce(() => new Promise(done => { resolve = done; }));
+  const listener = tailnetListener(server as unknown as Server, 4546, lookup);
+  await listener.refresh();
+  expect(listener.status().ready).toBe(true);
+  const socket = Object.assign(new EventEmitter(), { remoteAddress:'100.65.1.1',
+    destroy: vi.fn(), setKeepAlive: vi.fn(), setNoDelay: vi.fn() });
+  server.emit('connection', socket);
+  void listener.refresh();
+  const done = listener.close();
+  expect(socket.destroy).toHaveBeenCalledOnce();
+  expect(server.listening).toBe(false);
+  resolve(entry);
+  await done;
+  expect(server.listen).toHaveBeenCalledOnce();
+  expect(listener.status().ready).toBe(false);
+});
+
 it('rejects addresses outside the Tailscale IPv4 allocation', () => {
   expect(['100.64.0.0', '100.127.255.255'].every(isTailnetIPv4)).toBe(true);
   expect(['0.0.0.0', '127.0.0.1', '192.168.10.7', '100.63.0.1', '100.128.0.1'].some(isTailnetIPv4)).toBe(false);

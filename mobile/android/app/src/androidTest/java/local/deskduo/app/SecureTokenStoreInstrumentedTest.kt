@@ -35,6 +35,27 @@ class SecureTokenStoreInstrumentedTest {
         } finally { workers.shutdownNow(); cleanup(name) }
     }
 
+    @Test fun phonePreferencesFollowThePairedCertificateAndClearWithExplicitForget() {
+        val name = identity()
+        try {
+            val first = "a".repeat(64)
+            val second = "b".repeat(64)
+            val store = SecureTokenStore(context, name, name)
+            val saved = store.savePairedSession(GatewaySession("Synthetic", "https://fixture.ts.net:4546/",
+                "id=synthetic", 1, fingerprint = first, routeMode = PhoneRouteMode.TAILSCALE_ONLY,
+                routePolicy = ComputerRoutePolicy(1, true, true, "auto")))
+            assertEquals(saved, SecureTokenStore(context, name, name).session())
+            assertEquals(PhoneRouteMode.FOLLOW, store.routeModeFor(second))
+            store.savePairedSession(saved.copy(fingerprint = second, routeMode = PhoneRouteMode.LAN_ONLY))
+            assertEquals(PhoneRouteMode.TAILSCALE_ONLY, store.routeModeFor(first))
+            store.clearSession()
+            assertEquals(PhoneRouteMode.LAN_ONLY, store.routeModeFor(second))
+            store.clearSession(forgetPairing = true)
+            assertEquals(PhoneRouteMode.FOLLOW, store.routeModeFor(second))
+            assertEquals(PhoneRouteMode.FOLLOW, store.routeModeFor(first))
+        } finally { cleanup(name) }
+    }
+
     @Test fun copiedCiphertextWithoutItsHardwareKeyRecoversAndCanPairAgain() {
         val old = identity(); val restored = identity()
         try {

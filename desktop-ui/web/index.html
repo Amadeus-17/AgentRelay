@@ -1,0 +1,358 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <base href="$FLUTTER_BASE_HREF">
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta http-equiv="X-UA-Compatible" content="IE=edge">
+  <meta name="description" content="AgentRelay 桌面工作台 (DSH Go Flutter Desktop UI 适配版)">
+  <meta name="color-scheme" content="light dark">
+  <title>AgentRelay 工作台</title>
+  <script src="composer-images.js"></script>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%234B67B4'/%3E%3Cpath d='M9.5 21L16.5 13.5L23 11' stroke='white' stroke-width='3' stroke-linecap='round' fill='none'/%3E%3Ccircle cx='9.5' cy='21' r='3' fill='white'/%3E%3Ccircle cx='23' cy='11' r='3.3' fill='white'/%3E%3C/svg%3E">
+  <link rel="manifest" href="manifest.json">
+  <style>
+    :root {
+      color-scheme: light dark;
+    }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: linear-gradient(180deg, #EBF1FE 0%, #F6F7FC 100%);
+      font-family: "Microsoft YaHei UI", "Segoe UI", "PingFang SC", "Noto Sans CJK SC", system-ui, -apple-system, sans-serif;
+    }
+    @media (prefers-color-scheme: dark) {
+      html, body {
+        background: linear-gradient(180deg, #1D222C 0%, #1B1C23 100%);
+      }
+    }
+    #ar-boot-shell {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      pointer-events: none;
+      transition: opacity 180ms ease;
+    }
+    #ar-boot-card {
+      padding: 16px 22px;
+      border-radius: 14px;
+      background: rgba(255, 255, 255, 0.72);
+      border: 1px solid rgba(11, 21, 45, 0.08);
+      color: #1E232E;
+      font-size: 13px;
+      letter-spacing: 0.2px;
+      box-shadow: 0 8px 24px rgba(11, 21, 45, 0.06);
+    }
+    @media (prefers-color-scheme: dark) {
+      #ar-boot-card {
+        background: rgba(41, 46, 57, 0.78);
+        border-color: rgba(255, 255, 255, 0.09);
+        color: #E6E9F0;
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.3);
+      }
+    }
+  </style>
+  <script>
+    // Offline-only UI marker so WebView2 host diagnostics and Playwright checks
+    // can unambiguously verify that the adapted DSH Go Flutter Web bundle loaded.
+    window.__AGENTRELAY_UI_ENGINE__ = 'flutter-dsh';
+    window.__AGENTRELAY_UI_UPSTREAM__ = {
+      repo: 'https://github.com/ccch1mneyyy/dsh-Go',
+      commit: '8d197d8a9f0f77bdcaf953cc5c05e514425a1032',
+      license: 'GNU AGPL-3.0'
+    };
+
+    // Lightweight JS helper for Dart js_interop to talk with WebView2 host bridge
+    // and standalone HTTP/SSE preview mode without deprecated dart:html.
+    (function () {
+      var pending = Object.create(null);
+      var pushListeners = [];
+      var nextSeq = 1;
+      var sseAbort = null;
+      var sseTimer = null;
+      var sseActive = true;
+      var hasWebView = !!(window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === 'function');
+
+      function extractTokenFromHashAndScrub() {
+        try {
+          var hash = window.location.hash || '';
+          if (hash.length < 2) return '';
+          var params = new URLSearchParams(hash.slice(1));
+          var token = (params.get('token') || '').trim();
+          if (!token) return '';
+          params.delete('token');
+          var nextHash = params.toString();
+          var clean = window.location.pathname + window.location.search + (nextHash ? '#' + nextHash : '');
+          try {
+            window.history.replaceState(null, '', clean);
+          } catch (_) {}
+          return token;
+        } catch (_) {
+          return '';
+        }
+      }
+
+      var runtimeCfg = window.__AGENTRELAY_WORKBENCH_CONFIG__ || {};
+      var apiBase = String(runtimeCfg.apiBase || '/api/desktop-workbench').replace(/\/$/, '');
+      var mockApiBase = String(runtimeCfg.mockApiBase || '/api/desktop-workbench-mock').replace(/\/$/, '');
+      var token = String(runtimeCfg.token || '').trim() || extractTokenFromHashAndScrub();
+
+      function emitPush(evt) {
+        var json = typeof evt === 'string' ? evt : JSON.stringify(evt);
+        for (var i = 0; i < pushListeners.length; i++) {
+          try {
+            pushListeners[i](json);
+          } catch (_) {}
+        }
+      }
+
+      if (hasWebView) {
+        window.chrome.webview.addEventListener('message', function (event) {
+          var data = event ? event.data : null;
+          if (typeof data === 'string') {
+            try {
+              data = JSON.parse(data);
+            } catch (_) {
+              return;
+            }
+          }
+          if (!data || typeof data !== 'object') return;
+          if (typeof data.event === 'string') {
+            emitPush(data);
+            return;
+          }
+          if (typeof data.id === 'string' && pending[data.id]) {
+            var entry = pending[data.id];
+            delete pending[data.id];
+            if (entry.timer) clearTimeout(entry.timer);
+            entry.resolve(JSON.stringify(data));
+          }
+        });
+      }
+
+      function buildHeaders(extra) {
+        var headers = { Accept: 'application/json' };
+        if (extra) {
+          Object.keys(extra).forEach(function (k) { headers[k] = extra[k]; });
+        }
+        if (token) {
+          headers['X-AgentRelay-Desktop-Token'] = token;
+        }
+        return headers;
+      }
+
+      function httpFetchJson(url, init) {
+        var opts = Object.assign({ credentials: 'same-origin' }, init || {});
+        opts.headers = buildHeaders(init && init.headers ? init.headers : null);
+        return fetch(url, opts).then(function (resp) {
+          return resp.text().then(function (text) {
+            var parsed = null;
+            if (text) {
+              try { parsed = JSON.parse(text); } catch (_) { parsed = null; }
+            }
+            if (!resp.ok) {
+              var msg = (parsed && typeof parsed === 'object' && typeof parsed.error === 'string')
+                ? parsed.error
+                : ('HTTP ' + resp.status);
+              return JSON.stringify({
+                ok: false,
+                status: resp.status,
+                error: msg,
+                data: parsed
+              });
+            }
+            return JSON.stringify({ ok: true, data: parsed });
+          });
+        }).catch(function (err) {
+          return JSON.stringify({
+            ok: false,
+            error: err && err.message ? String(err.message) : String(err)
+          });
+        });
+      }
+
+      function stopSse() {
+        if (sseTimer) { clearTimeout(sseTimer); sseTimer = null; }
+        if (sseAbort) { try { sseAbort.abort(); } catch (_) {} sseAbort = null; }
+      }
+
+      function startSse() {
+        if (hasWebView || !sseActive || sseAbort || pushListeners.length === 0) return;
+        var controller = new AbortController();
+        sseAbort = controller;
+        fetch(apiBase + '/events', {
+          method: 'GET',
+          credentials: 'same-origin',
+          headers: buildHeaders({ Accept: 'text/event-stream' }),
+          signal: controller.signal
+        }).then(function (resp) {
+          if (!resp.ok || !resp.body) throw new Error('SSE status ' + resp.status);
+          var reader = resp.body.getReader();
+          var decoder = new TextDecoder();
+          var buffer = '';
+          var currentEvent = 'message';
+          var dataLines = [];
+
+          function flush() {
+            if (dataLines.length === 0) { currentEvent = 'message'; return; }
+            var raw = dataLines.join('\n').trim();
+            var evtName = currentEvent;
+            currentEvent = 'message';
+            dataLines = [];
+            if (evtName === 'changed' || evtName === 'gateway_changed') {
+              var parsed = {};
+              if (raw) { try { parsed = JSON.parse(raw); } catch (_) { parsed = {}; } }
+              emitPush({ event: 'gateway_changed', data: parsed });
+            }
+          }
+
+          function pump() {
+            return reader.read().then(function (chunk) {
+              if (chunk.done) return;
+              buffer += decoder.decode(chunk.value, { stream: true });
+              var lines = buffer.split(/\r?\n/);
+              buffer = lines.pop() || '';
+              for (var i = 0; i < lines.length; i++) {
+                var line = lines[i];
+                if (line === '') flush();
+                else if (line.charAt(0) === ':') continue;
+                else if (line.indexOf('event:') === 0) currentEvent = line.slice(6).trim();
+                else if (line.indexOf('data:') === 0) dataLines.push(line.slice(5).replace(/^ /, ''));
+              }
+              return pump();
+            });
+          }
+          return pump();
+        }).catch(function () {
+          // Reconnect cleanly below
+        }).finally(function () {
+          if (sseAbort === controller) sseAbort = null;
+          if (sseActive && pushListeners.length > 0 && !hasWebView) {
+            sseTimer = setTimeout(function () { sseTimer = null; startSse(); }, 3000);
+          }
+        });
+      }
+
+      document.addEventListener('visibilitychange', function () {
+        emitPush({ event: 'visibility_changed', data: { visible: !document.hidden } });
+      });
+
+      // Prevent Chromium / WebView2 from swallowing desktop workbench Ctrl shortcuts
+      // (Ctrl+B, Ctrl+K, Ctrl+R, Ctrl+1..3, Ctrl+/) while letting Flutter still receive them.
+      window.addEventListener('keydown', function (e) {
+        if (!e || !e.ctrlKey || e.altKey || e.metaKey || e.shiftKey) return;
+        var k = String(e.key || '').toLowerCase();
+        if (k === 'b' || k === 'k' || k === 'r' || k === '1' || k === '2' || k === '3' || k === '/') {
+          e.preventDefault();
+        }
+      }, true);
+
+      window.__agentRelayNativeBridge = {
+        getMode: function () { return hasWebView ? 'webview2' : 'http'; },
+        getApiBase: function () { return apiBase; },
+        getMockApiBase: function () { return mockApiBase; },
+        isDocumentHidden: function () { return !!document.hidden; },
+        callWebView: function (action, payloadJson, timeoutMs) {
+          return new Promise(function (resolve) {
+            if (!hasWebView) {
+              resolve(JSON.stringify({ ok: false, code: 'no_webview', error: '当前不在 WebView2 宿主中' }));
+              return;
+            }
+            var id = 'wb_fl_' + Date.now() + '_' + (nextSeq++);
+            var payload = {};
+            if (payloadJson) {
+              try { payload = JSON.parse(payloadJson); } catch (_) { payload = {}; }
+            }
+            var timer = null;
+            if (timeoutMs > 0) {
+              timer = setTimeout(function () {
+                if (pending[id]) {
+                  delete pending[id];
+                  resolve(JSON.stringify({ ok: false, code: 'timeout', error: '宿主请求超时 (' + action + ')' }));
+                }
+              }, timeoutMs);
+            }
+            pending[id] = { resolve: resolve, timer: timer };
+            try {
+              window.chrome.webview.postMessage({ id: id, action: action, payload: payload });
+            } catch (err) {
+              delete pending[id];
+              if (timer) clearTimeout(timer);
+              resolve(JSON.stringify({ ok: false, error: err && err.message ? String(err.message) : String(err) }));
+            }
+          });
+        },
+        httpGet: function (url) {
+          return httpFetchJson(url, { method: 'GET' });
+        },
+        httpPost: function (url, bodyJson) {
+          return httpFetchJson(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: bodyJson || '{}'
+          });
+        },
+        subscribePush: function (cb) {
+          pushListeners.push(cb);
+          if (!hasWebView && pushListeners.length === 1 && sseActive) startSse();
+        },
+        unsubscribeAll: function () {
+          pushListeners = [];
+          stopSse();
+        },
+        setStreamActive: function (active) {
+          sseActive = !!active;
+          if (!sseActive) stopSse();
+          else if (!hasWebView && pushListeners.length > 0) startSse();
+        },
+        copyClipboard: function (text) {
+          if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+            return navigator.clipboard.writeText(text).then(function () {
+              return JSON.stringify({ ok: true, message: '已复制到剪贴板' });
+            }).catch(function () {
+              return JSON.stringify({ ok: false, error: '浏览器剪贴板不可用' });
+            });
+          }
+          return Promise.resolve(JSON.stringify({ ok: false, error: '浏览器剪贴板不可用' }));
+        },
+        openWindow: function (url) {
+          try {
+            window.open(url, '_blank', 'noopener,noreferrer');
+            return true;
+          } catch (_) {
+            return false;
+          }
+        },
+        readStorage: function (key) {
+          try { return window.localStorage.getItem(key) || ''; } catch (_) { return ''; }
+        },
+        writeStorage: function (key, value) {
+          try { window.localStorage.setItem(key, value); } catch (_) {}
+        },
+        dismissBootShell: function () {
+          var el = document.getElementById('ar-boot-shell');
+          if (!el) return;
+          el.style.opacity = '0';
+          setTimeout(function () { if (el.parentNode) el.parentNode.removeChild(el); }, 200);
+        },
+        updateUiState: function (jsonStr) {
+          try {
+            window.__AGENTRELAY_UI_STATE__ = JSON.parse(jsonStr);
+          } catch (_) {}
+        }
+      };
+    })();
+  </script>
+</head>
+<body>
+  <div id="ar-boot-shell" aria-live="polite">
+    <div id="ar-boot-card">正在启动 AgentRelay 工作台…</div>
+  </div>
+  <script src="flutter_bootstrap.js" async></script>
+</body>
+</html>

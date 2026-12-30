@@ -1,6 +1,30 @@
-import { describe, expect, it, vi } from 'vitest';
-import { discoverDesktopDebugPorts, discoverMacosDesktopDebugPorts, discoverWindowsDesktopDebugPorts,
-  parseMacosDesktopDiscovery, parseWindowsDesktopDebugPorts, parseWindowsDesktopDiscovery } from './desktop-debug-port.js';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  discoverDesktopDebugPorts,
+  discoverMacosDesktopDebugPorts,
+  discoverWindowsDesktopDebugPorts,
+  parseMacosDesktopDiscovery,
+  parseWindowsDesktopDebugPorts,
+  parseWindowsDesktopDiscovery,
+  readManualCodexBinding,
+  validateManualCodexExecutablePath,
+} from './desktop-debug-port.js';
+
+const tempDirs: string[] = [];
+function makeTempDir(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentrelay-debugport-'));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 const environment = {
   ProgramFiles: 'C:\\Program Files',
@@ -62,6 +86,170 @@ describe('Windows Desktop debug-port discovery', () => {
       'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
       expect.arrayContaining(['-NoProfile', '-NonInteractive', '-Command'])
     );
+  });
+
+  it('accepts and prioritizes a verified manually bound Codex Desktop in a custom directory (including spaces & Chinese chars)', async () => {
+    const dataDir = makeTempDir();
+    const customExe = 'D:\\自定义 目录\\Codex App\\ChatGPT.exe';
+    fs.writeFileSync(path.join(dataDir, 'desktop-bindings.json'), JSON.stringify({
+      version: 1,
+      codex: {
+        mode: 'manual',
+        kind: 'exe',
+        executablePath: customExe,
+      },
+    }), 'utf8');
+
+    expect(readManualCodexBinding(dataDir)).toEqual({ kind: 'exe', executablePath: customExe });
+
+    const output = JSON.stringify([
+      {
+        ProcessId: 10,
+        ExecutablePath: executable,
+        CommandLine: `"${executable}" --remote-debugging-port=4952`,
+        CreationDate: '2026-12-29T11:00:00Z',
+        BoundVerified: false,
+      },
+      {
+        ProcessId: 20,
+        ExecutablePath: customExe,
+        CommandLine: `"${customExe}" --remote-debugging-port=5123`,
+        CreationDate: '2026-12-29T10:00:00Z',
+        BoundVerified: true,
+        IsReparsePoint: false,
+        SignatureStatus: 'Valid',
+        SignerSubject: 'CN="OpenAI OpCo, LLC", O="OpenAI OpCo, LLC", L=San Francisco, S=California, C=US',
+        ProductName: 'Codex',
+      },
+    ]);
+
+    const execute = vi.fn(async (_file: string, args: string[]) => {
+      // Ensure bound path is base64-encoded (no raw string interpolation) and checks Authenticode + ReparsePoint + ProductName
+      const command = args[args.length - 1] ?? '';
+      expect(command).toContain('FromBase64String');
+      expect(command).toContain('Get-AuthenticodeSignature');
+      expect(command).toContain('ReparsePoint');
+      expect(command).toContain('ProductName');
+      expect(command).not.toContain(customExe);
+      return output;
+    });
+
+    // Verified bound custom process takes priority even if older than default WindowsApps process!
+    expect(await discoverWindowsDesktopDebugPorts({ platform: 'win32', environment, dataDir, execute }))
+      .toEqual([5123, 4952]);
+  });
+
+  it('rejects unsigned, untrusted-publisher, reparse-point, CLI-binary, and UNC custom bound paths', async () => {
+    const dataDir = makeTempDir();
+    const customExe = 'D:\\Apps\\Codex\\ChatGPT.exe';
+    fs.writeFileSync(path.join(dataDir, 'desktop-bindings.json'), JSON.stringify({
+      version: 1,
+      codex: { mode: 'manual', kind: 'exe', executablePath: customExe },
+    }), 'utf8');
+
+    const boundTarget = readManualCodexBinding(dataDir)!;
+
+    // 1. Unsigned
+    expect(parseWindowsDesktopDebugPorts([{
+      ExecutablePath: customExe,
+      CommandLine: `"${customExe}" --remote-debugging-port=5001`,
+      BoundVerified: false,
+      IsReparsePoint: false,
+      SignatureStatus: 'NotSigned',
+      SignerSubject: '',
+      ProductName: 'Codex',
+    }], environment, boundTarget)).toEqual([]);
+
+    // 2. Spoofed / untrusted publisher (even if BoundVerified were somehow true)
+    expect(parseWindowsDesktopDebugPorts([{
+      ExecutablePath: customExe,
+      CommandLine: `"${customExe}" --remote-debugging-port=5002`,
+      BoundVerified: true,
+      IsReparsePoint: false,
+      SignatureStatus: 'Valid',
+      SignerSubject: 'CN=Evil Corp, OU=OpenAI, C=US',
+      ProductName: 'Codex',
+    }], environment, boundTarget)).toEqual([]);
+
+    // 3. Reparse point / symlink
+    expect(parseWindowsDesktopDebugPorts([{
+      ExecutablePath: customExe,
+      CommandLine: `"${customExe}" --remote-debugging-port=5003`,
+      BoundVerified: true,
+      IsReparsePoint: true,
+      SignatureStatus: 'Valid',
+      SignerSubject: 'CN="OpenAI, L.L.C.", O="OpenAI, L.L.C."',
+      ProductName: 'Codex',
+    }], environment, boundTarget)).toEqual([]);
+
+    // 4. CLI binary (missing Desktop ProductName or marked CLI)
+    expect(parseWindowsDesktopDebugPorts([{
+      ExecutablePath: customExe,
+      CommandLine: `"${customExe}" --remote-debugging-port=5004`,
+      BoundVerified: true,
+      IsReparsePoint: false,
+      SignatureStatus: 'Valid',
+      SignerSubject: 'CN="OpenAI OpCo, LLC", O="OpenAI OpCo, LLC"',
+      ProductName: '',
+    }, {
+      ExecutablePath: customExe,
+      CommandLine: `"${customExe}" --remote-debugging-port=5005`,
+      BoundVerified: true,
+      IsReparsePoint: false,
+      SignatureStatus: 'Valid',
+      SignerSubject: 'CN="OpenAI OpCo, LLC", O="OpenAI OpCo, LLC"',
+      ProductName: 'Codex CLI',
+    }], environment, boundTarget)).toEqual([]);
+
+    // 5. Rejects resources\codex.exe CLI path, UNC path, relative path, and shell metacharacters upfront
+    expect(validateManualCodexExecutablePath('D:\\Apps\\Codex\\resources\\codex.exe')).toBeUndefined();
+    expect(validateManualCodexExecutablePath('\\\\server\\share\\ChatGPT.exe')).toBeUndefined();
+    expect(validateManualCodexExecutablePath('relative\\ChatGPT.exe')).toBeUndefined();
+    expect(validateManualCodexExecutablePath('D:\\Apps\\Codex\\ChatGPT.exe; calc.exe')).toBeUndefined();
+    expect(validateManualCodexExecutablePath('D:\\Apps\\Codex\\NotCodex.exe')).toBeUndefined();
+    expect(validateManualCodexExecutablePath('D:\\Apps\\Codex\\ChatGPT.exe')).toBe('D:\\Apps\\Codex\\ChatGPT.exe');
+
+    // 6. Default roots also reject resources\codex.exe CLI!
+    const storeCli = 'C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1103.4239.0_x64__2p2nqsd0c76g0\\app\\resources\\codex.exe';
+    expect(parseWindowsDesktopDebugPorts([{
+      ExecutablePath: storeCli,
+      CommandLine: `"${storeCli}" --remote-debugging-port=5006`,
+    }], environment)).toEqual([]);
+  });
+
+  it('prioritizes bound Store AppX package and leaves default roots unchanged when mode is auto', () => {
+    const dataDir = makeTempDir();
+    fs.writeFileSync(path.join(dataDir, 'desktop-bindings.json'), JSON.stringify({
+      version: 1,
+      codex: {
+        mode: 'manual',
+        kind: 'appx',
+        packageFamilyName: 'OpenAI.Codex_2p2nqsd0c76g0',
+      },
+    }), 'utf8');
+    const boundAppx = readManualCodexBinding(dataDir);
+    expect(boundAppx).toEqual({ kind: 'appx', packageFamilyName: 'OpenAI.Codex_2p2nqsd0c76g0' });
+
+    const standalone = 'C:\\Users\\Example\\AppData\\Local\\Programs\\Codex\\ChatGPT.exe';
+    expect(parseWindowsDesktopDebugPorts([
+      {
+        ExecutablePath: standalone,
+        CommandLine: `"${standalone}" --remote-debugging-port=6100`,
+        CreationDate: '2026-12-29T12:00:00Z',
+      },
+      {
+        ExecutablePath: executable,
+        CommandLine: `"${executable}" --remote-debugging-port=4952`,
+        CreationDate: '2026-12-29T11:00:00Z',
+      },
+    ], environment, boundAppx)).toEqual([4952, 6100]);
+
+    // Auto mode ignores executablePath and keeps default newest-first behavior
+    fs.writeFileSync(path.join(dataDir, 'desktop-bindings.json'), JSON.stringify({
+      version: 1,
+      codex: { mode: 'auto', kind: 'exe', executablePath: 'D:\\Apps\\Codex\\ChatGPT.exe' },
+    }), 'utf8');
+    expect(readManualCodexBinding(dataDir)).toBeUndefined();
   });
 });
 

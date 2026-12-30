@@ -1,0 +1,9 @@
+# Local Dart/Flutter build caches only — keep pubspec.lock, LICENSE,
+# THIRD_PARTY_NOTICES.md, UPSTREAM-ATTRIBUTION.md, and all source/assets tracked.
+.dart_tool/
+build/
+.flutter-plugins
+.flutter-plugins-dependencies
+.packages
+.pub/
+.pub-cache/

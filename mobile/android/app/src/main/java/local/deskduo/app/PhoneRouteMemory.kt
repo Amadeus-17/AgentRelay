@@ -41,7 +41,8 @@ internal fun orderPhoneRoutes(
     onCellular: Boolean = false,
     isOnLocalSubnet: (String) -> Boolean,
 ): List<GatewaySession> {
-    val unique = candidates.distinctBy(::phoneRouteKey)
+    val unique = candidates.filter { it.allowsRoute(it.lanRoute != null) &&
+        !(onCellular && it.routeMode == PhoneRouteMode.LAN_ONLY) }.distinctBy(::phoneRouteKey)
     val avoidKey = avoid?.let(::phoneRouteKey)
     if (onCellular && unique.any { it.lanRoute == null }) {
         val tailnetOnly = unique.filter { it.lanRoute == null }
@@ -59,7 +60,11 @@ internal fun orderPhoneRoutes(
         .thenByDescending { it.useFallback })
     // A remembered address is a hint inside its route class. An unrelated Wi-Fi
     // with the same private numbering can never authenticate without the paired cert.
-    return sortedLan.take(1) + sortedTailnet + sortedLan.drop(1) + other + deferred
+    return when (unique.firstOrNull()?.preferredRoute) {
+        "tailscale" -> sortedTailnet + sortedLan + other + deferred
+        "lan" -> (sortedLan + other).let { it.take(1) + sortedTailnet + it.drop(1) + deferred }
+        else -> sortedLan.take(1) + sortedTailnet + sortedLan.drop(1) + other + deferred
+    }
 }
 
 internal fun directTailnetRoute(ordered: List<GatewaySession>): GatewaySession? =
@@ -74,6 +79,9 @@ internal fun directRememberedRoute(
 ): GatewaySession? {
     if (remembered == null) return null
     val candidate = ordered.firstOrNull { phoneRouteKey(it) == remembered } ?: return null
+    if (!candidate.allowsRoute(candidate.lanRoute != null) ||
+        candidate.preferredRoute == "tailscale" && candidate.lanRoute != null && ordered.any { it.lanRoute == null }
+    ) return null
     return when {
         networkKey == CELLULAR_NETWORK_KEY -> candidate.takeIf { it.lanRoute == null }
         candidate.lanRoute != null && isOnLocalSubnet(candidate.lanRoute) -> candidate

@@ -1,0 +1,9 @@
+{
+  "name": "AgentRelay 工作台",
+  "short_name": "AgentRelay",
+  "start_url": ".",
+  "display": "standalone",
+  "background_color": "#F0F4FD",
+  "theme_color": "#4B67B4",
+  "description": "AgentRelay Desktop Workbench UI (adapted from DSH Go Flutter Desktop UI)"
+}

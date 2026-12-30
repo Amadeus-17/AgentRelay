@@ -4,6 +4,7 @@ import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import org.json.JSONObject
+import java.io.IOException
 import java.security.MessageDigest
 import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
@@ -70,6 +71,7 @@ internal fun readPhoneRoutes(payload: JSONObject, saved: GatewaySession? = null,
     val origin = saved?.origin ?: tailnet ?: lan.firstOrNull() ?: error("Missing phone address")
     val identity = saved?.let(::displayedGateway) ?: primary?.toString() ?: origin
     val previousTailnet = saved?.tailnetOrigin
+    val policy = ComputerRoutePolicy.from(payload)
     return (saved ?: GatewaySession(name, origin, "", 0)).copy(
         identityOrigin = identity,
         tailnetOrigin = tailnet ?: saved?.tailnetOrigin,
@@ -77,8 +79,10 @@ internal fun readPhoneRoutes(payload: JSONObject, saved: GatewaySession? = null,
         useFallback = if (tailnet != null && (tailnet != previousTailnet || numeric == null)) {
             isTailnetIp(primary.host)
         } else saved?.useFallback ?: false,
-        lanUrls = lan,
+        // Keep last known disabled listeners only for a future pinned policy refresh.
+        lanUrls = if (policy?.lanEnabled == false && lan.isEmpty()) saved?.lanUrls.orEmpty() else lan,
         fingerprint = pin,
+        routePolicy = policy,
     )
 }
 
@@ -99,12 +103,24 @@ internal fun phoneCandidates(session: GatewaySession): List<GatewaySession> {
         session.fallbackIp == null -> listOf(tailnet.copy(useFallback = false))
         else -> listOf(tailnet.copy(useFallback = true), tailnet.copy(useFallback = false))
     }
-    return lan + tails
+    return (lan + tails).filter { session.allowsRoute(it.lanRoute != null) }
 }
+
+/** When the PC switched listeners while we were offline, use the old address
+ * only to request updated policy, never to probe auth or send business data. */
+internal fun policyRefreshCandidates(session: GatewaySession): List<GatewaySession> =
+    if (session.routePolicy == null) emptyList() else phoneCandidates(session.copy(routePolicy = null))
+        .filterNot { session.allowsRoute(it.lanRoute != null) }
+        .map { it.copy(routePolicy = session.routePolicy) }
 
 internal class LanCertificateMismatch : CertificateException("AgentRelay certificate fingerprint changed")
 
-internal class PhoneNetwork(private val client: OkHttpClient) {
+internal class PhoneNetwork(
+    private val client: OkHttpClient,
+    private val denied: ((GatewaySession, String) -> Unit)? = null,
+    private val localNetworkAvailable: () -> Boolean = { true },
+    private val currentSession: (() -> GatewaySession?)? = null,
+) {
     private data class Pin(val host: String, val fingerprint: String)
     private data class RouteKey(
         val host: String,
@@ -115,6 +131,7 @@ internal class PhoneNetwork(private val client: OkHttpClient) {
         val readOnly: Boolean,
         val probe: Boolean,
         val budgetMs: Long?,
+        val policyOnly: Boolean,
     )
 
     private val lanClients = linkedMapOf<Pin, OkHttpClient>()
@@ -125,16 +142,20 @@ internal class PhoneNetwork(private val client: OkHttpClient) {
         probe: Boolean = false,
         budgetMs: Long? = null,
         readOnly: Boolean = false,
+        policyOnly: Boolean = false,
     ): OkHttpClient {
         val origin = gatewayEndpoint(session)
         val fingerprint = session.fingerprint
         require(origin.isHttps && fingerprint != null && sha256.matches(fingerprint))
         val isLan = session.lanRoute != null
         if (isLan) require(isPrivateIp(origin.host))
+        if (!session.routeMode.allows(isLan) || (!policyOnly && !session.allowsRoute(isLan))) {
+            throw IOException("Route disabled")
+        }
         val fallback = if (isLan) null else session.fallbackIp?.takeIf(::isTailnetIp)
         val useFallback = if (isLan) false else session.useFallback
         val effectiveBudget = if (probe) (budgetMs ?: if (isLan) 1500L else 40_000L) else null
-        val key = RouteKey(origin.host, fingerprint, isLan, fallback, useFallback, readOnly, probe, effectiveBudget)
+        val key = RouteKey(origin.host, fingerprint, isLan, fallback, useFallback, readOnly, probe, effectiveBudget, policyOnly)
         routeClients.remove(key)?.let { cached ->
             routeClients[key] = cached
             return cached
@@ -142,13 +163,42 @@ internal class PhoneNetwork(private val client: OkHttpClient) {
         val tls = pinned(Pin(origin.host, fingerprint))
         val base = if (isLan) tls else tailnetNetwork(tls, session)
         val needsRetry = readOnly && !base.retryOnConnectionFailure
-        val built = if (!isLan && !needsRetry && effectiveBudget == null) {
+        val built = if (!isLan && !needsRetry && effectiveBudget == null && currentSession == null && !policyOnly) {
             base
         } else {
             base.newBuilder().apply {
                 if (isLan) connectTimeout(1500, TimeUnit.MILLISECONDS)
                 if (needsRetry) retryOnConnectionFailure(true)
                 if (effectiveBudget != null) callTimeout(effectiveBudget, TimeUnit.MILLISECONDS)
+                // Also gate requests queued before a settings change. A cached client
+                // can outlive its original socket, including media and background reads.
+                if (currentSession != null || policyOnly) addInterceptor { chain ->
+                    val request = chain.request()
+                    if (!request.url.isHttps || request.url.host != origin.host) throw IOException("Route changed")
+                    if (policyOnly && (request.method != "GET" || request.url.encodedPath != "/api/app/routes" ||
+                            request.url.query != null)) throw IOException("Only route synchronization permitted")
+                    val active = try { currentSession?.invoke() } catch (failure: Exception) {
+                        throw IOException("Cannot verify current route", failure)
+                    }
+                    val pairing = request.header("Cookie") == null &&
+                        (request.url.encodedPath == "/health" || request.url.encodedPath == "/api/app/pair")
+                    if (currentSession != null && !pairing && active?.fingerprint != fingerprint) {
+                        throw IOException("Pairing changed")
+                    }
+                    // A fresh QR may carry a newer PC policy than the saved session.
+                    // It still cannot change this phone's explicit per-device limits.
+                    if (active != null && active.fingerprint == fingerprint &&
+                        (!active.routeMode.allows(isLan) || (!pairing && !policyOnly && !active.allowsRoute(isLan)))
+                    ) throw IOException("Route disabled")
+                    if (isLan && active?.fingerprint == fingerprint && active.routeMode == PhoneRouteMode.LAN_ONLY &&
+                        !runCatching(localNetworkAvailable).getOrDefault(false)
+                    ) throw IOException("Local network unavailable")
+                    chain.proceed(request).also { response ->
+                        if (!pairing && active != null && denied != null) {
+                            phoneAccessNotice(response)?.let { denied.invoke(active, it) }
+                        }
+                    }
+                }
             }.build()
         }
         if (routeClients.size >= MAX_ROUTE_CACHE) routeClients.remove(routeClients.keys.first())

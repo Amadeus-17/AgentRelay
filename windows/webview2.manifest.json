@@ -1,0 +1,41 @@
+{
+  "packageId": "Microsoft.Web.WebView2",
+  "version": "1.0.2903.40",
+  "license": {
+    "name": "Microsoft WebView2 SDK License",
+    "url": "https://www.nuget.org/packages/Microsoft.Web.WebView2/1.0.2903.40/license",
+    "bundledNoticeFiles": [
+      "WebView2-LICENSE.txt",
+      "WebView2-NOTICE.txt"
+    ]
+  },
+  "nugetUrl": "https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/1.0.2903.40/microsoft.web.webview2.1.0.2903.40.nupkg",
+  "runtimeDownloadUrl": "https://developer.microsoft.com/en-us/microsoft-edge/webview2/",
+  "files": {
+    "coreDll": {
+      "relativePath": "lib\\net462\\Microsoft.Web.WebView2.Core.dll",
+      "stageFileName": "Microsoft.Web.WebView2.Core.dll",
+      "sha256": "88A3B62F45225A811CDB85DF6DFD95C2BFF9A0E43E3B04F813B125EACA56CC9F"
+    },
+    "winFormsDll": {
+      "relativePath": "lib\\net462\\Microsoft.Web.WebView2.WinForms.dll",
+      "stageFileName": "Microsoft.Web.WebView2.WinForms.dll",
+      "sha256": "29FC954C3FDE1749817D158F3DD5EBE9EFD3B3CE9708D86092FB1E9F023A1CB0"
+    },
+    "loaderDll": {
+      "relativePath": "runtimes\\win-x64\\native\\WebView2Loader.dll",
+      "stageFileName": "WebView2Loader.dll",
+      "sha256": "462B36FD1BE6CA9F7563466A89E57C41EF4A4DEF3E0A84FA885D203AEA4A3AAF"
+    },
+    "licenseFile": {
+      "relativePath": "LICENSE.txt",
+      "stageFileName": "WebView2-LICENSE.txt",
+      "sha256": "0AF8F1B807512AAE39C2AC1AA4D0CAE65CABECB6FD554B8439A5162A0D6ECA55"
+    },
+    "noticeFile": {
+      "relativePath": "NOTICE.txt",
+      "stageFileName": "WebView2-NOTICE.txt",
+      "sha256": "106423785C5B7EBA0A8E61D1837F2132E9C828E20AD530F565D981C1DF60DD90"
+    }
+  }
+}

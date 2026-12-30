@@ -5,10 +5,23 @@ import { EventEmitter } from 'node:events';
 import { expect, it, vi } from 'vitest';
 
 const fixture = vi.hoisted(() => ({
+  discoveryStarts: 0,
+  discoveryStops: 0,
   address: '10.20.1.20',
   opened: [] as string[],
   closed: [] as string[],
   servers: [] as Array<EventEmitter & { keepAliveTimeout?: number; headersTimeout?: number }>,
+}));
+vi.mock('./lan-discovery.js', () => ({
+  createLanDiscovery() {
+    fixture.discoveryStarts++;
+    let active = true;
+    return {
+      update() {},
+      active: () => active,
+      close() { if (active) fixture.discoveryStops++; active = false; },
+    };
+  },
 }));
 
 vi.mock('node:os', async importOriginal => ({
@@ -41,6 +54,38 @@ vi.mock('node:https', () => ({
 }));
 
 import { generatePhoneLanIdentity, phoneLan } from './phone-lan.js';
+
+it('switches discovery without closing LAN HTTPS and only closes links on listener shutdown', async () => {
+  fixture.address = '10.20.1.29';
+  fixture.opened.length = fixture.closed.length = fixture.servers.length = 0;
+  fixture.discoveryStarts = fixture.discoveryStops = 0;
+  const data = await mkdtemp(path.join(tmpdir(), 'agentrelay-discovery-'));
+  const identity = await generatePhoneLanIdentity(data);
+  const listener = phoneLan(4547, Promise.resolve(identity), () => {}, () => {}, false);
+  try {
+    await vi.waitFor(() => expect(listener.status().lanUrls).toHaveLength(1));
+    const socket = Object.assign(new EventEmitter(), { remoteAddress: '10.20.1.30',
+      destroy: vi.fn(), setKeepAlive: vi.fn(), setNoDelay: vi.fn() });
+    fixture.servers[0]!.emit('connection', socket);
+    expect(listener.discoveryActive()).toBe(false);
+    expect(fixture.discoveryStarts).toBe(0);
+    listener.setDiscoveryEnabled(true);
+    listener.setDiscoveryEnabled(true);
+    expect(listener.discoveryActive()).toBe(true);
+    expect(fixture.discoveryStarts).toBe(1);
+    listener.setDiscoveryEnabled(false);
+    expect(fixture.discoveryStops).toBe(1);
+    expect(listener.discoveryActive()).toBe(false);
+    expect(fixture.closed).toEqual([]);
+    expect(socket.destroy).not.toHaveBeenCalled();
+    listener.close();
+    expect(socket.destroy).toHaveBeenCalledOnce();
+    expect(listener.status().lanUrls).toEqual([]);
+  } finally {
+    listener.close();
+    await rm(data, { recursive: true, force: true });
+  }
+});
 
 it('retires the previous LAN listener and advertises a renewed DHCP address on the same certificate', async () => {
   fixture.address = '10.20.1.20';

@@ -5,6 +5,7 @@ import { EventJournal, isBackgroundSuppressed } from './event-journal.js';
 import { EphemeralChats } from './ephemeral-chats.js';
 import { QuestionTracker } from './question-tracker.js';
 import { SessionConnections } from './session-connections.js';
+import { appKeyForDevice, listDeviceSessions, registeredAppKey, registerSession, revokeDeviceSession, sessionId } from './session-store.js';
 import type { ClientMessage, ServerMessage } from '../shared/protocol.js';
 import type { RemotePeer } from './http-connections.js';
 import { ActionLedger } from './action-ledger.js';
@@ -19,7 +20,8 @@ afterEach(async () => {
   sessions.splice(0).forEach(session => session.dispose());
   for (const directory of directories.splice(0)) await fs.rm(directory, { recursive: true, force: true });
 });
-function fixture(actionLedger?: ActionLedger, desktopStatus: 'ready' | 'offline' = 'ready') {
+function fixture(actionLedger?: ActionLedger, desktopStatus: 'ready' | 'offline' = 'ready',
+  deviceAccess?: (appKey: string) => 'full' | 'readonly' | 'paused') {
   const ensureStarted = vi.fn(async () => {});
   const native = vi.fn(async (_method: string, _params: unknown): Promise<unknown> => ({}));
   const sessionConnections = new SessionConnections();
@@ -33,6 +35,7 @@ function fixture(actionLedger?: ActionLedger, desktopStatus: 'ready' | 'offline'
     codexBridge: { getBinary: () => 'synthetic', getStatus: () => desktopStatus, ensureStarted,
       getPendingServerRequests: () => pendingRequests, respondToServerRequest },
     eventJournal, questionTracker: new QuestionTracker(), metadataReader,
+    ...(deviceAccess ? { deviceAccess } : {}),
     workspaceSnapshots: { action: vi.fn() }, ephemeralChats,
     pushNotifications: { watch: vi.fn() }, queueDispatcher: { track: vi.fn() }, sessionConnections,
     ...(actionLedger ? { actionLedger } : {})
@@ -46,6 +49,103 @@ function fixture(actionLedger?: ActionLedger, desktopStatus: 'ready' | 'offline'
   const send = (socket: RemotePeer, message: ClientMessage) => hub.handleClientMessage(socket, JSON.stringify(message));
   return { ...hub, ensureStarted, native, peer, send, eventJournal, ephemeralChats, pendingRequests, respondToServerRequest, metadataReader };
 }
+it('isolates handovers, counts each affected phone once, and enforces changed rights on already-open peers', async () => {
+  const a = 'a'.repeat(64), b = 'b'.repeat(64);
+  let role: 'readonly' | 'paused' | 'full' = 'full';
+  const hub = fixture(undefined, 'ready', key => key === a ? role : 'full');
+  const phone = hub.peer(), handover = hub.peer(), sibling = hub.peer(), web = hub.peer();
+  hub.connectClient(phone.socket, () => true, 'mobile', { sid:'old', appKey:a, transport:'Tailscale', remoteIp:'100.64.0.1' });
+  hub.connectClient(handover.socket, () => true, 'mobile', { sid:'renewed', appKey:a, transport:'局域网' });
+  hub.connectClient(sibling.socket, () => true, 'mobile', { sid:'sibling', appKey:b, transport:'局域网' });
+  hub.connectClient(web.socket, () => true, 'web', { sid:'web' });
+  expect(hub.affectedDevices(true, true)).toBe(2);
+  expect(hub.affectedDevices(false, true)).toBe(1);
+  expect(hub.affectedDevices(true, false)).toBe(2);
+  expect(hub.tailnetPeers()).toEqual(new Map([[a,'100.64.0.1']]));
+  role = 'readonly';
+  for (const method of ['turn/start','provider/antigravity/send','provider/claude/respond'] as const) {
+    await hub.send(phone.socket, {type:'rpc', id:method, method, params:{}});
+    expect(phone.received.at(-1)).toMatchObject({ type: 'rpc.error', error: { code: -32003 } });
+  }
+  await hub.send(handover.socket,{type:'server.request.respond',requestId:'r',result:{}});
+  expect(handover.received.at(-1)).toMatchObject({ type:'server.request.failed' });
+  expect(hub.native).not.toHaveBeenCalled();
+  expect(hub.respondToServerRequest).not.toHaveBeenCalled();
+  await hub.send(sibling.socket,{type:'server.request.respond',requestId:'s',result:{}});
+  expect(hub.respondToServerRequest).toHaveBeenCalledOnce();
+  role = 'paused';
+  hub.pauseDevice(a);
+  for (const peer of [phone, handover]) expect(peer.socket.close).toHaveBeenCalledWith(1013, 'Device paused');
+  for (const peer of [web, sibling]) expect(peer.socket.close).not.toHaveBeenCalled();
+});
+
+it('matches authorized phones across renewal, background, stale peers and revocation without reporting every device online', async () => {
+  const hub = fixture();
+  const first = hub.peer(), second = hub.peer(), browser = hub.peer(), anonymous = hub.peer();
+  const key = 'a'.repeat(64), other = 'b'.repeat(64);
+  let valid = true;
+  hub.connectClient(browser.socket, () => true, 'web', { sid: 'browser', appKey: key });
+  hub.connectClient(anonymous.socket, () => true, 'mobile');
+  expect(hub.connectedDevice(sessionId('mobile-2'), key)).toBe(false);
+  expect(hub.connectedDevice(sessionId('browser'))).toBe(true);
+  hub.connectClient(first.socket, () => valid, 'mobile', { sid: 'mobile-1', appKey: key });
+  await hub.send(first.socket, { type: 'thread.watch', threadId: null, background: true });
+  expect(hub.connectedDevice(sessionId('mobile-2'), key)).toBe(true);
+  expect(hub.connectedDevice(sessionId('mobile-1'), other)).toBe(false);
+  expect(hub.connectedDevice(sessionId('mobile-1'))).toBe(true);
+  expect(hub.connectedDevice(sessionId('unrelated'))).toBe(false);
+  hub.connectClient(second.socket, () => valid, 'mobile', { sid: 'mobile-2', appKey: key });
+  hub.disconnectClient(first.socket);
+  expect(hub.connectedDevice(sessionId('mobile-1'), key)).toBe(true);
+  expect(hub.connectedDevice(sessionId('mobile-1'))).toBe(false);
+  valid = false;
+  sessions.at(-1)!.recheck();
+  expect(hub.connectedDevice(sessionId('mobile-2'), key)).toBe(false);
+  expect(hub.getConnectionSummary()).toMatchObject({ total: 2, mobile: 1, web: 1 });
+  expect(second.socket.close).toHaveBeenCalledWith(1008, 'Authentication expired');
+  hub.disconnectClient(browser.socket);
+  expect(hub.connectedDevice(sessionId('browser'))).toBe(false);
+  const closed = { ...hub.peer().socket, readyState: 3 };
+  hub.connectClient(closed, () => true, 'mobile', { sid: 'mobile-3', appKey: key });
+  expect(hub.connectedDevice(sessionId('mobile-3'), key)).toBe(false);
+});
+
+it('reports the authenticated socket transport during handover without guessing from listener status', () => {
+  const hub=fixture(), lan=hub.peer(), tail=hub.peer(), other=hub.peer();
+  const key='a'.repeat(64), id=sessionId('mobile');
+  expect(hub.devicePresence(id,key)).toEqual({connected:false});
+  hub.connectClient(lan.socket,()=>true,'mobile',{sid:'mobile',appKey:key,transport:'局域网'});
+  hub.connectClient(other.socket,()=>true,'mobile',{sid:'other',appKey:'b'.repeat(64),transport:'Tailscale'});
+  expect(hub.devicePresence(id,key)).toEqual({connected:true,transport:'局域网'});
+  hub.connectClient(tail.socket,()=>true,'mobile',{sid:'renewed',appKey:key,transport:'Tailscale'});
+  expect(hub.devicePresence(id,key)).toEqual({connected:true,transport:'Tailscale'});
+  hub.disconnectClient(tail.socket);
+  expect(hub.devicePresence(id,key)).toEqual({connected:true,transport:'局域网'});
+  hub.disconnectClient(lan.socket);
+  expect(hub.devicePresence(id,key)).toEqual({connected:false});
+});
+
+it('keeps the same physical phone online if the visible registration has a renewed session id', async () => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'desktop-presence-'));
+  directories.push(dataDir);
+  const hub = fixture(), phone = hub.peer();
+  const appKey = 'a'.repeat(64), secondApp = 'b'.repeat(64);
+  const now = Math.floor(Date.now() / 1000);
+  for (const [sid, key] of [['first', appKey], ['renewed', appKey], ['other', secondApp]] as const) {
+    registerSession(dataDir, sid, now, now + 3600, 'generation', undefined, key);
+  }
+  const seen = (sid: string) => hub.connectedDevice(sessionId(sid), appKeyForDevice(dataDir, sessionId(sid)));
+  const isAllowed = () => listDeviceSessions(dataDir, 'generation').some(d => d.id === sessionId('first'));
+  hub.connectClient(phone.socket, isAllowed, 'mobile', {sid:'first',appKey:registeredAppKey(dataDir,'first')!});
+  expect(seen('first')).toBe(true);
+  expect(seen('renewed')).toBe(true);
+  expect(seen('other')).toBe(false);
+  revokeDeviceSession(dataDir,sessionId('first'));
+  sessions.at(-1)!.recheck();
+  expect(seen('renewed')).toBe(false);
+  expect(hub.getConnectionSummary().mobile).toBe(0);
+});
+
 it('checks an offline desktop on foreground mobile resume without holding sync or sending a user request', async () => {
   const hub = fixture(undefined, 'offline');
   const phone = hub.peer();

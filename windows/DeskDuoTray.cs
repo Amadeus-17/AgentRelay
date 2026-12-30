@@ -6,30 +6,73 @@ using System.IO;
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
 using System.Threading;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
-internal static class Program
+internal static partial class Program
 {
     private static readonly string Root = AppDomain.CurrentDomain.BaseDirectory;
+
+    [DllImport("user32.dll")]
+    private static extern bool SetProcessDPIAware();
+
+    [DllImport("user32.dll")]
+    private static extern bool SetProcessDpiAwarenessContext(IntPtr dpiContext);
+
+    private static void EnableDpiAwareness()
+    {
+        try
+        {
+            // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
+            if (SetProcessDpiAwarenessContext(new IntPtr(-4))) return;
+        }
+        catch (EntryPointNotFoundException) { }
+        catch (DllNotFoundException) { }
+        try { SetProcessDPIAware(); }
+        catch (EntryPointNotFoundException) { }
+        catch (DllNotFoundException) { }
+    }
+
+    static partial void TryRunWorkbenchPreview(string[] args, ref bool handled, ref int exitCode);
 
     [STAThread]
     private static int Main(string[] args)
     {
         if (args.Length == 1 && args[0] == "--check") return TrayManager.BundlePresent(Root) ? 0 : 2;
+        EnableDpiAwareness();
+
+        bool previewHandled = false;
+        int previewExit = 0;
+        TryRunWorkbenchPreview(args, ref previewHandled, ref previewExit);
+        if (previewHandled) return previewExit;
+
         if (TrayManager.InPackagedProcess())
         {
             MessageBox.Show("当前进程继承了 MSIX 应用身份，设置写入可能被虚拟化。请从 Windows 开始菜单或资源管理器打开 AgentRelay。", "AgentRelay", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return 2;
         }
-        var loginStart = args.Length == 1 && args[0] == "--login-start";
+        bool loginStart = false;
+        bool legacyUi = false;
+        for (int i = 0; i < args.Length; i++)
+        {
+            if (String.Equals(args[i], "--login-start", StringComparison.OrdinalIgnoreCase)) loginStart = true;
+            else if (String.Equals(args[i], "--legacy-ui", StringComparison.OrdinalIgnoreCase)) legacyUi = true;
+        }
+        var userSid = System.Security.Principal.WindowsIdentity.GetCurrent().User.Value;
+        var wakeEventName = TrayManager.WorkbenchWakeEventName(userSid);
         bool first;
-        using (var instance = new Mutex(true, @"Global\AgentRelay.WindowsTray." + System.Security.Principal.WindowsIdentity.GetCurrent().User.Value, out first))
+        using (var instance = new Mutex(true, @"Global\AgentRelay.WindowsTray." + userSid, out first))
         {
             if (!first)
             {
-                if (!loginStart && TrayManager.Probe().IsGateway) TrayManager.OpenManager();
+                if (!loginStart)
+                {
+                    if (!TrayManager.SignalWorkbenchWake(wakeEventName) && TrayManager.Probe().IsGateway)
+                        TrayManager.OpenManager();
+                }
                 return 0;
             }
             if (!TrayManager.BundlePresent(Root))
@@ -39,7 +82,8 @@ internal static class Program
             }
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
-            using (var tray = new TrayManager(Root, loginStart))
+            using (var wakeEvent = new EventWaitHandle(false, EventResetMode.AutoReset, wakeEventName))
+            using (var tray = new TrayManager(Root, loginStart, wakeEvent, legacyUi))
             {
                 Application.Run(tray);
             }
@@ -53,10 +97,13 @@ internal sealed partial class TrayManager : ApplicationContext
     private const int GatewayPort = 4545;
     private const string Origin = "http://127.0.0.1:4545";
     private readonly string root;
+    private readonly bool useLegacyUi;
     private readonly NotifyIcon icon;
     private readonly Icon brandIcon;
     private readonly System.Windows.Forms.Timer timer;
     private readonly Control dispatcher;
+    private readonly ToolStripMenuItem openWorkbench;
+    private readonly Font openWorkbenchBoldFont;
     private readonly ToolStripMenuItem status;
     private readonly ToolStripMenuItem codexStatus;
     private readonly ToolStripMenuItem antigravityStatus;
@@ -68,6 +115,8 @@ internal sealed partial class TrayManager : ApplicationContext
     private readonly ToolStripMenuItem start;
     private readonly ToolStripMenuItem stop;
     private readonly ToolStripMenuItem exit;
+    private RegisteredWaitHandle wakeRegistration;
+    private GatewayStatus lastGatewayStatus;
     private Process owned;
     private IntPtr gatewayJob;
     private static readonly object TrayLogLock = new object();
@@ -77,12 +126,142 @@ internal sealed partial class TrayManager : ApplicationContext
     private bool busy;
     private bool polling;
     private bool firstProbe = true;
+    private bool shuttingDown;
+    private bool confirmingStop;
+    private int gatewayGeneration;
+    private readonly DateTime trayStartedUtc = DateTime.UtcNow;
+    private readonly GatewayRecovery recovery = new GatewayRecovery();
 
-    internal TrayManager(string root, bool loginStart)
+    // Driven only by the tray UI thread. A failed health probe is not evidence
+    // that our process died. Only our own child exit / failed launch can arm it.
+    internal sealed class GatewayRecovery
+    {
+        private static readonly int[] BackoffSeconds = { 4, 12, 30, 60 };
+        private int attempts;
+        private DateTime? healthySince;
+        private DateTime? retryAt;
+        private bool enabled;
+        public bool Pending { get { return retryAt.HasValue; } }
+        public bool Exhausted { get { return enabled && attempts >= BackoffSeconds.Length && !Pending && failed; } }
+        private bool failed;
+
+        public void StartRequested()
+        {
+            StopRequested();
+            enabled = true;
+        }
+
+        public void StopRequested()
+        {
+            enabled = failed = false;
+            attempts = 0;
+            healthySince = retryAt = null;
+        }
+
+        public void ObserveHealth(bool healthy, DateTime now)
+        {
+            if (!enabled || !healthy) { healthySince = null; return; }
+            if (!healthySince.HasValue) healthySince = now;
+            if ((now - healthySince.Value).TotalMinutes >= 2) attempts = 0;
+        }
+
+        public void Failed(DateTime now, bool maintenance)
+        {
+            if (maintenance) { StopRequested(); return; }
+            if (!enabled || Pending) return;
+            failed = true;
+            healthySince = null;
+            if (attempts < BackoffSeconds.Length) retryAt = now.AddSeconds(BackoffSeconds[attempts]);
+        }
+
+        public bool TakeRetry(DateTime now, bool portOccupied, bool maintenance)
+        {
+            if (maintenance || portOccupied) { StopRequested(); return false; }
+            if (!enabled || !Pending || now < retryAt.Value) return false;
+            retryAt = null;
+            failed = false;
+            attempts++;
+            return true;
+        }
+
+        public string Status(DateTime now)
+        {
+            if (Exhausted) return "网关连续启动失败，已暂停自动恢复，请检查日志后手动启动";
+            if (!Pending) return null;
+            int seconds = Math.Max(0, (int)Math.Ceiling((retryAt.Value - now).TotalSeconds));
+            return String.Format("网关异常退出，约 {0} 秒后重试（{1}/{2}）", seconds, attempts + 1, BackoffSeconds.Length);
+        }
+    }
+
+    internal static bool UpgradeInProgress(string directory, int pid, DateTime startedUtc, DateTime now)
+    {
+        // A newly installed tray starts while the old updater is still waiting
+        // for readiness. Its predecessor's notice must not block the new tray.
+        try
+        {
+            foreach (var name in new[] { "gateway-restart-notice.json", ".agentrelay-stop-" + pid + ".json" })
+            {
+                var stamp = File.GetLastWriteTimeUtc(Path.Combine(directory, name));
+                if (stamp >= startedUtc && stamp <= now.AddSeconds(5) && (now - stamp).TotalMinutes < 5) return true;
+            }
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        return false;
+    }
+
+    static partial void CheckWorkbenchBundle(string folder, ref bool present);
+    partial void InitializeWorkbenchHost(ContextMenuStrip menu, bool loginStart);
+    partial void OpenWorkbenchWindowHook(bool devices, ref bool handled);
+    partial void NotifyWorkbenchGatewayStatus(GatewayStatus gateway);
+    partial void DisposeWorkbenchHost();
+
+    internal string InstallRoot { get { return root; } }
+    internal bool UseLegacyUi { get { return useLegacyUi; } }
+    internal Icon BrandIcon { get { return brandIcon; } }
+    internal bool HasOwnedGateway { get { return owned != null && !owned.HasExited; } }
+    internal GatewayStatus LastGatewayStatus { get { return lastGatewayStatus; } }
+
+    internal static string WorkbenchWakeEventName(string userSid)
+    {
+        using (var sha = SHA256.Create())
+        {
+            var hash = sha.ComputeHash(Encoding.UTF8.GetBytes(userSid ?? ""));
+            var sb = new StringBuilder(16);
+            for (int i = 0; i < 8; i++) sb.Append(hash[i].ToString("x2"));
+            return @"Local\AgentRelay.WorkbenchWake." + sb.ToString();
+        }
+    }
+
+    internal static bool SignalWorkbenchWake(string eventName)
+    {
+        try
+        {
+            using (var existing = EventWaitHandle.OpenExisting(eventName))
+            {
+                existing.Set();
+                return true;
+            }
+        }
+        catch (WaitHandleCannotBeOpenedException) { return false; }
+        catch (UnauthorizedAccessException) { return false; }
+        catch (IOException) { return false; }
+    }
+
+    internal TrayManager(string root, bool loginStart) : this(root, loginStart, null, false) { }
+
+    internal TrayManager(string root, bool loginStart, EventWaitHandle wakeEvent) : this(root, loginStart, wakeEvent, false) { }
+
+    internal TrayManager(string root, bool loginStart, EventWaitHandle wakeEvent, bool legacyUi)
     {
         this.root = root;
+        this.useLegacyUi = legacyUi;
         dispatcher = new Control();
         var handle = dispatcher.Handle;
+
+        openWorkbench = new ToolStripMenuItem("打开 AgentRelay 工作台", null, (sender, args) => OpenWorkbenchWindow());
+        openWorkbenchBoldFont = new Font(openWorkbench.Font, FontStyle.Bold);
+        openWorkbench.Font = openWorkbenchBoldFont;
 
         status = new ToolStripMenuItem("正在检查网关") { Enabled = false };
         codexStatus = new ToolStripMenuItem("○ Codex：正在检查") { Enabled = false };
@@ -90,15 +269,17 @@ internal sealed partial class TrayManager : ApplicationContext
         claudeStatus = new ToolStripMenuItem("○ Claude CLI：正在检查") { Enabled = false };
         localNetwork = new ToolStripMenuItem("正在检查局域网 HTTPS") { Enabled = false };
         tailscale = new ToolStripMenuItem("正在检查 Tailscale") { Enabled = false };
-        open = new ToolStripMenuItem("打开本机网关总控台（状态 / 配对）", null, (sender, args) => OpenManager()) { Enabled = false };
+        open = new ToolStripMenuItem("网页版管理（需登录）", null, (sender, args) => OpenManager()) { Enabled = false };
         openLogs = new ToolStripMenuItem("打开本机日志目录", null, (sender, args) => OpenLogsDirectory());
         start = new ToolStripMenuItem("启动 AgentRelay 网关", null, (sender, args) => BeginStart()) { Enabled = false };
-        stop = new ToolStripMenuItem("停止由托盘启动的网关", null, (sender, args) => BeginStop(false)) { Enabled = false };
-        exit = new ToolStripMenuItem("退出托盘", null, (sender, args) => BeginStop(true));
+        stop = new ToolStripMenuItem("停止由托盘启动的网关", null, (sender, args) => ConfirmTrayStop(false)) { Enabled = false };
+        exit = new ToolStripMenuItem("退出托盘", null, (sender, args) => ConfirmTrayStop(true));
 
         var menu = new ContextMenuStrip();
         menu.Items.AddRange(new ToolStripItem[]
         {
+            openWorkbench,
+            new ToolStripSeparator(),
             status,
             codexStatus,
             antigravityStatus,
@@ -106,6 +287,7 @@ internal sealed partial class TrayManager : ApplicationContext
             localNetwork,
             tailscale,
             new ToolStripSeparator(),
+            new ToolStripMenuItem("配对与设备管理", null, (sender, args) => OpenWorkbenchWindow(true)),
             open,
             new ToolStripMenuItem("手机网页预览…", null, (sender, args) => EditPhoneWebPreviews()),
             openLogs,
@@ -122,20 +304,45 @@ internal sealed partial class TrayManager : ApplicationContext
         var initialVer = CurrentInstalledVersion();
         var initialTip = ClampTrayTooltip(initialVer.Length > 0 ? "AgentRelay v" + initialVer : "AgentRelay");
         icon = new NotifyIcon { Icon = brandIcon ?? SystemIcons.Application, Text = initialTip, Visible = true, ContextMenuStrip = menu };
-        icon.DoubleClick += (sender, args) => { if (open.Enabled) OpenManager(); };
+        icon.DoubleClick += (sender, args) => OpenWorkbenchWindow();
         AddAutoUpdateControl(menu);
         AddCodexRecoveryControl(menu, loginStart);
+        if (wakeEvent != null)
+        {
+            wakeRegistration = ThreadPool.RegisterWaitForSingleObject(wakeEvent, (state, timedOut) =>
+            {
+                if (!timedOut) OnUi(() => OpenWorkbenchWindow());
+            }, null, -1, false);
+        }
+        InitializeWorkbenchHost(menu, loginStart);
         timer = new System.Windows.Forms.Timer { Interval = 4000 };
         timer.Tick += (sender, args) => Refresh();
         timer.Start();
         Refresh();
     }
 
+    internal void OpenWorkbenchWindow(bool devices = false)
+    {
+        bool handled = false;
+        OpenWorkbenchWindowHook(devices, ref handled);
+        if (!handled && open.Enabled) OpenManager();
+    }
+
+    internal void RequestGatewayStart() { OnUi(() => BeginStart()); }
+    internal void RequestGatewayStop() { OnUi(() => BeginStop(false)); }
+    internal void RequestOpenLogsDirectory() { OnUi(() => OpenLogsDirectory()); }
+    internal void RequestOpenPhoneWebPreviews() { OnUi(() => EditPhoneWebPreviews()); }
+    internal void RequestOpenClaudeDialog() { OnUi(() => ConfigureClaude()); }
+    internal void RequestRefresh() { OnUi(() => Refresh()); }
+    internal void LogDiagnostic(string message) { WriteTrayDiagnostic(message); }
+
     internal static bool BundlePresent(string folder)
     {
-        return File.Exists(Path.Combine(folder, "runtime", "node.exe")) &&
+        bool present = File.Exists(Path.Combine(folder, "runtime", "node.exe")) &&
             File.Exists(Path.Combine(folder, "gateway", "dist-server", "server", "index.js")) &&
             File.Exists(Path.Combine(folder, "managed-gateway.mjs"));
+        if (present) CheckWorkbenchBundle(folder, ref present);
+        return present;
     }
 
     private void EditPhoneWebPreviews()
@@ -424,7 +631,7 @@ internal sealed partial class TrayManager : ApplicationContext
         catch { /* Diagnostic I/O must never stop task shutdown. */ }
     }
 
-    private void QueueTrayWork(WaitCallback action)
+    private void QueueTrayWork(WaitCallback action, Action onFailure = null)
     {
         ThreadPool.QueueUserWorkItem(state =>
         {
@@ -432,7 +639,12 @@ internal sealed partial class TrayManager : ApplicationContext
             catch (Exception error)
             {
                 WriteTrayDiagnostic(error.GetType().Name + ": " + error.Message);
-                OnUi(() => { busy = false; polling = false; antigravityBusy = false; antigravityRefreshing = false; Refresh(); });
+                // A concurrent provider check must never unlock a gateway
+                // start/stop or upgrade that is still in progress.
+                OnUi(() => {
+                    if (onFailure != null) onFailure();
+                    else { antigravityBusy = false; antigravityRefreshing = false; }
+                });
             }
         });
     }
@@ -610,7 +822,8 @@ internal sealed partial class TrayManager : ApplicationContext
 
     private void Refresh()
     {
-        if (polling || busy) return;
+        if (polling || busy || applyingUpdate || shuttingDown || confirmingStop) return;
+        int generation = gatewayGeneration;
         polling = true;
         QueueTrayWork(_ =>
         {
@@ -622,10 +835,25 @@ internal sealed partial class TrayManager : ApplicationContext
             OnUi(() =>
             {
                 polling = false;
-                if (busy) return;
-                if (owned != null && owned.HasExited) { owned.Dispose(); owned = null; if (gatewayJob != IntPtr.Zero) { CloseHandle(gatewayJob); gatewayJob = IntPtr.Zero; } }
+                if (busy || applyingUpdate || shuttingDown || confirmingStop || generation != gatewayGeneration) return;
+                lastGatewayStatus = gateway;
+                var now = DateTime.UtcNow;
+                bool retry = false;
+                if (owned != null && owned.HasExited)
+                {
+                    var pid = owned.Id;
+                    int exitCode = owned.ExitCode;
+                    owned.Dispose();
+                    owned = null;
+                    if (gatewayJob != IntPtr.Zero) { CloseHandle(gatewayJob); gatewayJob = IntPtr.Zero; }
+                    recovery.Failed(now, IsMaintenance(pid));
+                    WriteTrayDiagnostic("Managed gateway exited (" + exitCode + "). " + recovery.Status(now));
+                }
+                else if (owned != null) recovery.ObserveHealth(gateway.IsGateway, now);
+                else if (recovery.Pending || recovery.Exhausted)
+                    retry = recovery.TakeRetry(now, gateway.IsListening, IsMaintenance(0));
                 var ver = ResolveDisplayVersion(gateway);
-                status.Text = FormatGatewayHeader(gateway, ver);
+                status.Text = recovery.Status(now) ?? FormatGatewayHeader(gateway, ver);
                 codexStatus.Text = FormatCodexStatus(gateway);
                 antigravityStatus.Text = FormatAntigravityStatus(gateway);
                 claudeStatus.Text = FormatClaudeStatus(gateway, claudeFallback);
@@ -636,15 +864,25 @@ internal sealed partial class TrayManager : ApplicationContext
                 if (icon.Text != nextTip) icon.Text = nextTip;
                 open.Enabled = gateway.IsGateway;
                 start.Enabled = !gateway.IsListening && owned == null;
-                stop.Enabled = owned != null;
+                stop.Enabled = owned != null || recovery.Pending;
+                stop.Text = recovery.Pending ? "取消网关自动恢复" : "停止由托盘启动的网关";
                 exit.Text = owned == null ? "退出托盘" : "退出并停止由托盘启动的网关";
+                NotifyWorkbenchGatewayStatus(gateway);
                 if (firstProbe)
                 {
                     firstProbe = false;
                     if (!gateway.IsListening) BeginStart();
                 }
+                else if (retry) BeginStart(true);
             });
-        });
+        }, () => polling = false);
+    }
+
+    private bool IsMaintenance(int pid)
+    {
+        if (applyingUpdate || shuttingDown) return true;
+        try { return UpgradeInProgress(ResolveGatewayDataDirectory(root), pid, trayStartedUtc, DateTime.UtcNow); }
+        catch (Exception error) { WriteTrayDiagnostic("Upgrade status: " + error.GetType().Name); return false; }
     }
 
     private void ProtectGatewayData(string data)
@@ -669,22 +907,33 @@ internal sealed partial class TrayManager : ApplicationContext
         }
     }
 
-    private void BeginStart()
+    private void BeginStart(bool retry = false)
     {
-        if (busy || owned != null) return;
+        if (busy || owned != null || applyingUpdate || shuttingDown || confirmingStop) return;
+        firstProbe = false;
+        if (!retry) recovery.StartRequested();
+        gatewayGeneration++;
         busy = true;
         start.Enabled = false;
-        status.Text = "正在启动网关";
+        stop.Enabled = false;
+        status.Text = retry ? "正在恢复网关" : "正在启动网关";
         QueueTrayWork(_ =>
         {
             Process child = null;
             string startError = null;
             try
             {
-                if (!Probe().IsListening)
+                if (!Probe().IsListening && !IsMaintenance(0))
                 {
                     var data = ResolveGatewayDataDirectory(root);
                     ProtectGatewayData(data);
+                    // ACL setup may take up to a minute. Recheck ownership
+                    // before launching in case another process won the port.
+                    if (Probe().IsListening || IsMaintenance(0))
+                    {
+                        OnUi(() => { recovery.StopRequested(); busy = false; Refresh(); });
+                        return;
+                    }
                     var info = new ProcessStartInfo(Path.Combine(root, "runtime", "node.exe"), "\"" + Path.Combine(root, "managed-gateway.mjs") + "\"") {
                         WorkingDirectory = Path.Combine(root, "gateway"), UseShellExecute = false, CreateNoWindow = true,
                         RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true
@@ -699,23 +948,22 @@ internal sealed partial class TrayManager : ApplicationContext
                     info.EnvironmentVariables["DESKDUO_NO_UPSTREAM_UPDATES"] = "1";
                     info.EnvironmentVariables["DESKDUO_MANAGED_START"] = "1";
                     child = Process.Start(info);
-                    if (child != null)
-                    {
-                        gatewayJob = AttachGatewayJob(child);
-                        var earlyLogUntil = DateTime.UtcNow.AddSeconds(10);
-                        child.OutputDataReceived += (sender, message) => { if (DateTime.UtcNow < earlyLogUntil && message.Data != null) WriteTrayDiagnostic(message.Data); };
-                        child.ErrorDataReceived += (sender, message) => { if (DateTime.UtcNow < earlyLogUntil && message.Data != null) WriteTrayDiagnostic(message.Data); };
-                        child.BeginOutputReadLine();
-                        child.BeginErrorReadLine();
-                        child.StandardInput.WriteLine("start");
-                        child.StandardInput.Flush();
-                    }
+                    if (child == null) throw new IOException("未能创建网关进程。");
+                    gatewayJob = AttachGatewayJob(child);
+                    var earlyLogUntil = DateTime.UtcNow.AddSeconds(10);
+                    child.OutputDataReceived += (sender, message) => { if (DateTime.UtcNow < earlyLogUntil && message.Data != null) WriteTrayDiagnostic(message.Data); };
+                    child.ErrorDataReceived += (sender, message) => { if (DateTime.UtcNow < earlyLogUntil && message.Data != null) WriteTrayDiagnostic(message.Data); };
+                    child.BeginOutputReadLine();
+                    child.BeginErrorReadLine();
+                    child.StandardInput.WriteLine("start");
+                    child.StandardInput.Flush();
                 }
             }
             catch (System.ComponentModel.Win32Exception error) { startError = error.Message; }
             catch (IOException error) { startError = error.Message; }
             catch (UnauthorizedAccessException error) { startError = error.Message; }
-            catch (InvalidOperationException) { }
+            catch (InvalidOperationException error) { startError = error.Message; }
+            catch (Exception error) { startError = "网关启动失败：" + error.GetType().Name; }
             if (startError != null && child != null)
             {
                 try { if (!child.HasExited) child.Kill(); child.WaitForExit(2000); } catch { }
@@ -725,19 +973,49 @@ internal sealed partial class TrayManager : ApplicationContext
             OnUi(() => {
                 owned = child;
                 busy = false;
-                if (startError != null) MessageBox.Show(startError, "AgentRelay 网关", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                if (startError != null)
+                {
+                    recovery.Failed(DateTime.UtcNow, IsMaintenance(0));
+                    WriteTrayDiagnostic("Gateway startup failed. " + recovery.Status(DateTime.UtcNow));
+                    if (!retry) MessageBox.Show(startError, "AgentRelay 网关", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
+                else if (child == null) recovery.StopRequested();
                 Refresh();
             });
-        });
+        }, () => { busy = false; recovery.Failed(DateTime.UtcNow, IsMaintenance(0)); });
+    }
+
+    private void ConfirmTrayStop(bool quit)
+    {
+        if (busy || confirmingStop || applyingUpdate || shuttingDown) return;
+        if (owned != null || recovery.Pending)
+        {
+            var text = recovery.Pending ? "取消自动恢复？之后需要手动启动网关。" :
+                (quit ? "退出托盘并停止网关？" : "停止网关？") +
+                "\r\n手机与工作台会断开连接，需要手动重新启动网关。";
+            confirmingStop = true;
+            try
+            {
+                if (MessageBox.Show(text, "AgentRelay", MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+            }
+            finally { confirmingStop = false; }
+        }
+        BeginStop(quit);
     }
 
     private void BeginStop(bool quit)
     {
-        if (busy) return;
+        if (busy || confirmingStop || applyingUpdate || shuttingDown) return;
+        firstProbe = false;
+        recovery.StopRequested();
+        gatewayGeneration++;
+        shuttingDown = quit;
         var child = owned;
         if (child == null)
         {
             if (quit) ExitThread();
+            else Refresh();
             return;
         }
         busy = true;
@@ -776,11 +1054,12 @@ internal sealed partial class TrayManager : ApplicationContext
                 }
                 else
                 {
+                    shuttingDown = false;
                     MessageBox.Show("网关尚未退出。请稍后再试。", "AgentRelay", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 }
                 Refresh();
             });
-        });
+        }, () => { busy = shuttingDown = false; });
     }
 
     private void OnUi(Action action)
@@ -793,12 +1072,17 @@ internal sealed partial class TrayManager : ApplicationContext
     {
         if (disposing)
         {
+            shuttingDown = true;
+            recovery.StopRequested();
+            if (wakeRegistration != null) { wakeRegistration.Unregister(null); wakeRegistration = null; }
+            DisposeWorkbenchHost();
             if (gatewayJob != IntPtr.Zero) { CloseHandle(gatewayJob); gatewayJob = IntPtr.Zero; }
             timer.Dispose();
             DisposeAutoUpdateControl();
             icon.Visible = false;
             icon.ContextMenuStrip.Dispose();
             icon.Dispose();
+            if (openWorkbenchBoldFont != null) openWorkbenchBoldFont.Dispose();
             if (brandIcon != null) brandIcon.Dispose();
             dispatcher.Dispose();
         }

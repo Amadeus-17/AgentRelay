@@ -4,6 +4,7 @@ import type { ClaudeOperation, ClaudeStatus } from '../../../shared/claude.js';
 import { ProviderRpcError } from '../../../shared/provider-rpc.js';
 import { unavailableModels } from './models.js';
 import { ClaudeRuntimeManager } from './runtime.js';
+import { readRuntimeConfiguration } from './wsl-config.js';
 import type { ClaudeBackend } from './wsl-protocol.js';
 import { ClaudeError, cursorString, pageSize, record } from './state.js';
 import { conversationOpenElsewhere } from './session-occupancy.js';
@@ -200,5 +201,14 @@ export function claudeProvider(options: ClaudeRouterOptions) {
     list: (limit: number, cursor?: string) => manager.list(limit, cursor),
     history: (id: string, limit: number, before?: string) => manager.history(id, limit, before, 'summary'),
   };
-  return { router, close: () => manager.close(), rpc, statusSnapshot, reads };
+  async function connectionStatus(): Promise<{ status: ClaudeStatusSnapshot['status'] | 'starting'; label: string }> {
+    // The normal manager.status() may start WSL, scan every local session to
+    // discover projects and read quota. Device management must do none of that.
+    const age = cachedStatus ? Date.now() - cachedStatus.at : Infinity;
+    if (cachedStatus && age >= 0 && age < 15_000) return cachedStatus.value;
+    const config = await readRuntimeConfiguration(options.dataDir);
+    if (!config.enabled) return { status: 'unconfigured', label: '未启用' };
+    return { status: 'starting', label: '已配置，连接待核实' };
+  }
+  return { router, close: () => manager.close(), rpc, statusSnapshot, connectionStatus, reads };
 }

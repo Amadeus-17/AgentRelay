@@ -1,4 +1,5 @@
 import { WebSocket } from 'ws';
+import { sessionId } from './session-store.js';
 import type { ClientMessage, ClientRpcMethod, GatewayCapabilities, ServerMessage } from '../shared/protocol.js';
 import { nativeRpcFailure, NativeRpcError } from '../shared/native-error.js';
 import { ProviderRpcError } from '../shared/provider-rpc.js';
@@ -20,6 +21,7 @@ import type { ActionLedger } from './action-ledger.js';
 import { needsActionIdentity } from '../shared/action-policy.js';
 import { rpcAllowedForScope, type SessionScope } from './access-policy.js';
 import { mobileRpcDirectories, validateMobileRpc } from './mobile-rpc-policy.js';
+import { allowedDeviceRpc, type DeviceAccess } from './desktop-device-access.js';
 import { MAX_PEER_BUFFER, MAX_SERVER_FRAME } from './realtime-limits.js';
 import { logPhoneLink } from './logging.js';
 
@@ -62,6 +64,8 @@ export interface PeerConnectionSummary {
 export interface PeerClientIdentity {
   sid?: string;
   appKey?: string;
+  transport?: 'Tailscale' | '局域网';
+  remoteIp?: string;
 }
 
 interface PeerServices {
@@ -80,11 +84,13 @@ interface PeerServices {
   providerRpc?: (method: ClientRpcMethod, params: unknown) => Promise<unknown>;
   capabilities?: GatewayCapabilities;
   onMobileSyncReady?: (socket: RemotePeer, appKey: string) => void;
+  onDeviceChange?: () => void;
+  deviceAccess?: (appKey: string) => DeviceAccess;
 }
 
 export function createPeerHub({ codexBridge, eventJournal, questionTracker, metadataReader,
   workspaceSnapshots, historyCache, ephemeralChats, pushNotifications, queueDispatcher, sessionConnections, actionLedger,
-  authorizeMobileDirectory, providerRpc, capabilities, onMobileSyncReady }: PeerServices) {
+  authorizeMobileDirectory, providerRpc, capabilities, onMobileSyncReady, onDeviceChange, deviceAccess }: PeerServices) {
   const advertisedCapabilities: GatewayCapabilities | undefined = capabilities
     ?? (providerRpc ? { providerRpc: true, antigravityImageUpload: true } : undefined);
   const clients = new Set<RemotePeer>();
@@ -107,12 +113,15 @@ export function createPeerHub({ codexBridge, eventJournal, questionTracker, meta
       identities.set(socket, {
         ...(identity.sid ? { sid: identity.sid } : {}),
         ...(identity.appKey ? { appKey: identity.appKey } : {}),
+        ...(identity.transport ? { transport: identity.transport } : {}),
+        ...(identity.remoteIp ? { remoteIp: identity.remoteIp } : {}),
       });
     } else {
       identities.delete(socket);
     }
     if (authorized) sessionConnections.add(socket, authorized);
     clients.add(socket);
+    if (identity) onDeviceChange?.();
     watchedThreads.set(socket, new Set());
     send(socket, {
       type: 'hello',
@@ -139,11 +148,18 @@ export function createPeerHub({ codexBridge, eventJournal, questionTracker, meta
     synchronizedClients.delete(socket);
     backgroundClients.delete(socket);
     watchedThreads.delete(socket);
-    identities.delete(socket);
+    if (identities.delete(socket)) onDeviceChange?.();
     ephemeralChats.disconnect(socket);
   }
 
+  function accessOf(socket: RemotePeer): DeviceAccess {
+    const appKey = identities.get(socket)?.appKey;
+    if (!deviceAccess || scopes.get(socket) === 'web') return 'full';
+    return appKey ? deviceAccess(appKey) : 'paused';
+  }
+
   async function handleClientMessage(socket: RemotePeer, raw: unknown): Promise<void> {
+    if (accessOf(socket) === 'paused') { socket.close(1013, 'Device paused'); return; }
     const now = Date.now();
     const budget = messageBudgets.get(socket);
     if (!budget || now - budget.started >= 1000) messageBudgets.set(socket, { started: now, count: 1 });
@@ -222,6 +238,12 @@ export function createPeerHub({ codexBridge, eventJournal, questionTracker, meta
 
     if (message.type === 'rpc') {
       try {
+        const checkAccess = () => {
+          if (!allowedDeviceRpc(accessOf(socket), message.method)) {
+            throw new NativeRpcError({ code: -32003, message: '此设备仅可查看，无法执行操作。' });
+          }
+        };
+        checkAccess();
         if (!rpcAllowedForScope(scopes.get(socket) ?? 'mobile', message.method)) {
           throw new NativeRpcError({ code: -32003, message: '手机会话无权调用主机管理或任意文件接口。' });
         }
@@ -237,6 +259,7 @@ export function createPeerHub({ codexBridge, eventJournal, questionTracker, meta
           }
         }
         if (isProviderRpcMethod(message.method)) {
+          checkAccess();
           if (!providerRpc) {
             throw new NativeRpcError({ code: -32601, message: '当前网关未启用统一代理 RPC。' });
           }
@@ -253,6 +276,7 @@ export function createPeerHub({ codexBridge, eventJournal, questionTracker, meta
         const params = message.params as { ephemeral?: boolean; threadId?: string;
           clientUserMessageId?: string; input?: unknown[]; expectedTurnId?: string } | undefined;
         const dispatch = async () => {
+          checkAccess();
           const result = await metadataReader.read(message.method, message.params ?? {});
           if (scopes.get(socket) === 'mobile' && message.method === 'getAuthStatus') {
             const auth = result as { authMethod?: unknown } | null;
@@ -302,6 +326,7 @@ export function createPeerHub({ codexBridge, eventJournal, questionTracker, meta
 
     if (message.type === 'server.request.respond') {
       try {
+        if (accessOf(socket) !== 'full') throw new Error('此设备仅可查看，无法提交审批或回答。');
         if (approvalUnavailable.has(socket)) throw new Error('审批详情超过传输上限，本次答复未发送；请在电脑端处理。');
         await codexBridge.respondToServerRequest(message.requestId, message.result, message.error);
         broadcast({ type: 'server.request.resolved', requestId: message.requestId });
@@ -380,13 +405,70 @@ export function createPeerHub({ codexBridge, eventJournal, questionTracker, meta
     return [...clients].some(client => client.readyState === WebSocket.OPEN && !backgroundClients.has(client));
   }
 
+  // Pairings may have a fresh sid after renewal. Only match live authenticated
+  // peers, never an unrelated phone, a recent lastSeenAt or a revoked socket.
+  function devicePresence(id: string, appKey?: string) {
+    let connected = false;
+    let transport: PeerClientIdentity['transport'];
+    for (const peer of clients) {
+      if (peer.readyState !== WebSocket.OPEN) continue;
+      const identity = identities.get(peer);
+      if (!identity) continue;
+      const match = appKey
+        ? scopes.get(peer) === 'mobile' && identity.appKey === appKey
+        : identity.sid && sessionId(identity.sid) === id;
+      if (!match || !sessionConnections.allowed(peer, false)) continue;
+      connected = true;
+      // During a handover the more recently connected peer wins. Never
+      // infer transport from an available listener or a stale address.
+      transport = identity.transport;
+    }
+    return { connected, ...(transport ? { transport } : {}) };
+  }
+
+  // Never send socket addresses or credentials to the desktop. Only matching
+  // authenticated phone peers contribute to a path lookup or disconnect warning.
+  function affectedDevices(lan: boolean, tailscale: boolean): number {
+    const devices = new Set<string>();
+    for (const peer of clients) {
+      const identity = identities.get(peer);
+      if (scopes.get(peer) !== 'mobile' || !identity || peer.readyState !== WebSocket.OPEN ||
+          !sessionConnections.allowed(peer, false)) continue;
+      if ((lan && identity.transport === '局域网') || (tailscale && identity.transport === 'Tailscale')) {
+        const id = identity.appKey ?? identity.sid;
+        if (id) devices.add(id);
+      }
+    }
+    return devices.size;
+  }
+
+  function tailnetPeers(): Map<string, string> {
+    const peers = new Map<string, string>();
+    for (const peer of clients) {
+      const identity = identities.get(peer);
+      if (scopes.get(peer) === 'mobile' && identity?.appKey && identity.transport === 'Tailscale' &&
+          identity.remoteIp && peer.readyState === WebSocket.OPEN && accessOf(peer) !== 'paused' && sessionConnections.allowed(peer, false)) {
+        peers.set(identity.appKey, identity.remoteIp);
+      }
+    }
+    return peers;
+  }
+
+  function pauseDevice(appKey: string) {
+    for (const peer of clients) {
+      if (scopes.get(peer) === 'mobile' && identities.get(peer)?.appKey === appKey) {
+        peer.close(1013, 'Device paused');
+      }
+    }
+  }
+
   function getConnectionSummary(): PeerConnectionSummary {
     let total = 0;
     let mobile = 0;
     let web = 0;
     let foreground = 0;
     for (const c of clients) {
-      if (c.readyState !== WebSocket.OPEN) continue;
+      if (c.readyState !== WebSocket.OPEN || !sessionConnections.allowed(c, false)) continue;
       total += 1;
       const scope = scopes.get(c) ?? 'mobile';
       if (scope === 'mobile') mobile += 1;
@@ -439,6 +521,11 @@ export function createPeerHub({ codexBridge, eventJournal, questionTracker, meta
     clients,
     hasForegroundClients,
     getConnectionSummary,
+    devicePresence,
+    affectedDevices,
+    tailnetPeers,
+    pauseDevice,
+    connectedDevice: (id: string, appKey?: string) => devicePresence(id, appKey).connected,
     connectClient,
     disconnectClient,
     handleClientMessage,

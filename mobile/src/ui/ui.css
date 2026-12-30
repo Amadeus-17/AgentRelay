@@ -2097,6 +2097,20 @@ body,
 .dd-disclosure-body { padding: 2px 0 14px; }
 .dd-disclosure-body h3 { margin: 4px 0 8px; font-size: 13px; color: var(--muted); }
 
+.dd-route-settings { flex-wrap: wrap; row-gap: 6px; }
+.dd-route-settings > .dd-set-copy { flex: 1 1 7em; }
+.dd-route-settings > select {
+  font: inherit;
+  font-size: var(--dd-body-size);
+  color: var(--text);
+  max-width: 100%;
+  min-height: 44px;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface-2);
+}
+.dd-route-settings > small { flex: 0 0 100%; }
 .dd-lan-probe { margin-top: 8px; padding: 6px 0 4px; border-top: 1px solid var(--line); }
 .dd-lan-probe > summary {
   display: flex;

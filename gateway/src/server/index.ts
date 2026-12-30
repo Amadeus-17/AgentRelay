@@ -1,4 +1,4 @@
-import { createPeerHub } from './peer-hub.js';
+import { createPeerHub, type PeerClientIdentity } from './peer-hub.js';
 import { butlerRouter } from './butler/router.js';
 import { buildClaudeBlockerSnapshot, buildCodexBlockerSnapshot } from './butler/library.mjs';
 import { threadRouter } from './thread-router.js';
@@ -16,6 +16,7 @@ import compression from 'compression';
 import { WebSocketServer } from 'ws';
 import {
   authFilePath,
+  authenticatedDevices,
   clearSessionCookie,
   getActiveMobileAppKeys,
   isPasswordConfigured,
@@ -27,7 +28,8 @@ import {
   setPassword,
   verifyPassword
 } from './auth.js';
-import { registeredAppKey } from './session-store.js';
+import { createDesktopWorkbenchToken, desktopWorkbenchRouter, detectDshCapability } from './desktop-workbench.js';
+import { appKeyForDevice, registeredAppKey } from './session-store.js';
 import { readConversationHistoryPage, readThreadHistoryPage } from './thread-history.js';
 import { codexBridge } from './codex-bridge.js';
 import { config } from './config.js';
@@ -60,7 +62,10 @@ import { apiBoundary } from './api-boundary.js';
 import { assertTrustedOrigin, UntrustedOriginError } from './origin-policy.js';
 import { ActionLedger } from './action-ledger.js';
 import { installRotatingConsole, logPhoneLink } from './logging.js';
-import { desktopPairing } from './desktop-pairing.js';
+import { desktopPairing, workbenchDeviceKey } from './desktop-pairing.js';
+import { createNetworkPolicy, phonePolicy, type NetworkPreferences } from './desktop-network.js';
+import { deviceAccessStore, allowedDeviceRequest } from './desktop-device-access.js';
+import { networkDiagnostics } from './network-diagnostics.js';
 import { tailnetListener } from './tailnet-listener.js';
 import { generatePhoneLanIdentity, phoneLan } from './phone-lan.js';
 import { watchGatewayRestartNotice } from './gateway-restart-notice.js';
@@ -113,13 +118,10 @@ const phoneIdentity = await (config.lanCertificate && config.lanKey
     return null;
   });
 const phoneFingerprint = phoneIdentity?.fingerprint;
-const tailnetServer = config.lanPort && config.lanHost === 'tailscale' && phoneIdentity
-  ? https.createServer({ ...phoneIdentity, minVersion: 'TLSv1.2' }, phoneApp) : null;
-tailnetServer?.on('connection', () => logPhoneLink('tcp'));
-tailnetServer?.on('secureConnection', () => logPhoneLink('tls'));
-tailnetServer?.on('tlsClientError', () => logPhoneLink('tls-failed'));
-for (const listener of [server, tailnetServer]) if (listener) { listener.keepAliveTimeout = 75_000; listener.headersTimeout = 80_000; }
-const phoneEntry = tailnetServer ? tailnetListener(tailnetServer, config.lanPort) : null;
+server.keepAliveTimeout = 75_000;
+server.headersTimeout = 80_000;
+const devicePermissions = deviceAccessStore(config.dataDir);
+let phoneEntry: ReturnType<typeof tailnetListener> | undefined;
 let privateLan: ReturnType<typeof phoneLan> | undefined;
 const lanStatus = () => ({ ...(privateLan?.status() ?? { lanUrls: [] }), ...(phoneFingerprint ? { fingerprint: phoneFingerprint } : {}) });
 const wss = new WebSocketServer({
@@ -166,12 +168,18 @@ const actionLedger = new ActionLedger(path.join(config.dataDir, 'action-ledger')
 let antigravityRpc: ((method: string, params: unknown) => Promise<unknown>) | undefined;
 let claudeRpc: ((method: string, params: unknown) => Promise<unknown>) | undefined;
 let butler: ReturnType<typeof butlerRouter> | undefined;
-const { clients, hasForegroundClients, getConnectionSummary, connectClient, disconnectClient, handleClientMessage, broadcast, sendToAppKey, sendToPeer } = createPeerHub({
+let desktopWorkbench: ReturnType<typeof desktopWorkbenchRouter> | undefined;
+let desktopWorkbenchToken: ReturnType<typeof createDesktopWorkbenchToken> | undefined;
+process.once('exit', () => desktopWorkbenchToken?.cleanup());
+const { clients, hasForegroundClients, getConnectionSummary, devicePresence, affectedDevices, tailnetPeers, pauseDevice,
+  connectClient, disconnectClient, handleClientMessage, broadcast, sendToAppKey, sendToPeer } = createPeerHub({
   codexBridge, eventJournal, questionTracker, metadataReader, workspaceSnapshots, historyCache,
+  deviceAccess: devicePermissions.get,
   ephemeralChats, pushNotifications, queueDispatcher, sessionConnections,
   authorizeMobileDirectory: directory => fileAccess.authorizeDirectory(directory),
   actionLedger,
   onMobileSyncReady: (socket, appKey) => butler?.onMobileSyncReady(socket, appKey),
+  onDeviceChange: () => desktopWorkbench?.notifyDeviceChange(),
   providerRpc: async (method, params) => {
     if (method.startsWith('provider/antigravity/')) {
       if (!antigravityRpc) {
@@ -191,6 +199,7 @@ const { clients, hasForegroundClients, getConnectionSummary, connectClient, disc
 const dispatchBroadcast = (message: import('../shared/protocol.js').ServerMessage) => {
   broadcast(message);
   butler?.handleProviderEvent(message);
+  desktopWorkbench?.handleBroadcast(message);
 };
 const restartNotices = process.platform === 'win32'
   ? watchGatewayRestartNotice(config.dataDir, broadcast)
@@ -207,14 +216,43 @@ app.use(compression({
   filter: (req, res) => /^(text\/|application\/json$|application\/javascript$|image\/svg\+xml$)/.test(
     String(res.getHeader('X-Relay-Preview-Type') ?? '')) || compression.filter(req, res),
 }));
+app.use('/api/desktop-workbench', (req, res, next) => {
+  if (!desktopWorkbench) {
+    res.status(503).json({ ok: false, error: '桌面工作台接口正在初始化。' });
+    return;
+  }
+  desktopWorkbench(req, res, next);
+});
+// Enforce the per-installation policy on all HTTP paths, including HTTP fallback,
+// direct providers, attachments, voice, Butler and the local port with a mobile cookie.
+app.use((req, res, next) => {
+  if (!req.headers.cookie) { next(); return; }
+  const session = authenticatedSession(req);
+  if (session?.scope === 'mobile') {
+    const access = sessionAccess(session.sid);
+    if (!allowedDeviceRequest(access, req.method, req.path)) {
+      res.status(403).json({ code: access === 'paused' ? 'device_paused' : 'device_readonly',
+        error: access === 'paused' ? '这台手机已暂停访问，请在电脑恢复。' : '这台手机仅可查看。' });
+      return;
+    }
+  }
+  next();
+});
+function sessionAccess(sid: string) {
+  const key = registeredAppKey(config.dataDir, sid);
+  return key ? devicePermissions.get(key) : 'paused';
+}
 app.use('/api', apiBoundary(requireAuth));
 const peerIdentity = (req: http.IncomingMessage) => {
   const session = readSessionCookie(req.headers.cookie, req.headers['user-agent']);
   if (!session) return { scope: 'mobile' as const, identity: undefined };
   const appKey = session.scope === 'mobile' ? registeredAppKey(config.dataDir, session.sid) : undefined;
+  const transport: PeerClientIdentity['transport'] = phoneEntry?.owns(req.socket) ? 'Tailscale'
+    : privateLan?.owns(req.socket) ? '局域网' : undefined;
   return {
     scope: session.scope ?? ('mobile' as const),
-    identity: { sid: session.sid, ...(appKey ? { appKey } : {}) },
+    identity: { sid: session.sid, ...(appKey ? { appKey } : {}), ...(transport ? { transport } : {}),
+      ...(transport === 'Tailscale' && req.socket.remoteAddress ? { remoteIp: req.socket.remoteAddress.replace(/^::ffff:/, '') } : {}) },
   };
 };
 const unsubRevocationRecheck = onAuthRevocation(event => {
@@ -239,7 +277,7 @@ app.use('/api/connection', requireAuth, (req, _res, next) => {
 const antigravity = (await import('./providers/antigravity/index.js')).antigravityRouter({
   publish: dispatchBroadcast,
   signal: lifetime.signal,
-  hasClients: () => hasForegroundClients(),
+  hasClients: () => hasForegroundClients() || (desktopWorkbench?.hasActiveSubscribers() ?? false),
   hasBackgroundWatch: () => butler?.hasActiveWatchForAgent('antigravity') ?? false,
   checkWriteOrigin: origin => assertTrustedOrigin(origin, allowedOrigins()),
 });
@@ -454,13 +492,30 @@ async function readRecentGatewayLogs(dataDir: string): Promise<{ lines: string[]
   return { lines, files };
 }
 
-app.use(desktopPairing({
+const diagnostics = networkDiagnostics(tailnetPeers);
+const networkPolicy = createNetworkPolicy({
+  directory: config.dataDir,
+  lanConfigured: Boolean(config.phoneHttpsPort),
+  tailscaleConfigured: Boolean(config.lanPort && config.lanHost === 'tailscale'),
+  affected: affectedDevices,
+  changed: (next, previous) => {
+    configurePhoneNetwork(next);
+    if (next.lanEnabled !== previous.lanEnabled || next.tailscaleEnabled !== previous.tailscaleEnabled ||
+        next.preferred !== previous.preferred) pairing.workbench.routesChanged?.();
+    desktopWorkbench?.notifyDeviceChange();
+  },
+});
+const pairing = desktopPairing({
   codexStatus: () => codexBridge.getStatus(),
-  recheck: () => sessionConnections.recheck(),
+  recheck: () => {
+    sessionConnections.recheck();
+    desktopWorkbench?.notifyDeviceChange();
+  },
   entry: () => {
     const tailnet = phoneEntry?.status();
     const lan = lanStatus();
-    return { urls: tailnet?.urls ?? [], ...lan, ready: Boolean(tailnet?.ready || lan.lanUrls.length),
+    return { urls: tailnet?.urls ?? [], ...lan, routePolicy: phonePolicy(networkPolicy.read()),
+      ready: Boolean(tailnet?.ready || lan.lanUrls.length),
       label: '等待局域网或 Tailscale 地址' };
   },
   ownsPhoneSocket,
@@ -469,7 +524,108 @@ app.use(desktopPairing({
   providerStatus: readProviderStatus,
   connectionSummary: getConnectionSummary,
   readRecentLogs: () => readRecentGatewayLogs(config.dataDir),
-}));
+});
+app.use(pairing);
+
+desktopWorkbench = desktopWorkbenchRouter({
+  pairing: pairing.workbench,
+  network: {
+    ...networkPolicy,
+    read() {
+      diagnostics.warm(() => desktopWorkbench?.notifyDeviceChange());
+      return networkPolicy.read();
+    },
+    async probe() {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          Promise.allSettled([phoneEntry?.refresh(), privateLan?.refresh(), diagnostics.refresh()]),
+          new Promise<void>(resolve => { timer = setTimeout(resolve, 3000); }),
+        ]);
+      } finally { clearTimeout(timer); }
+      return {
+        lanReady: Boolean(privateLan?.status().lanUrls.length),
+        tailscaleReady: Boolean(phoneEntry?.status().ready),
+        discoveryActive: privateLan?.discoveryActive() ?? false, checkedAt: Date.now(),
+      };
+    },
+  },
+  setDeviceAccess(id, access) {
+    if (!authenticatedDevices().devices.some(device => device.id === id)) return false;
+    const appKey = appKeyForDevice(config.dataDir, id);
+    if (!appKey) return false;
+    devicePermissions.set(appKey, access);
+    if (access === 'paused') pauseDevice(appKey);
+    desktopWorkbench?.notifyDeviceChange();
+    return true;
+  },
+  desktopToken: () => desktopWorkbenchToken?.record.token ?? '',
+  port: () => desktopWorkbenchToken?.record.port ?? config.port,
+  version: gatewayVersion,
+  startedAt: gatewayStartedAt,
+  lifetime: lifetime.signal,
+  ownsPhoneSocket,
+  readSession: req => authenticatedSession(req),
+  isPasswordConfigured,
+  getConnections: getConnectionSummary,
+  getNetworkStatus: () => {
+    const tailnet = phoneEntry?.status();
+    const lan = lanStatus();
+    return {
+      phoneLanReady: Boolean(tailnet?.ready || lan.lanUrls.length),
+      lanUrls: lan.lanUrls,
+      tailscaleUrls: tailnet?.urls ?? [],
+    };
+  },
+  getDevices: () => {
+    const currentPeers = tailnetPeers();
+    return authenticatedDevices().devices.map(device => {
+      const appKey = appKeyForDevice(config.dataDir, device.id);
+      const presence = devicePresence(device.id, appKey);
+      const route = appKey && presence.transport === 'Tailscale' ? diagnostics.lookup(appKey, currentPeers.get(appKey)) : {};
+      return { ...device, ...presence, ...route, platform: appKey ? 'Android' : '浏览器',
+        ...(appKey ? { access: devicePermissions.get(appKey) } : {}),
+        deviceKey: workbenchDeviceKey(device.id, appKey) };
+    });
+  },
+  readRecentLogs: () => readRecentGatewayLogs(config.dataDir),
+  optionalCapabilities: () => ({
+    ...detectDshCapability(),
+    usageAvailable: true,
+    butlerAvailable: Boolean(butler),
+  }),
+  actionLedger,
+  codex: {
+    getStatus: () => codexBridge.getStatus(),
+    list: (cursor, fresh) => workspaceSnapshots.list(cursor, false, fresh),
+    history: (threadId, limit) => historyCache.headPage(readCodex, threadId, limit),
+    getPendingServerRequests: () => codexBridge.getPendingServerRequests(),
+    getPendingQuestionIds: threadId => questionTracker.pendingIds(threadId),
+    request: readCodex,
+    onAction: (method, params) => {
+      workspaceSnapshots.action(method, params);
+      historyCache.action(method, params);
+      if (method === 'thread/queue/add' && typeof params.threadId === 'string') {
+        void queueDispatcher.track(params.threadId);
+      }
+    },
+  },
+  antigravity: {
+    statusSnapshot: () => antigravity.statusSnapshot(),
+    connectionStatus: () => antigravity.connectionStatus(),
+    list: (limit, cursor) => antigravity.reads.list(limit, cursor),
+    history: (id, limit) => antigravity.reads.history(id, limit),
+    peekBlockers: (id, hint, signal) => antigravity.peekBlockers(id, hint, signal),
+    rpc: antigravity.rpc,
+  },
+  claude: {
+    statusSnapshot: () => claude.statusSnapshot(),
+    connectionStatus: () => claude.connectionStatus(),
+    list: (limit, cursor) => claude.reads.list(limit, cursor),
+    history: (id, limit) => readClaudeHead(id, limit),
+    rpc: claude.rpc,
+  },
+});
 
 const requestSessions = new WeakMap<Request, { at: number; value: ReturnType<typeof readSessionCookie> }>();
 function authenticatedSession(req: Request) {
@@ -768,7 +924,8 @@ const handleUpgrade = (req: http.IncomingMessage, socket: Duplex, head: Buffer, 
       socket.destroy();
       return;
     }
-    if ((phoneSocket && session.scope !== 'mobile') || (url.pathname === '/ws/terminal' && session.scope !== 'web')) {
+    if ((phoneSocket && session.scope !== 'mobile') || (url.pathname === '/ws/terminal' && session.scope !== 'web') ||
+        (session.scope === 'mobile' && sessionAccess(session.sid) === 'paused')) {
       if (phoneSocket) logPhoneLink('ws-rejected', 403);
       socket.write('HTTP/1.1 403 Forbidden\r\n\r\n'); socket.destroy(); return;
     }
@@ -790,10 +947,32 @@ const handleUpgrade = (req: http.IncomingMessage, socket: Duplex, head: Buffer, 
 };
 server.on('upgrade', handleUpgrade);
 const handlePhoneUpgrade = (req: http.IncomingMessage, socket: Duplex, head: Buffer) => handleUpgrade(req, socket, head, true);
-tailnetServer?.on('upgrade', handlePhoneUpgrade);
-if (config.phoneHttpsPort && phoneIdentity) {
-  privateLan = phoneLan(config.phoneHttpsPort, Promise.resolve(phoneIdentity), phoneApp, handlePhoneUpgrade);
+function configurePhoneNetwork(settings: NetworkPreferences) {
+  if (!phoneIdentity) return;
+  if (!settings.lanEnabled) {
+    privateLan?.close();
+    privateLan = undefined;
+  } else if (!privateLan && config.phoneHttpsPort) {
+    privateLan = phoneLan(config.phoneHttpsPort, Promise.resolve(phoneIdentity), phoneApp, handlePhoneUpgrade, settings.discoveryEnabled);
+  } else {
+    privateLan?.setDiscoveryEnabled(settings.discoveryEnabled);
+  }
+  if (!settings.tailscaleEnabled) {
+    void phoneEntry?.close();
+    phoneEntry = undefined;
+  } else if (!phoneEntry && config.lanPort && config.lanHost === 'tailscale') {
+    const tailnetServer = https.createServer({ ...phoneIdentity, minVersion: 'TLSv1.2' }, phoneApp);
+    tailnetServer.on('connection', () => logPhoneLink('tcp'));
+    tailnetServer.on('secureConnection', () => logPhoneLink('tls'));
+    tailnetServer.on('tlsClientError', () => logPhoneLink('tls-failed'));
+    tailnetServer.on('error', error => { console.error('[Tailscale]', error.message); });
+    tailnetServer.on('upgrade', handlePhoneUpgrade);
+    tailnetServer.keepAliveTimeout = 75_000;
+    tailnetServer.headersTimeout = 80_000;
+    phoneEntry = tailnetListener(tailnetServer, config.lanPort);
+  }
 }
+configurePhoneNetwork(networkPolicy.read());
 
 wss.on('connection', (socket, req) => {
   const { scope, identity } = peerIdentity(req);
@@ -884,9 +1063,15 @@ app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
   res.status(status).json({ error: status === 500 ? '服务器无法完成请求，请在电脑查看诊断日志。' : message });
 });
 
-tailnetServer?.on('error', error => { console.error('[Tailscale]', error.message); });
 server.listen(config.port, config.host, () => {
-  console.log(`Codex Remote listening on http://${config.host}:${config.port}`);
+  const boundAddress = server.address();
+  const boundPort = boundAddress && typeof boundAddress !== 'string' ? boundAddress.port : config.port;
+  desktopWorkbenchToken = createDesktopWorkbenchToken({
+    dataDir: config.dataDir,
+    port: boundPort,
+    startedAt: gatewayStartedAt,
+  });
+  console.log(`Codex Remote listening on http://${config.host}:${boundPort}`);
   console.log(`Codex binary: ${codexBridge.getBinary()}`);
   console.log(`Auth file: ${authFilePath()}`);
   void codexBridge.ensureStarted().catch((error) => {
@@ -899,6 +1084,7 @@ process.on('SIGTERM', shutdown);
 
 function shutdown(): void {
   lifetime.abort();
+  desktopWorkbenchToken?.cleanup();
   pushNotifications.close();
   restartNotices?.close();
   sessionConnections.dispose();

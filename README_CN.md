@@ -8,29 +8,29 @@
 
 打开电脑上已有的会话，跟进运行进度、补充指令、处理审批。管家 V3 可以跨会话查进展，把需要你决定的事放在一起。电脑和手机通过局域网或 Tailscale 连接，无需租用公网服务器。
 
-[![Release](https://img.shields.io/badge/Release-v0.7.8-6D5BD0?style=for-the-badge&logo=github)](https://github.com/QianLei31/AgentRelay/releases/tag/v0.7.8)
+[![Release](https://img.shields.io/badge/Release-v0.8.0-6D5BD0?style=for-the-badge&logo=github)](https://github.com/QianLei31/AgentRelay/releases/tag/v0.8.0)
 [![Platform](https://img.shields.io/badge/Windows%20%E2%86%94%20Android-LAN%20%2F%20Tailscale-2563EB?style=for-the-badge)](#系统架构与安全设计)
 [![Agents](https://img.shields.io/badge/Codex%20%7C%20Antigravity%20%7C%20Claude-%E7%BB%9F%E4%B8%80%E6%8E%A5%E5%8A%9B-10B981?style=for-the-badge)](#多智能体能力矩阵)
-[![License: MIT](https://img.shields.io/badge/License-MIT-F59E0B?style=for-the-badge)](LICENSE)
+[![Core MIT](https://img.shields.io/badge/Core-MIT-F59E0B?style=for-the-badge)](LICENSE) [![Desktop UI AGPL](https://img.shields.io/badge/Desktop_UI-AGPL_3.0-4064AF?style=for-the-badge)](desktop-ui/LICENSE)
 
-[**English**](README.md) · [**简体中文**](README_CN.md) · [**下载安卓和 Windows 0.7.8**](https://github.com/QianLei31/AgentRelay/releases/tag/v0.7.8) · [**Claude CLI 接入说明**](docs/CLAUDE-CLI.md)
+[**English**](README.md) · [**简体中文**](README_CN.md) · [**下载安卓和 Windows 0.8.0**](https://github.com/QianLei31/AgentRelay/releases/tag/v0.8.0) · [**Claude CLI 接入说明**](docs/CLAUDE-CLI.md)
 
 </div>
 
-## 0.7.8 有什么新变化
+## 0.8.0 有什么新变化
 
-[安卓 APK](https://github.com/QianLei31/AgentRelay/releases/download/v0.7.8/AgentRelay-Android-0.7.8.apk) · [Windows x64 安装包](https://github.com/QianLei31/AgentRelay/releases/download/v0.7.8/AgentRelay-Windows-0.7.8-x64.exe) · [校验文件](https://github.com/QianLei31/AgentRelay/releases/tag/v0.7.8) · [验证记录](docs/validation/0.7.8.md)
+[安卓 APK](https://github.com/QianLei31/AgentRelay/releases/download/v0.8.0/AgentRelay-Android-0.8.0.apk) · [Windows x64 安装包](https://github.com/QianLei31/AgentRelay/releases/download/v0.8.0/AgentRelay-Windows-0.8.0-x64.exe) · [校验文件](https://github.com/QianLei31/AgentRelay/releases/tag/v0.8.0) · [验证记录](docs/validation/0.8.0.md)
 
-建议手机和电脑一起更新。以下变化涵盖上次公开版 0.7.5 以来的更新。
+已安装 0.7.8 的用户可直接覆盖升级。建议同时更新电脑和手机。升级网关时，在线手机会短暂重连。
 
-| 想做什么 | 在手机上怎么用 |
-| --- | --- |
-| 查一个项目做到哪了 | 打开管家，打字、按住说话或附图提问。管家从相关会话查找依据，你可以点来源回到原对话。 |
-| 避免问错线程 | 为常用项目指定主会话，管理这台设备的偏好。多个项目同名时，即使其中一个暂时离线，仍需要你选择。 |
-| 盯住长任务 | 在工作雷达看“需要我”“进行中”和“已完成”。可为选定任务开启盯办。排队和接收回执不会算作完成。 |
-| 带走一整段回答 | 点回复下方的复制按钮，一次复制整条回复。代码块仍能单独复制。 |
-| 在电脑上继续聊 | 同一 Codex 对话收到新的普通输入后，旧选择题留在历史里，不再反复弹出。命令审批仍须明确处理。 |
+| 想做什么 | 操作 |
+|---|---|
+| 看网关状态 | Windows 默认打开网关概览，显示已连接设备、实际线路和各助手状态。点击左下角“任务工作台”才加载会话。 |
+| 管理设备 | 在“设备管理”里配对、修改本机备注、设为只读、暂停或撤销。撤销后需要重新配对。 |
+| 选择网络 | 电脑端可单独开关局域网、自动发现与 Tailscale 入口。手机在“设置 → 连接与设备 → 连接偏好”按电脑选择跟随、智能、仅局域网、仅 Tailscale、局域网优先或 Tailscale 优先。 |
+| 保持连接 | 托盘会在自管网关异常退出后有限重试。主动停止或升级不会触发重启。Tailscale 路径可显示直连、中继或待确认。 |
 
+本版不提供独立的自建中转服务。Windows 安装包未做 Authenticode 签名，请从本项目发布页下载并核对校验文件。
 **管家可选。** 进度总结等模型功能需要电脑上已登录的 DeepSeek Harness（DSH）和 WorkBuddy 插件。转达指令前请核对目标、文字和图片。可在电脑端[停用管家](gateway/docs/guide.zh-CN.md#agentrelay-管家)。
 
 **关于中继**　同一局域网可以直连。异地使用 Tailscale 时，连接可能经过加密中继。详见[连接方式与数据去向](#系统架构与安全设计)。
@@ -108,10 +108,10 @@ flowchart LR
 - **Claude Desktop / Claude Code CLI**（可选）：支持 Claude 桌面直连与 Windows 原生 / WSL CLI 模式（安装包已内置 Linux Node 运行时，沿用用户原有 CLI 登录态），详见 [Claude 接入说明](docs/CLAUDE-CLI.md)。
 
 ### 2. 下载安装
-1. 前往 [**GitHub Releases (v0.7.8)**](https://github.com/QianLei31/AgentRelay/releases/tag/v0.7.8) 下载：
-   - Windows 网关与托盘安装包：`AgentRelay-Windows-0.7.8-x64.exe`
-   - Android 手机客户端：`AgentRelay-Android-0.7.8.apk`
-2. 在电脑安装并启动后，浏览器打开 `http://127.0.0.1:4545/deskduo`，首次设置管理密码并点击生成配对二维码。
+1. 前往 [**GitHub Releases (v0.8.0)**](https://github.com/QianLei31/AgentRelay/releases/tag/v0.8.0) 下载：
+   - Windows 网关与托盘安装包：`AgentRelay-Windows-0.8.0-x64.exe`
+   - Android 手机客户端：`AgentRelay-Android-0.8.0.apk`
+2. 启动 Windows 版，进入 **设备管理 → 配对手机**。首次使用先按提示在本机设置 AgentRelay 访问密码。已解锁电脑上的正式工作台可以直接管理授权，[网页版](http://127.0.0.1:4545/deskduo) 仍需登录。
 3. 手机打开 **AgentRelay**，点击 **「扫码配对」**。手机会记住可用的连接地址。切换网络后可能需要短暂重连。
 
 > **局域网排障提示**：若同 Wi-Fi 下手机连不上电脑，请检查路由器是否开启访客/AP 隔离，并在 Windows 防火墙「专用网络」中为本地子网放行 **TCP 4547**。
@@ -119,8 +119,8 @@ flowchart LR
 **核对下载文件**　从同一版 Release 下载对应的 `.sha256` 文件。在下载目录运行下面的命令，把显示的 SHA-256 与校验文件的首列比对。
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\AgentRelay-Android-0.7.8.apk
-Get-FileHash -Algorithm SHA256 .\AgentRelay-Windows-0.7.8-x64.exe
+Get-FileHash -Algorithm SHA256 .\AgentRelay-Android-0.8.0.apk
+Get-FileHash -Algorithm SHA256 .\AgentRelay-Windows-0.8.0-x64.exe
 ```
 
 [历次更新及验证](docs/validation/) · [全部版本](https://github.com/QianLei31/AgentRelay/releases)
@@ -130,7 +130,7 @@ Get-FileHash -Algorithm SHA256 .\AgentRelay-Windows-0.7.8-x64.exe
 ### 构建依赖
 - **Node.js 24** 与 `npm`
 - **Android 端**：JDK 21 + Android SDK（`compileSdk 35`，Build-Tools ≥ 34.0.0），详细版本见 [`mobile/VERSIONS.md`](mobile/VERSIONS.md)
-- **Windows 安装包**：NSIS（`makensis.exe`）
+- **Windows 安装包**：NSIS（`makensis.exe`）、已启用 Web 的 Flutter SDK 和 WebView2 SDK。构建前安装依赖，参见 [构建和验证记录](docs/validation/0.8.0.md)。
 
 ### 1. 启动 Windows 网关（开发模式）
 
@@ -149,6 +149,8 @@ cd ..
 
 ```powershell
 .\windows\Build-Installer.ps1 `
+  -FlutterSdk "<Flutter SDK 目录>" `
+  -WebView2Sdk "<Microsoft.Web.WebView2 SDK 目录>" `
   -Makensis "C:\Program Files (x86)\NSIS\makensis.exe" `
   -NodeRuntime "<解压后的 Node 24 Windows 目录>" `
   -WslNodeRuntime "<解压后的 Node 24 Linux x64 目录>"
@@ -177,6 +179,7 @@ npm ci
 AgentRelay/
 ├── gateway/               # HTTPS/WSS 网关、Codex/Antigravity/Claude 桥接与本机管理页
 ├── mobile/                # Capacitor + React 19 安卓客户端与原生 Kotlin 网络/Keystore 引擎
+├── desktop-ui/            # Flutter 桌面工作台与网关管理界面（AGPL-3.0）
 ├── windows/               # Windows 托盘程序、NSIS 安装包、自动更新器与 Codex 启动辅助
 ├── tools/
 │   ├── antigravity/       # Antigravity Sidecar 与用户级 Hook 桥接
@@ -198,6 +201,6 @@ AgentRelay/
 
 ## 开源许可与商标声明
 
-本项目基于 [**MIT License**](LICENSE) 开源；第三方开源组件及许可声明详见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
+核心代码沿用 [MIT](LICENSE)。[桌面界面源码](desktop-ui/) 使用 [AGPL-3.0](desktop-ui/LICENSE)，包含对 DSH Go 的适配。参见[来源与修改说明](desktop-ui/UPSTREAM-ATTRIBUTION.md)、[界面第三方许可](desktop-ui/THIRD_PARTY_NOTICES.md)和[项目第三方许可](THIRD_PARTY_NOTICES.md)。
 
 *Codex、ChatGPT 为 OpenAI 商标；Antigravity、Gemini 为 Google 商标；Claude 为 Anthropic 商标。本项目为独立开源工具，与 OpenAI、Google、Anthropic 均无关联。*

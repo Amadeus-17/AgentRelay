@@ -122,7 +122,7 @@ function mainRecord(raw: Record<string, unknown>): boolean {
 
 /** In-memory link between a stream echo and its final JSONL row. Symbols are not serialized. */
 export const claudeResponseId = Symbol('claudeResponseId');
-export type ProjectedClaudeMessage = ClaudeMessage & { [claudeResponseId]?: string };
+export type ProjectedClaudeMessage = ClaudeMessage & { [claudeResponseId]?: string; imageCount?: number };
 
 /** Claude Desktop renders these two native tool calls as visible conversation
  * cards before ordinary assistant text is written. Keep their original step IDs
@@ -166,9 +166,14 @@ function projectRecord(raw: Record<string, unknown>, detailChars: number): Proje
   }
   if (!Array.isArray(content)) return [];
   const result: ProjectedClaudeMessage[] = [];
+  let imageCount = 0;
   for (let index = 0; index < content.length; index++) {
     const block: unknown = content[index];
     if (!object(block)) continue;
+    if (raw.type === 'user' && block.type === 'image') {
+      imageCount++;
+      continue;
+    }
     if (block.type === 'text' && typeof block.text === 'string' && block.text.trim()) {
       // Desktop can prepend a separate SDK reminder to a human message.
       // Do not expose it as the user's text (or as the conversation title).
@@ -199,6 +204,12 @@ function projectRecord(raw: Record<string, unknown>, detailChars: number): Proje
         label: '工具结果', ...(detailChars ? { detailText: clip(text, detailChars) } : {}), createdAt,
         status: block.is_error ? 'failed' : 'completed' });
     }
+  }
+  // Keep only the count, never the source/data blocks; count once per message.
+  if (imageCount) {
+    const firstUser = result.find(part => part.kind === 'user');
+    if (firstUser) firstUser.imageCount = imageCount;
+    else result.push({ id: base + ':images', kind: 'user', text: '[图片]', imageCount, createdAt });
   }
   return result;
 }

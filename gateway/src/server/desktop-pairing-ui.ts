@@ -923,8 +923,8 @@ details[open] .chevron {
 
   <div id="login" class="login-banner" hidden>
     <div class="login-copy">
-      <strong>需要本机管理员登录</strong>
-      <span>当前浏览器管理会话未登录或已过期，请先登录后再返回本页管理网关与配对设备。</span>
+      <strong>请登录 AgentRelay 管理页</strong>
+      <span>使用这台电脑设置的 AgentRelay 访问密码登录，无需 Windows 管理员权限。登录后返回本页即可管理配对设备。</span>
     </div>
     <a href="/" class="btn btn-primary btn-link">打开登录页</a>
   </div>
@@ -1291,7 +1291,7 @@ export const managerClient: string = String.raw`(() => {
     });
     if (response.status === 401) {
       el('login').hidden = false;
-      throw new Error('需要管理员登录，请先打开登录页完成验证。');
+      throw new Error('请先使用 AgentRelay 访问密码登录，无需 Windows 管理员权限。');
     }
     const data = await response.json().catch(() => ({}));
     if (!response.ok) {

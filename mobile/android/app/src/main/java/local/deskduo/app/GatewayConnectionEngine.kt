@@ -119,8 +119,12 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
 
     private val json = "application/json".toMediaType()
     private val client: OkHttpClient = newGatewayHttpClient()
-    private val phoneNetwork = PhoneNetwork(client)
     private val secureStore = SecureTokenStore(appContext)
+    private val phoneNetwork = PhoneNetwork(client, denied = { session, reason ->
+        submit {
+            if (secureStore.session()?.cookie == session.cookie) reportAccessRefusal(reason)
+        }
+    }, localNetworkAvailable = { routeNetworkKey() != CELLULAR_NETWORK_KEY }, currentSession = secureStore::session)
     private val diagnostics = appContext.getSharedPreferences("agentrelay_network_counts", 0)
     private val diagnosticsLock = Any()
     private val timerLock = Any()
@@ -156,6 +160,8 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
     private var socketSession: GatewaySession? = null
     private var socketOpened = false
     private var connectedRoute: String? = null
+    private var accessNotice: String? = null
+    private var accessNoticeTimer: ScheduledFuture<*>? = null
     private var disconnectedAt: Long? = null
     private var connectedAt: Long? = null
     private var checkedRoutesAt: Long? = null
@@ -467,6 +473,13 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
         discoveredLanCache = null
         client.connectionPool.evictAll()
         val current = socket
+        // A Wi-Fi handover must not send the old private IP over cellular while
+        // waiting for a heartbeat timeout in explicit LAN-only mode.
+        if (socketSession?.routeMode == PhoneRouteMode.LAN_ONLY && routeNetworkKey() == CELLULAR_NETWORK_KEY) {
+            client.dispatcher.cancelAll()
+            tearDownAfterNetworkChange()
+            return
+        }
         // Wi-Fi, cellular and VPN callbacks arrive separately. Test the authenticated
         // socket before retiring it, even when Android briefly reports no active VPN.
         if (current != null && connection == "connected") {
@@ -505,16 +518,16 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
         }
     }
 
-    private fun tearDownAfterNetworkChange() {
+    private fun tearDownAfterNetworkChange(reason: String = "network_changed") {
         routeVerifyTimer?.cancel(false)
         routeVerifyTimer = null
         routeVerifySocket = null
-        reconnectCause = "network_changed"
+        reconnectCause = reason
         // A probe on the old network must not hold up the new VPN or commit a stale route.
         cancelConnectInFlight(IOException("Network changed"))
         failedRoute = null
         lanEligibleAt = Long.MAX_VALUE
-        stopSocket("network_changed")
+        stopSocket(reason)
         backgroundBackoff = 1000L
         backgroundRetry?.cancel(false)
         backgroundRetry = null
@@ -656,13 +669,18 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
             if (pairing.optInt("v") != 1 || name.isBlank() || name.length > 100 ||
                 !code.matches(Regex("[A-Za-z0-9_-]{32}"))
             ) throw invalidPairing()
-            routes = try { readPhoneRoutes(pairing, name = name) }
+            routes = try {
+                readPhoneRoutes(pairing, name = name).let {
+                    it.copy(routeMode = secureStore.routeModeFor(requireNotNull(it.fingerprint)))
+                }
+            }
                 catch (failure: PairingUpgradeRequired) { throw failure }
                 catch (_: Exception) { throw invalidPairing() }
         } catch (error: Throwable) {
             rejectGatewayError(call, error)
             return
         }
+        val generation = pairingGeneration
         try {
             coordPool.execute {
                 val redeemed = try {
@@ -678,12 +696,17 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
                             true
                         }
                     } ?: throw IOException()
+                    if (generation != pairingGeneration) throw IOException("Pairing changed")
                     redeem(route, code)
                 } catch (error: Throwable) {
                     rejectGatewayError(call, error)
                     return@execute
                 }
                 submitOrReject(call) {
+                    if (generation != pairingGeneration) {
+                        call.reject("连接设置已更新，请重试。", "OFFLINE")
+                        return@submitOrReject
+                    }
                     backgroundSecurityError = null
                     watchGate.resetPairing()
                     recoveryCoalescer.reset()
@@ -696,6 +719,7 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
                     discoveredLanCache = null
                     stopSocket()
                     val session = secureStore.savePairedSession(redeemed)
+                    clearAccessRefusal()
                     routeMemory.remember(routeNetworkKey(), phoneRouteKey(session))
                     BackgroundMonitor.session(appContext, null)
                     topology = pathSignature()
@@ -819,6 +843,9 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
     private fun resumeReused(call: PluginCall, started: Long) {
         try {
             val session = secureStore.session()
+            if (session != null && (checkedRoutesAt == null || started - checkedRoutesAt!! >= 45_000L)) {
+                scheduleAddressRefresh(session)
+            }
             recordNetwork("resume_reuse " + (connectedRoute ?: "unknown"), SystemClock.elapsedRealtime() - started)
             call.resolve(state(session))
         } catch (error: Throwable) {
@@ -900,6 +927,41 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
         }
     }
 
+    // Persist first, including while offline. The actor invalidates all old
+    // probes before foreground/background reconnect using the normal shared path.
+    fun setRouteMode(call: PluginCall) = submitOrReject(call) {
+        try {
+            val mode = PhoneRouteMode.parse(call.getString("mode"))
+                ?: throw GatewayError("INVALID_ROUTE_MODE", "请选择有效的连接方式。")
+            val session = secureStore.session()
+                ?: throw GatewayError("SESSION_EXPIRED", "请先配对电脑。")
+            requireSecurePhoneSession(session)
+            if (call.getString("origin") != displayedGateway(session)) {
+                throw GatewayError("OFFLINE", "配对已更新，请重新选择。")
+            }
+            val updated = session.copy(routeMode = mode)
+            if (updated != session) {
+                secureStore.saveSession(updated)
+                reselectForNewPolicy()
+            }
+            call.resolve(state(updated))
+        } catch (error: Throwable) {
+            rejectGatewayError(call, error)
+        }
+    }
+
+    private fun reselectForNewPolicy() {
+        pairingGeneration++
+        recoveryCoalescer.reset()
+        routeMemory.clear()
+        checkedRoutesAt = null
+        discoveredLanCache = null
+        lastHttpSuccessAt = 0L
+        client.dispatcher.cancelAll()
+        client.connectionPool.evictAll()
+        tearDownAfterNetworkChange("route_policy")
+    }
+
     fun probeLanAddress(call: PluginCall) {
         val rawIp = call.getString("ip").orEmpty()
         val port = if (call.data.has("port") && !call.data.isNull("port")) {
@@ -918,6 +980,10 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
             session = secureStore.session()
                 ?: throw GatewayError("SESSION_EXPIRED", "会话已失效，请重新扫码配对。")
             requireSecurePhoneSession(session)
+            if (!session.allowsRoute(true)) throw GatewayError("ROUTE_DISABLED", "当前设置不允许局域网连接。")
+            if (session.routeMode == PhoneRouteMode.LAN_ONLY && routeNetworkKey() == CELLULAR_NETWORK_KEY) {
+                throw GatewayError("OFFLINE", "请先连接电脑所在的局域网。")
+            }
         } catch (error: Throwable) {
             rejectGatewayError(call, error)
             return
@@ -979,7 +1045,14 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
                         } else latest.useFallback,
                         lanUrls = mergedLanUrls,
                         lanRoute = lanOrigin,
+                        routePolicy = refreshed.session.routePolicy,
                     )
+                    if (!updated.allowsRoute(true)) {
+                        secureStore.saveSession(updated)
+                        reselectForNewPolicy()
+                        call.reject("电脑已关闭局域网连接，请调整连接方式。", "ROUTE_DISABLED")
+                        return@submitOrReject
+                    }
                     backgroundSecurityError = null
                     failedRoute = null
                     if (refreshed.succeeded) {
@@ -1017,6 +1090,7 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
     private fun connectGatewayAsync(
         force: Boolean,
         attemptStarted: Long = SystemClock.elapsedRealtime(),
+        allowPolicyRecovery: Boolean = true,
         onComplete: (GatewaySession?, Throwable?) -> Unit,
     ) {
         backgroundSecurityError?.let {
@@ -1091,6 +1165,7 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
             connectInFlightTask = coordPool.submit {
                 var selected: GatewaySession? = null
                 var failure: Throwable? = null
+                var recoveredPolicy: GatewaySession? = null
                 try {
                     selected = chooseRoute(stable, avoid) { candidate, probe ->
                         isAuthenticated(candidate, probe = probe)
@@ -1100,6 +1175,15 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
                     }
                 } catch (error: Throwable) {
                     failure = error
+                    if (allowPolicyRecovery && error is IOException && !phonePinMismatch(error) &&
+                        !Thread.currentThread().isInterrupted && pairingGeneration == generation
+                    ) {
+                        try {
+                            recoveredPolicy = recoverListenerPolicy(stable, generation)
+                        } catch (policyError: Throwable) {
+                            if (phonePinMismatch(policyError)) failure = policyError
+                        }
+                    }
                 }
                 submit {
                     if (connectInFlight !== callbacks) return@submit
@@ -1107,6 +1191,16 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
                     connectInFlightTask = null
                     if (pairingGeneration != generation) {
                         callbacks.forEach { it(null, null) }
+                        return@submit
+                    }
+                    val update = recoveredPolicy
+                    if (update != null && secureStore.session() == saved) {
+                        secureStore.saveSession(update)
+                        failedRoute = null
+                        emitConnectionState(state(update))
+                        connectGatewayAsync(force = true, attemptStarted = attemptStarted, allowPolicyRecovery = false) { next, error ->
+                            callbacks.forEach { it(next, error) }
+                        }
                         return@submit
                     }
                     if (failure != null) {
@@ -1161,6 +1255,11 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
             key == networkKey && (avoidedLan == null || avoidedLan !in urls)
         }?.let { return it.second }
         return synchronized(lanDiscoveryLock) {
+            // A queued discovery may have been waiting while the user switched to Tailscale only.
+            val active = secureStore.session()
+            if (Thread.currentThread().isInterrupted ||
+                active?.fingerprint == fingerprint && !active.routeMode.allows(true)
+            ) return@synchronized emptyList()
             discoveredLanCache?.takeIf { (key, urls) ->
                 key == networkKey && (avoidedLan == null || avoidedLan !in urls)
             }?.let { return@synchronized it.second }
@@ -1196,7 +1295,7 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
             phoneCandidates(session), preferred, session.lanRoute, avoid,
             onCellular = !local,
         ) { it in nearby }
-        val discovery: (() -> List<GatewaySession>)? = if (local && session.fingerprint != null) {
+        val discovery: (() -> List<GatewaySession>)? = if (local && session.allowsRoute(true) && session.fingerprint != null) {
             {
                 val urls = discoverLanUrlsForNetwork(networkKey, session.fingerprint, avoid)
                 val refreshed = (urls + session.lanUrls).distinct().take(12)
@@ -1233,12 +1332,37 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
         return route
     }
 
+    private fun clearAccessRefusal() {
+        accessNoticeTimer?.cancel(false)
+        accessNoticeTimer = null
+        accessNotice = null
+    }
+
+    private fun reportAccessRefusal(reason: String) {
+        clearAccessRefusal()
+        accessNotice = reason
+        emitConnectionState()
+        // Read-only is a refusal of the last action, not a permanent local lock.
+        // A paused phone is allowed to reconnect once the PC restores access.
+        if (reason == "readonly") {
+            accessNoticeTimer = scheduleOnActor(20_000L) {
+                if (accessNotice == "readonly") {
+                    clearAccessRefusal()
+                    emitConnectionState()
+                }
+            }
+        }
+    }
+
     private fun isAuthenticated(session: GatewaySession, budget: Long? = null, probe: PhoneRouteProbe? = null): Boolean {
         val transport = phoneNetwork.forRoute(session, probe = true, budgetMs = budget)
         val request = gatewayRequest(session, "api/auth/status").build()
         val call = probe?.newCall(transport, request) ?: transport.newCall(request)
         return call.execute().use { response ->
             if (response.code == 401) return false
+            if (phoneAccessNotice(response) == "paused") {
+                throw GatewayError("DEVICE_PAUSED", "电脑暂停了这台手机的访问，请在电脑的设备管理中恢复。")
+            }
             if (!response.isSuccessful) throw IOException()
             JSONObject(response.body?.string() ?: "").optBoolean("authenticated")
         }
@@ -1251,6 +1375,35 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
             if (!response.isSuccessful) throw IOException()
             session.copy(cookie = sessionCookie(response), issuedAt = System.currentTimeMillis())
         }
+    }
+
+    // The desktop may have closed its only listener while the phone was offline.
+    // Re-check the old listener with pinned GET only. Never override a phone-only
+    // restriction, send a user action or accept a changed certificate here.
+    private fun recoverListenerPolicy(session: GatewaySession, generation: Int): GatewaySession? {
+        val policy = session.routePolicy ?: return null
+        if (policy.lanEnabled && policy.tailscaleEnabled) return null
+        val key = routeNetworkKey()
+        val local = key != CELLULAR_NETWORK_KEY
+        val options = policyRefreshCandidates(session).filter { it.lanRoute == null || local }.toMutableList()
+        if (local && !policy.lanEnabled && session.routeMode.allows(true) && session.fingerprint != null) {
+            val found = discoverLanUrlsForNetwork(key, session.fingerprint, null)
+            options.addAll(0, found.map { session.copy(lanRoute = it) })
+        }
+        for (candidate in options.distinctBy(::phoneRouteKey)) {
+            if (generation != pairingGeneration || Thread.currentThread().isInterrupted) return null
+            val fresh = try {
+                phoneNetwork.forRoute(candidate, probe = true, budgetMs = 3_000L, policyOnly = true)
+                    .newCall(gatewayRequest(candidate, "api/app/routes").build()).execute().use {
+                        if (!it.isSuccessful) null else parseAddressRefresh(candidate, it).session
+                    }
+            } catch (error: IOException) {
+                if (phonePinMismatch(error)) throw error
+                null
+            } ?: continue
+            if (fresh.routePolicy != policy && fresh.allowsRoute(candidate.lanRoute != null)) return fresh
+        }
+        return null
     }
 
     private fun fetchAddresses(session: GatewaySession): AddressRefreshResult {
@@ -1321,9 +1474,15 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
                             refreshed.useFallback
                         } else saved.useFallback,
                         lanUrls = refreshed.lanUrls,
+                        routePolicy = refreshed.routePolicy,
                     )
                     if (updated != saved) {
                         secureStore.saveSession(updated)
+                        if (saved.needsPolicyReconnect(updated)) {
+                            reselectForNewPolicy()
+                            return@submit
+                        }
+                        if (socketSession?.cookie == saved.cookie) socketSession = updated
                         changed = true
                     }
                     if (changed) emitConnectionState()
@@ -2364,7 +2523,10 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
                 return
             }
         }
-        if (uiForeground && connectedRoute == "tailscale" && now >= lanEligibleAt) {
+        if (checkedRoutesAt == null || now - checkedRoutesAt!! >= 60_000L) {
+            checkedRoutesAt = now
+            scheduleAddressRefresh(activeSession)
+        } else if (uiForeground && connectedRoute == "tailscale" && now >= lanEligibleAt && activeSession.allowsRoute(true)) {
             refreshNearbyRoutes(activeSession, now)
         }
     }
@@ -2394,6 +2556,7 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
                     submit {
                         if (socket !== webSocket) return@submit
                         socketOpened = true
+                        clearAccessRefusal()
                         val previousRoute = connectedRoute
                         updateConnection("connected")
                         val route = routeName(session)
@@ -2442,6 +2605,9 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
                         val message = runCatching { JSONObject(text) }.getOrNull() ?: return@submit
                         observeSocketFrame(webSocket)
                         val type = message.optString("type")
+                        if ((type == "rpc.error" || type == "server.request.failed") && phoneReadOnlyRefusal(message)) {
+                            reportAccessRefusal("readonly")
+                        }
                         if (type == "pong") {
                             recordNetwork("heartbeat_ok " + routeName(session))
                             return@submit
@@ -2509,7 +2675,12 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
 
                 override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                     webSocket.close(1000, null)
-                    endSocket(webSocket, session, code == 1008, if (code == 1008) "auth" else "closed", directFallback)
+                    val category = when {
+                        code == 1008 -> "auth"
+                        code == 1013 && reason == "Device paused" -> "device_paused"
+                        else -> "closed"
+                    }
+                    endSocket(webSocket, session, code == 1008, category, directFallback)
                 }
 
                 override fun onFailure(webSocket: WebSocket, error: Throwable, response: Response?) {
@@ -2548,6 +2719,7 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
                 failedRoute = session
             }
             stopSocket(reason)
+            if (reason == "device_paused") reportAccessRefusal("paused")
             if (unauthorized) {
                 if (secureStore.session()?.cookie == session.cookie) {
                     secureStore.clearSession()
@@ -2886,6 +3058,7 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
     }
 
     private fun forgetSession(forgetPairing: Boolean = false) {
+        clearAccessRefusal()
         backgroundSecurityError = null
         watchGate.resetPairing()
         recoveryCoalescer.reset()
@@ -2916,6 +3089,9 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
         if (session != null) {
             put("name", session.name)
             put("origin", displayedGateway(session))
+            put("routeMode", session.routeMode.wire)
+            accessNotice?.let { put("accessNotice", it) }
+            session.routePolicy?.let { put("routePolicy", it.json()) }
             val links = (listOfNotNull(session.origin, session.tailnetOrigin, session.lanRoute) + session.lanUrls).distinct()
             put("linkOrigins", JSONArray(links))
             put("route", connectedRoute ?: if (session.lanRoute != null) "lan" else "tailscale")
@@ -2925,11 +3101,11 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
                     localLinks(lanOnly = true).mapNotNull { it.address.hostAddress }.filter(::isPrivateIp).distinct()
                 }.getOrDefault(emptyList())
                 val hasMatchingLan = session.lanUrls.any { sameSubnet(gatewayHost(it)) }
-                if (phoneIps.isNotEmpty() && !hasMatchingLan) {
+                if (phoneIps.isNotEmpty() && !hasMatchingLan && session.allowsRoute(true)) {
                     put("lanMismatch", true)
                     put("phoneIp", phoneIps.first())
                     put("savedLanHosts", JSONArray(session.lanUrls.map(::gatewayHost).filter { it.isNotEmpty() }.distinct()))
-                } else if (phoneIps.isEmpty()) {
+                } else if (phoneIps.isEmpty() && session.allowsRoute(false)) {
                     val active = connectivity.activeNetwork?.let(connectivity::getNetworkCapabilities)
                     val cellular = active?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true ||
                         knownNetworks.any { network ->

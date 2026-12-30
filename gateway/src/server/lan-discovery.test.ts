@@ -426,6 +426,7 @@ describe('createLanDiscovery responder', () => {
       });
 
       expect(socket.boundPort).toBe(MDNS_PORT);
+      expect(discovery.active()).toBe(true);
       expect(socket.memberships).toEqual(
         new Set([`${MDNS_ADDRESS}@192.168.179.1`, `${MDNS_ADDRESS}@10.20.65.171`]),
       );
@@ -512,6 +513,7 @@ describe('createLanDiscovery responder', () => {
       // close() sends TTL=0 goodbye packet and closes socket
       socket.sent.length = 0;
       discovery.close();
+      expect(discovery.active()).toBe(false);
       expect(socket.closed).toBe(true);
       expect(socket.sent).toHaveLength(1);
       const goodbyeParsed = parseDnsResponse(socket.sent[0]!.packet);
@@ -537,6 +539,7 @@ describe('createLanDiscovery responder', () => {
       });
 
       expect(() => discovery.update()).not.toThrow();
+      expect(discovery.active()).toBe(false);
       expect(() => discovery.close()).not.toThrow();
       expect(warnSpy).toHaveBeenCalledTimes(1);
     } finally {

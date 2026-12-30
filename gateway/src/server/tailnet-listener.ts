@@ -93,6 +93,7 @@ export function tailnetListener(server: Server, port: number, resolveAddress: ()
       server.once('listening', ready);
       server.listen(port, next.ip);
     });
+    if (closed) { await closeServer(); return; }
     if (success) {
       address = next;
       label = 'Tailscale 手机入口已连接';
@@ -121,8 +122,9 @@ export function tailnetListener(server: Server, port: number, resolveAddress: ()
       closed = true;
       clearInterval(timer);
       clearTimeout(recheck);
-      await pending;
+      // Stop existing connections immediately, even while a CLI probe is pending.
       await closeServer();
+      await pending;
     },
   };
 }

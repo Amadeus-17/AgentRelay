@@ -259,18 +259,121 @@ test('purges previously cached subagents on excluded result while preserving cac
   const afterStartup = await f.snapshot();
   assert.deepEqual(afterStartup.items.map(item => [item.id, item.title]), [[mainId, '缓存主会话']]);
 
-  // After 60s rescan, transient null miss is retried, while excluded subagents wait for the 5-minute refreshMetadataMs.
+  // The first transient miss still retries at the next local scan.
   calls.length = 0;
   f.advance(60_000);
   await worker.tick();
   assert.deepEqual(calls, [mainId]);
   assert.deepEqual((await f.snapshot()).items.map(item => item.id), [mainId]);
 
-  // After 5 minutes, excluded subagents are re-checked and remain absent.
+  // Previously, all excluded subagents wrote another large host event every 5 minutes.
   calls.length = 0;
   f.advance(240_000);
   await worker.tick();
-  assert.deepEqual(new Set(calls), new Set([mainId, cachedSubagentId, freshSubagentId]));
+  assert.deepEqual(calls, [mainId]);
   assert.deepEqual((await f.snapshot()).items.map(item => item.id), [mainId]);
+  calls.length = 0;
+  f.advance(7 * 24 * 60 * 60_000);
+  await worker.tick();
+  assert.deepEqual(new Set(calls), new Set([mainId, cachedSubagentId, freshSubagentId]));
+});
+
+test('unchanged, verified Desktop records survive restarts without new agentapi events', async t => {
+  const f = await fixture(t);
+  const main = id(1), child = id(2);
+  const transcript = await f.addBrain(main, '2026-12-01T00:00:00Z');
+  await f.addDatabase(main);
+  const childText = await f.addBrain(child, '2026-12-01T00:00:00Z');
+  const calls = [];
+  const lookup = async key => {
+    calls.push(key);
+    return key === child ? { excluded: true } : metadata(key);
+  };
+  let worker = f.start(lookup);
+  await worker.tick();
+  assert.equal(calls.length, 2);
+  const probes = await readFile(path.join(f.directory, 'catalog-probes.json'), 'utf8');
+  assert.doesNotMatch(probes, /示例项目|示例对话|transcript|workspaces|metadata|agentScript/);
+  assert.equal(JSON.stringify(await f.snapshot()).includes(child), false);
+  calls.length = 0;
+  worker = f.start(lookup, { batchSize: 1 });
+  for (let n = 0; n < 60; n++) {
+    f.advance(60_000);
+    await worker.tick();
+    assert.equal((await f.snapshot()).indexing, false);
+    await worker.tick();
+  }
+  assert.deepEqual(calls, []);
+  await writeFile(childText, 'new child output');
+  await writeFile(transcript, 'new user session output');
+  f.advance(60_000);
+  await worker.tick();
+  await worker.tick();
+  assert.deepEqual(calls, [main]);
+  calls.length = 0;
+  await writeFile(path.join(f.conversationsRoot, main + '.db-wal'), 'metadata-only change');
+  f.advance(60_000);
+  await worker.tick();
+  await worker.tick();
+  assert.deepEqual(calls, [main]);
+  calls.length = 0;
+  f.advance(24 * 60 * 60_000);
+  await worker.tick();
+  await worker.tick();
+  assert.deepEqual(calls, [main]);
+});
+
+test('backoff survives restart, is bounded, and resets on new local activity', async t => {
+  const f = await fixture(t);
+  const db = await f.addDatabase(id(3));
+  let count = 0, available = false;
+  const probe = async key => {
+    count++;
+    if (!available) throw new Error('busy');
+    return metadata(key);
+  };
+  let worker = f.start(probe);
+  await worker.tick();
+  for (const minutes of [1, 2, 4, 8, 16, 32, 60, 60]) {
+    const before = count;
+    worker = f.start(probe);
+    for (let i = 1; i < minutes; i++) {
+      f.advance(60_000);
+      await worker.tick();
+      assert.equal(count, before);
+    }
+    f.advance(60_000);
+    await worker.tick();
+    assert.equal(count, before + 1);
+  }
+  available = true;
+  await writeFile(db, 'new evidence');
+  f.advance(60_000);
+  await worker.tick();
+  assert.equal(count, 10);
+  assert.equal((await f.snapshot()).items[0].id, id(3));
+});
+
+test('discard scheduling hints on removal, replacement, invalid cache, or a changed installation', async t => {
+  const f = await fixture(t);
+  const db = await f.addDatabase(id(4));
+  let count = 0;
+  const probe = async key => (++count === 1 ? { excluded: true } : metadata(key));
+  const worker = f.start(probe);
+  await worker.tick();
+  await unlink(db);
+  f.advance(60_000);
+  await worker.tick();
+  await f.addDatabase(id(4));
+  await f.start(probe).tick();
+  assert.equal(count, 2);
+  await writeFile(path.join(f.directory, 'catalog-probes.json'), '{');
+  await f.start(probe).tick();
+  assert.equal(count, 3);
+  await f.start(probe, { installationId: id(5) }).tick();
+  assert.equal(count, 4);
+  await writeFile(f.filename, '{}');
+  await f.start(probe, { installationId: id(5) }).tick();
+  assert.equal(count, 5);
 });
 

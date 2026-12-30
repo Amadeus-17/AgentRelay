@@ -1,4 +1,4 @@
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { hostname } from 'node:os';
 import { Router, type Request, type Response } from 'express';
 import QRCode from 'qrcode';
@@ -8,9 +8,27 @@ import { managerClient, managerPage } from './desktop-pairing-ui.js';
 import { asyncRoute } from './http-route.js';
 import { LoginBudget, localSetupRequest } from './request-security.js';
 import type { PhoneEntry } from './tailnet-listener.js';
+import type { PhoneRoutePolicy } from './desktop-network.js';
 
 const pairLifetime = 10 * 60_000;
-type ConnectionAddresses = { urls: string[]; lanUrls?: string[]; fingerprint?: string };
+type ConnectionAddresses = { urls: string[]; lanUrls?: string[]; fingerprint?: string; routePolicy?: PhoneRoutePolicy };
+
+// For local UI labels only. Revocation always uses the current registered id.
+export function workbenchDeviceKey(id: string, appKey?: string): string {
+  return createHash('sha256').update('workbench-label:' + (appKey ?? id)).digest('hex');
+}
+
+type OfferState = 'active' | 'paired' | 'expired' | 'cancelled' | 'replaced';
+type PairingStatus = { state: OfferState; expiresAt?: number };
+type OfferResult = { ok: true; image: string; offerId: string; expiresAt: number }
+  | { ok: false; code: 'phone_unavailable' | 'replaced' };
+export interface WorkbenchPairing {
+  routesChanged?(): void;
+  offer(): Promise<OfferResult>;
+  status(offerId: string): PairingStatus;
+  cancel(offerId: string): PairingStatus;
+  revoke(id: string): boolean;
+}
 
 function adminLocal(req: Request): boolean {
   const port = req.socket.localPort;
@@ -71,15 +89,60 @@ export function desktopPairing({
   providerStatus?: () => Promise<DesktopPairingProviderStatus>;
   connectionSummary?: () => DesktopPairingConnectionSummary;
   readRecentLogs?: () => Promise<{ lines: string[]; files: string[] }>;
-}): Router {
+}): Router & { workbench: WorkbenchPairing } {
   const router = Router();
   const attempts = new LoginBudget();
-  let offer: { digest: Buffer; expiresAt: number } | undefined;
+  let offer: { digest: Buffer; expiresAt: number; id: string } | undefined;
+  let generation = 0;
+  // A workbench polling handle can only observe state. Keep no QR contents, device ids or
+  // credentials in the bounded list of terminal states.
+  const settled = new Map<string, Exclude<OfferState, 'active'>>();
+  function finish(state: Exclude<OfferState, 'active'>) {
+    if (!offer) return;
+    settled.set(offer.id, state);
+    offer = undefined;
+    if (settled.size > 64) settled.delete(settled.keys().next().value!);
+  }
+  function active() {
+    if (offer && offer.expiresAt <= now()) finish('expired');
+    return offer;
+  }
+  function status(id: string): PairingStatus {
+    const current = active();
+    if (current?.id === id) return { state: 'active', expiresAt: current.expiresAt };
+    return { state: settled.get(id) ?? 'replaced' };
+  }
+  function revoke(id: string) {
+    if (!/^[0-9a-f]{64}$/.test(id) || !authenticatedDevices().devices.some(device => device.id === id)) return false;
+    revokeDevice(id);
+    recheck();
+    return true;
+  }
   const digest = (input: string) => createHash('sha256').update(input).digest();
   const addresses = (mapping: ReturnType<typeof entry>): ConnectionAddresses => ({
+    ...(mapping.routePolicy ? { routePolicy: mapping.routePolicy } : {}),
     urls: mapping.urls.filter(url => url.startsWith('https://')),
     ...(mapping.fingerprint ? { lanUrls: mapping.lanUrls?.filter(url => url.startsWith('https://')) ?? [], fingerprint: mapping.fingerprint } : {}),
   });
+
+  async function issue(): Promise<(OfferResult & { ok: true; pairingText: string }) | (OfferResult & { ok: false })> {
+    const mapping = entry();
+    const routes = addresses(mapping);
+    if (!mapping.ready || !mapping.fingerprint || !(routes.urls.length || routes.lanUrls?.length)) {
+      return { ok: false, code: 'phone_unavailable' };
+    }
+    const request = ++generation;
+    if (active()) finish('replaced');
+    const code = randomBytes(24).toString('base64url');
+    const pairingText = JSON.stringify({ v: 1, name: hostname(), ...routes, code });
+    const image = await QRCode.toDataURL(pairingText, { width: 336, margin: 3 });
+    // A slower, older QR render must never replace the most recently requested code.
+    if (request !== generation) return { ok: false, code: 'replaced' };
+    const expiresAt = now() + pairLifetime;
+    const offerId = randomUUID();
+    offer = { id: offerId, digest: digest(code), expiresAt };
+    return { ok: true, image, expiresAt, pairingText, offerId };
+  }
 
   router.use('/deskduo', (req, res, next) => {
     res.setHeader('Cache-Control', 'no-store');
@@ -96,7 +159,7 @@ export function desktopPairing({
   router.get('/deskduo/manage.js', (_req, res) => { res.type('application/javascript').send(managerClient); });
   router.use('/deskduo', (req, res, next) => {
     const session = readSessionCookie(req.headers.cookie);
-    if (!session) { res.status(401).json({ error: '需要管理员在电脑上登录。' }); return; }
+    if (!session) { res.status(401).json({ error: '请在本机登录 AgentRelay 管理页，无需 Windows 管理员权限。' }); return; }
     if (session.scope !== 'web') { res.sendStatus(403); return; }
     next();
   });
@@ -113,7 +176,7 @@ export function desktopPairing({
       entry: entry(),
       codex,
       devices: authenticatedDevices().devices,
-      offerActive: Boolean(offer && offer.expiresAt > now()),
+      offerActive: Boolean(active()),
       hostname: hostname(),
       version: version ?? '',
       startedAt: startedAt ?? null,
@@ -126,23 +189,19 @@ export function desktopPairing({
     res.json({ lines, files });
   }));
   router.post('/deskduo/offer', asyncRoute(async (_req, res) => {
-    const mapping = entry();
-    if (!mapping.ready || !mapping.fingerprint || !(mapping.urls.length || mapping.lanUrls?.length)) { res.status(409).json({ error: mapping.label }); return; }
-    const code = randomBytes(24).toString('base64url');
-    const expiresAt = now() + pairLifetime;
-    const pairingText = JSON.stringify({ v: 1, name: hostname(), ...addresses(mapping), code });
-    const image = await QRCode.toDataURL(pairingText, { width: 336, margin: 3 });
-    offer = { digest: digest(code), expiresAt };
+    const result = await issue();
+    if (!result.ok) {
+      res.status(409).json({ error: result.code === 'replaced' ? '已有新的配对码，请使用最新二维码。' : entry().label });
+      return;
+    }
+    const { image, expiresAt, pairingText } = result;
     res.json({ image, expiresAt, pairingText });
   }));
   router.post('/deskduo/revoke', (req, res) => {
     const id: unknown = req.body?.id;
-    if (typeof id !== 'string' || !/^[0-9a-f]{64}$/.test(id)
-      || !authenticatedDevices().devices.some(device => device.id === id)) {
+    if (typeof id !== 'string' || !revoke(id)) {
       res.status(404).json({ error: '设备已移除或已过期。' }); return;
     }
-    revokeDevice(id);
-    recheck();
     res.json({ ok: true });
   });
 
@@ -160,10 +219,11 @@ export function desktopPairing({
       const install = req.get('x-deskduo-install') ?? '';
       if (typeof code !== 'string' || !/^[A-Za-z0-9_-]{32}$/.test(code) || !/^[A-Za-z0-9_-]{43}$/.test(install)
         || Object.keys(req.body).length !== 1) { res.status(400).json({ error: '配对请求格式无效。' }); return; }
-      if (!offer || offer.expiresAt <= now()) { res.status(410).json({ error: '配对码已使用或过期，请重新扫码。' }); return; }
-      if (!timingSafeEqual(offer.digest, digest(code))) { res.status(401).json({ error: '配对码不正确。' }); return; }
+      const current = active();
+      if (!current) { res.status(410).json({ error: '配对码已使用或过期，请重新扫码。' }); return; }
+      if (!timingSafeEqual(current.digest, digest(code))) { res.status(401).json({ error: '配对码不正确。' }); return; }
       const token = replaceAppSession(digest(install).toString('hex'));
-      offer = undefined;
+      finish('paired');
       paired = true;
       recheck();
       writeCookie(res, token, true);
@@ -183,5 +243,23 @@ export function desktopPairing({
     recheck();
     writeCookie(res, token, true);
   });
-  return router;
+  const workbench: WorkbenchPairing = {
+    routesChanged() {
+      generation++;
+      if (active()) finish('replaced');
+    },
+    async offer() {
+      const result = await issue();
+      if (!result.ok) return result;
+      const { image, offerId, expiresAt } = result;
+      return { ok: true, image, offerId, expiresAt };
+    },
+    status,
+    cancel(id) {
+      if (active()?.id === id) finish('cancelled');
+      return status(id);
+    },
+    revoke,
+  };
+  return Object.assign(router, { workbench });
 }

@@ -63,6 +63,7 @@ export interface CreateLanDiscoveryOptions {
 export interface LanDiscovery {
   update(): void;
   close(): void;
+  active(): boolean;
 }
 
 function normalizeFingerprint(fingerprint: string | undefined): string | null {
@@ -802,5 +803,5 @@ export function createLanDiscovery(options: CreateLanDiscoveryOptions): LanDisco
     degrade(error);
   }
 
-  return { update, close };
+  return { update, close, active: () => bound && !closed && !degraded && joinedIps.size > 0 };
 }

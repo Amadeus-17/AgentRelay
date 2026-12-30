@@ -18,11 +18,20 @@ let connections: SessionConnections;
 let url: string;
 let adminCookie: string;
 let qrText: string;
+let routesChanged: () => void;
 let clock = Date.now();
 let dataDir: string;
 let auth: typeof import('./auth.js');
 const lanUrls = ['https://192.168.1.12:4547'];
 const fingerprint = 'a'.repeat(64);
+const routePolicy = { revision: 9, lanEnabled:true, tailscaleEnabled:true, preferred:'lan' as const };
+const desktopToken = randomBytes(32).toString('hex');
+const desktopHeaders = { 'x-agentrelay-desktop-token': desktopToken };
+let phoneReady = true;
+let configured = true;
+const pairingChange = vi.fn();
+const desktopPost = (action: string, body: unknown = {}, headers: Record<string,string> = {}) =>
+  post('/api/desktop-workbench/pairing/' + action, body, { ...desktopHeaders, ...headers });
 
 const origin = () => ({ origin: url });
 const installId = () => randomBytes(32).toString('base64url');
@@ -37,7 +46,7 @@ async function offer() {
   expect((await response.json()).image).toMatch(/^data:image\/png;base64,/);
   const data = JSON.parse(qrText);
   expect(data).toMatchObject({ v: 1, urls: ['https://device.example.ts.net:4546', 'https://100.64.0.1:4546'] });
-  expect(data).toMatchObject({ lanUrls, fingerprint });
+  expect(data).toMatchObject({ lanUrls, fingerprint, routePolicy });
   expect(data.code).toMatch(/^[A-Za-z0-9_-]{32}$/);
   return data.code as string;
 }
@@ -57,7 +66,8 @@ beforeAll(async () => {
   vi.stubEnv('DATA_DIR', dataDir);
   vi.resetModules();
   auth = await import('./auth.js');
-  const { desktopPairing } = await import('./desktop-pairing.js');
+  const { desktopPairing, workbenchDeviceKey } = await import('./desktop-pairing.js');
+  const { desktopWorkbenchRouter } = await import('./desktop-workbench.js');
   await auth.setPassword('synthetic manager password');
   adminCookie = auth.sessionCookie(auth.issueSession('Windows Chrome/126'), false).split(';')[0]!;
   const generate = QRCode.toDataURL.bind(QRCode);
@@ -66,21 +76,17 @@ beforeAll(async () => {
     return generate(text, options);
   });
   const app = express();
-  app.use(express.json());
   // Simulate the encrypted listener in this local HTTP router fixture.
   app.use((req, _res, next) => {
     if (req.get('x-fixture-phone-entry') === 'yes') Object.defineProperty(req, 'secure', { value: true });
     next();
   });
-  app.use('/api', apiBoundary((req, res, next) => {
-    if (auth.readSessionCookie(req.headers.cookie)) next(); else res.sendStatus(401);
-  }));
   connections = new SessionConnections();
-  app.use(desktopPairing({
+  const pairing = desktopPairing({
     now: () => clock, codexStatus: () => 'ready',
-    entry: () => ({ ready: true, urls: ['https://device.example.ts.net:4546', 'https://100.64.0.1:4546'], lanUrls, fingerprint, label: 'private fixture' }),
+    entry: () => ({ ready: phoneReady, urls: ['https://device.example.ts.net:4546', 'https://100.64.0.1:4546'], lanUrls, fingerprint, routePolicy, label: 'private fixture' }),
     ownsPhoneSocket: req => req.get('x-fixture-phone-entry') === 'yes',
-    recheck: () => connections.recheck(),
+    recheck: () => { connections.recheck(); pairingChange(); },
     version: '0.6.56',
     startedAt: '2026-12-06T00:00:00.000Z',
     connectionSummary: () => ({ total: 3, mobile: 2, web: 1, foreground: 2, providerRpc: true }),
@@ -107,7 +113,32 @@ beforeAll(async () => {
       lines: ['[gateway] started ok', 'Authorization: [redacted]'],
       files: ['server.out.log', 'server.err.log'],
     }),
+  });
+  routesChanged = () => pairing.workbench.routesChanged!();
+  const { appKeyForDevice } = await import('./session-store.js');
+  const noRows = async () => ({ data: [], nextCursor: null });
+  const unavailable = async () => ({ status: 'unconfigured' as const, label: '', capabilities: {} });
+  const workbench = desktopWorkbenchRouter({
+    pairing: pairing.workbench, desktopToken, port: 4545, version: 'test', lifetime: new AbortController().signal,
+    startedAt: new Date().toISOString(), ownsPhoneSocket: req => req.get('x-fixture-phone-entry') === 'yes',
+    isPasswordConfigured: () => configured, readSession: req => auth.readSessionCookie(req.headers.cookie),
+    getConnections: () => ({ total:0, web:0, foreground:0, mobile:0, providerRpc:false }),
+    getNetworkStatus: () => ({phoneLanReady: phoneReady,lanUrls,tailscaleUrls:[]}),
+    getDevices: () => auth.authenticatedDevices().devices.map(row => ({
+      ...row, deviceKey:workbenchDeviceKey(row.id,appKeyForDevice(dataDir,row.id)),
+    })),
+    readRecentLogs: async () => ({files:[],lines:[]}),
+    codex: {getStatus:()=> 'offline',list:noRows,history:noRows,getPendingServerRequests:()=>[],getPendingQuestionIds:()=>0},
+    antigravity: {statusSnapshot: unavailable,list:noRows,history:noRows,peekBlockers:async()=>({blockers:[]})},
+    claude: {statusSnapshot: unavailable,list:noRows,history:noRows},
+  });
+  pairingChange.mockImplementation(()=>workbench.notifyDeviceChange());
+  app.use('/api/desktop-workbench',workbench);
+  app.use('/api', apiBoundary((req, res, next) => {
+    if (auth.readSessionCookie(req.headers.cookie)) next(); else res.sendStatus(401);
   }));
+  app.use(express.json());
+  app.use(pairing);
   app.get('/api/status', (_req, res) => { res.json({ ok: true }); });
   server = createServer(app);
   webSockets = new WebSocketServer({ noServer: true });
@@ -126,7 +157,7 @@ beforeAll(async () => {
   url = 'http://127.0.0.1:' + address.port;
 });
 
-beforeEach(() => { clock = Date.now(); });
+beforeEach(() => { clock = Date.now(); configured = true; phoneReady = true; pairingChange.mockClear(); });
 it('returns new addresses over the authenticated phone entry only', async () => {
   expect((await fetch(url + '/api/app/routes')).status).toBe(401);
   const response = await pair(await offer());
@@ -134,7 +165,7 @@ it('returns new addresses over the authenticated phone entry only', async () => 
   expect((await fetch(url + '/api/app/routes', { headers })).status).toBe(403);
   const authenticated = await fetch(url + '/api/app/routes', { headers: { ...headers, 'x-fixture-phone-entry': 'yes' } });
   expect(authenticated.status).toBe(200);
-  expect(await authenticated.json()).toMatchObject({ lanUrls, fingerprint });
+  expect(await authenticated.json()).toMatchObject({ lanUrls, fingerprint, routePolicy });
 });
 afterAll(async () => {
   vi.restoreAllMocks();
@@ -143,6 +174,172 @@ afterAll(async () => {
   for (const client of webSockets?.clients ?? []) client.terminate();
   if (server?.listening) await new Promise<void>(resolve => server.close(() => resolve()));
   if (dataDir) rmSync(dataDir, { recursive: true, force: true });
+});
+
+describe('local workbench and web share the one-time pairing service', () => {
+  const snapshot = async () => {
+    const r=await fetch(url+'/api/desktop-workbench/snapshot',{headers:desktopHeaders});
+    expect(r.status).toBe(200);
+    return await r.json();
+  };
+  async function issue(){
+    const r=await desktopPost('offer');
+    expect(r.status).toBe(200);
+    expect(r.headers.get('cache-control')).toBe('no-store');
+    const data=await r.json();
+    expect(Object.keys(data).sort()).toEqual(['expiresAt','image','offerId','ok']);
+    expect(data.image).toMatch(/^data:image\/png;base64,/);
+    expect(data.offerId).toMatch(/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/);
+    expect(data.expiresAt).toBe(clock + 600000);
+    const pairing=JSON.parse(qrText);
+    expect(JSON.stringify(data)).not.toContain(pairing.code);
+    expect(qrText).not.toContain(data.offerId);
+    expect(pairing).toMatchObject({v:1,lanUrls,fingerprint,routePolicy});
+    expect(qrText.length).toBeLessThanOrEqual(2048);
+    return {code:pairing.code, offerId:data.offerId, expiresAt:data.expiresAt};
+  }
+  async function query(offerId:string,state:string,verb='status'){
+    const r=await desktopPost(verb,{offerId});
+    expect(r.status).toBe(200);
+    expect(r.headers.get('cache-control')).toBe('no-store');
+    expect(await r.json()).toEqual({ok:true,state,...(state==='active'?{expiresAt:clock+600000}:{})});
+  }
+  it('invalidates old QR credentials on a route change without affecting future pairings', async () => {
+    const previous = await issue();
+    routesChanged();
+    await query(previous.offerId, 'replaced');
+    expect((await pair(previous.code)).status).toBe(410);
+    const next = await issue();
+    await query(next.offerId, 'active');
+    expect((await pair(next.code)).status).toBe(200);
+  });
+
+  it('keeps plaintext, handles and device keys out of unauthorized surfaces, including same-origin browser requests', async()=>{
+    const {code,offerId}=await issue();
+    for(const [path,data] of [['offer',{}],['status',{offerId}],['cancel',{offerId}],['revoke',{id:'0'.repeat(64)}]] as const) {
+      for(const rejected of [
+        await post('/api/desktop-workbench/pairing/'+path,data),
+        await post('/api/desktop-workbench/pairing/'+path,data,{cookie:adminCookie,...origin()}),
+        await desktopPost(path,data,origin()),
+        await desktopPost(path,data,{'x-fixture-phone-entry':'yes'}),
+        await desktopPost(path,data,{'x-forwarded-host':'forwarded.invalid'}),
+        await desktopPost(path,data,{'x-real-ip':'192.0.2.2'}),
+        await desktopPost(path,data,{'x-agentrelay-desktop-token':'bad'}),
+      ]){
+        expect([401,403]).toContain(rejected.status);
+        expect(Object.keys(await rejected.json()).sort()).toEqual(['code','error','ok']);
+      }
+    }
+    expect((await post('/deskduo/offer',{}, {...desktopHeaders,...origin()})).status).toBe(401);
+    expect((await fetch(url+'/deskduo/state',{headers:desktopHeaders})).status).toBe(401);
+    const state=await (await fetch(url+'/deskduo/state',{headers:{cookie:adminCookie}})).text();
+    expect(state).not.toContain(code);
+    expect(state).not.toContain(offerId);
+    expect(state).not.toContain('deviceKey');
+    await query(offerId,'active');
+    const client=cookie(await pair(code));
+    expect((await desktopPost('offer',{},{cookie:client})).status).toBe(403);
+    expect((await post('/deskduo/revoke',{id:'1'.repeat(64)},{cookie:client,...origin()})).status).toBe(403);
+    await query(offerId,'paired');
+  });
+  it('requires first-time setup and an active phone endpoint, validates shapes and ignores duplicate cancellation', async()=>{
+    configured=false;
+    const setup=await desktopPost('offer');
+    expect(setup.status).toBe(409);
+    expect(await setup.json()).toMatchObject({ok:false,code:'setup_required'});
+    configured=true;
+    phoneReady=false;
+    const network=await desktopPost('offer');
+    expect(network.status).toBe(409);
+    expect(await network.json()).toMatchObject({ok:false,code:'phone_unavailable'});
+    phoneReady=true;
+    const current=await issue();
+    expect((await desktopPost('offer',{auto:true})).status).toBe(422);
+    expect((await desktopPost('status',{offerId:'invalid'})).status).toBe(422);
+    expect((await desktopPost('cancel',{offerId:current.offerId,id:'other'})).status).toBe(422);
+    expect((await desktopPost('revoke',{id:'bad'})).status).toBe(422);
+    expect((await desktopPost('offer',{}, {'content-type':'text/plain'})).status).toBe(415);
+    expect((await desktopPost('offer',{large:'x'.repeat(5000)})).status).toBe(413);
+    expect((await fetch(url+'/api/desktop-workbench/pairing/offer',{headers:desktopHeaders})).status).toBe(405);
+    await query(current.offerId,'active');
+    await query(current.offerId,'cancelled','cancel');
+    await query(current.offerId,'cancelled','cancel');
+    expect((await pair(current.code)).status).toBe(410);
+    const next=await issue();
+    clock+=600000;
+    await query(next.offerId,'expired');
+    await query(next.offerId,'expired','cancel');
+    expect((await pair(next.code)).status).toBe(410);
+  });
+  it('one QR can be redeemed once; rotation across web and desktop never lets a stale cancel invalidate the current one', async()=>{
+    const a=await issue();
+    const web=await offer();
+    await query(a.offerId,'replaced','cancel');
+    expect((await pair(web)).status).toBe(200);
+    const oldWeb=await offer();
+    const b=await issue();
+    expect((await pair(oldWeb)).status).toBe(401);
+    const c=await issue();
+    await query(b.offerId,'replaced');
+    await query(b.offerId,'replaced','cancel');
+    await query(c.offerId,'active');
+    expect((await Promise.all([pair(c.code),pair(c.code)])).map(r=>r.status).sort()).toEqual([200,410]);
+    await query(c.offerId,'paired');
+    await query(c.offerId,'paired','cancel');
+    const state=await (await fetch(url+'/deskduo/state',{headers:{cookie:adminCookie}})).json();
+    expect(state.offerActive).toBe(false);
+  });
+  it('a delayed earlier render cannot overwrite a newer desktop QR', async()=>{
+    let entered!:()=>void,release!:()=>void;
+    const started=new Promise<void>(done=>{entered=done;});
+    const unlock=new Promise<void>(done=>{release=done;});
+    vi.mocked(QRCode.toDataURL).mockImplementationOnce(async()=>{
+      entered(); await unlock;return 'data:image/png;base64,dGVzdA==';
+    });
+    const first=desktopPost('offer');
+    await started;
+    const latest=await issue();
+    release();
+    const stale=await first;
+    expect(stale.status).toBe(409);
+    expect(await stale.json()).toMatchObject({ok:false,code:'replaced'});
+    await query(latest.offerId,'active');
+    expect((await pair(latest.code)).status).toBe(200);
+  });
+  it('uses an opaque stable display key across re-pairing and denies stale revokes; removes only the confirmed device', async()=>{
+    const {sessionId,registeredAppKey}=await import('./session-store.js');
+    const app=installId();
+    const original=cookie(await pair((await issue()).code,app));
+    const before=auth.readSessionCookie(original)!.sid;
+    const first=(await snapshot()).devices.find((d:{id:string})=>d.id===sessionId(before));
+    expect(first.deviceKey).toMatch(/^[a-f0-9]{64}$/);
+    expect(first.deviceKey).not.toBe(first.id);
+    expect(first.deviceKey).not.toBe(registeredAppKey(dataDir,before));
+    const a=cookie(await pair((await issue()).code,app));
+    const b=cookie(await pair((await issue()).code));
+    const current=auth.readSessionCookie(a)!.sid;
+    const after=await snapshot();
+    const row=after.devices.find((d:{id:string})=>d.id===sessionId(current));
+    expect(row.deviceKey).toBe(first.deviceKey);
+    expect(row.id).not.toBe(first.id);
+    expect(JSON.stringify(after)).not.toContain(current);
+    expect(JSON.stringify(after)).not.toContain(registeredAppKey(dataDir,current)!);
+    expect((await desktopPost('revoke',{id:first.id})).status).toBe(404);
+    expect((await desktopPost('revoke',{id:first.deviceKey})).status).toBe(404);
+    const s=await beginSocket(a);
+    try{
+      const closed=once(s,'close');
+      pairingChange.mockClear();
+      const r=await desktopPost('revoke',{id:row.id});
+      expect(await r.json()).toEqual({ok:true});
+      expect((await closed)[0]).toBe(1008);
+      expect(pairingChange).toHaveBeenCalledOnce();
+      expect(auth.readSessionCookie(a)).toBeNull();
+      expect(auth.readSessionCookie(b)).not.toBeNull();
+      expect(auth.readSessionCookie(adminCookie)).not.toBeNull();
+      expect((await desktopPost('revoke',{id:row.id})).status).toBe(404);
+    } finally { s.terminate(); }
+  });
 });
 
 describe('AgentRelay pairing', () => {
@@ -208,6 +405,17 @@ describe('AgentRelay pairing', () => {
     const third = cookie(await pair(await offer(), install));
     expect(auth.readSessionCookie(second)).toBeNull();
     expect(auth.readSessionCookie(third)).not.toBeNull();
+    for (const stale of [first, second]) {
+      expect((await post('/api/app/renew', {}, { cookie: stale })).status).toBe(401);
+    }
+    const fourth = cookie(await post('/api/app/renew', {}, { cookie: third }));
+    const { appKeyForDevice, registeredAppKey } = await import('./session-store.js');
+    const family = registeredAppKey(dataDir, auth.readSessionCookie(fourth)!.sid);
+    const device = auth.authenticatedDevices().devices.find(row => appKeyForDevice(dataDir, row.id) === family)!;
+    expect((await desktopPost('revoke', { id: device.id })).status).toBe(200);
+    for (const stale of [third, fourth]) {
+      expect((await post('/api/app/renew', {}, { cookie: stale })).status).toBe(401);
+    }
   });
 
   it('closes a revoked device’s live socket and preserves a different device and browser login', async () => {

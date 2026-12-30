@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import fs from 'node:fs';
 import path from 'node:path';
 import { systemEnvironment, windowsPowerShell } from './system-process.js';
 
@@ -7,18 +8,35 @@ interface WindowsProcess {
   ExecutablePath?: unknown;
   CommandLine?: unknown;
   CreationDate?: unknown;
+  BoundVerified?: unknown;
+  IsReparsePoint?: unknown;
+  SignatureStatus?: unknown;
+  SignerSubject?: unknown;
+  ProductName?: unknown;
+}
+
+export interface BoundCodexTarget {
+  kind: 'exe' | 'appx';
+  executablePath?: string;
+  packageFamilyName?: string;
 }
 
 interface DiscoveryOptions {
   platform?: NodeJS.Platform;
   environment?: NodeJS.ProcessEnv;
+  dataDir?: string;
   execute?: (file: string, args: string[]) => Promise<string>;
 }
 
+const MAX_BINDINGS_BYTES = 128 * 1024;
 const portArgument = /(?:^|\s)--remote-debugging-port(?:=|\s+)(\d{1,5})(?=\s|$)/i;
 const addressArgument = /(?:^|\s)--remote-debugging-address(?:=|\s+)(?:"([^"]+)"|'([^']+)'|(\S+))/i;
 const macProcessLine = /^\s*\d+\s+([0-9:-]+)\s+(.+)$/;
-const processQuery = [
+const trustedOpenAiSubject = /(?:^|,\s*)(?:CN|O)\s*=\s*(?:"(?:OpenAI OpCo,\s*LLC|OpenAI,\s*L\.L\.C\.|OpenAI)"|(?:OpenAI OpCo,\s*LLC|OpenAI,\s*L\.L\.C\.|OpenAI))(?=,|$)/i;
+const trustedDesktopProductName = /^(?:Codex|ChatGPT)(?:\b|\s|$)/i;
+const forbiddenCliProductName = /\bcli\b/i;
+
+const defaultProcessQuery = [
   "$ErrorActionPreference = 'Stop';",
   "$items = @(Get-CimInstance Win32_Process -Filter \"Name='ChatGPT.exe' OR Name='Codex.exe'\"",
   "| Where-Object { $_.CommandLine -match '--remote-debugging-port(?:=|\\s+)'",
@@ -27,8 +45,107 @@ const processQuery = [
   'if ($items.Count -gt 0) { ConvertTo-Json -InputObject $items -Depth 3 -Compress; }'
 ].join(' ');
 
+function buildBoundProcessQuery(boundExecutablePath: string): string {
+  const encodedPath = Buffer.from(boundExecutablePath, 'utf8').toString('base64');
+  return [
+    "$ErrorActionPreference = 'Stop';",
+    `$boundPath = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encodedPath}'));`,
+    '$boundNorm = [IO.Path]::GetFullPath($boundPath).TrimEnd("\\").ToLowerInvariant();',
+    '$boundOk = $false; $boundReparse = $true; $boundSigStatus = ""; $boundSigner = ""; $boundProduct = "";',
+    'try {',
+    '  if ((Test-Path -LiteralPath $boundPath -PathType Leaf) -and ($boundNorm -notmatch "\\\\resources\\\\codex\\.exe$")) {',
+    '    $hasReparse = $false; $cur = $boundPath;',
+    '    while ($cur) {',
+    '      $attrs = [IO.File]::GetAttributes($cur);',
+    '      if (($attrs -band [IO.FileAttributes]::ReparsePoint) -ne 0) { $hasReparse = $true; break }',
+    '      $parent = [IO.Path]::GetDirectoryName($cur);',
+    '      if (-not $parent -or $parent -eq $cur) { break }',
+    '      $cur = $parent;',
+    '    }',
+    '    $boundReparse = $hasReparse;',
+    '    if (-not $hasReparse) {',
+    '      $sig = Get-AuthenticodeSignature -LiteralPath $boundPath;',
+    '      $boundSigStatus = [string]$sig.Status;',
+    '      if ($sig.SignerCertificate) { $boundSigner = [string]$sig.SignerCertificate.Subject; }',
+    '      $vi = [Diagnostics.FileVersionInfo]::GetVersionInfo($boundPath);',
+    '      $boundProduct = ([string]$vi.ProductName).Trim();',
+    '      $publisherOk = $boundSigner -match \'(?i)(?:^|,\\s*)(?:CN|O)\\s*=\\s*(?:"(?:OpenAI OpCo,\\s*LLC|OpenAI,\\s*L\\.L\\.C\\.|OpenAI)"|(?:OpenAI OpCo,\\s*LLC|OpenAI,\\s*L\\.L\\.C\\.|OpenAI))(?=,|$)\';',
+    '      $productOk = ($boundProduct -match \'^(?i)(?:Codex|ChatGPT)(?:\\b|\\s|$)\') -and ($boundProduct -notmatch \'(?i)\\bcli\\b\');',
+    '      if ($boundSigStatus -eq "Valid" -and $publisherOk -and $productOk) { $boundOk = $true; }',
+    '    }',
+    '  }',
+    '} catch { $boundOk = $false; }',
+    '$items = @(Get-CimInstance Win32_Process -Filter "Name=\'ChatGPT.exe\' OR Name=\'Codex.exe\'"',
+    '| Where-Object { $_.CommandLine -match \'--remote-debugging-port(?:=|\\s+)\' -and $_.CommandLine -notmatch \'--type=\' }',
+    '| ForEach-Object {',
+    '  $p = [string]$_.ExecutablePath;',
+    '  $pNorm = ""; try { if ($p) { $pNorm = [IO.Path]::GetFullPath($p).TrimEnd("\\").ToLowerInvariant(); } } catch {}',
+    '  $isBound = ($pNorm -ne "" -and $pNorm -eq $boundNorm);',
+    '  [PSCustomObject]@{',
+    '    ProcessId = $_.ProcessId;',
+    '    ExecutablePath = $p;',
+    '    CommandLine = $_.CommandLine;',
+    '    CreationDate = $_.CreationDate;',
+    '    BoundVerified = ($isBound -and $boundOk);',
+    '    IsReparsePoint = if ($isBound) { $boundReparse } else { $null };',
+    '    SignatureStatus = if ($isBound) { $boundSigStatus } else { $null };',
+    '    SignerSubject = if ($isBound) { $boundSigner } else { $null };',
+    '    ProductName = if ($isBound) { $boundProduct } else { $null };',
+    '  }',
+    '});',
+    'if ($items.Count -gt 0) { ConvertTo-Json -InputObject $items -Depth 3 -Compress; }'
+  ].join(' ');
+}
+
 function normalizedPath(value: string): string {
   return path.win32.normalize(value.replace(/^\\\\\?\\/, '')).toLowerCase();
+}
+
+export function validateManualCodexExecutablePath(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 1024) return undefined;
+  if (/[\x00-\x1f\x7f"'`|&;<>$]/.test(trimmed)) return undefined;
+  if (/^(?:\\\\|\/\/)/.test(trimmed)) return undefined;
+  if (!/^[a-zA-Z]:\\/.test(trimmed)) return undefined;
+  if (trimmed.split(/[\\/]+/).some(segment => segment === '..')) return undefined;
+  const normalized = path.win32.normalize(trimmed);
+  if (!/^[a-zA-Z]:\\/.test(normalized)) return undefined;
+  const lower = normalized.toLowerCase();
+  const base = path.win32.basename(lower);
+  if (base !== 'chatgpt.exe' && base !== 'codex.exe') return undefined;
+  if (/\\resources\\codex\.exe$/i.test(lower)) return undefined;
+  return normalized;
+}
+
+export function readManualCodexBinding(dataDir: string | undefined): BoundCodexTarget | undefined {
+  if (!dataDir || !dataDir.trim()) return undefined;
+  const filePath = path.join(dataDir, 'desktop-bindings.json');
+  try {
+    const stat = fs.lstatSync(filePath);
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.size <= 0 || stat.size > MAX_BINDINGS_BYTES) {
+      return undefined;
+    }
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+    const codex = parsed.codex as Record<string, unknown> | undefined;
+    if (!codex || typeof codex !== 'object' || Array.isArray(codex)) return undefined;
+    if (codex.mode !== 'manual') return undefined;
+    if (codex.kind === 'exe') {
+      const executablePath = validateManualCodexExecutablePath(codex.executablePath);
+      if (!executablePath) return undefined;
+      return { kind: 'exe', executablePath };
+    }
+    if (codex.kind === 'appx' && typeof codex.packageFamilyName === 'string') {
+      const family = codex.packageFamilyName.trim();
+      if (/^[A-Za-z0-9._-]{3,128}$/.test(family) && /^OpenAI\.(?:Codex|ChatGPT)_/i.test(family)) {
+        return { kind: 'appx', packageFamilyName: family };
+      }
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function trustedRoots(environment: NodeJS.ProcessEnv): string[] {
@@ -60,7 +177,37 @@ function trustedDesktopExecutable(value: string, environment: NodeJS.ProcessEnv)
   const executable = normalizedPath(value);
   const name = path.win32.basename(executable);
   if (name !== 'chatgpt.exe' && name !== 'codex.exe') return false;
+  if (/\\resources\\codex\.exe$/i.test(executable)) return false;
   return trustedRoots(environment).some(root => executable.startsWith(root));
+}
+
+function isVerifiedBoundProcess(record: WindowsProcess, bound: BoundCodexTarget | undefined): boolean {
+  if (!bound || bound.kind !== 'exe' || !bound.executablePath) return false;
+  if (typeof record.ExecutablePath !== 'string') return false;
+  const actual = normalizedPath(record.ExecutablePath);
+  const expected = normalizedPath(bound.executablePath);
+  if (actual !== expected) return false;
+  if (/\\resources\\codex\.exe$/i.test(actual)) return false;
+  if (record.BoundVerified !== true) return false;
+  if (record.IsReparsePoint !== false) return false;
+  if (record.SignatureStatus !== 'Valid') return false;
+  if (typeof record.SignerSubject !== 'string' || !trustedOpenAiSubject.test(record.SignerSubject)) return false;
+  if (typeof record.ProductName !== 'string') return false;
+  const product = record.ProductName.trim();
+  if (!trustedDesktopProductName.test(product) || forbiddenCliProductName.test(product)) return false;
+  return true;
+}
+
+function matchesBoundAppx(executablePath: string, bound: BoundCodexTarget | undefined, environment: NodeJS.ProcessEnv): boolean {
+  if (!bound || bound.kind !== 'appx' || !bound.packageFamilyName) return false;
+  if (!trustedDesktopExecutable(executablePath, environment)) return false;
+  const normalized = normalizedPath(executablePath);
+  const parts = bound.packageFamilyName.split('_');
+  const namePrefix = parts[0]?.toLowerCase() ?? '';
+  const publisherId = parts[1]?.toLowerCase() ?? '';
+  return Boolean(namePrefix && publisherId)
+    && normalized.includes(`\\windowsapps\\${namePrefix}_`)
+    && normalized.includes(`__${publisherId}\\`);
 }
 
 function loopbackAddress(value: string | undefined): boolean {
@@ -101,12 +248,15 @@ function elapsedSeconds(value: string): number {
 }
 
 export function parseWindowsDesktopDebugPorts(value: unknown,
-  environment: NodeJS.ProcessEnv = process.env): number[] {
+  environment: NodeJS.ProcessEnv = process.env,
+  boundTarget?: BoundCodexTarget): number[] {
   const records = (Array.isArray(value) ? value : [value]).filter(
     (entry): entry is WindowsProcess => Boolean(entry && typeof entry === 'object' && !Array.isArray(entry)));
   const candidates = records.flatMap(record => {
-    if (typeof record.ExecutablePath !== 'string' || typeof record.CommandLine !== 'string' ||
-      !trustedDesktopExecutable(record.ExecutablePath, environment)) return [];
+    if (typeof record.ExecutablePath !== 'string' || typeof record.CommandLine !== 'string') return [];
+    const verifiedBound = isVerifiedBoundProcess(record, boundTarget);
+    const defaultTrusted = trustedDesktopExecutable(record.ExecutablePath, environment);
+    if (!verifiedBound && !defaultTrusted) return [];
     const command = record.CommandLine;
     if (/(?:^|\s)--type(?:=|\s+)/i.test(command)) return [];
     const port = Number([...command.matchAll(new RegExp(portArgument.source, 'ig'))].at(-1)?.[1]);
@@ -114,19 +264,21 @@ export function parseWindowsDesktopDebugPorts(value: unknown,
     const addressMatch = [...command.matchAll(new RegExp(addressArgument.source, 'ig'))].at(-1);
     const address = addressMatch?.[1] ?? addressMatch?.[2] ?? addressMatch?.[3];
     if (!loopbackAddress(address)) return [];
-    return [{ port, createdAt: creationTime(record.CreationDate) }];
+    const priority = verifiedBound || matchesBoundAppx(record.ExecutablePath, boundTarget, environment) ? 1 : 0;
+    return [{ port, priority, createdAt: creationTime(record.CreationDate) }];
   });
   return [...new Map(candidates
-    .sort((left, right) => right.createdAt - left.createdAt)
+    .sort((left, right) => (right.priority - left.priority) || (right.createdAt - left.createdAt))
     .map(candidate => [candidate.port, candidate.port])).values()];
 }
 
 export function parseWindowsDesktopDiscovery(output: string,
-  environment: NodeJS.ProcessEnv = process.env): number[] {
+  environment: NodeJS.ProcessEnv = process.env,
+  boundTarget?: BoundCodexTarget): number[] {
   const text = output.replace(/^\uFEFF/, '').trim();
   if (!text) return [];
   try {
-    return parseWindowsDesktopDebugPorts(JSON.parse(text), environment);
+    return parseWindowsDesktopDebugPorts(JSON.parse(text), environment, boundTarget);
   } catch {
     return [];
   }
@@ -173,11 +325,15 @@ export async function discoverWindowsDesktopDebugPorts(options: DiscoveryOptions
   const platform = options.platform ?? process.platform;
   if (platform !== 'win32') return [];
   const environment = options.environment ?? process.env;
+  const boundTarget = readManualCodexBinding(options.dataDir);
+  const query = boundTarget?.kind === 'exe' && boundTarget.executablePath
+    ? buildBoundProcessQuery(boundTarget.executablePath)
+    : defaultProcessQuery;
   const executable = windowsPowerShell(environment);
   try {
     const output = await (options.execute ?? executeHidden)(executable,
-      ['-NoProfile', '-NonInteractive', '-Command', processQuery]);
-    return parseWindowsDesktopDiscovery(output, environment);
+      ['-NoProfile', '-NonInteractive', '-Command', query]);
+    return parseWindowsDesktopDiscovery(output, environment, boundTarget);
   } catch {
     return [];
   }

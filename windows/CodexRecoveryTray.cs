@@ -108,8 +108,10 @@ internal sealed partial class TrayManager
                     OnUi(() =>
                     {
                         inspectingDesktop = false;
-                        desktopCanRestart = recoveryNeeded && RecoveryField(inspection, "status") == "running";
-                        if (desktopCanRestart) codexStatus.Text = "○ Codex：未接入";
+                        var statusValue = RecoveryField(inspection, "status");
+                        desktopCanRestart = recoveryNeeded && statusValue == "running";
+                        if (statusValue == "binding-invalid" && recoveryNeeded) codexStatus.Text = "○ Codex：绑定路径已失效";
+                        else if (desktopCanRestart) codexStatus.Text = "○ Codex：未接入";
                         UpdateRecoveryMenuItem();
                     });
                 });
@@ -176,6 +178,8 @@ internal sealed partial class TrayManager
     {
         var inspected = RunCodexDesktop("Inspect");
         var state = RecoveryField(inspected, "status");
+        if (state == "binding-invalid")
+            return new RecoveryInspection { Message = "已保存的 Codex 绑定路径已失效或未通过安全验证，未自动切换或启动。请在 AgentRelay 工作台「应用与路径」中修复或恢复自动。" };
         if (state == "ready")
             return new RecoveryInspection { Message = Probe().DesktopReady
                 ? "Codex 已接入，不需要重启。" : "Codex 的本机端口已打开，网关正在尝试接入。请稍后重新检查。" };
@@ -204,6 +208,7 @@ internal sealed partial class TrayManager
         var reply = RunCodexDesktop("Restart", accepted.Instance);
         var state = RecoveryField(reply, "status");
         WriteTrayDiagnostic("Codex restart returned " + (state.Length > 0 ? state : "unconfirmed"));
+        if (state == "binding-invalid") return "已保存的 Codex 绑定路径已失效或未通过安全验证，未重启 Codex。请在「应用与路径」中修复或恢复自动。";
         if (state == "changed") return "Codex 进程已变化，请重新检查后再操作。";
         if (state != "restarted" && state != "ready")
             return "没有收到 Codex 重新启动的确认。请检查桌面窗口，再点「重新检查」。";
@@ -410,13 +415,23 @@ internal sealed partial class TrayManager
         }
     }
 
+    internal static string BuildCodexDesktopArguments(string script, string action, string instance, string dataDirectory)
+    {
+        var arguments = "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File " + RecoveryQuote(script) + " -Action " + action;
+        if (!String.IsNullOrWhiteSpace(instance)) arguments += " -ExpectedInstance " + instance;
+        if (!String.IsNullOrWhiteSpace(dataDirectory)) arguments += " -DataDirectory " + RecoveryQuote(dataDirectory);
+        return arguments;
+    }
+
     private Dictionary<string, object> RunCodexDesktop(string action, string instance = null)
     {
         var script = Path.Combine(root, "tools", "windows", "CodexDesktop.ps1");
         var powershell = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "WindowsPowerShell", "v1.0", "powershell.exe");
         if (!File.Exists(script) || !File.Exists(powershell)) return null;
-        var arguments = "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File " + RecoveryQuote(script) + " -Action " + action;
-        if (instance != null) arguments += " -ExpectedInstance " + instance;
+        string dataDirectory = null;
+        try { dataDirectory = ResolveGatewayDataDirectory(root); }
+        catch (Exception error) { WriteTrayDiagnostic("Codex data directory unavailable: " + error.GetType().Name); }
+        var arguments = BuildCodexDesktopArguments(script, action, instance, dataDirectory);
         // A restart helper may be waiting for graceful Desktop shutdown. Let it finish even on a timeout.
         return ReadRecoveryProcess(powershell, arguments, action == "Restart" ? 60000 : 12000, true);
     }
@@ -458,5 +473,19 @@ internal sealed partial class TrayManager
         return map != null && map.TryGetValue(key, out value) ? value as string ?? "" : "";
     }
 
-    private static string RecoveryQuote(string value) { return "\"" + value + "\""; }
+    private static string RecoveryQuote(string value)
+    {
+        if (value == null || value.IndexOfAny(new[] { '\r', '\n', '\0' }) >= 0) throw new ArgumentException("无效的参数路径。");
+        var result = new StringBuilder("\"");
+        var slashes = 0;
+        foreach (var c in value)
+        {
+            if (c == '\\') { slashes++; continue; }
+            if (c == '"') { result.Append('\\', slashes * 2 + 1); result.Append(c); slashes = 0; continue; }
+            result.Append('\\', slashes); slashes = 0; result.Append(c);
+        }
+        result.Append('\\', slashes * 2);
+        result.Append('"');
+        return result.ToString();
+    }
 }

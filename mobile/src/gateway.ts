@@ -3,6 +3,7 @@ import { Capacitor, registerPlugin, type PluginListenerHandle } from '@capacitor
 import { BarcodeFormat, BarcodeScanner } from '@capacitor-mlkit/barcode-scanning';
 import { useEffect, useRef, useState } from 'react';
 import { forgetPairing } from './pairing-reset';
+import type { AccessNotice, ComputerRoutePolicy, PhoneRouteMode } from './phone-route-settings';
 import { createGatewaySession, type GatewaySessionDeps } from './gateway-session';
 import type { AntigravityImageAttachment } from './codex-images';
 import type { ConversationRef } from './conversation-ref';
@@ -255,6 +256,9 @@ export interface GatewayState {
   origin?: string;
   linkOrigins?: string[];
   route?: 'lan' | 'tailscale';
+  routeMode?: PhoneRouteMode;
+  accessNotice?: AccessNotice;
+  routePolicy?: ComputerRoutePolicy;
   cellularStatus?: 'vpn' | 'no-vpn' | 'no-route';
   needsLanPairing?: boolean;
   lanMismatch?: boolean;
@@ -397,6 +401,7 @@ interface GatewayClientPlugin {
   forget(): Promise<GatewayState>;
   pair(input: { qr: string }): Promise<GatewayState>;
   probeLanAddress(input: { ip: string; port?: number }): Promise<GatewayState>;
+  setRouteMode(input: { mode: PhoneRouteMode; origin: string }): Promise<GatewayState>;
   listThreads(options?: { cursor?: string; fresh?: boolean }): Promise<{ data: unknown[]; nextCursor: string | null }>;
   readHistory(input: { threadId: string; before?: string; limit?: number }): Promise<{
     items: unknown[]; nextCursor: string | null; activeTurnId: string | null; turns?: unknown[]; continuationError?: string;
@@ -791,6 +796,11 @@ export function useGateway(foregroundSync?: GatewaySessionDeps['foregroundSync']
     connect: () => perform(() => gateway.connect({ reselect: true }), true),
     forget: () => perform(() => forgetPairing(() => gateway.forget())),
     pair: (qr: string) => perform(() => gateway.pair({ qr })),
+    setRouteMode: async (mode: PhoneRouteMode) => {
+      const origin = state.origin;
+      if (!origin || pending.current || mode === state.routeMode) return;
+      await perform(() => gateway.setRouteMode({ mode, origin }), true);
+    },
     probeLanAddress: async (ip: string) => {
       const trimmed = ip.trim();
       if (!trimmed) { setMessage('请输入电脑局域网 IP。'); return; }

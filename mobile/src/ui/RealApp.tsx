@@ -2,6 +2,7 @@
 import { App as CapacitorApp } from '@capacitor/app';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useGateway } from '../gateway';
+import { accessNoticeText } from '../phone-route-settings';
 import { useGatewayRestart } from '../gateway-restart';
 import { useCodexThreads, type CodexThread } from '../codex-threads';
 import { useBackgroundNotifications } from '../background-notifications';
@@ -414,6 +415,10 @@ export function RealApp() {
     if (chat && chatActions && !chatIntro && chat.thread.ref.provider !== 'claude' && state.origin === chat.thread.ref.gateway) {
       ({ chat, actions: chatActions } = withChatDelivery(chat, chatActions, outbox, writesReady && !restarting));
     }
+    if (chat && state.accessNotice && !chat.uncertain) {
+      const text = accessNoticeText(state.accessNotice);
+      chat = chat.error ? { ...chat, error: text + ' ' + chat.error } : { ...chat, notice: text };
+    }
     return <DeskDuoUI butler={butler} butlerReady={writesReady && !restarting && !newChat}
     link={link} agents={agents} threads={threads} usage={shownUsage} usageOrigin={connected ? state.origin : undefined}
     threadsLoading={list.loading || ag.loading || claude.loading}
@@ -429,6 +434,7 @@ export function RealApp() {
     chat={chat} chatActions={chatActions} chatIntro={chatIntro}
     pairing={{ busy: connection.busy, message: connection.message, scan: () => void connection.scan(), paste: text => void connection.pair(text) }}
     settings={{ busy: connection.busy, reconnect: () => void connection.connect(), rePair: () => void connection.scan(), probeLanAddress: connection.probeLanAddress, pendingCount: outbox.length,
+      setRouteMode: connection.setRouteMode,
       forget: async () => {
         const next = await connection.forget();
         if (next?.phase === 'unpaired') { select(null); setDestination(undefined); setNotification(undefined); }

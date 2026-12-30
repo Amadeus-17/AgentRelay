@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { COMPANION_ART } from '../assets/companions';
+import { accessNoticeText, phoneRouteHint, routeChoices, staleRouteHint, type PhoneRouteMode } from '../phone-route-settings';
 import { ChevronDown, ChevronRight, DuoMark, FolderIcon, ScanIcon, ShieldIcon, SparkIcon, TerminalIcon } from './icons';
 import { PageBar } from './PageBar';
 import { customPreviewHex, useTheme, type AccentPreset, type IconStyle, type ThemeMode } from './theme';
@@ -196,12 +197,16 @@ function MiniPetPreviewSvg({ avatar, size, customPortrait }: { avatar: ComposerP
 
 export function LanMismatchNotice({ shown, link, onOpenSettings }: {
   shown: LinkDisplay;
-  link: Pick<LinkInfo, 'lanMismatch' | 'phoneIp' | 'cellularStatus'>;
+  link: Pick<LinkInfo, 'lanMismatch' | 'phoneIp' | 'cellularStatus' | 'routeMode' | 'routePolicy' | 'accessNotice'>;
   onOpenSettings: () => void;
 }) {
-  if (shown !== 'offline' || (!link.cellularStatus && !link.lanMismatch)) return null;
+  const restricted = link.routeMode === 'lan' || link.routeMode === 'tailscale' ||
+    link.routePolicy?.lanEnabled === false || link.routePolicy?.tailscaleEnabled === false;
+  if (shown !== 'offline' || (!link.accessNotice && !restricted && !link.cellularStatus && !link.lanMismatch)) return null;
   return <div className="dd-notice dd-lan-mismatch-notice" role="status">
-    <span>{link.cellularStatus ? cellularNotice[link.cellularStatus] : lanMismatchNoticeText(link.phoneIp)}</span>
+    <span>{link.accessNotice ? accessNoticeText(link.accessNotice) :
+      restricted ? phoneRouteHint(link.routeMode ?? 'follow', link.routePolicy) :
+      link.cellularStatus ? cellularNotice[link.cellularStatus] : lanMismatchNoticeText(link.phoneIp)}</span>
     <button type="button" className="dd-link-btn dd-lan-mismatch-action" onClick={onOpenSettings}>
       去设置连接<ChevronRight size={15} />
     </button>
@@ -282,6 +287,7 @@ export function Settings({ link, actions, onBack }: { link: LinkInfo; actions: S
   const [confirm, setConfirm] = useState(false);
   const [lanOpen, setLanOpen] = useState(Boolean(link.lanMismatch));
   const [lanIp, setLanIp] = useState('');
+  const lanAllowed = link.routeMode !== 'tailscale' && link.routePolicy?.lanEnabled !== false;
   const [networkCounts, setNetworkCounts] = useState<Record<string, number>>();
   const [networkEvents, setNetworkEvents] = useState<GatewayConnectionEvent[]>();
   const [readFailures, setReadFailures] = useState<GatewayReadFailure[]>();
@@ -304,13 +310,15 @@ export function Settings({ link, actions, onBack }: { link: LinkInfo; actions: S
   );
 
   const submitLanProbe = () => {
-    if (actions.busy || !lanIp.trim()) return;
+    if (!lanAllowed || actions.busy || !lanIp.trim()) return;
     void actions.probeLanAddress?.(lanIp);
   };
   const linkReasons: Record<string, string> = { started: '首次连接', recovered: '连接恢复', timeout: '等待超时',
     dns: '域名解析失败', unreachable: '地址不可达', pin: '证书指纹不符', io: '网络错误',
     closed: '网关关闭连接', auth: '登录状态失效', route_switch: '切换线路', background: 'App 进入后台', manual_reconnect: '手动重新连接',
     network_changed: '默认网络变化', transport_lost: '当前网络断开',
+    route_policy: '连接偏好已更新',
+    device_paused: '电脑已暂停访问',
     heartbeat: '连续两次心跳未回复', lan_stable: '局域网连续三次探测成功',
     resume_reselect: '恢复前台时重新选路', send_rejected: '连接已不可写', renewal: '配对会话续期',
     frame_too_large: '消息过大，正在重新同步' };
@@ -542,8 +550,19 @@ export function Settings({ link, actions, onBack }: { link: LinkInfo; actions: S
         <div className="dd-set-copy"><b>连接方式</b></div>
         <span className="dd-set-val-muted">{link.via}</span>
       </div>}
-      {link.cellularStatus && link.phase === 'offline' && <p className="dd-notice">{cellularNotice[link.cellularStatus]}</p>}
-      {link.needsLanPairing && <p className="dd-notice">重新配对以启用局域网直连。</p>}
+      {actions.setRouteMode && link.routeMode && <div className="dd-set-row dd-route-settings">
+        <label className="dd-set-copy" htmlFor="dd-route-mode"><b>连接偏好</b><small>仅用于这台电脑</small></label>
+        <select id="dd-route-mode" aria-describedby="dd-route-hint" value={link.routeMode}
+          disabled={actions.busy} onChange={event => void actions.setRouteMode?.(event.currentTarget.value as PhoneRouteMode)}>
+          {routeChoices.map(({ id, label }) => <option value={id} key={id}>{label}</option>)}
+        </select>
+        <small id="dd-route-hint" role="status">{phoneRouteHint(link.routeMode, link.routePolicy)}</small>
+      </div>}
+      {link.accessNotice && <p className="dd-notice" role="status">{accessNoticeText(link.accessNotice)}</p>}
+      {!link.accessNotice && link.phase === 'offline' && link.routeMode && <p className="dd-notice">{staleRouteHint}</p>}
+      {!link.accessNotice && link.cellularStatus && link.phase === 'offline' && link.routeMode !== 'lan' && link.routePolicy?.tailscaleEnabled !== false &&
+        <p className="dd-notice">{cellularNotice[link.cellularStatus]}</p>}
+      {lanAllowed && link.needsLanPairing && <p className="dd-notice">重新配对以启用局域网直连。</p>}
       {actions.connectionMessage && <p role="status" className="dd-notice">{actions.connectionMessage}</p>}
       <div className="dd-set-actions">
         <div className="dd-set-primary-group">
@@ -560,7 +579,7 @@ export function Settings({ link, actions, onBack }: { link: LinkInfo; actions: S
             </div>
           </div>}
       </div>
-      <details className="dd-lan-probe" open={lanOpen} onToggle={event => setLanOpen(event.currentTarget.open)}><summary>
+      {lanAllowed && <details className="dd-lan-probe" open={lanOpen} onToggle={event => setLanOpen(event.currentTarget.open)}><summary>
           <span>局域网直连（同 Wi-Fi）</span>
           <ChevronDown size={16} />
         </summary>
@@ -599,7 +618,7 @@ export function Settings({ link, actions, onBack }: { link: LinkInfo; actions: S
           </div>
           <small className="dd-lan-probe-hint">仅校验已配对电脑的证书指纹，无需重新扫码。</small>
         </div>
-      </details>
+      </details>}
     </section>
 
     {background?.supported && <>

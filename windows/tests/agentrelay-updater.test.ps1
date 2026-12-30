@@ -83,6 +83,54 @@ internal static class SyntheticPublisherFixture {
     $TrayPid = 111
     $GatewayPid = 112
 
+    # Test the actual ownership and readiness functions in a child scope. The
+    # listeners and the health response are synthetic, including all retries.
+    & {
+        $tray = [pscustomobject]@{ Id=111; HasExited=$false }
+        $node = Join-Path $InstallRoot 'runtime\node.exe'
+        $loop = [pscustomobject]@{ LocalAddress='127.0.0.1'; LocalPort=4545; OwningProcess=112 }
+        $tail = [pscustomobject]@{ LocalAddress='100.71.0.3'; LocalPort=4546; OwningProcess=112 }
+        $lan = [pscustomobject]@{ LocalAddress='192.168.3.9'; LocalPort=4547; OwningProcess=112 }
+        $wifi = [pscustomobject]@{ LocalAddress='192.168.8.9'; LocalPort=4547; OwningProcess=112 }
+        $foreign = [pscustomobject]@{ LocalAddress=$lan.LocalAddress; LocalPort=4547; OwningProcess=234 }
+        $wrongPort = [pscustomobject]@{ LocalAddress=$lan.LocalAddress; LocalPort=4546; OwningProcess=112 }
+        $probe = @{ listeners=@($loop,$tail,$lan,$wifi); waits=0 }
+        function Read-RelayProcess ([int]$Id) {
+            if ($Id -eq 111) { return [pscustomobject]@{ ProcessId=111; ExecutablePath=$previous } }
+            if ($Id -eq 112) {
+                return [pscustomobject]@{ ProcessId=112; ParentProcessId=111; ExecutablePath=$node
+                    CommandLine=('"'+$node+'" "'+(Join-Path $InstallRoot 'managed-gateway.mjs')+'"') }
+            }
+        }
+        function Get-RelayListeners { $probe.listeners }
+        function Get-RelayHealth { @{ ok=$true; codex='ready'; transport='desktop' } }
+        function Start-Sleep ([int]$Milliseconds) {
+            $probe.waits++
+            if ($probe.waits -gt 1) { throw 'Fixture exceeded its wait budget.' }
+            $probe.listeners = @($loop,$tail,$lan,$wifi)
+        }
+        Assert-RelayTest ($script:RelayStartupTimeoutSeconds -ge 100 -and $script:RelayStartupTimeoutSeconds -le 180) 'The startup budget must cover the ACL helper plus discovery without waiting indefinitely.'
+        $expected = (Get-OwnedRelayProcesses $InstallRoot 111 112).PhoneListeners
+        Assert-RelayTest ($expected.Count -eq 3) 'The updater did not remember both LAN listeners and Tailscale.'
+        function Assert-RelayStartupWait ([object[]]$Ports,[object[]]$Required,[int]$ExpectedWaits,[string]$Message) {
+            $probe.listeners = $Ports
+            $probe.waits = 0
+            Wait-RelayReady $InstallRoot $tray $true $Required
+            Assert-RelayTest ($probe.waits -eq $ExpectedWaits) $Message
+        }
+        Assert-RelayStartupWait @($loop,$tail,$lan,$wifi) $expected 0 'All expected endpoints should satisfy readiness.'
+        Assert-RelayStartupWait @($loop,$tail,$wifi) $expected 1 'A second LAN address cannot hide a missing interface.'
+        Assert-RelayStartupWait @($loop,$tail,$wifi,$wrongPort) $expected 1 'A different port on the same IP must not pass.'
+        Assert-RelayStartupWait @($loop,$tail,$wifi,$foreign) $expected 1 'A foreign process must not pass the LAN check.'
+        Assert-RelayStartupWait @($loop,$wifi,$lan) $expected 1 'LAN alone cannot replace Tailscale.'
+        $probe.listeners = @($loop,$lan)
+        $lanOnly = (Get-OwnedRelayProcesses $InstallRoot 111 112).PhoneListeners
+        Assert-RelayStartupWait @($loop) $lanOnly 1 'The LAN-only gateway must regain its HTTPS listener.'
+        Assert-RelayStartupWait @($loop,$lan) $lanOnly 0 'Tailscale disabled before upgrading must stay optional.'
+        Assert-RelayStartupWait @($loop) @() 0 'No phone listener is required if both were disabled.'
+        'PASS: owned LAN HTTPS and Tailscale endpoints, active interface set and readiness timeout budget.'
+    }
+
     function Get-ItemProperty { [pscustomobject]@{ InstallLocation = $InstallRoot; DisplayVersion = '0.6.3' } }
     function Set-ItemProperty { }
     function Remove-ItemProperty { }
@@ -91,9 +139,12 @@ internal static class SyntheticPublisherFixture {
         Assert-RelayTest ((Get-Content -LiteralPath $Executable) -eq 'old executable') 'The restored executable did not match the old version.'
         return [version]'0.6.3'
     }
+    $captures = @{ checks=0 }
     function Get-OwnedRelayProcesses {
+        $captures.checks++
         [pscustomobject]@{ Manager=[pscustomobject]@{ ProcessId=111; CreationDate=1 }
-            Child=[pscustomobject]@{ ProcessId=112; CreationDate=2 }; PhoneListeners=@() }
+            Child=[pscustomobject]@{ ProcessId=112; CreationDate=2 }
+            PhoneListeners=@([pscustomobject]@{LocalAddress='192.168.3.9';LocalPort=4547;Check=$captures.checks}) }
     }
     function Get-RelayHealth { @{ ok=$true; codex='ready'; transport='desktop' } }
     function Get-RelayListeners { }
@@ -104,7 +155,8 @@ internal static class SyntheticPublisherFixture {
         $object | Add-Member -MemberType ScriptMethod -Name Dispose -Value {}
         return $object
     }
-    function Wait-RelayReady ([string]$Install) {
+    function Wait-RelayReady ([string]$Install,$Tray,[bool]$RequireCodex,[object[]]$PhoneListeners) {
+        Assert-RelayTest ($PhoneListeners.Count -eq 1 -and $PhoneListeners[0].LocalPort -eq 4547 -and $PhoneListeners[0].Check -eq 2) 'Rollback should verify the phone routes confirmed just before shutdown.'
         Assert-RelayTest ((Get-Content -LiteralPath (Join-Path $Install 'DeskDuo.exe')) -eq 'old executable') 'Rollback did not restore original files.'
         Assert-RelayTest ((Get-RelayProfile $Install $ExpectedDataDir) -eq $ExpectedDataDir) 'Rollback changed the data directory.'
     }

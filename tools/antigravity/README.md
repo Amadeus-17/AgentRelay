@@ -2,6 +2,14 @@
 
 桌面宿主启动 Sidecar，用户级 Hook 上报状态并在同一执行链中投递补充消息。接入使用 Google 官方机制。[Sidecar](https://antigravity.google/docs/sidecars/) · [Hook](https://antigravity.google/docs/hooks/#managing-hooks-in-the-antigravity-app)
 
+## 会话索引与磁盘占用
+
+全局桥接每分钟检查一次本地会话目录。新会话首次出现时会向 Antigravity 查询身份和项目。主会话的记录、数据库或 WAL 有变化时重新查询，未变化时每天复核一次。已识别的子代理不进入手机会话列表，同一身份每七天复核一次。暂时无法读取的会话从一分钟开始逐次延长重试间隔，最长一小时。本地记录变化会提前触发重试。消息投递、审批和实时状态使用原有通道，不需要等目录定时复核。
+
+桥接状态目录的 `catalog-probes.json` 只保存当前安装的查询时间、本地文件特征、会话标识和结果类别。重启后可复用，缺失或损坏时重新核对。这个缓存不能授予会话访问权限。
+
+Antigravity 会为 `agentapi` 调用在用户目录的 `.gemini/antigravity/sidecar_data/<sidecarId>/events/` 写入 JSON。减少重复调用可以降低新增文件量。该目录由宿主管理，和 AgentRelay 自身的 `events.jsonl` 分开，升级不会自动删除已有事件。详见 [Google Sidecars 文档](https://antigravity.google/docs/sidecars/)。
+
 ## 0.6.66 消息投递
 
 - 普通发送、跟随桌面和指定模型发送采用桌面端的 NEXT_INVOCATION。后台任务会继续运行。前台任务中的补充文字通过下一次 PreInvocation 生效。

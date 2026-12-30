@@ -5,6 +5,7 @@ import { NativeRpcError } from '../shared/native-error.js';
 import { readFile } from 'node:fs/promises';
 import { automationMethods, type AutomationMethod } from '../shared/automation-schedule.js';
 import { isAllowedRpcMethod, rpcMethods } from '../shared/rpc-methods.js';
+import { config } from './config.js';
 import { discoverDesktopDebugPorts } from './desktop-debug-port.js';
 
 interface DebugTarget {
@@ -572,4 +573,9 @@ export class DesktopBridge extends EventEmitter {
   }
 }
 
-export const desktopBridge = new DesktopBridge();
+export const desktopBridge = new DesktopBridge(
+  DEBUG_PORTS,
+  5000,
+  DEFAULT_RESPONSE_TIMEOUT,
+  () => discoverDesktopDebugPorts({ dataDir: config.dataDir }),
+);

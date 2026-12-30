@@ -1160,7 +1160,9 @@ it('cleans read-only dispatch journals and keeps /usage non-blocking with stale-
   const coldReq = await waitContextRequest(mockOlderChatId);
   await answerContext(coldReq.opId, 16000, 160000);
   await expect.poll(async () => (await readdir(requestsDir)).length).toBe(0);
-  expect(await readdir(receiptsDir)).not.toContain(coldReq.opId + '.dispatch');
+  // The background cleanup removes the request first, then its claim and both
+  // receipts in separate fs operations. Await the actual final deletion too.
+  await expect.poll(() => readdir(receiptsDir)).not.toContain(coldReq.opId + '.dispatch');
 }, 10_000);
 
 it('validates, routes, and confirms Antigravity image attachments for send and send_model while rejecting invalid media', async t => {

@@ -25,7 +25,8 @@ export default defineConfig({
   build: {
     rollupOptions: { input: {
       index: fileURLToPath(new URL('./index.html', import.meta.url)),
-      update: fileURLToPath(new URL('./update.html', import.meta.url))
+      update: fileURLToPath(new URL('./update.html', import.meta.url)),
+      workbench: fileURLToPath(new URL('./workbench.html', import.meta.url))
     } },
     outDir: 'dist/client',
     emptyOutDir: true

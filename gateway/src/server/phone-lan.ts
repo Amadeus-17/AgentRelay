@@ -77,7 +77,7 @@ export function advertisedLanAddresses(interfaces: ReturnType<typeof networkInte
 }
 
 export function phoneLan(port: number, identity: Promise<{ cert: string; key: string }>, request: RequestListener,
-  upgrade: (req: IncomingMessage, socket: Duplex, head: Buffer) => void) {
+  upgrade: (req: IncomingMessage, socket: Duplex, head: Buffer) => void, discoveryEnabled = true) {
   const servers = new Map<string, { server: Server; sockets: Set<Socket> }>();
   let fingerprint: string | undefined;
   let closed = false;
@@ -86,13 +86,19 @@ export function phoneLan(port: number, identity: Promise<{ cert: string; key: st
   let interfaces: ReturnType<typeof networkInterfaces> = {};
   const advertised = () => advertisedLanAddresses(interfaces,
     new Set([...servers].filter(([, { server }]) => server.listening).map(([ip]) => ip)));
-  const discovery = createLanDiscovery({
+  const startDiscovery = () => createLanDiscovery({
     port,
     getSnapshot: () => ({
       fingerprint,
       ips: advertised(),
     }),
   });
+  let discovery = discoveryEnabled ? startDiscovery() : undefined;
+  function setDiscoveryEnabled(enabled: boolean) {
+    if (closed || Boolean(discovery) === enabled) return;
+    if (!enabled) discovery?.close();
+    discovery = enabled ? startDiscovery() : undefined;
+  }
   const credentials = identity.catch(() => {
     console.error('[LAN] 无法读取或生成局域网证书，请检查网关数据目录。');
     return null;
@@ -122,7 +128,7 @@ export function phoneLan(port: number, identity: Promise<{ cert: string; key: st
         const sockets = new Set<Socket>();
         servers.set(ip, { server, sockets });
         server.prependListener('connection', (socket: Socket) => {
-          if (!allowsPhoneLanPeer(socket.remoteAddress)) { socket.destroy(); return; }
+          if (closed || !allowsPhoneLanPeer(socket.remoteAddress)) { socket.destroy(); return; }
           socket.setKeepAlive(true, 30_000);
           socket.setNoDelay(true);
           sockets.add(socket);
@@ -133,17 +139,18 @@ export function phoneLan(port: number, identity: Promise<{ cert: string; key: st
           servers.delete(ip);
           const attempts = (failures.get(ip)?.attempts ?? 0) + 1;
           failures.set(ip, { attempts, nextAt: Date.now() + Math.min(300_000, 5000 * 2 ** Math.min(6, attempts)) });
-          discovery.update();
+          discovery?.update();
           console.error('[LAN] HTTPS 监听失败:', error.message);
         });
         server.once('listening', () => {
+          if (closed || servers.get(ip)?.server !== server) { server.close(); return; }
           failures.delete(ip);
-          discovery.update();
+          discovery?.update();
         });
         server.listen(port, ip);
       }
       for (const ip of failures.keys()) if (!addresses.has(ip)) failures.delete(ip);
-      discovery.update();
+      discovery?.update();
     } catch {
       console.error('[LAN] 无法启用局域网 HTTPS，请检查证书和私钥。');
     } finally { refreshing = false; }
@@ -157,6 +164,9 @@ export function phoneLan(port: number, identity: Promise<{ cert: string; key: st
   const timer = setInterval(() => void refresh(), 5_000).unref();
   void refresh();
   return {
+    refresh,
+    setDiscoveryEnabled,
+    discoveryActive: () => discovery?.active() ?? false,
     owns(socket: Socket) {
       const address = socket.localAddress?.replace(/^::ffff:/, '');
       return Boolean(address && socket.localPort === port && servers.get(address)?.server.listening && allowsPhoneLanPeer(socket.remoteAddress));
@@ -168,7 +178,7 @@ export function phoneLan(port: number, identity: Promise<{ cert: string; key: st
     close() {
       closed = true;
       clearInterval(timer);
-      discovery.close();
+      discovery?.close();
       for (const listener of servers.values()) stop(listener);
       servers.clear();
     },

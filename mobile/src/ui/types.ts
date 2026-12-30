@@ -8,6 +8,7 @@ import type { GatewayRestartPhase } from '../gateway-restart';
 import type { AntigravityAccountQuota } from '../gateway';
 import type { HistoryImageSource } from '../history-media';
 import type { AgentActivity, AgentLink } from './agent-lights';
+import type { AccessNotice, ComputerRoutePolicy, PhoneRouteMode } from '../phone-route-settings';
 
 // View models for the DeskDuo UI. The UI only depends on these shapes;
 // adapters (see ./adapters.ts) translate the data hooks into them.
@@ -28,6 +29,9 @@ export interface LinkInfo {
   computer?: string;
   /** Short description of the route, e.g. "Tailscale". */
   via?: string;
+  routeMode?: PhoneRouteMode;
+  accessNotice?: AccessNotice;
+  routePolicy?: ComputerRoutePolicy;
   cellularStatus?: 'vpn' | 'no-vpn' | 'no-route';
   needsLanPairing?: boolean;
   lanMismatch?: boolean;
@@ -267,6 +271,7 @@ export interface SettingsActions {
   reconnect(): void;
   rePair?(): void;
   probeLanAddress?: (ip: string) => Promise<void>;
+  setRouteMode?: (mode: PhoneRouteMode) => Promise<void>;
   pendingCount?: number;
   forget(): void;
   version?: string;

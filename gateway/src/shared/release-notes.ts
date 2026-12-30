@@ -2,6 +2,26 @@ export interface ReleaseNote { version: string; changes: string[] }
 
 // Public release metadata only; never include host paths or conversation data.
 export const releaseNotes: ReleaseNote[] = [
+  { version: '0.8.0', changes: [
+    '桌面默认显示网关概览。仅在打开任务工作台时读取线程，支持返回网关并保留草稿。',
+    '增加局域网、自动发现与 Tailscale 入口管理、本机检查和默认连接策略。手机选路策略需兼容的 Android 版本。',
+    '支持按手机设为只读、暂停或恢复访问，托盘对自管网关的异常退出进行有限重试。'
+  ] },
+  { version: '0.7.11', changes: [
+    'Windows 启动时优先显示设备管理，支持在工作台内扫码配对、修改本机备注和确认撤销。',
+    '展示在线设备的实际连接通道、授权时间与最近活动。原网页版仍使用 AgentRelay 管理登录。',
+    'Windows 原生标题栏和边框会跟随工作台的深浅主题。'
+  ] },
+  { version: '0.7.10', changes: [
+    '修复 Windows 工作台把在线手机误标为离线的问题，按实际连接匹配授权设备。',
+    '桌面会话支持选图、粘贴和拖入图片。发送前可预览、移除，未确认送达时保留草稿。',
+    '回复支持 Markdown、表格、代码和链接，解决勾选图标缺字与输入框遮挡正文。'
+  ] },
+  { version: '0.7.9', changes: [
+    'Windows 桌面工作台集中显示 Codex、Claude 和 Antigravity 的进度和会话，支持自动发现和手动绑定软件。',
+    '按会话能力发送补充消息或停止当前任务，支持多行草稿和高分屏布局。',
+    '减少 Antigravity 重复索引，新增事件记录存储位置和保留时长设置，默认永久保留。'
+  ] },
   { version: '0.7.8', changes: [
     '管家 V3 可绑定项目主会话，按设备管理记忆，在工作雷达中查看待处理、进行中和已完成的任务。',
     '修复同名项目误选、任务提前报完成、旧提问重复提醒。配合安卓端，可一键复制整条回复。',

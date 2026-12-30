@@ -157,7 +157,15 @@ function peerFixture(scope: 'web' | 'mobile', authorizeMobileDirectory?: (direct
 
 describe('mobile scope enforcement in the real peer handler', () => {
   it('blocks administration routes and host RPC while retaining ordinary conversation reads', async () => {
-    for (const route of ['/deskduo', '/api/automations', '/api/remote-update', '/api/auth/setup', '/api/notifications/test', '/ws/terminal']) {
+    for (const route of [
+      '/deskduo', '/api/automations', '/api/remote-update', '/api/auth/setup', '/api/notifications/test', '/ws/terminal',
+      '/api/desktop-workbench/snapshot', '/api/desktop-workbench/task', '/api/desktop-workbench/events', '/api/desktop-workbench/logs',
+      '/api/desktop-workbench/send', '/api/desktop-workbench/stop',
+      '/api/desktop-workbench/pairing/offer', '/api/desktop-workbench/pairing/status',
+      '/api/desktop-workbench/pairing/cancel', '/api/desktop-workbench/pairing/revoke',
+      '/api/desktop-workbench/network/read', '/api/desktop-workbench/network/probe',
+      '/api/desktop-workbench/network/validate', '/api/desktop-workbench/network/apply', '/api/desktop-workbench/network/device',
+    ]) {
       expect(mobileApiAllowed(route, 'GET')).toBe(false);
       expect(mobileApiAllowed(route, 'POST')).toBe(false);
     }

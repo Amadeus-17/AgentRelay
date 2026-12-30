@@ -71,7 +71,7 @@ function matchesImage(data: Buffer, mime: string): boolean {
   if (mime === 'image/webp') return data.subarray(0, 4).toString('ascii') === 'RIFF' && data.subarray(8, 12).toString('ascii') === 'WEBP';
   return data.subarray(4, 8).toString('ascii') === 'ftyp' && /avif|avis/.test(data.subarray(8, 40).toString('ascii'));
 }
-function imageSize(data: Buffer, mime: string): [number, number] | undefined {
+export function imageSize(data: Buffer, mime: string): [number, number] | undefined {
   if (mime === 'image/png' && data.length >= 24) return [data.readUInt32BE(16), data.readUInt32BE(20)];
   if (mime === 'image/gif' && data.length >= 10) return [data.readUInt16LE(6), data.readUInt16LE(8)];
   if (mime === 'image/bmp' && data.length >= 26) return [Math.abs(data.readInt32LE(18)), Math.abs(data.readInt32LE(22))];

@@ -1146,6 +1146,14 @@ export function antigravityRouter({
   return Object.assign(router, {
     rpc,
     statusSnapshot,
+    // Device management needs the heartbeat only. statusSnapshot() can trigger a
+    // complete journal/catalogue refresh, history recovery and task enumeration.
+    async connectionStatus(): Promise<AntigravityStatusSnapshot> {
+      const config = await configured();
+      if (!config) return { status: 'unconfigured', label: '未启用', capabilities: {} };
+      const online = Boolean(await readHeartbeat(config.directory, clock()));
+      return { status: online ? 'ready' : 'offline', label: online ? '已连接' : '桌面离线', capabilities: {} };
+    },
     peekBlockers,
     reads: { list: listConversations, history: conversationHistory, blockers: peekBlockers, operation: inspectOperation },
   });

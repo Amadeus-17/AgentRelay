@@ -25,6 +25,8 @@ internal data class GatewaySession(
     val lanUrls: List<String> = emptyList(),
     val fingerprint: String? = null,
     val lanRoute: String? = null,
+    val routeMode: PhoneRouteMode = PhoneRouteMode.FOLLOW,
+    val routePolicy: ComputerRoutePolicy? = null,
 )
 
 /** One lock covers every store instance: Android Keystore aliases are process-wide. */
@@ -58,11 +60,35 @@ internal class SecureTokenStore(
                 json.optJSONArray("lanUrls")?.let { urls -> (0 until urls.length()).map(urls::getString) } ?: emptyList(),
                 json.optString("fingerprint").takeIf { it.isNotEmpty() },
                 json.optString("lanRoute").takeIf { it.isNotEmpty() },
+                PhoneRouteMode.parse(json.optString("routeMode")) ?: PhoneRouteMode.FOLLOW,
+                ComputerRoutePolicy.from(json),
             ).also { cachedScope = cacheScope; cachedCiphertext = stored; cachedSession = it }
         }
     }
 
     fun recoveryReason(): String? = synchronized(lock) { prefs.getString("recovery_reason", null) }
+
+    // Store settings by paired certificate, never by an IP that may be recycled by DHCP.
+    fun routeModeFor(pin: String): PhoneRouteMode = synchronized(lock) {
+        session()?.takeIf { it.fingerprint == pin }?.routeMode
+            ?: PhoneRouteMode.parse(knownModes().optString(pin)) ?: PhoneRouteMode.FOLLOW
+    }
+
+    private fun knownModes(): JSONObject =
+        recoverable { load("pairing_route_modes")?.let(::JSONObject) } ?: JSONObject()
+
+    private fun rememberMode(session: GatewaySession) {
+        val pin = session.fingerprint ?: return
+        val modes = knownModes()
+        if (session.routeMode == PhoneRouteMode.FOLLOW) modes.remove(pin)
+        else modes.put(pin, session.routeMode.wire)
+        val known = knownPairings()
+        val retained = JSONObject()
+        (known.keys + pin).toList().takeLast(32).forEach { key ->
+            if (modes.has(key)) retained.put(key, modes.getString(key))
+        }
+        save("pairing_route_modes", retained.toString())
+    }
 
     private fun knownPairings(): LinkedHashMap<String, String> {
         val remembered = recoverable { load("pairing_namespaces")?.let(::JSONObject) } ?: JSONObject()
@@ -76,7 +102,9 @@ internal class SecureTokenStore(
     }
 
     fun savePairedSession(redeemed: GatewaySession): GatewaySession = synchronized(lock) {
-        val previous = pairingAssociation(session())
+        val previousSession = session()
+        val previous = pairingAssociation(previousSession)
+        previousSession?.let(::rememberMode)
         val known = knownPairings()
         if (previous != null) known[previous.first] = previous.second
         val pin = requireNotNull(redeemed.fingerprint)
@@ -95,7 +123,8 @@ internal class SecureTokenStore(
             .put("issuedAt", session.issuedAt).put("fallbackIp", session.fallbackIp).put("useFallback", session.useFallback)
             .put("identityOrigin", session.identityOrigin).put("tailnetOrigin", session.tailnetOrigin)
             .put("lanUrls", JSONArray(session.lanUrls)).put("fingerprint", session.fingerprint)
-            .put("lanRoute", session.lanRoute).toString())
+            .put("lanRoute", session.lanRoute)
+            .put("routeMode", session.routeMode.wire).put("routePolicy", session.routePolicy?.json()).toString())
         check(prefs.edit().remove("recovery_reason").commit())
         cachedScope = cacheScope
         cachedCiphertext = prefs.getString("session", null)
@@ -106,6 +135,7 @@ internal class SecureTokenStore(
     fun clearSession(forgetPairing: Boolean = false) = synchronized(lock) {
         if (!forgetPairing) pairingAssociation(session())?.let { (pin, stable) ->
             runCatching {
+                session()?.let(::rememberMode)
                 val known = knownPairings()
                 known.remove(pin)
                 known[pin] = stable
@@ -113,7 +143,7 @@ internal class SecureTokenStore(
             }
         }
         val change = prefs.edit().remove("session").remove("recovery_reason")
-        if (forgetPairing) change.remove("pairing_namespaces")
+        if (forgetPairing) change.remove("pairing_namespaces").remove("pairing_route_modes")
         check(change.commit())
         cachedCiphertext = null
         cachedSession = null
@@ -133,7 +163,8 @@ internal class SecureTokenStore(
         cachedCiphertext = null
         cachedSession = null
         // The hardware key may not have survived D2D transfer. Never leave reset behind decryption.
-        check(prefs.edit().remove("session").remove("installation").remove("pairing_namespaces").putString("recovery_reason", "PAIRING_UNREADABLE").commit())
+        check(prefs.edit().remove("session").remove("installation").remove("pairing_namespaces")
+            .remove("pairing_route_modes").putString("recovery_reason", "PAIRING_UNREADABLE").commit())
         val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         runCatching { store.deleteEntry(keyAlias) }
     }

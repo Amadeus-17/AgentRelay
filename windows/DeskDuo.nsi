@@ -68,6 +68,7 @@ FunctionEnd
 Section "AgentRelay"
   Call ValidateGatewayProfile
   !insertmacro RequireClosedProgram "$INSTDIR\DeskDuo.exe"
+  !insertmacro RequireClosedProgram "$INSTDIR\WebView2Loader.dll"
   SetShellVarContext current
   ; An enabled Antigravity Sidecar can keep the shared Node executable open.
   ; Leave byte-identical runtimes in place during an AgentRelay-only update.
@@ -131,6 +132,7 @@ SectionEnd
 Section "Uninstall"
   SetShellVarContext current
   !insertmacro RequireClosedProgram "$INSTDIR\DeskDuo.exe"
+  !insertmacro RequireClosedProgram "$INSTDIR\WebView2Loader.dll"
   IfFileExists "$INSTDIR\tools\antigravity\windows-setup.ps1" 0 antigravity_cleanup_done
   nsExec::Exec '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\tools\antigravity\windows-setup.ps1" -Global -Action Disable'
   Pop $0
@@ -146,6 +148,15 @@ antigravity_cleanup_done:
   DeleteRegKey /ifempty HKCU "Software\AgentRelay"
   !insertmacro RemoveAgentRelayShortcuts "$SMPROGRAMS"
   Delete "$INSTDIR\DeskDuo.exe"
+  Delete "$INSTDIR\Microsoft.Web.WebView2.Core.dll"
+  Delete "$INSTDIR\Microsoft.Web.WebView2.WinForms.dll"
+  Delete "$INSTDIR\WebView2Loader.dll"
+  Delete "$INSTDIR\WebView2-LICENSE.txt"
+  Delete "$INSTDIR\WebView2-NOTICE.txt"
+  Delete "$INSTDIR\DESKTOP-UI-AGPL-3.0-LICENSE.txt"
+  Delete "$INSTDIR\UPSTREAM-ATTRIBUTION.md"
+  Delete "$INSTDIR\DESKTOP-UI-THIRD-PARTY-NOTICES.md"
+  Delete "$INSTDIR\NOTOSANSSC-OFL-LICENSE.txt"
   Delete "$INSTDIR\managed-gateway.mjs"
   Delete "$INSTDIR\gateway-data.ini"
   ; Only program files are removed. The selected gateway profile and Claude's

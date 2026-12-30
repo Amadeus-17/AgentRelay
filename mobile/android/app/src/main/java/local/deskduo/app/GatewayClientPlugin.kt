@@ -66,6 +66,9 @@ class GatewayClientPlugin : Plugin() {
     fun connect(call: PluginCall) = engine.connect(call)
 
     @PluginMethod
+    fun setRouteMode(call: PluginCall) = engine.setRouteMode(call)
+
+    @PluginMethod
     fun probeLanAddress(call: PluginCall) = engine.probeLanAddress(call)
 
     @PluginMethod
