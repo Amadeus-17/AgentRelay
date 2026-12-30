@@ -1,5 +1,8 @@
 # AgentRelay · 接力 iOS 客户端指南
 
+> [!WARNING]
+> **实验版声明（尚未经过 iPhone 真机实测）**：当前 iOS 客户端（`mobile/ios/` 与 Release 中的 `AgentRelay-iOS-0.8.3-unsigned.ipa`）已完成 GitHub Actions `macos-15` / Xcode 16 的模拟器与 arm64 真机目标编译、`27/27` 项纯 Swift Core `XCTest` 单元测试以及 `245/245` 项前端/桥接测试，但**目前尚未在物理 iPhone 真机上完成实际安装与端到端联调测试**。安装包为未签名 `.ipa`，需使用你自己的 Apple ID 通过 Sideloadly / AltStore / SideStore 或 Xcode 签名安装；如遇到真机兼容或交互问题，欢迎在 Issues 反馈。
+
 在 iPhone / iPad 上接着使用 Windows 电脑上的 **OpenAI Codex**、**Google Antigravity**、**Anthropic Claude（桌面直连与 CLI）** 以及可选的 **RelayButler 管家 V3**。
 
 iOS 客户端与 Android 客户端共享同一套 React 19 / TypeScript 交互界面，并在 iOS 侧实现完整的原生 Swift 安全网络、密钥存储与多媒体桥接引擎，支持 **局域网直连（LAN + Bonjour）**、**Tailscale** 与 **自建双层端到端加密中继（`AR-RELAY/1`）** 三条接入路径。

@@ -4,24 +4,26 @@
 
 # AgentRelay · 接力
 
-**在安卓手机上接着用 Windows 上的 Codex、Antigravity 和 Claude。**
+**在安卓手机（及实验版 iOS 客户端）上接着用 Windows 上的 Codex、Antigravity 和 Claude。**
 
 打开电脑上已有的会话，跟进运行进度、补充指令、处理审批。管家 V3 可以跨会话查进展，把需要你决定的事放在一起。电脑和手机支持局域网、Tailscale 或自建双层端到端加密中继（`AR-RELAY/1`）连接，无需固定客户端公网 IP，也无需依赖项目方代转服务器。
 
 [![Release](https://img.shields.io/badge/Release-v0.8.3-6D5BD0?style=for-the-badge&logo=github)](https://github.com/QianLei31/AgentRelay/releases/tag/v0.8.3)
-[![Platform](https://img.shields.io/badge/Windows%20%E2%86%94%20Android-LAN%20%2F%20Tailscale%20%2F%20%E8%87%AA%E5%BB%BA%E4%B8%AD%E7%BB%A7-2563EB?style=for-the-badge)](#系统架构与安全设计)
+[![Platform](https://img.shields.io/badge/Windows%20%E2%86%94%20Android%20%2F%20iOS%20%E5%AE%9E%E9%AA%8C%E7%89%88-LAN%20%2F%20Tailscale%20%2F%20%E8%87%AA%E5%BB%BA%E4%B8%AD%E7%BB%A7-2563EB?style=for-the-badge)](#系统架构与安全设计)
 [![Agents](https://img.shields.io/badge/Codex%20%7C%20Antigravity%20%7C%20Claude-%E7%BB%9F%E4%B8%80%E6%8E%A5%E5%8A%9B-10B981?style=for-the-badge)](#多智能体能力矩阵)
 [![Core MIT](https://img.shields.io/badge/Core-MIT-F59E0B?style=for-the-badge)](LICENSE) [![Desktop UI AGPL](https://img.shields.io/badge/Desktop_UI-AGPL_3.0-4064AF?style=for-the-badge)](desktop-ui/LICENSE)
 
-[**English**](README.md) · [**简体中文**](README_CN.md) · [**下载安卓和 Windows 0.8.3**](https://github.com/QianLei31/AgentRelay/releases/tag/v0.8.3) · [**自建加密中继指南**](relay/README.md) · [**Claude CLI 接入说明**](docs/CLAUDE-CLI.md)
+[**English**](README.md) · [**简体中文**](README_CN.md) · [**下载 0.8.3 安装包**](https://github.com/QianLei31/AgentRelay/releases/tag/v0.8.3) · [**iOS 实验版指南**](docs/IOS.md) · [**自建加密中继指南**](relay/README.md) · [**Claude CLI 接入说明**](docs/CLAUDE-CLI.md)
 
 </div>
 
 ## 0.8.3 有什么新变化
 
-[安卓 APK](https://github.com/QianLei31/AgentRelay/releases/download/v0.8.3/AgentRelay-Android-0.8.3.apk) · [Windows x64 安装包](https://github.com/QianLei31/AgentRelay/releases/download/v0.8.3/AgentRelay-Windows-0.8.3-x64.exe) · [校验文件](https://github.com/QianLei31/AgentRelay/releases/tag/v0.8.3) · [验证记录](docs/validation/0.8.3.md)
+[安卓 APK](https://github.com/QianLei31/AgentRelay/releases/download/v0.8.3/AgentRelay-Android-0.8.3.apk) · [Windows x64 安装包](https://github.com/QianLei31/AgentRelay/releases/download/v0.8.3/AgentRelay-Windows-0.8.3-x64.exe) · [iOS 未签名 IPA（实验版）](https://github.com/QianLei31/AgentRelay/releases/download/v0.8.3/AgentRelay-iOS-0.8.3-unsigned.ipa) · [校验文件](https://github.com/QianLei31/AgentRelay/releases/tag/v0.8.3) · [验证记录](docs/validation/0.8.3.md)
 
 **0.8.3** 修复 Windows 网关概览页的双列卡片错位、右侧状态列对齐及不同窗口宽度下的换行排版；安卓端无功能变化，仅同步版本号至 `0.8.3`（`versionCode 111`）。已安装 `0.7.8`–`0.8.2` 的用户可直接覆盖升级，无需卸载（已装 `0.8.2` 的安卓端亦可继续正常连接）。升级 Windows 网关期间，在线手机会短暂重连。
+
+**新增 iOS 实验版客户端（`mobile/ios/`，尚未经过 iPhone 真机实测）**：本版本已将完整的 Capacitor 7 + Swift 5.9 原生 iOS 客户端并入主线，并在 `v0.8.3` Release 提供 `AgentRelay-iOS-0.8.3-unsigned.ipa`。客户端与安卓共享 React 19 界面，原生实现 iOS Keychain 安全存储、`SecTrust` 叶子证书 SHA-256 指纹固定、`AR-RELAY/1` 双层 TLS 隧道、局域网（Bonjour）/ Tailscale / 自建中继三路连接、`PDFKit` 原生阅读、`AVFoundation` 二维码扫描、`SFSpeechRecognizer` 中文按住说话与 `BGAppRefreshTask` 后台提醒，可直接扫现有 `0.8.3` Windows 网关二维码配对（电脑端无需重装）。**请注意：iOS 版本目前仅通过了 GitHub Actions `macos-15` / Xcode 16 模拟器与 arm64 真机目标编译、`27/27` 项 Swift Core `XCTest` 单测及 `245/245` 项前端测试，尚未在物理 iPhone 真机上做过安装与端到端实测**；包体为未签名 `.ipa`，需用个人 Apple ID 侧载或通过 Xcode 编译安装，详见 [`docs/IOS.md`](docs/IOS.md)。
 
 `0.8.2` 引入并在 `0.8.3` 中继续提供的核心连接能力：
 
@@ -78,7 +80,7 @@ Windows 安装包未做 Authenticode 签名，请从本项目发布页下载并�
 
 ```mermaid
 flowchart LR
-    Phone["安卓手机"] -->|"局域网 HTTPS/WSS · 4547"| GW["自己的 Windows 网关"]
+    Phone["安卓 / iOS（实验版）"] -->|"局域网 HTTPS/WSS · 4547"| GW["自己的 Windows 网关"]
     Phone -->|"异地 HTTPS/WSS · 4546"| TS["Tailscale 直连或加密中继"]
     TS --> GW
     Phone <-->|"自建 AR-RELAY/1 · 443（双层 TLS）"| Relay["自己的自建中继（可选）"]
@@ -93,8 +95,8 @@ flowchart LR
 | --- | --- |
 | 局域网 | 手机通过 HTTPS/WSS 连接自己的 Windows 网关（TCP 4547）。无需向路由器申请公网端口，也无需项目方代转聊天。 |
 | Tailscale | 手机通过 Tailscale 访问同一台电脑（TCP 4546）。[能直连时优先直连](https://tailscale.com/docs/reference/connection-types)，必要时可经中继。DERP 转发 [WireGuard 加密数据](https://tailscale.com/docs/reference/derp-servers)，仅凭转发无法解密正文。[协调服务](https://tailscale.com/docs/concepts/control-data-planes)会处理设备、地址等元数据。 |
-| 自建加密中继（`AR-RELAY/1`） | Windows 网关与安卓端均主动出站连接你自己的 [`relay/server.py`](relay/README.md)，外层采用固定 ECDSA P-256 证书指纹的 TLS（`ALPN agentrelay-relay/1`），隧道内透传手机与电脑端到端固定指纹的内层 TLS；`RecordGate` 强制校验内层 TLS 帧头。服务端仅存 `SHA-256` 派生密钥（`ar-key-v1\|...`），支持轮换密钥与即时吊销设备；中继节点仅可见客户端 IP、连接时间与流量大小，无法解密对话与审批内容。 |
-| 配对和权限 | [本机管理页](windows/DeskDuoTray.cs)仅监听 `127.0.0.1:4545`。手机用[一次性配对码](gateway/src/server/desktop-pairing.ts)建立会话并[核对证书指纹](mobile/android/app/src/main/java/local/deskduo/app/PhoneRoutes.kt)。已配对手机能读取会话、下达指令和处理审批。请勿分享配对二维码，设备丢失后及时撤销。 |
+| 自建加密中继（`AR-RELAY/1`） | Windows 网关与安卓 / iOS 端均主动出站连接你自己的 [`relay/server.py`](relay/README.md)，外层采用固定 ECDSA P-256 证书指纹的 TLS（`ALPN agentrelay-relay/1`），隧道内透传手机与电脑端到端固定指纹的内层 TLS；`RecordGate` 强制校验内层 TLS 帧头。服务端仅存 `SHA-256` 派生密钥（`ar-key-v1\|...`），支持轮换密钥与即时吊销设备；中继节点仅可见客户端 IP、连接时间与流量大小，无法解密对话与审批内容。 |
+| 配对和权限 | [本机管理页](windows/DeskDuoTray.cs)仅监听 `127.0.0.1:4545`。手机用[一次性配对码](gateway/src/server/desktop-pairing.ts)建立会话并[核对证书指纹](mobile/android/app/src/main/java/local/deskduo/app/PhoneRoutes.kt)（iOS 侧由 [`PinnedTLS.swift`](mobile/ios/App/App/Core/PinnedTLS.swift) 与 [`SecureTokenStore.swift`](mobile/ios/App/App/Core/SecureTokenStore.swift) 在 Keychain 仅本机保存）。已配对手机能读取会话、下达指令和处理审批。请勿分享配对二维码，设备丢失后及时撤销。 |
 | 管家和模型 | 网关在本机维护会话索引和设备记忆。语音在安卓端转写。使用模型时，提问、角色、近期上下文、相关记忆和对话片段可能发给模型服务。选中的图片交给外部视觉模型。各编程助手仍使用各自的模型服务。 |
 | 电脑网页 | 默认没有允许访问的页面。托盘中添加的只读地址可供所有已配对手机查看。请只授权需要的路径，避免添加管理、调试或凭据页面。[授权范围](gateway/docs/guide.zh-CN.md#电脑网页预览) |
 
@@ -103,7 +105,7 @@ flowchart LR
 ## 安装与配对
 
 ### 1. 环境准备
-- **Windows 10/11 x64 和安卓手机**。同一局域网可直接配对，也可通过已配置的自建中继配对。异地访问时，可让电脑和手机加入同一个 [Tailscale 私有网络](https://tailscale.com/)（放行电脑 TCP 4546），或在自己的 Linux 主机部署 `AR-RELAY/1` 自建中继。
+- **Windows 10/11 x64 和安卓手机（或 iOS 15+ iPhone，实验版尚未真机实测）**。同一局域网可直接配对，也可通过已配置的自建中继配对。异地访问时，可让电脑和手机加入同一个 [Tailscale 私有网络](https://tailscale.com/)（放行电脑 TCP 4546），或在自己的 Linux 主机部署 `AR-RELAY/1` 自建中继。
 - **自建加密中继**（可选）：在装有 Python 3.11+ 与 `openssl` 的 Linux 主机运行 `relay/deploy/install.sh`，再将生成的 `arrelay://` 接入串（或 JSON）粘贴到 Windows 端 **网络与连接 → 自建中继**（配对前后均可添加）。安装、配置与一键回滚说明见 [`relay/README.md`](relay/README.md)。
 - **Codex 桌面版**（可选，Microsoft Store 版）：需开启仅限本机的调试端口（或直接使用 AgentRelay 托盘菜单中的 **「重启 Codex 并接入」**）：
   ```powershell
@@ -117,16 +119,22 @@ flowchart LR
 1. 前往 [**GitHub Releases (v0.8.3)**](https://github.com/QianLei31/AgentRelay/releases/tag/v0.8.3) 下载：
    - Windows 网关与托盘安装包：`AgentRelay-Windows-0.8.3-x64.exe`
    - Android 手机客户端：`AgentRelay-Android-0.8.3.apk`
+   - iOS 客户端（实验版，未签名，**尚未经过 iPhone 真机实测**）：`AgentRelay-iOS-0.8.3-unsigned.ipa`
 2. 启动 Windows 版，进入 **设备管理 → 配对手机**。首次使用先按提示在本机设置 AgentRelay 访问密码。已解锁电脑上的正式工作台可以直接管理授权，[网页版](http://127.0.0.1:4545/deskduo) 仍需登录。
-3. 手机打开 **AgentRelay**，点击 **「扫码配对」**。手机会记住可用的局域网、Tailscale 与自建中继线路。切换网络后可能需要短暂重连。
+3. **Android**：直接安装 `.apk`，打开 **AgentRelay** 点击 **「扫码配对」**。
+4. **iOS（实验版，未真机实测）**：
+   - **无 Mac（Windows 直接安装）**：下载 `AgentRelay-iOS-0.8.3-unsigned.ipa`，使用 **Sideloadly / AltStore / SideStore** 配合你自己的 Apple ID 签名并装入 iPhone（免费 Apple ID 证书需每 7 天续签一次；付费开发者账号 1 年有效）。
+   - **首次打开授权**：在 iPhone 上前往 **设置 → 隐私与安全性 → 开发者模式**（iOS 16+）开启开发者模式，并在 **设置 → 通用 → VPN 与设备管理** 信任你的开发者证书，随后打开 App 扫码配对即可。
+   - **有 Mac**：详见 [`docs/IOS.md`](docs/IOS.md) 使用 Xcode 16 连接 iPhone 直接编译安装。
 
-> **局域网排障提示**：若同 Wi-Fi 下手机连不上电脑，请检查路由器是否开启访客/AP 隔离，并在 Windows 防火墙「专用网络」中为本地子网放行 **TCP 4547**。
+> **局域网排障提示**：若同 Wi-Fi 下手机连不上电脑，请检查路由器是否开启访客/AP 隔离，并在 Windows 防火墙「专用网络」中为本地子网放行 **TCP 4547**（iOS 首次打开时请允许「本地网络」权限）。
 
 **核对下载文件**　从同一版 Release 下载对应的 `.sha256` 文件。在下载目录运行下面的命令，把显示的 SHA-256 与校验文件的首列比对。
 
 ```powershell
 Get-FileHash -Algorithm SHA256 .\AgentRelay-Android-0.8.3.apk
 Get-FileHash -Algorithm SHA256 .\AgentRelay-Windows-0.8.3-x64.exe
+Get-FileHash -Algorithm SHA256 .\AgentRelay-iOS-0.8.3-unsigned.ipa
 ```
 
 [历次更新及验证](docs/validation/) · [全部版本](https://github.com/QianLei31/AgentRelay/releases)
@@ -136,6 +144,7 @@ Get-FileHash -Algorithm SHA256 .\AgentRelay-Windows-0.8.3-x64.exe
 ### 构建依赖
 - **Node.js 24** 与 `npm`
 - **Android 端**：JDK 21 + Android SDK（`compileSdk 35`，Build-Tools ≥ 34.0.0），详细版本见 [`mobile/VERSIONS.md`](mobile/VERSIONS.md)
+- **iOS 端（实验版）**：macOS + Xcode 16 + CocoaPods（iOS 15.0+），或直接运行仓库自带的 GitHub Actions [`ios-build.yml`](.github/workflows/ios-build.yml) 云端打包未签名 `.ipa`
 - **Windows 安装包**：NSIS（`makensis.exe`）、已启用 Web 的 Flutter SDK 和 WebView2 SDK。构建前安装依赖，参见 [构建和验证记录](docs/validation/0.8.3.md)。
 - **可选自建中继**：仅需 Python 3.11+ 标准库（`--init-config` 初始化证书需系统 `openssl`）。
 
@@ -178,6 +187,18 @@ npm ci
 .\Build-Release.ps1    # 输出 dist\AgentRelay-Android-<版本>.apk
 ```
 
+### 3. 构建 iOS 客户端（实验版，macOS Xcode 16 或 GitHub Actions）
+
+```bash
+cd mobile
+npm ci
+npm run sync:ios       # 构建前端、同步资源并安装 CocoaPods 依赖
+cd ios && swift test   # 运行 27 项纯 Swift Core 单元测试
+open App/App.xcworkspace
+```
+
+在 Xcode 16 中选中 `App` Target → **Signing & Capabilities** 选择你的 Apple ID Team，连上 iPhone 点击 Run 即可；没有 Mac 时也可手动触发 [`.github/workflows/ios-build.yml`](.github/workflows/ios-build.yml) 获取未签名 `.ipa`。完整步骤与排障见 [`docs/IOS.md`](docs/IOS.md)。
+
 ---
 
 ## 目录结构
@@ -185,14 +206,14 @@ npm ci
 ```text
 AgentRelay/
 ├── gateway/               # HTTPS/WSS 网关、Codex/Antigravity/Claude 桥接与本机管理页
-├── mobile/                # Capacitor + React 19 安卓客户端与原生 Kotlin 网络/Keystore 引擎
+├── mobile/                # Capacitor + React 19 移动端（Android Kotlin 正式版 & iOS Swift 实验版）
 ├── desktop-ui/            # Flutter 桌面工作台与网关管理界面（AGPL-3.0）
 ├── relay/                 # 自建双层 TLS 加密中继服务端（Python 3.11+ 标准库与 systemd 部署）
 ├── windows/               # Windows 托盘程序、NSIS 安装包、自动更新器与 Codex 启动辅助
 ├── tools/
 │   ├── antigravity/       # Antigravity Sidecar 与用户级 Hook 桥接
 │   └── claude/            # Claude Code CLI 本机与 WSL 配置工具
-├── docs/                  # 架构文档、Claude 接入指南、品牌图标、验证记录与展示图集
+├── docs/                  # 架构文档、iOS 指南、Claude 接入指南、品牌图标、验证记录与展示图集
 └── Start-DeskDuo.cmd      # 开发模式一键启动脚本
 ```
 
@@ -200,10 +221,11 @@ AgentRelay/
 
 ## 风险与限制说明
 
-- **多线路并存时的优先偏好与当前连接**：当同时启用多条线路（局域网、Tailscale、自建中继）且已有已认证的健康 WebSocket 连接时，调整线路优先级不会立即掐断当前工作连接。如需立即切换或单独验证某一条线路，请在安卓端选择单一线路模式（如「仅局域网」「仅 Tailscale」「仅自建中继」），或在 Windows 端临时仅启用目标入口。
+- **iOS 版本尚未经过真机测试（实验版）**：`mobile/ios/` 与 Release 中的 `AgentRelay-iOS-0.8.3-unsigned.ipa` 已通过 `macos-15` / Xcode 16 模拟器与 arm64 真机编译、`27/27` 项 Swift Core `XCTest` 及 `245/245` 项前端测试，但**尚未在物理 iPhone 真机上进行安装、扫码配对与长连实测**。此外，受 iOS 系统限制，App 退后台后仅具备约 30 秒宽限窗口与系统调度的 `BGAppRefreshTask` 周期性雷达拉取，无法像 Android 前台服务那样 24 小时常驻保持 WebSocket。
+- **多线路并存时的优先偏好与当前连接**：当同时启用多条线路（局域网、Tailscale、自建中继）且已有已认证的健康 WebSocket 连接时，调整线路优先级不会立即掐断当前工作连接。如需立即切换或单独验证某一条线路，请在手机端选择单一线路模式（如「仅局域网」「仅 Tailscale」「仅自建中继」），或在 Windows 端临时仅启用目标入口。
 - **Antigravity 部分接口为未公开实现**：切换已有对话模型、审批、回答提问与立即停止由官方 Sidecar 授权进程调用内部 Connect RPC 实现，Antigravity 后续版本升级可能导致失效；不可用时将安全回退为「在电脑上处理」。
 - **Codex 本机调试端口**：仅绑定 `127.0.0.1:9229`，但本机任意进程均可连接回环端口，请勿在不信任的多用户主机环境开启。
-- **平台支持范围**：当前提供 Windows 10/11 与 Android 成品安装包，暂不提供 iOS / macOS 安装包。
+- **平台支持范围**：Windows 10/11 桌面端与 Android 客户端已经过实机验证；iOS 客户端以实验性未签名 `.ipa` 形式提供（暂未真机实测），暂不提供 macOS 桌面网关安装包。
 - **文件预览范围**：手机端文件预览默认可读取 Windows 固定磁盘普通文件（已拦截凭据与网关私有目录，HTML 按纯文本展示）；如需严格限制为仅预览配置的项目目录，设置环境变量 `AGENTRELAY_PREVIEW_PROJECTS_ONLY=1`。
 
 ---
