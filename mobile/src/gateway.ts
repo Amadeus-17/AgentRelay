@@ -310,6 +310,7 @@ interface GatewayClientPlugin {
   readHistoryDocument(input: { gateway: string; path: string }): Promise<{ name: string; text: string; truncated: boolean }>;
   readHistoryDocumentPages(input: { gateway: string; path: string }): Promise<{ name: string; pageCount: number; revision: string }>;
   readHistoryDocumentPage(input: { gateway: string; path: string; page: number; width?: number; revision?: string }): Promise<{ url: string }>;
+  openComputerPage(input: { gateway: string; url: string }): Promise<void>;
   downloadHistoryFile(input: { gateway: string; path: string }): Promise<DownloadedFile>;
   pickAndUploadFiles(input: { gateway: string }): Promise<{ cancelled?: boolean; files: UploadedFile[] }>;
   listCodexModels(input: { fresh?: boolean }): Promise<unknown>;

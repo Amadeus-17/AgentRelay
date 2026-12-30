@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { MarkdownLink } from '../../../gateway/src/client/components/MarkdownText';
 import { gateway } from '../gateway';
+import { computerLink } from '../computer-link';
 import { documentPageLoader, downloadableFile, historyFile, isInlineHistoryImage, type HistoryImageSource } from '../history-media';
 import { DownloadIcon } from './icons';
 import { ImageThumbnail, ImageViewer, useMediaDialog, useVisualViewportSize } from './ImageViewer';
@@ -235,8 +236,25 @@ function webLink(href: string) {
   try { return !!new URL(href).hostname; } catch { return false; }
 }
 
+function ComputerPageLink({ origin, target, link }: {
+  origin?: string; target: NonNullable<ReturnType<typeof computerLink>>; link: MarkdownLink;
+}) {
+  const [failed, setFailed] = useState(false);
+  if (!target.url) return <span>{link.children}（仅支持端口 1024 至 65535 的电脑本机网页）</span>;
+  if (!origin) return <span>{link.children}（请连接电脑）</span>;
+  return <><button type="button" className="dd-history-file-link" data-file-kind="web"
+    title={'在电脑上读取网页 · 端口 ' + target.port} onClick={() => {
+      setFailed(false);
+      void gateway.openComputerPage({ gateway: origin, url: target.url }).catch(() => setFailed(true));
+    }}>
+    <span className="dd-file-badge" data-kind="web" aria-hidden="true">网页</span><span>{link.children}</span>
+  </button>{failed && <span className="dd-history-media-status" role="alert">未能打开电脑网页，请检查配对连接后重试。</span>}</>;
+}
+
 export function HistoryFileLink({ origin, cwd, link }: { origin?: string; cwd?: string; link: MarkdownLink }) {
   const [open, setOpen] = useState(false);
+  const page = link.href ? computerLink(link.href) : undefined;
+  if (page) return <ComputerPageLink key={(origin ?? '') + '\0' + (page.url ?? '')} origin={origin} target={page} link={link} />;
   const target = link.href ? historyFile(link.href, cwd) : undefined;
   const downloadable = !target && origin && link.href ? downloadableFile(link.href, cwd) : undefined;
   const href = link.href ?? '';

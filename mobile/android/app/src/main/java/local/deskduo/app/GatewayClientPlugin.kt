@@ -74,6 +74,7 @@ class GatewayClientPlugin : Plugin() {
     private val socketClient = newGatewayWebSocketClient()
 
     @Volatile private var socket: WebSocket? = null
+    private var computerPage: ComputerPageDialog? = null
     @Volatile private var connection = "offline"
     @Volatile private var lastFrameAt = 0L
     @Volatile private var lastDropHeader: String? = null
@@ -1703,7 +1704,38 @@ class GatewayClientPlugin : Plugin() {
     }
     override fun handleOnPause() { BackgroundMonitor.activity(context, false) }
 
+    @PluginMethod
+    fun openComputerPage(call: PluginCall) {
+        val host = activity ?: return call.reject("请回到对话后重试。")
+        val gateway = call.getString("gateway").orEmpty()
+        val url = call.getString("url").orEmpty()
+        host.runOnUiThread {
+            if (host.isDestroyed || host.isFinishing) {
+                call.reject("请重新打开对话。")
+                return@runOnUiThread
+            }
+            try {
+                if (computerPage?.isShowing != true) {
+                    val page = ComputerPage(url)
+                    fun currentSession(): GatewaySession? = secureStore.session()?.takeIf { displayedGateway(it) == gateway }
+                    requireNotNull(currentSession())
+                    val reader = ComputerPageReader(page, ::currentSession) { route -> networkFor(route) }
+                    val dialog = ComputerPageDialog(host, page, reader::read, reader::close)
+                    dialog.setOnDismissListener { if (computerPage === dialog) computerPage = null }
+                    computerPage = dialog
+                    dialog.show()
+                }
+                call.resolve()
+            } catch (_: Exception) {
+                computerPage?.dismiss()
+                call.reject("电脑网页未能打开。")
+            }
+        }
+    }
+
     override fun handleOnDestroy() {
+        computerPage?.dismiss()
+        computerPage = null
         executor.shutdownNow()
         stopSocket()
         readExecutor.shutdownNow()

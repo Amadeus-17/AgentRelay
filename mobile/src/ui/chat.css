@@ -161,7 +161,7 @@
 .dd-effort-segments { display: flex; flex-wrap: wrap; gap: 5px; }
 .dd-effort-segments button { min-height: 36px; padding: 3px 9px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface-2); font-size: 14.5px; }
 .dd-choice-footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 13px; }
-.dd-choice-footer small, .dd-effort-options small { color: var(--muted); }
+.dd-choice-footer small, .dd-effort-options small, .dd-speed-options small { color: var(--muted); display: block; margin-top: 6px; font-size: 13px; line-height: 1.45; }
 .dd-choice-footer .dd-primary { width: auto; min-height: 37px; padding: 5px 16px; }
 .dd-new-chat { flex: 1; min-height: 0; display: grid; align-items: start; justify-items: center; padding: 22px var(--dd-page-gutter); overflow: auto; }
 .dd-new-chat > section { width: min(100%, 420px); }
@@ -179,7 +179,7 @@
 
 .dd-chat-native-requests { margin: 0 0 8px; padding: 0; min-width: 0; border: 0; }
 .dd-chat-native-requests .approval-dock { display: grid; gap: 8px; max-height: 34dvh; overflow-y: auto; overscroll-behavior: contain; }
-.dd-chat-native-requests .approval-card { min-width: 0; padding: 11px; border: 1px solid var(--line-2); border-radius: 14px; background: var(--surface); }
+.dd-chat-native-requests .approval-card { min-width: 0; padding: 12px; border: 1px solid var(--line-2); border-radius: 14px; background: var(--surface); box-shadow: inset 0 1px 0 rgba(255, 255, 255, .05), 0 6px 18px rgba(0, 0, 0, .24); }
 .dd-chat-native-requests .approval-heading { display: flex; gap: 8px; align-items: flex-start; }
 .dd-chat-native-requests .elicitation-card { overflow-wrap: anywhere; }
 .dd-chat-native-requests .elicitation-card .question-block { display: grid; gap: 3px; font-size: 14px; }
@@ -560,4 +560,33 @@
   color: white;
   font-size: 13.5px;
   font-weight: 600;
+}
+
+.dd-reply-actions {
+  display: flex;
+  align-items: center;
+  margin-top: 2px;
+}
+.dd-app .dd-reply-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 38px;
+  min-height: 36px;
+  padding: 4px 8px;
+  margin-left: -8px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--dim);
+  font-size: 12.5px;
+  transition: color .15s ease, background .15s ease;
+}
+.dd-app .dd-reply-copy:active { background: rgba(255, 255, 255, .07); color: var(--text); }
+.dd-app .dd-reply-copy[data-copied] { color: var(--good); }
+.dd-app .dd-reply-copy[data-failed] { color: var(--bad); }
+.dd-app .dd-model-control[data-choice="speed"][data-fast="true"] {
+  border-color: rgba(251, 191, 36, .45);
+  background: rgba(251, 191, 36, .12);
+  color: #fde68a;
 }

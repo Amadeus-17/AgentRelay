@@ -14,6 +14,8 @@ import type { HistoryImageSource } from '../history-media';
 
 export type AgentId = ProviderId;
 export type AgentCreationActions = Record<AgentId, (() => void) | undefined>;
+export type ModelSettingsModel = Omit<ReturnType<typeof useCodexModels>, 'speed' | 'canSetSpeed' | 'speedNote' | 'speedLabel' | 'selectSpeed'>
+  & Partial<Pick<ReturnType<typeof useCodexModels>, 'speed' | 'canSetSpeed' | 'speedNote' | 'speedLabel' | 'selectSpeed'>>;
 
 export type LinkPhase = 'restoring' | 'unpaired' | 'connecting' | 'connected' | 'offline';
 /** What the status pills show: drops are held back briefly so short reconnects never flash "已断开". */
@@ -149,7 +151,7 @@ export interface ChatModel {
   loadingOlder: boolean;
   loading: boolean;
   requests: PendingRequestModel[];
-  modelSettings?: ReturnType<typeof useCodexModels>;
+  modelSettings?: ModelSettingsModel;
   nativeRequests?: ServerRequest[];
   uncertain?: boolean;
   working?: boolean;

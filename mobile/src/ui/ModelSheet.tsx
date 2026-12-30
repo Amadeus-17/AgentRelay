@@ -1,4 +1,4 @@
-import type { CodexModels } from '../codex-models';
+import type { ModelSettingsModel } from './types';
 import { ChoiceSheet } from './ChoiceSheet';
 
 function modelName(label: string, id: string) {
@@ -9,7 +9,7 @@ function modelName(label: string, id: string) {
 }
 
 export function ModelSheet({ settings, focus, onChanged, onClose }: {
-  settings: CodexModels; focus: 'model' | 'effort'; onChanged: () => void; onClose: () => void;
+  settings: ModelSettingsModel; focus: 'model' | 'effort'; onChanged: () => void; onClose: () => void;
 }) {
   return <ChoiceSheet title={settings.efforts.length >= 2 ? '模型与推理' : '选择模型'} onClose={onClose}>
     <section className="dd-model-options" aria-label="模型">
@@ -39,6 +39,16 @@ export function ModelSheet({ settings, focus, onChanged, onClose }: {
         </button>)}
       </div>
       {settings.effortHint && <small>{settings.effortHint}</small>}
+    </section>}
+    {typeof settings.selectSpeed === 'function' && <section className="dd-speed-options" aria-label="响应速度">
+      <h3>响应速度</h3>
+      <div className="dd-effort-segments">
+        {([['', '跟随桌面'], ['default', '标准'], ['priority', '快速']] as const).map(([value, label]) =>
+          <button type="button" key={value} aria-pressed={(settings.speed ?? '') === value}
+            disabled={Boolean(value && !settings.canSetSpeed)}
+            onClick={() => { settings.selectSpeed?.(value); onChanged(); }}>{label}</button>)}
+      </div>
+      <small>{settings.speedNote}{settings.canSetSpeed ? '。快速模式会消耗更多额度，仅影响新一轮发送。' : ''}</small>
     </section>}
     <footer className="dd-choice-footer"><small>下一轮生效</small><button type="button" className="dd-primary" onClick={onClose}>完成</button></footer>
   </ChoiceSheet>;

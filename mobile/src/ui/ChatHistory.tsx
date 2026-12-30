@@ -10,6 +10,7 @@ import { markdownHistoryImage } from '../history-media';
 import type { ReadingPosition } from '../reading-positions';
 import { AgentGlyph, BrainIcon, ChevronDown, ChevronRight, FileIcon, SparkIcon, TerminalIcon } from './icons';
 import type { AgentId, ChatActions, ChatMessageModel } from './types';
+import { CopyButton } from './CopyButton';
 import { HistoryFileLink, HistoryImage } from './HistoryImage';
 
 function stepIcon(label?: string) {
@@ -89,9 +90,11 @@ const Prose = memo(function Prose({ message, revealed, origin, cwd }: {
     </div>;
   }
   const typing = revealed !== undefined && revealed < message.text.length;
+  const showCopy = !typing && !message.streaming && message.text.trim().length > 0;
   return <div className="dd-msg-agent dd-md" data-streaming={typing || message.streaming || undefined}>
     {typing ? <p className="dd-reply-typing">{replyPreview(message.text, revealed)}</p> :
       <MarkdownText text={message.text} assistant renderImage={renderImage} renderLink={renderLink} />}
+    {showCopy && <div className="dd-reply-actions"><CopyButton text={message.text} /></div>}
   </div>;
 });
 

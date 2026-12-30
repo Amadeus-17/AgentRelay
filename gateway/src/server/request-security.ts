@@ -13,7 +13,8 @@ export function relayDenial(url = '/', upgrade = false, method = 'GET') {
   if (method === 'POST' && path === '/api/notifications/read') return 0;
   if ((method === 'GET' || method === 'POST') && /^\/api\/butler(?:\/(?:state|refresh|ask|confirm|cancel|config|clear))?$/.test(path)) return 0;
   if (method === 'GET' && /^\/api\/butler\/live2d\/(?:manifest|file\/.+)$/.test(path)) return 0;
-  if (method === 'GET' && /^\/api\/app\/update\/(?:latest|apk)$/.test(path)) return 0;
+  if (method === 'POST' && path === '/api/phone/web-preview') return 0;
+  if (method === 'GET' && path === '/api/app/update/latest' || method === 'GET' && path === '/api/app/update/apk') return 0;
   if (/^\/api\/(?:auth\/(?:status|logout)|bootstrap|app\/(?:pair|renew)|health|permissions)$/.test(path)) return 0;
   return /^\/api\/(?:connections?|providers\/(?:antigravity|claude|chatgpt)|threads|thread\/(?:history|item|dock|open|around|outline|summary|timings)|metadata|history-item|file-preview|document-attachments|attachments|local-images?|local-usage|push|thread-dock)(?:\/|$)/.test(path) ? 0 : 404;
 }

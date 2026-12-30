@@ -19,7 +19,8 @@ export function metadataRouter(requireAuth: RequestHandler, read: Read, clear?: 
       if (req.query.fresh === '1') {
         clear?.(catalogKind === 'models' ? 'model/list' : 'project/list');
       }
-      res.json(await readCompleteCatalog(read, catalogKind));
+      const catalog = await readCompleteCatalog(read, catalogKind);
+      res.json(catalogKind === 'models' ? { ...catalog, turnSpeedControl: true } : catalog);
     } catch (error) { next(error); }
   });
   return router;

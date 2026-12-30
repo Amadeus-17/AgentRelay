@@ -49,3 +49,20 @@ test('skipping an async question group removes it from pending and marks history
   index.history([entry(prompt)]);
   assert.deepEqual(questionStates(index, 2).pending, []);
 });
+
+test('an ordinary user follow-up message automatically closes older pending async questions', () => {
+  const index = new AsyncQuestionIndex('chat');
+  index.history([entry(prompt)]);
+  assert.equal(questionStates(index, 2).pending.length, 1);
+  index.event({
+    type: 'event',
+    method: 'item/started',
+    params: {
+      threadId: 'chat',
+      turnId: 'turn-B',
+      item: { id: 'user-next', type: 'userMessage', content: [{ type: 'text', text: '直接开始下一步吧' }] },
+    },
+  });
+  assert.deepEqual(questionStates(index, 2).pending, []);
+  assert.deepEqual(questionStates(index, 2).history.get('turn-A/call-1')?.map(q => q.open), [false, false]);
+});

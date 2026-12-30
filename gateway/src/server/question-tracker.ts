@@ -1,7 +1,8 @@
 import { asyncQuestions, parseQuestionReplies, questionItemId } from '../shared/async-user-input.js';
+import { conversationInputId, QuestionContinuation, type QuestionPage } from '../shared/question-continuation.js';
 
 export const questionTrackerLimits = { threads: 1000, idsPerThread: 1000 } as const;
-interface Questions { pending: Set<string>; answered: Set<string> }
+interface Questions { pending: Set<string>; closed: Set<string>; continuation: QuestionContinuation }
 const record = (value: unknown): Record<string, unknown> | null =>
   value !== null && typeof value === 'object' ? value as Record<string, unknown> : null;
 
@@ -25,14 +26,18 @@ export class QuestionTracker {
     const ids = questionIds.filter(id => typeof id === 'string' && id.length > 0);
     if (!ids.length) return false;
     const before = this.snapshot();
-    const state = this.threads.get(threadId) ?? { pending: new Set<string>(), answered: new Set<string>() };
+    const state = this.threads.get(threadId) ?? {
+      pending: new Set<string>(),
+      closed: new Set<string>(),
+      continuation: new QuestionContinuation(this.limits.idsPerThread),
+    };
     this.threads.delete(threadId);
     this.threads.set(threadId, state);
     for (const id of ids) {
-      state.answered.add(id);
+      state.closed.add(id);
       state.pending.delete(id);
     }
-    for (const set of [state.pending, state.answered]) {
+    for (const set of [state.pending, state.closed]) {
       while (set.size > this.limits.idsPerThread) set.delete(set.values().next().value!);
     }
     while (this.threads.size > this.limits.threads) this.threads.delete(this.threads.keys().next().value!);
@@ -41,37 +46,45 @@ export class QuestionTracker {
       Object.entries(after).some(([id, count]) => before[id] !== count);
   }
 
-  ingest(threadId: string, values: unknown[]): boolean {
+  ingest(threadId: string, values: unknown[], position: QuestionPage = 'current'): boolean {
     if (!threadId || !Array.isArray(values)) return false;
     const relevant = values.map(record).filter(item => item &&
-      (item.type === 'agentMessage' && typeof item.id === 'string' && asyncQuestions(item.questions).length ||
+      (conversationInputId(item) || item.type === 'agentMessage' && typeof item.id === 'string' && asyncQuestions(item.questions).length ||
        item.type === 'userMessage' && Array.isArray(item.content) && item.content.some((input: unknown) => {
          const text = record(input);
          return text?.type === 'text' && typeof text.text === 'string' && parseQuestionReplies(text.text).length;
        })));
     if (!relevant.length) return false;
     const before = this.snapshot();
-    const state = this.threads.get(threadId) ?? { pending: new Set<string>(), answered: new Set<string>() };
+    const state = this.threads.get(threadId) ?? {
+      pending: new Set<string>(),
+      closed: new Set<string>(),
+      continuation: new QuestionContinuation(this.limits.idsPerThread),
+    };
     this.threads.delete(threadId);
     this.threads.set(threadId, state);
+    for (const id of state.continuation.observe(relevant, state.pending, position)) {
+      state.closed.add(id);
+      state.pending.delete(id);
+    }
     for (const item of relevant) {
       if (item?.type === 'userMessage') {
         for (const input of item.content as unknown[]) {
           const text = record(input);
           if (text?.type !== 'text' || typeof text.text !== 'string') continue;
           for (const reply of parseQuestionReplies(text.text)) {
-            state.answered.add(reply.questionItemId);
+            state.closed.add(reply.questionItemId);
             state.pending.delete(reply.questionItemId);
           }
         }
       } else if (item?.type === 'agentMessage') {
         for (const [index] of asyncQuestions(item.questions).entries()) {
           const id = questionItemId(item.id as string, index);
-          if (!state.answered.has(id)) state.pending.add(id);
+          if (!state.closed.has(id)) state.pending.add(id);
         }
       }
     }
-    for (const ids of [state.pending, state.answered]) {
+    for (const ids of [state.pending, state.closed]) {
       while (ids.size > this.limits.idsPerThread) ids.delete(ids.values().next().value!);
     }
     while (this.threads.size > this.limits.threads) this.threads.delete(this.threads.keys().next().value!);

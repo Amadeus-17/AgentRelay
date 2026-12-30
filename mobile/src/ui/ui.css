@@ -64,7 +64,12 @@ html:has(.dd-app), body:has(.dd-app) { margin: 0; background: #0b0b0e; }
 }
 
 /* ---------- shared bits ---------- */
-.dd-card { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); }
+.dd-card {
+  background: linear-gradient(180deg, rgba(255, 255, 255, .025), rgba(255, 255, 255, 0) 42%), var(--surface);
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .05), 0 4px 16px rgba(0, 0, 0, .18);
+}
 .dd-icon-btn {
   display: inline-grid; place-items: center; width: 42px; height: 42px; flex: 0 0 42px;
   border-radius: 14px; border: 1px solid var(--line); background: var(--surface-2);

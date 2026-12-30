@@ -41,6 +41,7 @@ import { QueueDispatcher } from './queue-dispatcher.js';
 import { QuestionTracker } from './question-tracker.js';
 import { EventJournal } from './event-journal.js';
 import { filePreviewRouter } from './file-preview.js';
+import { phoneWebPreview } from './phone-web-preview.js';
 import { DocumentAttachments, documentAttachmentRouter } from './document-attachments.js';
 import { LocalImages, imageExtensions } from './local-images.js';
 import { PushNotifications } from './push-notifications.js';
@@ -147,12 +148,20 @@ terminalWss.on('connection', (socket, req) => {
 
 app.set('trust proxy', config.trustProxy);
 app.disable('x-powered-by');
-app.use(compression());
+app.use(compression({
+  filter: (req, res) => /^(text\/|application\/json$|application\/javascript$|image\/svg\+xml$)/.test(
+    String(res.getHeader('X-Relay-Preview-Type') ?? '')) || compression.filter(req, res),
+}));
 app.use('/api', apiBoundary(requireAuth));
 const voice = new VoiceService();
 app.use('/api/voice', voiceRouter(voice, origin => assertTrustedOrigin(origin, allowedOrigins())));
 process.once('exit', () => voice.close());
 app.use('/api/app/update', requireAuth, appUpdateRouter(config));
+app.post('/api/phone/web-preview', express.json({ limit: '16kb' }), phoneWebPreview({
+  dataDir: config.dataDir,
+  blockedPorts: [config.port, config.lanPort, config.relayTlsPort].filter((p): p is number => typeof p === 'number' && p > 0),
+  paired: req => isAuthenticated(req),
+}));
 app.use('/api/connection', requireAuth, (req, _res, next) => {
   assertTrustedOrigin(req.get('origin'), allowedOrigins());
   next();
@@ -568,9 +577,9 @@ function reconcileQuestions(threadId: string, previous: Set<string>) {
   return pending;
 }
 
-function recordQuestions(threadId: string, items: unknown[]): void {
+function recordQuestions(threadId: string, items: unknown[], position?: import('../shared/question-continuation.js').QuestionPage): void {
   const previous = questionTracker.pendingIds(threadId);
-  if (questionTracker.ingest(threadId, items)) {
+  if (questionTracker.ingest(threadId, items, position)) {
     broadcast({ type: 'questions.snapshot', counts: questionTracker.snapshot() });
   }
   // A history read can confirm an answer, but must never announce old questions.

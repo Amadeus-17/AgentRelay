@@ -26,7 +26,7 @@ export interface ConversationOptions {
   writable?: boolean;
   origin?: string;
   beforeMessagesChange?: (change: ConversationChange) => void;
-  nextTurnSettings?: { model?: string; effort?: string | null };
+  nextTurnSettings?: { model?: string; effort?: string | null; serviceTierForTurn?: 'default' | 'priority' };
 }
 
 const liveDeltas = new Set([
@@ -110,7 +110,7 @@ export function useCodexConversation(
       }
       const keys = timeline.history(page.items, page.turns, page.activeTurnId, Boolean(before) || initial,
         before ? state.history.anchor : undefined);
-      state.questions.history(page.items);
+      state.questions.history(page.items, Boolean(before));
       if (!before && revision === timeline.turnRevision) timeline.setActiveTurn(page.activeTurnId);
       state.history.accept(keys, before, typeof page.nextCursor === 'string' ? page.nextCursor : null, initial);
       state.loaded = true;
@@ -271,7 +271,7 @@ export function useCodexConversation(
         seen.add(before);
         const page = await gateway.readHistory({ threadId, before, limit: 100 });
         if (!alive || latest.current.state !== state) return;
-        state.questions.history(page.items);
+        state.questions.history(page.items, true);
         const total = [...state.questions.groups.values()].reduce((n, group) => n + state.questions.pending(group).length, 0);
         if (total >= (latest.current.questionCount ?? 0)) break;
         before = page.nextCursor;
@@ -391,10 +391,13 @@ export function useCodexConversation(
       const message = { threadId, input, clientUserMessageId: crypto.randomUUID() };
       operation?.dispatched();
       if (start) {
-        const { model, effort } = options.nextTurnSettings ?? {};
+        const { model, effort, serviceTierForTurn } = options.nextTurnSettings ?? {};
         const revision = timeline.turnRevision;
         const result = await channel.rpc<{ turn?: { id?: string } }>('turn/start', {
-          ...message, ...(model ? { model } : {}), ...(effort !== undefined ? { effort } : {}),
+          ...message,
+          ...(model ? { model } : {}),
+          ...(effort !== undefined ? { effort } : {}),
+          ...(serviceTierForTurn ? { serviceTierForTurn } : {}),
         }, true);
         if (!result.turn?.id) throw new ChatActionError('发送回执缺少轮次，请先核对原会话。', true);
         if (revision === timeline.turnRevision) timeline.setActiveTurn(result.turn.id);
@@ -439,8 +442,8 @@ export function useCodexConversation(
         const page = await gateway.readHistory({ threadId, before, limit: 100 });
         verifyActionContext(connection);
         if (!before && page.activeTurnId !== visibleTurn) throw new ChatActionError('当前轮次已变化，请核对后再答。');
-        fresh.history(page.items);
-        state.questions.history(page.items);
+        fresh.history(page.items, Boolean(before));
+        state.questions.history(page.items, Boolean(before));
         if (fresh.groups.has(group.id)) break;
         if (!page.nextCursor || seen.has(page.nextCursor)) break;
         before = page.nextCursor;

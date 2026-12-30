@@ -74,4 +74,19 @@ describe('count-only native question summaries', () => {
     expect(tracker.ingest('chat', [question('q-skip')])).toBe(false);
     expect(tracker.snapshot()).toEqual({});
   });
+  it('retires earlier async prompts when an ordinary user message arrives and ignores heartbeats', () => {
+    const followUp = { type: 'userMessage', id: 'ordinary', content: [{ type: 'text', text: '继续下一个问题' }] };
+    const tracker = new QuestionTracker();
+    tracker.ingest('other', [question()]);
+    tracker.ingest('chat', [question()]);
+    expect(tracker.event('item/started', { threadId: 'chat', item: followUp })).toBe(true);
+    expect(tracker.snapshot()).toEqual({ other: 2 });
+    expect(tracker.pendingIds('chat').size).toBe(0);
+    tracker.ingest('chat', [question()]);
+    expect(tracker.snapshot()).toEqual({ other: 2 });
+    tracker.ingest('chat', [followUp, question('second')]);
+    expect(tracker.snapshot()).toEqual({ other: 2, chat: 2 });
+    tracker.ingest('chat', [{ ...followUp, id: 'hb', content: [{ type: 'text', text: '<heartbeat><current_time_iso>now</current_time_iso><instructions>hi</instructions></heartbeat>' }] }]);
+    expect(tracker.snapshot()).toEqual({ other: 2, chat: 2 });
+  });
 });

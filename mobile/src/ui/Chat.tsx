@@ -651,6 +651,12 @@ function Conversation({ chat, onSwitchConversation, actions, link, agents, threa
               onOpen={() => setPicker('model')} />
             {settings.efforts.length >= 2 && <Choice name="推理强度" label={settings.effortLabel} disabled={modelDisabled}
               onOpen={() => setPicker('effort')} />}
+            {settings.speedLabel && <button type="button" className="dd-mini dd-model-control" data-choice="speed"
+              data-fast={settings.speedLabel === '快速' || undefined}
+              disabled={modelDisabled} aria-label="响应速度" aria-haspopup="dialog"
+              title={'响应速度：' + settings.speedLabel} onClick={() => setPicker('model')}>
+              <span>{settings.speedLabel}</span>
+            </button>}
           </> : <>
             {relayHost && !intro ? <span className="dd-mini dd-observed-model"
                 title={chat.model ?? '模型未知'}>

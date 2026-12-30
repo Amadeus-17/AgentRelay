@@ -4,6 +4,8 @@ import type { WorkspaceSnapshots } from './workspace-snapshots.js';
 import type { PushNotifications } from './push-notifications.js';
 import type { LocalImages } from './local-images.js';
 import { permissionProfileId, type PermissionProfile, type PermissionSettings } from '../shared/permissions.js';
+import { codexSpeed } from '../shared/codex-speed.js';
+import type { QuestionPage } from '../shared/question-continuation.js';
 import { isTaskThread } from '../shared/thread-source.js';
 import { readConversationHistoryPage, readThreadHistoryAround, readThreadHistoryPage, readThreadOutline,
   readThreadHistoryFromItem } from './thread-history.js';
@@ -21,7 +23,7 @@ interface ThreadServices {
   workspaceSnapshots: Pick<WorkspaceSnapshots, 'open' | 'readTimings'>;
   pushNotifications: Pick<PushNotifications, 'watch'>;
   localImages: Pick<LocalImages, 'remember'>;
-  recordQuestions(threadId: string, items: unknown[]): void;
+  recordQuestions(threadId: string, items: unknown[], position?: QuestionPage): void;
   reportImageFailure(): void;
   config: { codexWorkdir: string };
   historyCache?: Pick<ThreadHistoryCache, 'historyPage' | 'timingsPage' | 'prewarm' | 'trackForeground'>;
@@ -51,7 +53,7 @@ export function threadRouter({ requireAuth, codexBridge, workspaceSnapshots,
       if (historyCache && mode !== 'new') historyCache.prewarm(bridgeRequest, threadId, result.nextCursor);
       const thread = (result.result as { thread?: { id: string; source?: unknown; ephemeral?: boolean } }).thread;
       if (thread && isTaskThread(thread)) pushNotifications.watch(thread.id);
-      recordQuestions(threadId, result.items.map(entry => entry.item));
+      recordQuestions(threadId, result.items.map(entry => entry.item), 'current');
       for (const entry of result.items) void localImages.remember(entry.item).catch(reportImageFailure);
       if (!res.destroyed) res.json(result);
     })
@@ -109,7 +111,8 @@ export function threadRouter({ requireAuth, codexBridge, workspaceSnapshots,
         : conversation
         ? readConversationHistoryPage(request, threadId, cursor, Math.min(limit, 100))
         : readThreadHistoryPage(request, threadId, cursor, limit, direction));
-      recordQuestions(threadId, result.items.map(entry => entry.item));
+      const position: QuestionPage = typeof item === 'string' || direction === 'asc' ? 'window' : cursor ? 'older' : 'current';
+      recordQuestions(threadId, result.items.map(entry => entry.item), position);
       for (const entry of result.items) void localImages.remember(entry.item).catch(reportImageFailure);
       const usage = latestContextUsage?.get(threadId);
       res.json(usage ? { ...result, contextUsage: usage } : result);
@@ -157,12 +160,14 @@ export function threadRouter({ requireAuth, codexBridge, workspaceSnapshots,
         cursor = result.nextCursor ?? null;
       } while (cursor);
       const result = await codexBridge.request('config/read', { cwd, includeLayers: false }) as {
-        config: PermissionSettings & { model?: unknown; model_reasoning_effort?: unknown };
+        config: PermissionSettings & { model?: unknown; model_reasoning_effort?: unknown; service_tier?: unknown };
       };
       const defaultProfile = permissionProfileId(result.config);
+      const speed = codexSpeed(result.config.service_tier);
       const defaults = {
         model: boundedConfigString(result.config.model),
-        reasoningEffort: boundedConfigString(result.config.model_reasoning_effort)
+        reasoningEffort: boundedConfigString(result.config.model_reasoning_effort),
+        ...(speed ? { serviceTier: speed } : {})
       };
       res.setHeader('Cache-Control', 'no-store');
       res.json({

@@ -10,6 +10,36 @@
   text-decoration: underline;
   overflow-wrap: anywhere;
 }
+.dd-app .dd-history-file-link[data-file-kind="web"] {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 40px;
+  margin: 2px 0;
+  padding: 4px 10px 4px 6px;
+  border: 1px solid rgba(59, 130, 246, .28);
+  border-radius: 11px;
+  background: rgba(59, 130, 246, .10);
+  color: #cfe0ff;
+  text-decoration: none;
+  vertical-align: middle;
+}
+.dd-app .dd-history-file-link[data-file-kind="web"]:active {
+  background: rgba(59, 130, 246, .20);
+}
+.dd-app .dd-history-file-link .dd-file-badge[data-kind="web"] {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px 7px;
+  border-radius: 7px;
+  background: rgba(59, 130, 246, .22);
+  color: #93c5fd;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.3;
+  flex: none;
+}
 
 .dd-app .dd-history-media-status, .dd-history-file-viewer .dd-history-media-status,
 .dd-image-viewer .dd-history-media-status, .dd-image-viewer-fallback button {
