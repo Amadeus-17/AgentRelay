@@ -15,10 +15,8 @@ export interface CodexThread {
   awaitingInput: boolean;
 }
 
-const maxRecentStatuses = 1500;
 const known = new Set<CodexThread['status']>(['active', 'idle', 'notLoaded', 'systemError']);
 type StatusFields = Pick<CodexThread, 'status' | 'awaitingInput'>;
-type LiveStatus = StatusFields & { expires: number };
 
 function statusFields(value: unknown): StatusFields | undefined {
   if (!value || typeof value !== 'object') return;
@@ -75,8 +73,6 @@ export function useCodexThreads(connected: boolean, origin?: string) {
   const loadedMore = useRef(false);
   const cursors = useRef(new Set<string>());
   const pending = useRef<symbol | null>(null);
-  const liveStatus = useRef(new Map<string, LiveStatus>());
-  const activeTurns = useRef(new Map<string, string>());
   // Desktop can rename, archive or start a thread while a list page is in flight.
   const listChanges = useRef(new Map<string, CodexThread | null>());
   const knownRows = useRef(rows);
@@ -108,21 +104,12 @@ export function useCodexThreads(connected: boolean, origin?: string) {
       const incoming = projectThreads(page.data);
       setRows(previous => {
         const merged = new Map((more || loadedMore.current ? previous : []).map(row => [row.id, row]));
-        const now = Date.now();
         for (const row of incoming) {
-          const current = liveStatus.current.get(row.id);
-          if (current && current.expires > now) {
-            merged.set(row.id, { ...row, status: current.status, awaitingInput: current.awaitingInput });
-          } else {
-            liveStatus.current.delete(row.id);
-            merged.set(row.id, row);
-          }
+          merged.set(row.id, row);
         }
         for (const [id, row] of changes) {
-          if (row) {
-            const status = liveStatus.current.get(id);
-            merged.set(id, status ? { ...row, status: status.status, awaitingInput: status.awaitingInput } : row);
-          } else merged.delete(id);
+          if (row) merged.set(id, row);
+          else merged.delete(id);
         }
         return sortedRows(merged.values());
       });
@@ -191,8 +178,6 @@ export function useCodexThreads(connected: boolean, origin?: string) {
       const id = params.threadId;
       if (typeof id !== 'string' || !id) return;
       if (event.method === 'thread/archived' || event.method === 'thread/deleted') {
-        activeTurns.current.delete(id);
-        liveStatus.current.delete(id);
         if (pending.current) listChanges.current.set(id, null);
         setRows(previous => previous.filter(row => row.id !== id));
         return;
@@ -208,25 +193,19 @@ export function useCodexThreads(connected: boolean, origin?: string) {
         } else refreshSoon();
         return;
       }
-      let next: StatusFields | undefined;
+      let patch: Partial<StatusFields> | undefined;
       const turn = params.turn as { id?: string } | undefined;
       if (event.method === 'thread/status/changed') {
-        next = statusFields(params.status);
-        if (next && next.status !== 'active') activeTurns.current.delete(id);
+        patch = statusFields(params.status);
       } else if (event.method === 'turn/started' && turn?.id) {
-        activeTurns.current.set(id, turn.id);
-        next = { status: 'active', awaitingInput: false };
-      } else if (event.method === 'turn/completed' && turn?.id && activeTurns.current.get(id) === turn.id) {
-        activeTurns.current.delete(id);
-        next = { status: 'idle', awaitingInput: false };
+        // Keep Desktop's awaitingInput flag intact until Desktop explicitly resolves it.
+        patch = { status: 'active' };
+      } else if (event.method === 'turn/completed' && turn?.id) {
+        patch = { status: 'idle', awaitingInput: false };
       }
-      if (!next) return;
-      const patch = next;
-      liveStatus.current.set(id, { ...patch, expires: Date.now() + 18_000 });
-      if (liveStatus.current.size > maxRecentStatuses) {
-        liveStatus.current.delete(liveStatus.current.keys().next().value!);
-      }
-      setRows(previous => previous.map(row => row.id === id ? { ...row, ...patch } : row));
+      if (!patch) return;
+      const update = patch;
+      setRows(previous => previous.map(row => row.id === id ? { ...row, ...update } : row));
       if (!knownRows.current.some(row => row.id === id)) refreshSoon();
     });
     // Reconnect from the head. Cursors loaded before an offline archive may be stale.
@@ -247,8 +226,6 @@ export function useCodexThreads(connected: boolean, origin?: string) {
       window.clearInterval(timer);
       document.removeEventListener('visibilitychange', onVisibility);
       pending.current = null;
-      liveStatus.current.clear();
-      activeTurns.current.clear();
     };
   }, [connected, fetchThreads]);
 

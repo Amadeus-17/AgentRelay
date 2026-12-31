@@ -63,14 +63,15 @@ export async function readThreadHistoryPage(
       itemsView: limit > 1 ? 'summary' : 'notLoaded',
     })
   ]) as [{ data: Entry[]; nextCursor: string | null }, { data: SummaryTurn[]; nextCursor?: string | null } | null];
-  const questionEntries = !cursor && limit > 1 ? extractSummaryQuestionEntries(turns?.data) : undefined;
+  const questionEntries = !cursor && limit > 1 && Array.isArray(turns?.data)
+    ? extractSummaryQuestionEntries(turns.data) : undefined;
   return {
     items: compactHistoryEntries(direction === 'desc' ? [...history.data].reverse() : history.data),
     nextCursor: history.nextCursor,
     activeTurnId: turns?.data.find((turn) => turn.status === 'inProgress')?.id ?? null,
     turns: turns?.data.map(projectTurnTiming) ?? [],
     turnsCursor: turns?.nextCursor ?? null,
-    ...(questionEntries?.length ? { questionEntries } : {})
+    ...(questionEntries !== undefined ? { questionEntries } : {})
   };
 }
 

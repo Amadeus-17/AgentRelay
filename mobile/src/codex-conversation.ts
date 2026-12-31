@@ -135,8 +135,8 @@ export function useCodexConversation(
       }
       const keys = timeline.history(page.items, page.turns, page.activeTurnId, Boolean(before) || initial,
         before ? state.history.anchor : undefined);
-      if (!before && Array.isArray(page.questionEntries) && page.questionEntries.length) {
-        state.questions.history(page.questionEntries, false);
+      if (!before && Array.isArray(page.questionEntries)) {
+        state.questions.reconcileSummary(page.questionEntries);
       }
       state.questions.history(page.items, Boolean(before));
       if (!before && revision === timeline.turnRevision) timeline.setActiveTurn(page.activeTurnId);
@@ -286,29 +286,6 @@ export function useCodexConversation(
 
   const questions = useMemo(() => questionStates(state.questions, options.pendingQuestionCount),
     [state, state.questions.revision, options.pendingQuestionCount]);
-  const loadedQuestionCount = questions.pending.reduce((n, group) => n + group.questions.length, 0);
-  const missingQuestions = loadedQuestionCount < (options.pendingQuestionCount ?? 0);
-  const olderForQuestions = state.history.cursor;
-  useEffect(() => {
-    if (!connected || !state.loaded || !missingQuestions || !olderForQuestions) return;
-    let alive = true;
-    // Search the older pages without inserting them into the reader's visible timeline.
-    void (async () => {
-      let before: string | null = olderForQuestions;
-      const seen = new Set<string>();
-      while (alive && before && !seen.has(before)) {
-        seen.add(before);
-        const page = await gateway.readHistory({ threadId, before, limit: 100 });
-        if (!alive || latest.current.state !== state) return;
-        state.questions.history(page.items, true);
-        const total = [...state.questions.groups.values()].reduce((n, group) => n + state.questions.pending(group).length, 0);
-        if (total >= (latest.current.questionCount ?? 0)) break;
-        before = page.nextCursor;
-      }
-      if (alive) render();
-    })().catch(() => { /* The history pager can retry on reconnect or manual read. */ });
-    return () => { alive = false; };
-  }, [connected, state, state.loaded, missingQuestions, olderForQuestions, threadId, options.pendingQuestionCount]);
 
   const verifyActionContext = (connection: symbol | null) => {
     if (!connection || state.connection !== connection || !latest.current.connected
@@ -465,7 +442,9 @@ export function useCodexConversation(
   };
 
   const answerAsyncQuestion = async (group: MobileQuestionGroup, text: string) => {
-    if (!connected || !writable || !state.loaded || latest.current.questionCount === 0 || draft.get().uncertain) {
+    if (!connected || !writable || !state.loaded
+      || (!state.questions.authoritativeSummary && latest.current.questionCount === 0)
+      || draft.get().uncertain) {
       throw new ChatActionError('请先同步原对话并核对问题状态。');
     }
     const operation = draft.begin();
@@ -479,28 +458,19 @@ export function useCodexConversation(
           'thread/resume', { threadId, excludeTurns: true });
         if (result.thread?.id !== threadId || !isTaskThread(result.thread)) throw new ChatActionError('原会话已变化。');
       }
-      // Confirm that a desktop or another phone has not already answered the same question.
-      const seen = new Set<string>();
-      let before: string | undefined;
-      do {
-        verifyActionContext(connection);
-        const page = await gateway.readHistory({ threadId, before, limit: 100 });
-        verifyActionContext(connection);
-        if (!before && page.activeTurnId !== visibleTurn) throw new ChatActionError('当前轮次已变化，请核对后再答。');
-        if (!before && Array.isArray(page.questionEntries) && page.questionEntries.length) {
-          fresh.history(page.questionEntries, false);
-          state.questions.history(page.questionEntries, false);
-        }
-        fresh.history(page.items, Boolean(before));
-        state.questions.history(page.items, Boolean(before));
-        if (fresh.groups.has(group.id)) break;
-        if (!page.nextCursor || seen.has(page.nextCursor)) break;
-        before = page.nextCursor;
-        seen.add(before);
-      } while (before);
+      // Verify against Desktop's current head summary so we never duplicate an already-answered prompt.
+      const page = await gateway.readHistory({ threadId, limit: 100 });
+      verifyActionContext(connection);
+      if (page.activeTurnId !== visibleTurn) throw new ChatActionError('当前轮次已变化，请核对后再答。');
+      if (Array.isArray(page.questionEntries)) {
+        fresh.reconcileSummary(page.questionEntries);
+        state.questions.reconcileSummary(page.questionEntries);
+      }
+      fresh.history(page.items, false);
+      state.questions.history(page.items, false);
       fresh.validate(group, text);
       await sameActiveTurn(visibleTurn, connection);
-      if (latest.current.questionCount === 0) throw new ChatActionError('此问题已经处理。');
+      if (!fresh.authoritativeSummary && latest.current.questionCount === 0) throw new ChatActionError('此问题已经处理。');
       const replies = state.questions.validate(group, text);
       const params = { threadId, input: [{ type: 'text', text, text_elements: [] }], clientUserMessageId: crypto.randomUUID() };
       operation.dispatched();

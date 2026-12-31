@@ -66,3 +66,14 @@ test('an ordinary user follow-up message automatically closes older pending asyn
   assert.deepEqual(questionStates(index, 2).pending, []);
   assert.deepEqual(questionStates(index, 2).history.get('turn-A/call-1')?.map(q => q.open), [false, false]);
 });
+
+test('authoritative desktop summary overrides stale zero snapshot and clears cleanly when desktop has none', () => {
+  const index = new AsyncQuestionIndex('chat');
+  const initialUser = { id: 'u-start', type: 'userMessage', content: [{ type: 'text', text: '.' }] };
+  index.reconcileSummary([entry(initialUser), entry(prompt)]);
+  assert.equal(questionStates(index, 0).pending.length, 1);
+  assert.equal(questionStates(index, 0).pending[0]?.questions.length, 2);
+  // Desktop summary with no questions clears pending immediately.
+  index.reconcileSummary([]);
+  assert.deepEqual(questionStates(index, 2).pending, []);
+});

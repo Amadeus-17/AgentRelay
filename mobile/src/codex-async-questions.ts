@@ -48,7 +48,8 @@ export class AsyncQuestionIndex {
   private answers = new Map<string, QuestionReply>();
   private skipped = readSkippedIds();
   private readonly continued = new Set<string>();
-  private readonly continuation = new QuestionContinuation();
+  private continuation = new QuestionContinuation();
+  authoritativeSummary = false;
   revision = 0;
 
   constructor(readonly threadId: string) {}
@@ -98,6 +99,25 @@ export class AsyncQuestionIndex {
       this.groups.set(groupId, { id: groupId, messageId: id, questions, turnId, threadId: this.threadId });
       this.revision++;
     }
+  }
+
+  /** Reconcile directly against Desktop's authoritative chronological turn summary. */
+  reconcileSummary(entries: unknown[]) {
+    this.authoritativeSummary = true;
+    const prevKey = [...this.groups.keys()].join(',') + '|' + [...this.continued].join(',') + '|' + this.answers.size;
+    this.groups.clear();
+    this.continued.clear();
+    this.continuation = new QuestionContinuation();
+    for (const value of entries) {
+      const entry = object(value);
+      this.item(entry?.turnId, entry?.item);
+    }
+    const items = entries.map(value => object(value)?.item);
+    for (const id of this.continuation.observe(items, this.pendingIds(), 'current')) {
+      this.continued.add(id);
+    }
+    const nextKey = [...this.groups.keys()].join(',') + '|' + [...this.continued].join(',') + '|' + this.answers.size;
+    if (nextKey !== prevKey) this.revision++;
   }
 
   history(entries: unknown[], older = false) {
@@ -150,12 +170,13 @@ export class AsyncQuestionIndex {
 export function questionStates(index: AsyncQuestionIndex, count: number | undefined) {
   const pending: MobileQuestionGroup[] = [];
   const history = new Map<string, Array<{ title: string; options: string[] | null; answer?: string; open: boolean }>>();
+  const allowOpen = index.authoritativeSummary || count !== 0;
   for (const group of index.groups.values()) {
     const unanswered = index.pending(group);
-    if (count !== 0 && unanswered.length) pending.push({ ...group, questions: unanswered });
+    if (allowOpen && unanswered.length) pending.push({ ...group, questions: unanswered });
     history.set(group.turnId + '/' + group.messageId, group.questions.map(q => ({
       title: q.title, options: q.options, answer: index.answerFor(q),
-      open: count !== 0 && !index.answerFor(q) && !index.isSkipped(q.id),
+      open: allowOpen && !index.answerFor(q) && !index.isSkipped(q.id),
     })));
   }
   return { pending, history };
