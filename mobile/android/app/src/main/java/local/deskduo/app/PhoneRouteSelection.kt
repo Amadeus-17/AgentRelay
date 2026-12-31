@@ -73,3 +73,56 @@ internal fun selectPairedRoute(
     )
     return winner?.session
 }
+
+/**
+ * Unified route selection wrapper that treats untrusted private RFC1918 LAN certificate mismatches
+ * on foreign Wi-Fi (same subnet + same private IP belonging to another host) as non-paired hosts
+ * when remote fallback routes (Relay / Tailscale) are enabled.
+ *
+ * Security invariants preserved strictly:
+ * - Pinned TLS rejects any colliding LAN certificate before any session cookie is ever transmitted.
+ * - A colliding LAN host is NEVER trusted or connected to.
+ * - Any pin mismatch on `TAILSCALE` or `RELAY`, or in `LAN_ONLY` / LAN-only pairings, STILL fails
+ *   closed immediately with `LanCertificateMismatch`.
+ */
+internal fun selectVerifiedPairedRoute(
+    ordered: List<GatewaySession>,
+    executor: ExecutorService,
+    nearby: (GatewaySession) -> Boolean,
+    discover: (() -> List<GatewaySession>)?,
+    allowRemoteFallbackOnLanPinMismatch: Boolean,
+    check: (GatewaySession, PhoneRouteProbe) -> Boolean,
+    observe: (GatewaySession, Boolean?, IOException?, Long) -> Unit = { _, _, _, _ -> },
+    onForeignLanPinMismatch: (GatewaySession, IOException) -> Unit = { _, _ -> },
+): GatewaySession? {
+    val canIsolateForeignLanPin = allowRemoteFallbackOnLanPinMismatch &&
+        ordered.any { it.routeKind != RouteKind.LAN }
+    if (!canIsolateForeignLanPin) {
+        return selectPairedRoute(ordered, executor, nearby, discover, check, observe)
+    }
+    return selectPairedRoute(
+        ordered = ordered,
+        executor = executor,
+        nearby = nearby,
+        discover = discover,
+        check = { candidate, raceProbe ->
+            if (candidate.routeKind != RouteKind.LAN) {
+                check(candidate, raceProbe)
+            } else {
+                val lanProbe = PhoneRouteProbe { /* Never poison global race pinGate for a colliding RFC1918 host. */ }
+                raceProbe.onCancel { lanProbe.cancel() }
+                try {
+                    check(candidate, lanProbe)
+                } catch (error: Throwable) {
+                    if (phonePinMismatch(error)) {
+                        val ioError = error as? IOException ?: IOException(error)
+                        onForeignLanPinMismatch(candidate, ioError)
+                        throw IOException("Foreign LAN host certificate rejected")
+                    }
+                    throw error
+                }
+            }
+        },
+        observe = observe,
+    )
+}

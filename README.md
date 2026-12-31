@@ -8,24 +8,30 @@
 
 Follow Codex, Antigravity and Claude as they work. Open an existing conversation, steer a running task or review an approval. RelayButler V3 brings progress and pending decisions from multiple projects into one view. Connect over your LAN, Tailscale, or your own self-hosted end-to-end encrypted relay (`AR-RELAY/1`) without static client IPs or project-operated servers.
 
-[![Release](https://img.shields.io/badge/Release-v0.8.3-6D5BD0?style=for-the-badge&logo=github)](https://github.com/QianLei31/AgentRelay/releases/tag/v0.8.3)
+[![Release](https://img.shields.io/badge/Release-v0.8.4-6D5BD0?style=for-the-badge&logo=github)](https://github.com/QianLei31/AgentRelay/releases/tag/v0.8.4)
 [![Platform](https://img.shields.io/badge/Windows%20%E2%86%94%20Android%20%2F%20iOS%20(Experimental)-LAN%20%2F%20Tailscale%20%2F%20Self--Hosted%20Relay-2563EB?style=for-the-badge)](#architecture--security)
 [![Agents](https://img.shields.io/badge/Codex%20%7C%20Antigravity%20%7C%20Claude-Unified-10B981?style=for-the-badge)](#multi-agent-capability-matrix)
 [![Core MIT](https://img.shields.io/badge/Core-MIT-F59E0B?style=for-the-badge)](LICENSE) [![Desktop UI AGPL](https://img.shields.io/badge/Desktop_UI-AGPL_3.0-4064AF?style=for-the-badge)](desktop-ui/LICENSE)
 
-[**English**](README.md) · [**简体中文**](README_CN.md) · [**Download 0.8.3**](https://github.com/QianLei31/AgentRelay/releases/tag/v0.8.3) · [**iOS Guide (Experimental)**](docs/IOS.md) · [**Self-Hosted Relay Guide**](relay/README.md) · [**Claude CLI Guide**](docs/CLAUDE-CLI.md)
+[**English**](README.md) · [**简体中文**](README_CN.md) · [**Download 0.8.4**](https://github.com/QianLei31/AgentRelay/releases/tag/v0.8.4) · [**iOS Guide (Experimental)**](docs/IOS.md) · [**Self-Hosted Relay Guide**](relay/README.md) · [**Claude CLI Guide**](docs/CLAUDE-CLI.md)
 
 </div>
 
-## What's new in 0.8.3
+## What's new in 0.8.4
 
-[Android APK](https://github.com/QianLei31/AgentRelay/releases/download/v0.8.3/AgentRelay-Android-0.8.3.apk) · [Windows x64 installer](https://github.com/QianLei31/AgentRelay/releases/download/v0.8.3/AgentRelay-Windows-0.8.3-x64.exe) · [iOS Unsigned IPA (Experimental)](https://github.com/QianLei31/AgentRelay/releases/download/v0.8.3/AgentRelay-iOS-0.8.3-unsigned.ipa) · [Checksums](https://github.com/QianLei31/AgentRelay/releases/tag/v0.8.3) · [Validation](docs/validation/0.8.3.md)
+[Android APK](https://github.com/QianLei31/AgentRelay/releases/download/v0.8.4/AgentRelay-Android-0.8.4.apk) · [Windows x64 installer](https://github.com/QianLei31/AgentRelay/releases/download/v0.8.4/AgentRelay-Windows-0.8.4-x64.exe) · [iOS Unsigned IPA (Experimental)](https://github.com/QianLei31/AgentRelay/releases/download/v0.8.4/AgentRelay-iOS-0.8.4-unsigned.ipa) · [Checksums](https://github.com/QianLei31/AgentRelay/releases/tag/v0.8.4) · [Validation](docs/validation/0.8.4.md)
 
-**0.8.3** fixes card grid alignment, right-column status alignment, and multi-width line wrapping on the Windows Gateway Overview page. The Android package has no functional changes and bumps version metadata to `0.8.3` (`versionCode 111`) in lockstep with Windows. Existing `0.7.8`–`0.8.2` installations can upgrade in place without uninstalling (`0.8.2` Android installs can also continue connecting normally). Phones may reconnect briefly during the Windows gateway update.
+**0.8.4** refactors automatic route selection, roaming, and LAN return across **Android (`versionCode 112`)** and **iOS (Experimental)**, and bumps Windows (`0.8.4`) in lockstep so all three packages share one release baseline (`v0.8.3` remains available unchanged). Existing `0.7.8`–`0.8.3` installations can upgrade in place without uninstalling; online phones may reconnect briefly during the Windows update.
 
-**Experimental iOS client (`mobile/ios/`, not yet tested on a physical iPhone)**: A full Capacitor 7 + Swift 5.9 native iOS client has been merged into `main` and added to the `v0.8.3` Release as `AgentRelay-iOS-0.8.3-unsigned.ipa`. It shares the React 19 UI with Android while implementing native iOS Keychain storage, `SecTrust` leaf SHA-256 certificate pinning, `AR-RELAY/1` double-TLS relay tunneling, LAN (Bonjour) / Tailscale / self-hosted relay routing, native `PDFKit` preview, `AVFoundation` QR scanning, `SFSpeechRecognizer` voice input, and `BGAppRefreshTask` background checks. It pairs directly with existing `0.8.3` Windows gateways without reinstalling Windows. **Important notice: the iOS build has passed GitHub Actions `macos-15` / Xcode 16 compilation (Debug Simulator `.app` + Release arm64 `.ipa`), `27/27` Swift Core `XCTest` unit tests, and `245/245` JS/TS tests, but has NOT yet been tested on a physical iPhone.** It is distributed unsigned for self-signing via Sideloadly / AltStore / SideStore or Xcode 16 — see [`docs/IOS.md`](docs/IOS.md).
+- **Unified 4G / 5G & off-site Wi-Fi remote routing**: Cellular networks and other people's / off-site Wi-Fi (whenever the paired Windows PC is not directly reachable over certificate-pinned LAN TLS) now follow one unified remote rule instead of assuming "on Wi-Fi" or a matching private subnet means at home. Losing Wi-Fi to pure cellular cuts off dead LAN sockets immediately without sending private-IP probes over cellular; when VPN is inactive or `tailnet` route memory is stale, `auto` / `follow` / `lan-first` prioritize configured self-hosted `AR-RELAY/1` relays ahead of Tailscale while keeping `300 ms` staggered racing so slow/unreachable LAN or un-VPN'd Tailscale never causes an 18-second serial stall. On same-subnet off-site Wi-Fi where another host occupies the same private IP with a different certificate, LAN certificate mismatches are isolated (zero cookies sent, never auto-trusting new certificates) to fail over to pinned remote routes, while `LAN only` and remote route pin mismatches continue to fail closed (`LAN_PIN_MISMATCH`).
+- **Controlled LAN preflight & safe return**: Returning to a reachable Wi-Fi keeps the existing remote WebSocket open during preflight while running a bounded (`4 s` total budget), cancellable, certificate-pinned + `/api/auth/status` authenticated LAN check before switching back (the switch itself rebuilds the WebSocket briefly and syncs state). In-flight HTTP writes, command approvals, and late WebSocket receipts are protected (`SyncWatchGate` non-destructive guard, `4.5 s`–`12 s` roam grace without replaying writes), and native-managed route switches are separated from forced WebView reselections. Also resolves mid-probe dual-stack (`IPv4 -> IPv4+IPv6`) stale-state wedging, enforces probe-identity slot cleanup (`LanUpgradeProbeSlot`), and reschedules bounded retries after stale/cancelled preflights.
+- **Verification & signing boundaries**:
+  - **Automated tests**: `259/259` Android JVM unit & external regression checks (`249` repository unit tests including `20` roaming/auto-route tests + `10` external regression tests), `40/40` Swift Core `XCTest` unit tests (including `13/13` roaming tests), `250/250` mobile JS/TS tests (including late `routeChanged` bridge tests), `99/99` gateway routing-related tests, and GitHub Actions `macos-15` / Xcode 16 iOS compilation.
+  - **Android physical-device boundary**: Earlier `0.8.4` candidate testing on a physical Honor Android phone measured ~`5.1`–`5.4 s` to first packet when switching from Wi-Fi off to cellular self-hosted relay; across the first three Wi-Fi return rounds, the first two returned to LAN and one round stalled on a mid-probe dual-stack (`IPv4 -> IPv4+IPv6`) transition. The subsequent dual-stack / probe-identity / post-stale retry fix passed automated regressions above; in-place Windows `0.8.4` upgrade confirmed all 3 routes ready with a paired Android phone reconnecting automatically over LAN, while **the final packaged mobile build's network-switching scenarios were not re-run on physical phones**.
+  - **iOS (`AgentRelay-iOS-0.8.4-unsigned.ipa`)**: Experimental **unsigned** `.ipa` for self-signing via Sideloadly / AltStore / SideStore or building in Xcode 16 with your own Apple ID; **has NOT been tested on a physical iPhone** — see [`docs/IOS.md`](docs/IOS.md).
+  - **Windows (`AgentRelay-Windows-0.8.4-x64.exe`)**: **Not Authenticode-signed**. Download from this repository and verify the published SHA-256 checksums.
 
-Recent capabilities introduced in `0.8.2` and included in `0.8.3`:
+Core connection capabilities carried forward from `0.8.2`–`0.8.3`:
 
 | Goal | Steps |
 |---|---|
@@ -116,14 +122,14 @@ Version 0.7.8 removed the inherited Cloudflare Tunnel and reverse SSH management
 - **Claude Desktop / Claude Code CLI** *(optional)*: Supports Claude Desktop direct connect as well as Windows native or WSL CLI mode (bundled Linux Node runtime; uses your existing CLI login). See [`docs/CLAUDE-CLI.md`](docs/CLAUDE-CLI.md).
 
 ### 2. Install the apps
-1. Download the installers from [**GitHub Releases (v0.8.3)**](https://github.com/QianLei31/AgentRelay/releases/tag/v0.8.3):
-   - Windows Gateway & Tray: `AgentRelay-Windows-0.8.3-x64.exe`
-   - Android Client: `AgentRelay-Android-0.8.3.apk`
-   - iOS Client *(Experimental — unsigned `.ipa`, **not yet tested on a physical iPhone**)*: `AgentRelay-iOS-0.8.3-unsigned.ipa`
+1. Download the installers from [**GitHub Releases (v0.8.4)**](https://github.com/QianLei31/AgentRelay/releases/tag/v0.8.4):
+   - Windows Gateway & Tray *(not Authenticode-signed)*: `AgentRelay-Windows-0.8.4-x64.exe`
+   - Android Client: `AgentRelay-Android-0.8.4.apk`
+   - iOS Client *(Experimental — unsigned `.ipa`, **not yet tested on a physical iPhone**)*: `AgentRelay-iOS-0.8.4-unsigned.ipa`
 2. In the Windows app, open **Device management → Pair phone**. Follow the first-run prompt to set an AgentRelay password locally. Anyone using your unlocked desktop can manage devices from the installed app. The [local web manager](http://127.0.0.1:4545/deskduo) still requires login.
 3. **Android**: Install the `.apk` and tap **Scan QR Code** in AgentRelay.
-4. **iOS (Experimental, untested on physical hardware)**:
-   - **Without a Mac (from Windows/macOS)**: Sideload `AgentRelay-iOS-0.8.3-unsigned.ipa` with **Sideloadly**, **AltStore**, or **SideStore** using your own Apple ID (free Apple IDs re-sign every 7 days; paid Apple Developer accounts sign for 1 year).
+4. **iOS (Experimental, unsigned & untested on physical hardware)**:
+   - **Without a Mac (from Windows/macOS)**: Self-sign and sideload `AgentRelay-iOS-0.8.4-unsigned.ipa` with **Sideloadly**, **AltStore**, or **SideStore** using your own Apple ID (free Apple IDs re-sign every 7 days; paid Apple Developer accounts sign for 1 year).
    - **First launch trust**: On iOS 16+, enable **Settings → Privacy & Security → Developer Mode**, then trust your developer certificate under **Settings → General → VPN & Device Management** before opening AgentRelay and scanning the pairing QR code.
    - **With a Mac**: Open `mobile/ios/App/App.xcworkspace` in Xcode 16 and build directly to your iPhone (see [`docs/IOS.md`](docs/IOS.md)).
 
@@ -132,9 +138,9 @@ Version 0.7.8 removed the inherited Cloudflare Tunnel and reverse SSH management
 **Verify downloads**　Download the matching `.sha256` files from the release. Run these commands in the download directory and compare each hash with the first field in its checksum file.
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\AgentRelay-Android-0.8.3.apk
-Get-FileHash -Algorithm SHA256 .\AgentRelay-Windows-0.8.3-x64.exe
-Get-FileHash -Algorithm SHA256 .\AgentRelay-iOS-0.8.3-unsigned.ipa
+Get-FileHash -Algorithm SHA256 .\AgentRelay-Android-0.8.4.apk
+Get-FileHash -Algorithm SHA256 .\AgentRelay-Windows-0.8.4-x64.exe
+Get-FileHash -Algorithm SHA256 .\AgentRelay-iOS-0.8.4-unsigned.ipa
 ```
 
 [Previous changes and validation](docs/validation/) · [All releases](https://github.com/QianLei31/AgentRelay/releases)
@@ -145,7 +151,7 @@ Get-FileHash -Algorithm SHA256 .\AgentRelay-iOS-0.8.3-unsigned.ipa
 - **Node.js 24** & `npm`
 - **Android build**: JDK 21 + Android SDK (`compileSdk 35`, Build-Tools ≥ 34.0.0) — exact versions in [`mobile/VERSIONS.md`](mobile/VERSIONS.md)
 - **iOS build (Experimental)**: macOS + Xcode 16 + CocoaPods (iOS 15.0+), or trigger the included [`.github/workflows/ios-build.yml`](.github/workflows/ios-build.yml) GitHub Actions workflow to build an unsigned `.ipa` in the cloud
-- **Windows installer**: NSIS (`makensis.exe`), Flutter SDK with web support and the WebView2 SDK. See [build and validation notes](docs/validation/0.8.3.md).
+- **Windows installer**: NSIS (`makensis.exe`), Flutter SDK with web support and the WebView2 SDK. See [build and validation notes](docs/validation/0.8.4.md).
 - **Optional self-hosted relay**: Python 3.11+ standard library only (plus `openssl` for `--init-config`).
 
 ### 1. Run Windows Gateway in Dev Mode
@@ -193,7 +199,7 @@ npm ci
 cd mobile
 npm ci
 npm run sync:ios       # Builds web bundle, copies assets, and installs CocoaPods
-cd ios && swift test   # Runs 27 pure-Swift Core XCTest unit tests
+cd ios && swift test   # Runs 40 pure-Swift Core XCTest unit tests
 open App/App.xcworkspace
 ```
 
@@ -221,8 +227,9 @@ AgentRelay/
 
 ## Risks & Limitations
 
-- **Experimental iOS Build — Not Yet Tested on Physical Hardware**: `mobile/ios/` and `AgentRelay-iOS-0.8.3-unsigned.ipa` pass `macos-15` / Xcode 16 Simulator & arm64 Device compilation, `27/27` Swift Core `XCTest` unit tests, and `245/245` JS/TS tests, but **have NOT yet been tested on a physical iPhone** (installation, QR pairing, or live network handoff). Due to iOS platform rules, background monitoring relies on Apple's ~30-second background grace window and system-scheduled `BGAppRefreshTask` radar checks rather than an Android-style persistent foreground WebSocket service.
-- **Route preference vs active connection**: When multiple routes (LAN, Tailscale, self-hosted relay) are enabled simultaneously and an authenticated WebSocket is already healthy, changing the route preference does not immediately tear down the working session. Use a single-route mode (`LAN only`, `Tailscale only`, or `Relay only`) on mobile—or temporarily enable only one entry on Windows—when you need an immediate switch or an isolated route test.
+- **Experimental iOS Build — Unsigned & Not Yet Tested on Physical Hardware**: `mobile/ios/` and `AgentRelay-iOS-0.8.4-unsigned.ipa` pass `macos-15` / Xcode 16 Simulator & arm64 Device compilation, `40/40` Swift Core `XCTest` unit tests, and `250/250` JS/TS tests, but **have NOT yet been tested on a physical iPhone** (installation, QR pairing, or live network handoff). Due to iOS platform rules, background monitoring relies on Apple's ~30-second background grace window and system-scheduled `BGAppRefreshTask` radar checks rather than an Android-style persistent foreground WebSocket service.
+- **Route preference vs active connection**: When multiple routes (LAN, Tailscale, self-hosted relay) are enabled simultaneously, returning to a reachable Wi-Fi runs a controlled background LAN preflight (`LAN` / `Auto` policies) without tearing down a healthy remote session until verified; changing route preference manually while a session is already healthy still avoids abrupt drops unless you select a single-route mode (`LAN only`, `Tailscale only`, or `Relay only`) or temporarily enable only one entry on Windows.
+- **0.8.4 Physical-Device Test Scope**: Early `0.8.4` candidate runs on a physical Android phone observed ~`5.1`–`5.4 s` cellular relay cutover and uncovered a dual-stack (`IPv4 -> IPv4+IPv6`) stale-probe stall on one of three Wi-Fi return rounds. The final fix passed deterministic Android/iOS/gateway automated regression tests (`259/259` Android, `40/40` Swift Core, `250/250` JS/TS, `99/99` gateway routing) and the final packaged mobile build's roaming/switching scenarios were not re-run on physical phones prior to release.
 - **Antigravity Internal Interfaces**: Model switching on existing threads, interactive approvals, and instant cancel call undocumented Connect RPCs via the Antigravity-authorized Sidecar process. Upstream Antigravity updates may break these endpoints; unavailable actions safely fall back to handling on desktop.
 - **Codex Local Debug Port**: Codex integration relies on `--remote-debugging-port=9229` bound strictly to `127.0.0.1`. Any local process on your Windows host can access localhost ports—do not enable this on untrusted machines.
 - **Platform Scope**: **Windows 10/11 + Android** are verified on real devices; **iOS** is shipped as an experimental unsigned `.ipa` (not yet tested on physical iPhone hardware). No macOS desktop gateway installer is provided at this time.

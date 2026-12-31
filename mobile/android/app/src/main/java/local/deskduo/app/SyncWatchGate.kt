@@ -4,9 +4,11 @@ import org.json.JSONObject
 import java.util.ArrayDeque
 
 /** sync.ready has no request id. Pair acknowledgements with sends in wire order. */
-internal class SyncWatchGate {
+internal class SyncWatchGate(
+    private val clock: () -> Long = { System.nanoTime() / 1_000_000L },
+) {
     private val backgroundRequests = ArrayDeque<Boolean>()
-    private val pendingReceipts = linkedSetOf<String>()
+    private val pendingReceipts = linkedMapOf<String, Long>()
     private var unsolicitedSyncReady = 0
     @Volatile var needsForegroundSync = false
         private set
@@ -59,16 +61,31 @@ internal class SyncWatchGate {
             "server.request.respond" -> "approval:" + frame.optString("requestId")
             else -> return
         }
-        pendingReceipts.add(key)
-        if (pendingReceipts.size > 1024) pendingReceipts.remove(pendingReceipts.first())
+        pendingReceipts.remove(key)
+        pendingReceipts[key] = clock()
+        if (pendingReceipts.size > 1024) {
+            pendingReceipts.keys.firstOrNull()?.let(pendingReceipts::remove)
+        }
     }
 
     @Synchronized fun consumeReceipt(frame: JSONObject): Boolean = when (frame.optString("type")) {
-        "rpc.result", "rpc.error" -> pendingReceipts.remove("rpc:" + frame.optString("id"))
-        "server.request.resolved", "server.request.failed" -> pendingReceipts.remove("approval:" + frame.optString("requestId"))
+        "rpc.result", "rpc.error" -> pendingReceipts.remove("rpc:" + frame.optString("id")) != null
+        "server.request.resolved", "server.request.failed" -> pendingReceipts.remove("approval:" + frame.optString("requestId")) != null
         "event" -> frame.optString("method") in PROVIDER_OPERATION_RECEIPT_METHODS
         else -> false
     }
+
+    /**
+     * Returns whether any outgoing RPC or approval response is still awaiting its gateway receipt
+     * within [maxAgeMs]. This check is intentionally non-destructive: older keys stay in
+     * [pendingReceipts] (bounded by the 1024-entry FIFO cap and cleared on transport close) so
+     * meaningful late receipts arriving after [maxAgeMs] are still matched and forwarded by
+     * [consumeReceipt] while parked instead of being silently dropped.
+     */
+    @Synchronized fun hasPendingReceipts(
+        nowMs: Long = clock(),
+        maxAgeMs: Long = DEFAULT_RECEIPT_GUARD_MS,
+    ): Boolean = pendingReceipts.values.any { nowMs - it <= maxAgeMs }
 
     // Discard acknowledgements for a closed transport but retain the missed-journal requirement.
     @Synchronized fun clear() {
@@ -83,6 +100,7 @@ internal class SyncWatchGate {
     }
 
     companion object {
+        const val DEFAULT_RECEIPT_GUARD_MS = 30_000L
         const val ANTIGRAVITY_OPERATION_CHANGED = "provider/antigravity/operation/changed"
         const val ANTIGRAVITY_CONTROL_OPERATION_CHANGED = "provider/antigravity/control/operation/changed"
         const val CLAUDE_OPERATION_CHANGED = "provider/claude/operation/changed"

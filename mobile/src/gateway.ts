@@ -4,7 +4,7 @@ import { BarcodeFormat, BarcodeScanner } from '@capacitor-mlkit/barcode-scanning
 import { useEffect, useRef, useState } from 'react';
 import { forgetPairing } from './pairing-reset';
 import type { AccessNotice, ComputerRoutePolicy, PhoneRouteMode } from './phone-route-settings';
-import { createGatewaySession, type GatewaySessionDeps } from './gateway-session';
+import { createGatewaySession, type GatewaySessionDeps, type RouteChangedEvent } from './gateway-session';
 import type { AntigravityImageAttachment } from './codex-images';
 import type { ConversationRef } from './conversation-ref';
 import type { ClaudeStatus, ClaudeModels, ClaudeProject, ClaudeConversationPage, ClaudeHistory, ClaudeOperation,
@@ -423,7 +423,7 @@ interface GatewayClientPlugin {
   readCodexModelDefaults(input: { cwd?: string }): Promise<unknown>;
   sendChatFrame(input: { frame: string }): Promise<void>;
   addListener(event: 'connection', handler: (state: GatewayState) => void): Promise<PluginListenerHandle>;
-  addListener(event: 'routeChanged', handler: (event: { interrupted?: boolean; reason?: string }) => void): Promise<PluginListenerHandle>;
+  addListener(event: 'routeChanged', handler: (event: RouteChangedEvent) => void): Promise<PluginListenerHandle>;
   addListener(event: 'chatFrame', handler: (event: { frame: string }) => void): Promise<PluginListenerHandle>;
   addListener(event: 'mediaProgress', handler: (event: MediaTransferProgressEvent) => void): Promise<PluginListenerHandle>;
 }

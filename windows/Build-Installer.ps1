@@ -10,7 +10,7 @@ param(
     [switch]$AllowWebView2Download,
     [switch]$KeepStaging,
     [switch]$StageOnly,
-    [ValidatePattern('^\d+\.\d+\.\d+$')] [string]$Version = '0.8.3'
+    [ValidatePattern('^\d+\.\d+\.\d+$')] [string]$Version = '0.8.4'
 )
 
 $ErrorActionPreference = 'Stop'

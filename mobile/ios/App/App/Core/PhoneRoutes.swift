@@ -579,6 +579,7 @@ func orderPhoneRoutes(
     preferredLan: String?,
     avoid: GatewaySession?,
     onCellular: Bool = false,
+    vpnActive: Bool = true,
     isOnLocalSubnet: (String) -> Bool
 ) -> [GatewaySession] {
     var unique: [GatewaySession] = []
@@ -610,7 +611,9 @@ func orderPhoneRoutes(
         case "tailscale":
             return sortedTailnet + sortedRelay + deferred
         default:
-            if remembered?.hasPrefix("relay:") == true {
+            if !vpnActive && !sortedRelay.isEmpty {
+                return sortedRelay + sortedTailnet + deferred
+            } else if remembered?.hasPrefix("relay:") == true {
                 return sortedRelay + sortedTailnet + deferred
             } else {
                 return sortedTailnet + sortedRelay + deferred
@@ -643,6 +646,17 @@ func orderPhoneRoutes(
         (phoneRouteKey($0) == remembered ? 1 : 0, 0)
     }
 
+    // Unified remote fallback order across cellular and Wi-Fi: never let an inactive/stale VPN
+    // or old tailnet memory bury an available Relay behind an 18s serial Tailscale timeout.
+    let remoteBackups: [GatewaySession]
+    if !vpnActive && !sortedRelay.isEmpty {
+        remoteBackups = sortedRelay + sortedTailnet
+    } else if remembered?.hasPrefix("relay:") == true {
+        remoteBackups = sortedRelay + sortedTailnet
+    } else {
+        remoteBackups = sortedTailnet + sortedRelay
+    }
+
     // A remembered address is a hint inside its route class. An unrelated Wi-Fi
     // with the same private numbering can never authenticate without the paired cert.
     switch preferred {
@@ -652,9 +666,9 @@ func orderPhoneRoutes(
         return sortedTailnet + sortedLan + sortedRelay + other + deferred
     case "lan":
         let allLan = sortedLan + other
-        return Array(allLan.prefix(1)) + sortedTailnet + sortedRelay + Array(allLan.dropFirst()) + deferred
+        return Array(allLan.prefix(1)) + remoteBackups + Array(allLan.dropFirst()) + deferred
     default:
-        return Array(sortedLan.prefix(1)) + sortedTailnet + sortedRelay + Array(sortedLan.dropFirst()) + other + deferred
+        return Array(sortedLan.prefix(1)) + remoteBackups + Array(sortedLan.dropFirst()) + other + deferred
     }
 }
 
@@ -706,6 +720,59 @@ func directRememberedRoute(
         return candidate
     }
     return nil
+}
+
+/// Filters out private LAN candidates whenever the active network is confirmed pure cellular
+/// (no Wi-Fi or Ethernet link). Kept separate from `orderPhoneRoutes` so legacy ordering tests
+/// on LAN-only pairings remain backward-compatible while the connection engine never initiates
+/// private-IP probes over cellular.
+func filterProbingCandidatesForNetwork(
+    candidates: [GatewaySession],
+    networkKey: String
+) -> [GatewaySession] {
+    if networkKey == CELLULAR_NETWORK_KEY {
+        return candidates.filter { $0.routeKind != .lan }
+    }
+    return candidates
+}
+
+/// Selects an unprobed direct WebSocket shortcut only when doing so cannot starve a healthy
+/// backup route behind an un-VPN'd Tailscale blackhole, stale route memory, or a colliding
+/// same-subnet foreign Wi-Fi private IP.
+func selectDirectRouteShortcut(
+    ordered: [GatewaySession],
+    networkKey: String,
+    remembered: String?,
+    vpnActive: Bool,
+    isOnLocalSubnet: (String) -> Bool
+) -> GatewaySession? {
+    let eligible = filterProbingCandidatesForNetwork(candidates: ordered, networkKey: networkKey)
+    guard !eligible.isEmpty else { return nil }
+    var distinctKinds: [RouteKind] = []
+    for item in eligible where !distinctKinds.contains(item.routeKind) {
+        distinctKinds.append(item.routeKind)
+    }
+    if distinctKinds.count > 1 { return nil }
+    switch distinctKinds[0] {
+    case .relay:
+        return eligible.count == 1 ? eligible.first : nil
+    case .lan:
+        guard eligible.count == 1 else { return nil }
+        return directRememberedRoute(
+            ordered: eligible,
+            networkKey: networkKey,
+            remembered: remembered,
+            isOnLocalSubnet: isOnLocalSubnet
+        )
+    case .tailscale:
+        if !vpnActive && eligible.count > 1 { return nil }
+        return directRememberedRoute(
+            ordered: eligible,
+            networkKey: networkKey,
+            remembered: remembered,
+            isOnLocalSubnet: isOnLocalSubnet
+        ) ?? directRemoteRoute(eligible)
+    }
 }
 
 /// Mobile OS can reclaim established TCP sockets when the process becomes backgrounded.
@@ -795,7 +862,7 @@ private func isValidRouteKey(_ value: String) -> Bool {
     return isPrivateIp(url.host ?? "")
 }
 
-/// Computes a deterministic local network fingerprint from Wi-Fi / Ethernet subnets.
+/// Computes a deterministic local network fingerprint from Wi-Fi / Ethernet IPv4 and IPv6 subnets.
 /// Cellular leases never contribute to the key.
 func phoneRouteNetworkKey(wifiEthernetSubnets: [(ip: String, prefixLength: Int)]) -> String {
     var subnetSet = Set<String>()
@@ -816,6 +883,35 @@ func phoneRouteNetworkKey(wifiEthernetSubnets: [(ip: String, prefixLength: Int)]
             let c = (masked >> 8) & 0xFF
             let d = masked & 0xFF
             subnetSet.insert("\(a).\(b).\(c).\(d)/\(prefix)")
+        } else if ip.contains(":"), (1...128).contains(prefix) {
+            var in6 = in6_addr()
+            if ip.withCString({ inet_pton(AF_INET6, $0, &in6) }) == 1 {
+                var bytes = withUnsafeBytes(of: &in6) { Array($0) }
+                if bytes.count == 16 {
+                    let isUnspecified = bytes.allSatisfy { $0 == 0 }
+                    let isLoopback = bytes[0..<15].allSatisfy { $0 == 0 } && bytes[15] == 1
+                    let isMulticast = bytes[0] == 0xFF
+                    let isLinkLocal = bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80
+                    if !isUnspecified && !isLoopback && !isMulticast && !isLinkLocal {
+                        for index in 0..<16 {
+                            let bits = max(0, min(8, prefix - index * 8))
+                            let mask: UInt8 = bits == 0 ? 0 : UInt8(truncatingIfNeeded: 0xFF << (8 - bits))
+                            bytes[index] &= mask
+                        }
+                        var maskedIn6 = in6_addr()
+                        withUnsafeMutableBytes(of: &maskedIn6) { dst in
+                            bytes.withUnsafeBytes { src in
+                                dst.copyMemory(from: src)
+                            }
+                        }
+                        var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+                        if inet_ntop(AF_INET6, &maskedIn6, &buf, socklen_t(INET6_ADDRSTRLEN)) != nil {
+                            let formatted = String(cString: buf)
+                            subnetSet.insert("\(formatted)/\(prefix)")
+                        }
+                    }
+                }
+            }
         }
     }
     let sorted = subnetSet.sorted().prefix(MAX_MEMORY_SUBNETS)
@@ -823,11 +919,46 @@ func phoneRouteNetworkKey(wifiEthernetSubnets: [(ip: String, prefixLength: Int)]
     return "local:" + sorted.joined(separator: ",")
 }
 
-/// Inspects active Wi-Fi / Ethernet IPv4 interfaces via `getifaddrs` to compute the current network key.
+/// Inspects active Wi-Fi / Ethernet IPv4 and IPv6 interfaces via `getifaddrs` to compute the current network key.
 func currentPhoneRouteNetworkKey() -> String {
-    let links = activeLocalIPv4Interfaces()
-    let subnets = links.map { (ip: $0.ip, prefixLength: $0.prefixLength) }
+    var subnets = activeLocalIPv4Interfaces().map { (ip: $0.ip, prefixLength: $0.prefixLength) }
+    subnets.append(contentsOf: activeLocalIPv6Subnets())
     return phoneRouteNetworkKey(wifiEthernetSubnets: subnets)
+}
+
+private func activeLocalIPv6Subnets() -> [(ip: String, prefixLength: Int)] {
+    var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
+    guard Darwin.getifaddrs(&ifaddrPtr) == 0, let first = ifaddrPtr else { return [] }
+    defer { Darwin.freeifaddrs(first) }
+
+    var links: [(ip: String, prefixLength: Int)] = []
+    var cursor: UnsafeMutablePointer<ifaddrs>? = first
+    while let ifa = cursor {
+        defer { cursor = ifa.pointee.ifa_next }
+        let flags = Int32(ifa.pointee.ifa_flags)
+        guard (flags & IFF_UP) != 0, (flags & IFF_RUNNING) != 0, (flags & IFF_LOOPBACK) == 0 else {
+            continue
+        }
+        guard let namePtr = ifa.pointee.ifa_name else { continue }
+        let ifName = String(cString: namePtr)
+        guard ifName.hasPrefix("en") else { continue }
+        guard let addrPtr = ifa.pointee.ifa_addr,
+              Int32(addrPtr.pointee.sa_family) == AF_INET6,
+              let maskPtr = ifa.pointee.ifa_netmask
+        else {
+            continue
+        }
+        let sin6 = addrPtr.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee }
+        let maskSin6 = maskPtr.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee }
+        var rawAddr = sin6.sin6_addr
+        var addrBuf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+        guard inet_ntop(AF_INET6, &rawAddr, &addrBuf, socklen_t(INET6_ADDRSTRLEN)) != nil else { continue }
+        let maskBytes = withUnsafeBytes(of: maskSin6.sin6_addr) { Array($0) }
+        let prefixLength = maskBytes.reduce(0) { $0 + $1.nonzeroBitCount }
+        guard (1...128).contains(prefixLength) else { continue }
+        links.append((ip: String(cString: addrBuf), prefixLength: prefixLength))
+    }
+    return links
 }
 
 /// Checks whether a private LAN IPv4 address (or HTTPS LAN URL) shares a local Wi-Fi / Ethernet subnet.
@@ -1310,4 +1441,59 @@ func selectPairedRoute(
         startFirstPairTogether: canDiscover && !remoteFirst
     )
     return winner?.session
+}
+
+/// Unified route selection wrapper that treats untrusted private RFC1918 LAN certificate mismatches
+/// on foreign Wi-Fi (same subnet + same private IP belonging to another host) as non-paired hosts
+/// when remote fallback routes (Relay / Tailscale) are enabled.
+///
+/// Security invariants preserved strictly:
+/// - Pinned TLS rejects any colliding LAN certificate before any session cookie is transmitted.
+/// - A colliding LAN host is NEVER trusted or connected to.
+/// - Any pin mismatch on `.tailscale` or `.relay`, or in `.lanOnly` / LAN-only pairings, STILL
+///   fails closed immediately with a certificate pin mismatch error.
+func selectVerifiedPairedRoute(
+    ordered: [GatewaySession],
+    nearby: @escaping (GatewaySession) -> Bool,
+    discover: (() -> [GatewaySession])?,
+    allowRemoteFallbackOnLanPinMismatch: Bool,
+    check: @escaping (GatewaySession, PhoneRouteProbe) throws -> Bool,
+    observe: @escaping (GatewaySession, Bool?, Error?, Int64) -> Void = { _, _, _, _ in },
+    onForeignLanPinMismatch: @escaping (GatewaySession, Error) -> Void = { _, _ in }
+) throws -> GatewaySession? {
+    let canIsolateForeignLanPin = allowRemoteFallbackOnLanPinMismatch
+        && ordered.contains(where: { $0.routeKind != .lan })
+    guard canIsolateForeignLanPin else {
+        return try selectPairedRoute(
+            ordered: ordered,
+            nearby: nearby,
+            discover: discover,
+            check: check,
+            observe: observe
+        )
+    }
+    return try selectPairedRoute(
+        ordered: ordered,
+        nearby: nearby,
+        discover: discover,
+        check: { candidate, raceProbe in
+            guard candidate.routeKind == .lan else {
+                return try check(candidate, raceProbe)
+            }
+            let lanProbe = PhoneRouteProbe { _ in
+                // Do NOT poison global race pinGate for a colliding RFC1918 host on foreign Wi-Fi.
+            }
+            raceProbe.onCancel { lanProbe.cancel() }
+            do {
+                return try check(candidate, lanProbe)
+            } catch {
+                if isPinMismatchError(error) {
+                    onForeignLanPinMismatch(candidate, error)
+                    throw URLError(.cannotConnectToHost)
+                }
+                throw error
+            }
+        },
+        observe: observe
+    )
 }

@@ -297,6 +297,9 @@ internal class PhoneNetwork(
         if (!session.routeMode.allows(kind) || (!policyOnly && !session.allowsRoute(kind))) {
             throw IOException("Route disabled")
         }
+        if (isLan && !runCatching(localNetworkAvailable).getOrDefault(false)) {
+            throw IOException("Local network unavailable")
+        }
         val relay = if (isRelay) requireNotNull(session.relayRoute) else null
         val isRelayPairing = if (relay != null) (pairing ?: (relay.deviceId == null && relay.pairId != null)) else false
         val fallback = if (kind == RouteKind.TAILSCALE) session.fallbackIp?.takeIf(::isTailnetIp) else null
@@ -372,9 +375,9 @@ internal class PhoneNetwork(
                     if (active != null && active.fingerprint == fingerprint &&
                         (!active.routeMode.allows(kind) || (!pairingRequest && !policyOnly && !active.allowsRoute(kind)))
                     ) throw IOException("Route disabled")
-                    if (isLan && active?.fingerprint == fingerprint && active.routeMode == PhoneRouteMode.LAN_ONLY &&
-                        !runCatching(localNetworkAvailable).getOrDefault(false)
-                    ) throw IOException("Local network unavailable")
+                    if (isLan && !runCatching(localNetworkAvailable).getOrDefault(false)) {
+                        throw IOException("Local network unavailable")
+                    }
                     chain.proceed(request).also { response ->
                         if (!pairingRequest && active != null && denied != null) {
                             phoneAccessNotice(response)?.let { denied.invoke(active, it) }

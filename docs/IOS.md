@@ -1,7 +1,7 @@
 # AgentRelay · 接力 iOS 客户端指南
 
 > [!WARNING]
-> **实验版声明（尚未经过 iPhone 真机实测）**：当前 iOS 客户端（`mobile/ios/` 与 Release 中的 `AgentRelay-iOS-0.8.3-unsigned.ipa`）已完成 GitHub Actions `macos-15` / Xcode 16 的模拟器与 arm64 真机目标编译、`27/27` 项纯 Swift Core `XCTest` 单元测试以及 `245/245` 项前端/桥接测试，但**目前尚未在物理 iPhone 真机上完成实际安装与端到端联调测试**。安装包为未签名 `.ipa`，需使用你自己的 Apple ID 通过 Sideloadly / AltStore / SideStore 或 Xcode 签名安装；如遇到真机兼容或交互问题，欢迎在 Issues 反馈。
+> **实验版声明（未签名，尚未经过 iPhone 真机实测）**：当前 iOS 客户端（`mobile/ios/` 与 Release 中的 `AgentRelay-iOS-0.8.4-unsigned.ipa`）已完成 GitHub Actions `macos-15` / Xcode 16 的模拟器与 arm64 真机目标编译、`40/40` 项纯 Swift Core `XCTest` 单元测试（含 13 项自动选路与切网漫游回归）以及 `250/250` 项前端/桥接测试，但**目前尚未在物理 iPhone 真机上完成实际安装与端到端联调测试**。安装包为未签名 `.ipa`，需使用你自己的 Apple ID 通过 Sideloadly / AltStore / SideStore 或 Xcode 签名安装；如遇到真机兼容或交互问题，欢迎在 Issues 反馈。
 
 在 iPhone / iPad 上接着使用 Windows 电脑上的 **OpenAI Codex**、**Google Antigravity**、**Anthropic Claude（桌面直连与 CLI）** 以及可选的 **RelayButler 管家 V3**。
 
@@ -59,7 +59,7 @@ flowchart LR
 - **Google Antigravity Desktop**：统一历史、新建对话、跟随桌面/后台队列、模型与编排器切换、命令审批与过期会话保护、图片与原生 PDF 预览。
 - **Anthropic Claude（桌面直连 & CLI）**：桌面原会话直连与 Windows/WSL CLI 交接、白名单项目新建、允许/拒绝与交互式提问、5h/每周订阅额度与工具详情查看。
 - **RelayButler 管家 V3（可选）**：跨项目进度汇总、待处理审批聚合、语音提问转写与按原会话确认投递。
-- **网络路由偏好**：支持「跟随电脑」「自动」「仅局域网」「仅 Tailscale」「仅自建中继」，并与 Windows 网关 0.8.3 保持完整的线路状态同步与无损检测。
+- **网络路由与自动漫游（`0.8.4`）**：支持「跟随电脑」「自动」「仅局域网」「仅 Tailscale」「仅自建中继」，并与 Windows 网关 `0.8.4` 保持完整状态同步；与 Android 对称实现 4G/5G 与异网 Wi-Fi 统一远端选路（无 VPN 或旧 `tailnet` 记忆时优先走自建中继并保留 `300 ms` 交错竞速）、同网段异主机证书隔离、回 Wi-Fi 受控鉴权预探与双栈（`IPv4 -> IPv4+IPv6`）防卡死重试。
 
 ---
 
@@ -131,7 +131,7 @@ pod install --repo-update
 
 ## 方案二：无 Mac 时通过 GitHub Actions 构建 `.ipa` 并侧载或签名
 
-如果你只有 Windows 电脑和 iPhone（没有 Mac），可以直接利用仓库内置的 GitHub Actions 工作流 [`.github/workflows/ios-build.yml`](../.github/workflows/ios-build.yml) 在云端 `macos-15`（Xcode 16）上编译出未签名安装包 `AgentRelay-iOS-0.8.3-unsigned.ipa`。
+如果你只有 Windows 电脑和 iPhone（没有 Mac），可以直接利用仓库内置的 GitHub Actions 工作流 [`.github/workflows/ios-build.yml`](../.github/workflows/ios-build.yml) 在云端 `macos-15`（Xcode 16）上编译出未签名安装包 `AgentRelay-iOS-0.8.4-unsigned.ipa`。
 
 ### 1. 在 GitHub 上触发云端构建
 
@@ -139,40 +139,40 @@ pod install --repo-update
 2. 打开仓库的 **Actions** 标签页，在左侧选择 **iOS Build**。
 3. 点击右上角 **Run workflow**：
    - `build_simulator`（默认 `true`）：验证 iOS Simulator Debug 编译是否通过。
-   - `build_unsigned_ipa`（默认 `true`）：编译 Release 真机包并打包 `AgentRelay-iOS-0.8.3-unsigned.ipa` 及 SHA-256 校验文件。
+   - `build_unsigned_ipa`（默认 `true`）：编译 Release 真机包并打包 `AgentRelay-iOS-0.8.4-unsigned.ipa` 及 SHA-256 校验文件。
 4. 工作流会自动依次执行：
    - `gateway` 依赖安装 + `mobile` 编译与前端单元测试（`npm run build && npm test`）
    - 纯 Swift 核心单元测试（`cd mobile/ios && swift test`）
    - `npx cap copy ios` 与 `pod install --repo-update`
    - Simulator 编译验证 + 无签名 Release 真机编译与 `.ipa` 打包
-5. 构建完成后，在运行页面底部的 **Artifacts** 区域下载 `AgentRelay-iOS-0.8.3-unsigned`，解压得到：
-   - `AgentRelay-iOS-0.8.3-unsigned.ipa`
-   - `AgentRelay-iOS-0.8.3-unsigned.ipa.sha256`
+5. 构建完成后，在运行页面底部的 **Artifacts** 区域下载 `AgentRelay-iOS-0.8.4-unsigned`，解压得到：
+   - `AgentRelay-iOS-0.8.4-unsigned.ipa`
+   - `AgentRelay-iOS-0.8.4-unsigned.ipa.sha256`
 
 ### 2. 校验 `.ipa` 文件完整性
 
 **Windows PowerShell：**
 ```powershell
-Get-FileHash -Algorithm SHA256 .\AgentRelay-iOS-0.8.3-unsigned.ipa
-Get-Content .\AgentRelay-iOS-0.8.3-unsigned.ipa.sha256
+Get-FileHash -Algorithm SHA256 .\AgentRelay-iOS-0.8.4-unsigned.ipa
+Get-Content .\AgentRelay-iOS-0.8.4-unsigned.ipa.sha256
 ```
 
 **macOS / Linux：**
 ```bash
-shasum -a 256 -c AgentRelay-iOS-0.8.3-unsigned.ipa.sha256
+shasum -a 256 -c AgentRelay-iOS-0.8.4-unsigned.ipa.sha256
 ```
 
 确认两者的 64 位十六进制 SHA-256 摘要完全一致后再进行签名安装。
 
 ### 3. 侧载或正式签名安装方式
 
-> `AgentRelay-iOS-0.8.3-unsigned.ipa` 是**未签名包**，无法直接拖入 iTunes 安装，必须经过以下任一方式签名：
+> `AgentRelay-iOS-0.8.4-unsigned.ipa` 是**未签名包**，无法直接拖入 iTunes 安装，必须经过以下任一方式签名：
 
 #### 方式 A：AltStore / SideStore（推荐给无 Mac 日常用户）
 
 - **AltStore**（Windows / macOS 安装 AltServer）：
   1. 在 Windows 安装并登录 AltServer，USB 安装 AltStore 到 iPhone。
-  2. 将 `AgentRelay-iOS-0.8.3-unsigned.ipa` 传到 iPhone「文件」App，在 AltStore 中点 **My Apps → `+`** 选择该 `.ipa` 自动签名安装。
+  2. 将 `AgentRelay-iOS-0.8.4-unsigned.ipa` 传到 iPhone「文件」App，在 AltStore 中点 **My Apps → `+`** 选择该 `.ipa` 自动签名安装。
   3. 后续只要 iPhone 与运行 AltServer 的 Windows 处于同一 Wi-Fi，即可在 7 天到期前自动无感续签。
 - **SideStore**（AltStore 分支，适合脱离电脑续签）：
   1. 首次通过电脑配对安装 SideStore 后，后续在 iPhone 上开启内置 WireGuard 回环 VPN 即可直接本地续签，无需电脑开机。
@@ -180,7 +180,7 @@ shasum -a 256 -c AgentRelay-iOS-0.8.3-unsigned.ipa.sha256
 #### 方式 B：Sideloadly（Windows / macOS 最简工具）
 
 1. 在 Windows 上打开 [Sideloadly](https://sideloadly.io/)，USB 连接 iPhone。
-2. 将 `AgentRelay-iOS-0.8.3-unsigned.ipa` 拖入 IPA 栏，填写你的 Apple ID（首次登录需要 Apple 二次验证；建议使用专用于侧载的账号或开启自动 Wi-Fi 续签）。
+2. 将 `AgentRelay-iOS-0.8.4-unsigned.ipa` 拖入 IPA 栏，填写你的 Apple ID（首次登录需要 Apple 二次验证；建议使用专用于侧载的账号或开启自动 Wi-Fi 续签）。
 3. 点击 **Start** 完成本地重签与安装；随后在 iPhone **设置 → 通用 → VPN 与设备管理** 中信任证书。
 4. 升级新版本时使用同一个 Apple ID 覆盖安装即可保留 Keychain 配对数据。
 

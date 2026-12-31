@@ -44,6 +44,7 @@ internal fun orderPhoneRoutes(
     preferredLan: String?,
     avoid: GatewaySession?,
     onCellular: Boolean = false,
+    vpnActive: Boolean = true,
     isOnLocalSubnet: (String) -> Boolean,
 ): List<GatewaySession> {
     val unique = candidates.filter {
@@ -64,10 +65,10 @@ internal fun orderPhoneRoutes(
         return when (preferred) {
             "relay" -> sortedRelay + sortedTailnet + deferred
             "tailscale" -> sortedTailnet + sortedRelay + deferred
-            else -> if (remembered?.startsWith("relay:") == true) {
-                sortedRelay + sortedTailnet + deferred
-            } else {
-                sortedTailnet + sortedRelay + deferred
+            else -> when {
+                !vpnActive && sortedRelay.isNotEmpty() -> sortedRelay + sortedTailnet + deferred
+                remembered?.startsWith("relay:") == true -> sortedRelay + sortedTailnet + deferred
+                else -> sortedTailnet + sortedRelay + deferred
             }
         }
     }
@@ -81,13 +82,20 @@ internal fun orderPhoneRoutes(
     val sortedTailnet = tailnet.sortedWith(compareByDescending<GatewaySession> { phoneRouteKey(it) == remembered }
         .thenByDescending { it.useFallback })
     val sortedRelay = relay.sortedByDescending { phoneRouteKey(it) == remembered }
+    // Unified remote fallback order across cellular and Wi-Fi: never let an inactive/stale VPN
+    // or old tailnet memory bury an available Relay behind an 18s serial Tailscale timeout.
+    val remoteBackups = when {
+        !vpnActive && sortedRelay.isNotEmpty() -> sortedRelay + sortedTailnet
+        remembered?.startsWith("relay:") == true -> sortedRelay + sortedTailnet
+        else -> sortedTailnet + sortedRelay
+    }
     // A remembered address is a hint inside its route class. An unrelated Wi-Fi
     // with the same private numbering can never authenticate without the paired cert.
     return when (preferred) {
         "relay" -> sortedRelay + sortedLan + sortedTailnet + other + deferred
         "tailscale" -> sortedTailnet + sortedLan + sortedRelay + other + deferred
-        "lan" -> (sortedLan + other).let { it.take(1) + sortedTailnet + sortedRelay + it.drop(1) + deferred }
-        else -> sortedLan.take(1) + sortedTailnet + sortedRelay + sortedLan.drop(1) + other + deferred
+        "lan" -> (sortedLan + other).let { it.take(1) + remoteBackups + it.drop(1) + deferred }
+        else -> sortedLan.take(1) + remoteBackups + sortedLan.drop(1) + other + deferred
     }
 }
 
@@ -121,6 +129,60 @@ internal fun directRememberedRoute(
         candidate.routeKind == RouteKind.LAN && isOnLocalSubnet(requireNotNull(candidate.lanRoute)) -> candidate
         candidate.routeKind == RouteKind.RELAY && candidate.preferredRoute == "relay" -> candidate
         else -> null
+    }
+}
+
+/**
+ * Filters out private LAN candidates whenever the active network is confirmed pure cellular
+ * (no Wi-Fi or Ethernet link). Kept separate from [orderPhoneRoutes] so legacy ordering tests
+ * on LAN-only pairings remain backward-compatible while the connection engine never initiates
+ * private-IP probes over cellular.
+ */
+internal fun filterProbingCandidatesForNetwork(
+    candidates: List<GatewaySession>,
+    networkKey: String,
+): List<GatewaySession> =
+    if (networkKey == CELLULAR_NETWORK_KEY) {
+        candidates.filter { it.routeKind != RouteKind.LAN }
+    } else {
+        candidates
+    }
+
+/**
+ * Selects an unprobed direct WebSocket shortcut only when doing so cannot starve a healthy
+ * backup route behind an un-VPN'd Tailscale blackhole, stale route memory, or a colliding
+ * same-subnet foreign Wi-Fi private IP.
+ *
+ * Unified across 4G/5G and Wi-Fi:
+ * - Whenever multiple route classes exist (e.g. LAN + Relay/Tailscale, or Tailscale + Relay)
+ *   or multiple relays exist, returns `null` so `chooseRoute` runs the bounded 300ms staggered
+ *   pinned-auth race.
+ * - Only allows direct shortcut for a single unambiguous route class (e.g. single Relay,
+ *   LAN-only single remembered same-subnet URL, or Tailscale-only with active VPN/single URL).
+ */
+internal fun selectDirectRouteShortcut(
+    ordered: List<GatewaySession>,
+    networkKey: String,
+    remembered: String?,
+    vpnActive: Boolean,
+    isOnLocalSubnet: (String) -> Boolean,
+): GatewaySession? {
+    val eligible = filterProbingCandidatesForNetwork(ordered, networkKey)
+    if (eligible.isEmpty()) return null
+    val distinctKinds = eligible.map { it.routeKind }.distinct()
+    if (distinctKinds.size > 1) return null
+    return when (distinctKinds.single()) {
+        RouteKind.RELAY -> eligible.singleOrNull()
+        RouteKind.LAN -> if (eligible.size == 1) {
+            directRememberedRoute(eligible, networkKey, remembered, isOnLocalSubnet)
+        } else {
+            null
+        }
+        RouteKind.TAILSCALE -> {
+            if (!vpnActive && eligible.size > 1) return null
+            directRememberedRoute(eligible, networkKey, remembered, isOnLocalSubnet)
+                ?: directRemoteRoute(eligible)
+        }
     }
 }
 

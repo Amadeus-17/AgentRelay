@@ -1462,3 +1462,1253 @@ final class LanDiscoveryParsingTests: XCTestCase {
         )
     }
 }
+
+// MARK: - 10. Automatic Route Roaming & Upgrade Tests (AR-ROAM-1231)
+
+final class AutoRouteRoamingTests: XCTestCase {
+    private final class RoamFakeClock: PhoneClock {
+        var elapsed: Int64 = 10_000
+        var wall: Int64 = 1_700_000_000_000
+
+        func elapsedRealtime() -> Int64 { elapsed }
+        func currentTimeMillis() -> Int64 { wall }
+        func advance(_ ms: Int64) {
+            elapsed += ms
+            wall += ms
+        }
+    }
+
+    private let lanHome = "https://192.168.77.7:4547"
+    private let lanOther = "https://10.24.8.12:4547"
+    private let wifiHome = "local:192.168.77.0/24"
+    private let wifiOffice = "local:10.24.0.0/16"
+
+    private func makeRelay(id: String = "hk", host: String = "relay.example.org") throws -> RelayEndpoint {
+        try RelayEndpoint.from(json: makeRelayDict(id: id, name: "Sample \(id)", host: host))
+    }
+
+    private func makeMultiRouteSession(
+        routeMode: PhoneRouteMode = .follow,
+        lanEnabled: Bool = true,
+        tailscaleEnabled: Bool = true,
+        relayEnabled: Bool = true,
+        preferred: String = "lan",
+        preferredV2: String? = nil,
+        relays: [RelayEndpoint]? = nil,
+        lanUrls: [String]? = nil
+    ) throws -> GatewaySession {
+        let resolvedRelays = try relays ?? [makeRelay()]
+        return GatewaySession(
+            origin: "https://pc.example.ts.net:4546",
+            name: "Work PC",
+            cookie: "codex_remote_session=tok-1",
+            issuedAt: 1_700_000_000_000,
+            tailnetOrigin: "https://pc.example.ts.net:4546",
+            fallbackIp: "100.103.1.2",
+            useFallback: true,
+            fingerprint: sampleGatewayPin,
+            lanUrls: lanUrls ?? [lanHome, lanOther],
+            routeMode: routeMode,
+            routePolicy: ComputerRoutePolicy(
+                revision: 5,
+                lanEnabled: lanEnabled,
+                tailscaleEnabled: tailscaleEnabled,
+                preferred: preferred,
+                relayEnabled: relayEnabled,
+                preferredV2: preferredV2
+            ),
+            relays: resolvedRelays
+        )
+    }
+
+    func testWifiLossOnActiveLanCutsOffImmediatelyWithoutCellularLanPing() {
+        let clock = RoamFakeClock()
+        let coordinator = PhoneRoamingCoordinator(clock: clock)
+
+        let decision = coordinator.evaluateTopologyChange(
+            hasConnectedSocket: true,
+            activeRouteKind: .lan,
+            routeMode: .follow,
+            currentNetworkKey: CELLULAR_NETWORK_KEY,
+            isActiveLanOnCurrentSubnet: false,
+            reason: "transport_lost"
+        )
+        XCTAssertEqual(decision, .immediateCutoffAndReconnect(reason: "lan_cellular_cutoff"))
+        XCTAssertEqual(coordinator.lastLanCutoffAtMs, clock.wall)
+        XCTAssertEqual(coordinator.lastTopologyChangeAtMs, clock.wall)
+    }
+
+    func testCellularWithoutVpnPrioritizesRelayAndNeverSingleBetsTailscale() throws {
+        let base = try makeMultiRouteSession(routeMode: .follow, preferred: "lan")
+        let candidates = try phoneCandidates(base)
+
+        let orderedNoVpn = orderPhoneRoutes(
+            candidates: candidates,
+            remembered: nil,
+            preferredLan: nil,
+            avoid: nil,
+            onCellular: true,
+            vpnActive: false
+        ) { _ in false }
+        XCTAssertEqual(orderedNoVpn.map(phoneRouteKey), ["relay:hk", "tailnet:true", "tailnet:false"])
+
+        let orderedStaleTailnet = orderPhoneRoutes(
+            candidates: candidates,
+            remembered: "tailnet:true",
+            preferredLan: nil,
+            avoid: nil,
+            onCellular: true,
+            vpnActive: false
+        ) { _ in false }
+        XCTAssertEqual(orderedStaleTailnet.first.map(phoneRouteKey), "relay:hk")
+        XCTAssertNil(
+            selectDirectRouteShortcut(
+                ordered: orderedStaleTailnet,
+                networkKey: CELLULAR_NETWORK_KEY,
+                remembered: "tailnet:true",
+                vpnActive: false
+            ) { _ in false }
+        )
+
+        let orderedWithVpn = orderPhoneRoutes(
+            candidates: candidates,
+            remembered: "tailnet:true",
+            preferredLan: nil,
+            avoid: nil,
+            onCellular: true,
+            vpnActive: true
+        ) { _ in false }
+        XCTAssertEqual(orderedWithVpn.first.map(phoneRouteKey), "tailnet:true")
+        XCTAssertNil(
+            selectDirectRouteShortcut(
+                ordered: orderedWithVpn,
+                networkKey: CELLULAR_NETWORK_KEY,
+                remembered: "tailnet:true",
+                vpnActive: true
+            ) { _ in false }
+        )
+
+        let singleRelayPc = try makeMultiRouteSession(tailscaleEnabled: false, relayEnabled: true)
+        let orderedSingleRelay = orderPhoneRoutes(
+            candidates: try phoneCandidates(singleRelayPc),
+            remembered: nil,
+            preferredLan: nil,
+            avoid: nil,
+            onCellular: true,
+            vpnActive: false
+        ) { _ in false }
+        XCTAssertEqual(
+            selectDirectRouteShortcut(
+                ordered: orderedSingleRelay,
+                networkKey: CELLULAR_NETWORK_KEY,
+                remembered: nil,
+                vpnActive: false
+            ) { _ in false }.map(phoneRouteKey),
+            "relay:hk"
+        )
+    }
+
+    func testLanOnlyPairingOnPureCellularForbidsProbingWhilePreservingOrderCompatibility() throws {
+        let lanOnlyPairing = GatewaySession(
+            origin: lanHome,
+            name: "Home PC",
+            cookie: "codex_remote_session=tok-lan",
+            issuedAt: 1_700_000_000_000,
+            fingerprint: sampleGatewayPin,
+            lanUrls: [lanHome, lanOther],
+            routeMode: .auto,
+            routePolicy: ComputerRoutePolicy(
+                revision: 2,
+                lanEnabled: true,
+                tailscaleEnabled: false,
+                preferred: "lan",
+                relayEnabled: false
+            )
+        )
+        let candidates = try phoneCandidates(lanOnlyPairing)
+        let ordered = orderPhoneRoutes(
+            candidates: candidates,
+            remembered: nil,
+            preferredLan: lanHome,
+            avoid: nil,
+            onCellular: true,
+            vpnActive: false
+        ) { _ in false }
+        XCTAssertFalse(ordered.isEmpty)
+        XCTAssertTrue(ordered.allSatisfy { $0.routeKind == .lan })
+
+        let runnable = filterProbingCandidatesForNetwork(candidates: ordered, networkKey: CELLULAR_NETWORK_KEY)
+        XCTAssertTrue(runnable.isEmpty)
+        XCTAssertNil(
+            selectDirectRouteShortcut(
+                ordered: ordered,
+                networkKey: CELLULAR_NETWORK_KEY,
+                remembered: lanHome,
+                vpnActive: false
+            ) { _ in false }
+        )
+
+        let networkClient = PhoneNetworkClient(localNetworkAvailable: { false })
+        for mode in [PhoneRouteMode.auto, .follow, .lanFirst, .lanOnly] {
+            var candidate = lanOnlyPairing
+            candidate.routeMode = mode
+            candidate.lanRoute = lanHome
+            XCTAssertThrowsError(try networkClient.prepare(session: candidate, path: "api/auth/status"))
+        }
+    }
+
+    func testVpnHintIsNotConnectivityProofAndTailscaleBlackholeFailsOverToRelay() throws {
+        let base = try makeMultiRouteSession(routeMode: .follow, preferred: "auto")
+        let ordered = orderPhoneRoutes(
+            candidates: try phoneCandidates(base),
+            remembered: nil,
+            preferredLan: nil,
+            avoid: nil,
+            onCellular: true,
+            vpnActive: false
+        ) { _ in false }
+        XCTAssertEqual(ordered.first.map(phoneRouteKey), "relay:hk")
+
+        let winnerWhenRelayDown = try selectPairedRoute(
+            ordered: ordered,
+            nearby: { _ in false },
+            discover: nil,
+            check: { candidate, _ in
+                if candidate.routeKind == .relay {
+                    throw URLError(.cannotConnectToHost)
+                }
+                return true
+            }
+        )
+        XCTAssertEqual(winnerWhenRelayDown?.routeKind, .tailscale)
+
+        let tailFirst = try makeMultiRouteSession(routeMode: .tailscaleFirst)
+        let tailFirstOrder = orderPhoneRoutes(
+            candidates: try phoneCandidates(tailFirst),
+            remembered: nil,
+            preferredLan: nil,
+            avoid: nil,
+            onCellular: true,
+            vpnActive: false
+        ) { _ in false }
+        XCTAssertEqual(tailFirstOrder.first?.routeKind, .tailscale)
+
+        let countLock = NSLock()
+        var startedTailCount = 0
+        var cancelledTailCount = 0
+        let cancelObserved = DispatchSemaphore(value: 0)
+        let winnerWhenTailStalls = try selectPairedRoute(
+            ordered: tailFirstOrder,
+            nearby: { _ in false },
+            discover: nil,
+            check: { candidate, probe in
+                if candidate.routeKind == .tailscale {
+                    let workerGate = DispatchSemaphore(value: 0)
+                    countLock.lock()
+                    startedTailCount += 1
+                    countLock.unlock()
+                    probe.onCancel {
+                        countLock.lock()
+                        cancelledTailCount += 1
+                        countLock.unlock()
+                        workerGate.signal()
+                        cancelObserved.signal()
+                    }
+                    _ = workerGate.wait(timeout: .now() + 5.0)
+                    throw URLError(.timedOut)
+                }
+                return true
+            }
+        )
+        XCTAssertEqual(winnerWhenTailStalls?.routeKind, .relay)
+        let cancelDeadline = Date(timeIntervalSinceNow: 2.0)
+        while Date() < cancelDeadline {
+            countLock.lock()
+            let started = startedTailCount
+            let cancelled = cancelledTailCount
+            countLock.unlock()
+            if started >= 1 && cancelled == started {
+                break
+            }
+            _ = cancelObserved.wait(timeout: .now() + 0.05)
+        }
+        countLock.lock()
+        let finalStarted = startedTailCount
+        let finalCancelled = cancelledTailCount
+        countLock.unlock()
+        XCTAssertGreaterThanOrEqual(finalStarted, 1)
+        XCTAssertEqual(finalCancelled, finalStarted)
+    }
+
+    func testOverlapSameSubnetVerifyAndParallelStandbyDecisions() {
+        let clock = RoamFakeClock()
+        let coordinator = PhoneRoamingCoordinator(clock: clock)
+
+        XCTAssertEqual(
+            coordinator.evaluateTopologyChange(
+                hasConnectedSocket: true,
+                activeRouteKind: .lan,
+                routeMode: .follow,
+                currentNetworkKey: wifiHome,
+                isActiveLanOnCurrentSubnet: true
+            ),
+            .verifyExistingLan(timeoutMs: PhoneRoamingCoordinator.lanSameSubnetVerifyMs)
+        )
+        XCTAssertEqual(
+            coordinator.evaluateTopologyChange(
+                hasConnectedSocket: true,
+                activeRouteKind: .lan,
+                routeMode: .follow,
+                currentNetworkKey: wifiOffice,
+                isActiveLanOnCurrentSubnet: false
+            ),
+            .verifyExistingLan(timeoutMs: PhoneRoamingCoordinator.lanCrossSubnetVerifyMs)
+        )
+        XCTAssertEqual(
+            coordinator.evaluateTopologyChange(
+                hasConnectedSocket: true,
+                activeRouteKind: .relay,
+                routeMode: .follow,
+                currentNetworkKey: CELLULAR_NETWORK_KEY,
+                isActiveLanOnCurrentSubnet: false
+            ),
+            .verifyRemoteWithParallelStandby(
+                standbyDelayMs: PhoneRoamingCoordinator.remoteRoamStandbyDelayMs,
+                maxWaitMs: PhoneRoamingCoordinator.remoteRoamMaxWaitMs,
+                scheduleLanUpgradeOnConfirm: false
+            )
+        )
+        XCTAssertEqual(
+            coordinator.evaluateTopologyChange(
+                hasConnectedSocket: true,
+                activeRouteKind: .relay,
+                routeMode: .follow,
+                currentNetworkKey: wifiHome,
+                isActiveLanOnCurrentSubnet: false
+            ),
+            .verifyRemoteWithParallelStandby(
+                standbyDelayMs: PhoneRoamingCoordinator.remoteRoamStandbyDelayMs,
+                maxWaitMs: PhoneRoamingCoordinator.remoteRoamMaxWaitMs,
+                scheduleLanUpgradeOnConfirm: true
+            )
+        )
+    }
+
+    func testReturnToWifiSettlesProbesAndUpgradesSafelyAndBadLanBacksOff() throws {
+        let clock = RoamFakeClock()
+        let coordinator = PhoneRoamingCoordinator(clock: clock)
+        var activeRelay = try makeMultiRouteSession(routeMode: .follow, preferred: "lan")
+        activeRelay.relayRoute = try makeRelay()
+
+        let firstPlan = coordinator.planLanUpgrade(
+            session: activeRelay,
+            connectedRouteKind: .relay,
+            networkKey: wifiHome,
+            pairingGeneration: 1,
+            defaultNetworkBlocked: false,
+            hasSecurityBlock: false,
+            hasInFlightProtectedWork: false
+        )
+        XCTAssertEqual(firstPlan, .delay(delayMs: PhoneRoamingCoordinator.lanUpgradeSettleMs, reason: "wifi_settle"))
+
+        clock.advance(PhoneRoamingCoordinator.lanUpgradeSettleMs)
+        let probePlan = coordinator.planLanUpgrade(
+            session: activeRelay,
+            connectedRouteKind: .relay,
+            networkKey: wifiHome,
+            pairingGeneration: 1,
+            defaultNetworkBlocked: false,
+            hasSecurityBlock: false,
+            hasInFlightProtectedWork: false
+        )
+        guard case .probeNow(let token) = probePlan else {
+            return XCTFail("Expected .probeNow, got \(probePlan)")
+        }
+
+        // Pin mismatch backs off without clearing session.
+        let pinRes = coordinator.evaluateLanUpgradeOutcome(
+            token: token,
+            outcome: .pinMismatchSkipped,
+            currentPairingGeneration: 1,
+            currentNetworkKey: wifiHome,
+            currentSession: activeRelay,
+            connectedRouteKind: .relay,
+            sameSourceSocket: true,
+            hasInFlightProtectedWork: false
+        )
+        XCTAssertEqual(pinRes, .ignoreStale(reason: "pin_mismatch_skipped"))
+        XCTAssertEqual(coordinator.cooldownRemainingMs(networkKey: wifiHome), 30_000)
+
+        // Fresh LAN URLs reset probe backoff cleanly.
+        coordinator.onNewLanAddressesAvailable(wifiHome)
+        XCTAssertEqual(coordinator.cooldownRemainingMs(networkKey: wifiHome), 0)
+
+        let probePlan2 = coordinator.planLanUpgrade(
+            session: activeRelay,
+            connectedRouteKind: .relay,
+            networkKey: wifiHome,
+            pairingGeneration: 1,
+            defaultNetworkBlocked: false,
+            hasSecurityBlock: false,
+            hasInFlightProtectedWork: false
+        )
+        guard case .probeNow(let token2) = probePlan2 else {
+            return XCTFail("Expected second .probeNow")
+        }
+        var verifiedLan = activeRelay
+        verifiedLan.lanRoute = lanHome
+        verifiedLan.relayRoute = nil
+        let commit = coordinator.evaluateLanUpgradeOutcome(
+            token: token2,
+            outcome: .authenticated(session: verifiedLan),
+            currentPairingGeneration: 1,
+            currentNetworkKey: wifiHome,
+            currentSession: activeRelay,
+            connectedRouteKind: .relay,
+            sameSourceSocket: true,
+            hasInFlightProtectedWork: false
+        )
+        XCTAssertEqual(commit, .commitSwitch(target: verifiedLan))
+        XCTAssertEqual(coordinator.lastUpgradeResult, "switched")
+    }
+
+    func testInFlightWritesAndAgedLateReceiptsAreProtectedWithoutDroppingReceipts() throws {
+        let clock = RoamFakeClock()
+        let gate = SyncWatchGate(clock: { clock.elapsed })
+        let coordinator = PhoneRoamingCoordinator(clock: clock)
+        var activeRelay = try makeMultiRouteSession(routeMode: .lanFirst)
+        activeRelay.relayRoute = try makeRelay()
+        var verifiedLan = activeRelay
+        verifiedLan.lanRoute = lanHome
+        verifiedLan.relayRoute = nil
+
+        coordinator.onNetworkKeyObserved(wifiHome)
+        clock.advance(PhoneRoamingCoordinator.lanUpgradeSettleMs)
+        guard case .probeNow(let token) = coordinator.planLanUpgrade(
+            session: activeRelay,
+            connectedRouteKind: .relay,
+            networkKey: wifiHome,
+            pairingGeneration: 1,
+            defaultNetworkBlocked: false,
+            hasSecurityBlock: false,
+            hasInFlightProtectedWork: gate.hasPendingReceipts(nowMs: clock.elapsed)
+        ) else {
+            return XCTFail("Expected .probeNow")
+        }
+
+        gate.sent(frame: ["type": "server.request.respond", "requestId": 42])
+        XCTAssertTrue(gate.hasPendingReceipts(nowMs: clock.elapsed))
+
+        let deferred = coordinator.evaluateLanUpgradeOutcome(
+            token: token,
+            outcome: .authenticated(session: verifiedLan),
+            currentPairingGeneration: 1,
+            currentNetworkKey: wifiHome,
+            currentSession: activeRelay,
+            connectedRouteKind: .relay,
+            sameSourceSocket: true,
+            hasInFlightProtectedWork: gate.hasPendingReceipts(nowMs: clock.elapsed)
+        )
+        XCTAssertEqual(deferred, .deferInFlight(delayMs: PhoneRoamingCoordinator.inflightDeferRetryMs, reason: "inflight_write"))
+
+        // After defaultReceiptGuardMs (30s), hasPendingReceipts returns false to avoid permanent lock...
+        clock.advance(SyncWatchGate.defaultReceiptGuardMs + 5_000)
+        XCTAssertFalse(gate.hasPendingReceipts(nowMs: clock.elapsed))
+
+        // ...YET meaningful late receipt arriving while parked is STILL matched & forwarded!
+        gate.park()
+        XCTAssertEqual(
+            routeGatedSocketFrame(
+                watchGate: gate,
+                message: ["type": "server.request.resolved", "requestId": 42, "epoch": "e1", "sequence": 7],
+                uiForeground: true
+            ),
+            .forwardReceiptWithoutCursor
+        )
+        XCTAssertEqual(
+            routeGatedSocketFrame(
+                watchGate: gate,
+                message: ["type": "server.request.resolved", "requestId": 42, "epoch": "e1", "sequence": 8],
+                uiForeground: true
+            ),
+            .drop
+        )
+    }
+
+    func testStandbyRevalidationPolicyLocksAndAntiFlapBackoff() throws {
+        let relayA = try makeRelay(id: "hk-a", host: "hk-a.example.org")
+        let relayB = try makeRelay(id: "hk-b", host: "hk-b.example.org")
+        let base = try makeMultiRouteSession(relays: [relayA, relayB])
+        var standbyRelayA = base
+        standbyRelayA.relayRoute = relayA
+        var standbyLan = base
+        standbyLan.lanRoute = lanHome
+        standbyLan.relayRoute = nil
+
+        let refreshedRelayA = relayA.withDeviceCredentials(deviceId: sampleDeviceId, deviceSecret: String(repeating: "Z", count: 43))
+        var latestUpdated = base
+        latestUpdated.relays = [refreshedRelayA, relayB]
+        let accepted = revalidateStandbyCandidate(latest: latestUpdated, verified: standbyRelayA, currentNetworkKey: CELLULAR_NETWORK_KEY)
+        XCTAssertEqual(accepted?.relayRoute?.deviceSecret, String(repeating: "Z", count: 43))
+
+        var cookieChanged = base
+        cookieChanged.cookie = "codex_remote_session=other"
+        XCTAssertNil(revalidateStandbyCandidate(latest: cookieChanged, verified: standbyRelayA, currentNetworkKey: CELLULAR_NETWORK_KEY))
+
+        var tailOnly = base
+        tailOnly.routeMode = .tailscaleOnly
+        XCTAssertNil(revalidateStandbyCandidate(latest: tailOnly, verified: standbyRelayA, currentNetworkKey: CELLULAR_NETWORK_KEY))
+
+        var relayRemoved = base
+        relayRemoved.relays = [relayB]
+        XCTAssertNil(revalidateStandbyCandidate(latest: relayRemoved, verified: standbyRelayA, currentNetworkKey: CELLULAR_NETWORK_KEY))
+
+        var relayQuarantined = base
+        relayQuarantined.quarantinedRelays = [
+            QuarantinedRelayEndpoint(id: "hk-a", name: "Sample hk-a", host: "hk-a.example.org", reason: "revoked"),
+        ]
+        XCTAssertNil(revalidateStandbyCandidate(latest: relayQuarantined, verified: standbyRelayA, currentNetworkKey: CELLULAR_NETWORK_KEY))
+
+        XCTAssertNil(revalidateStandbyCandidate(latest: base, verified: standbyLan, currentNetworkKey: CELLULAR_NETWORK_KEY))
+        XCTAssertNotNil(revalidateStandbyCandidate(latest: base, verified: standbyLan, currentNetworkKey: wifiHome))
+
+        // Remote-first / single-route policies never request LAN upgrade.
+        for locked in [
+            try makeMultiRouteSession(routeMode: .relayOnly),
+            try makeMultiRouteSession(routeMode: .tailscaleOnly),
+            try makeMultiRouteSession(routeMode: .relayFirst),
+            try makeMultiRouteSession(routeMode: .tailscaleFirst),
+            try makeMultiRouteSession(routeMode: .follow, preferred: "tailscale"),
+            try makeMultiRouteSession(routeMode: .follow, preferred: "auto", preferredV2: "relay"),
+            try makeMultiRouteSession(routeMode: .follow, lanEnabled: false, preferred: "lan"),
+        ] {
+            XCTAssertFalse(isLanUpgradeDesired(session: locked, connectedRouteKind: .relay, networkKey: wifiHome))
+        }
+
+        // Anti-flap detection after rapid LAN disconnect.
+        let clock = RoamFakeClock()
+        let coordinator = PhoneRoamingCoordinator(clock: clock)
+        coordinator.onNetworkKeyObserved(wifiHome)
+        clock.advance(PhoneRoamingCoordinator.lanUpgradeSettleMs)
+        var activeRelay = base
+        activeRelay.relayRoute = relayA
+        guard case .probeNow(let token) = coordinator.planLanUpgrade(
+            session: activeRelay,
+            connectedRouteKind: .relay,
+            networkKey: wifiHome,
+            pairingGeneration: 1,
+            defaultNetworkBlocked: false,
+            hasSecurityBlock: false,
+            hasInFlightProtectedWork: false
+        ) else {
+            return XCTFail("Expected .probeNow")
+        }
+        _ = coordinator.evaluateLanUpgradeOutcome(
+            token: token,
+            outcome: .authenticated(session: standbyLan),
+            currentPairingGeneration: 1,
+            currentNetworkKey: wifiHome,
+            currentSession: activeRelay,
+            connectedRouteKind: .relay,
+            sameSourceSocket: true,
+            hasInFlightProtectedWork: false
+        )
+        clock.advance(5_000)
+        XCTAssertTrue(coordinator.onSocketDisconnected(routeKind: .lan, networkKey: wifiHome, reason: "heartbeat"))
+        XCTAssertEqual(coordinator.flapCount, 1)
+        clock.advance(15_000)
+        let blocked = coordinator.planLanUpgrade(
+            session: activeRelay,
+            connectedRouteKind: .relay,
+            networkKey: wifiHome,
+            pairingGeneration: 1,
+            defaultNetworkBlocked: false,
+            hasSecurityBlock: false,
+            hasInFlightProtectedWork: false
+        )
+        guard case .delay(_, let reason) = blocked else {
+            return XCTFail("Expected flap backoff delay, got \(blocked)")
+        }
+        XCTAssertEqual(reason, "flap_backoff")
+        let diag = coordinator.diagnosticsDictionary(networkKey: wifiHome, vpnActive: false, connectedRouteKind: "relay")
+        XCTAssertEqual(diag["flapCount"] as? Int, 1)
+        XCTAssertEqual(diag["networkKey"] as? String, wifiHome)
+    }
+
+    // MARK: - AR-ROAM-1231-UNIFY Matrix Tests (4G/5G + Foreign Wi-Fi + Colliding IP + Re-reachable Wi-Fi)
+
+    func testForeignWifiWithoutVpnUnifiesWithCellularAndNeverWaitsOnStaleTailscale() throws {
+        let foreignWifi = "local:10.88.0.0/16"
+        let base = try makeMultiRouteSession(routeMode: .follow, preferred: "lan")
+        let candidates = try phoneCandidates(base)
+
+        let orderedForeignLanFirst = orderPhoneRoutes(
+            candidates: candidates,
+            remembered: "tailnet:true",
+            preferredLan: lanHome,
+            avoid: nil,
+            onCellular: false,
+            vpnActive: false
+        ) { _ in false }
+        let keysLanFirst = orderedForeignLanFirst.map(phoneRouteKey)
+        let relayIdx = try XCTUnwrap(keysLanFirst.firstIndex(of: "relay:hk"))
+        let tailIdx = try XCTUnwrap(keysLanFirst.firstIndex(of: "tailnet:true"))
+        XCTAssertLessThan(relayIdx, tailIdx)
+
+        let autoSession = try makeMultiRouteSession(routeMode: .auto)
+        let orderedForeignAuto = orderPhoneRoutes(
+            candidates: try phoneCandidates(autoSession),
+            remembered: "tailnet:true",
+            preferredLan: lanHome,
+            avoid: nil,
+            onCellular: false,
+            vpnActive: false
+        ) { _ in false }
+        XCTAssertEqual(orderedForeignAuto.first.map(phoneRouteKey), "relay:hk")
+
+        // Multi-class Wi-Fi (including same subnet with remembered LAN!) never takes unprobed direct shortcut.
+        let sameSubnetOrdered = orderPhoneRoutes(
+            candidates: candidates,
+            remembered: lanHome,
+            preferredLan: lanHome,
+            avoid: nil,
+            onCellular: false,
+            vpnActive: false
+        ) { $0 == lanHome }
+        XCTAssertNil(
+            selectDirectRouteShortcut(
+                ordered: sameSubnetOrdered,
+                networkKey: wifiHome,
+                remembered: lanHome,
+                vpnActive: false
+            ) { $0 == lanHome }
+        )
+        XCTAssertNil(
+            selectDirectRouteShortcut(
+                ordered: orderedForeignLanFirst,
+                networkKey: foreignWifi,
+                remembered: "tailnet:true",
+                vpnActive: false
+            ) { _ in false }
+        )
+
+        // Slow private LAN on foreign Wi-Fi never blocks Relay and gets cancelled cleanly.
+        let countLock = NSLock()
+        var startedLanCount = 0
+        var cancelledLanCount = 0
+        let cancelObserved = DispatchSemaphore(value: 0)
+        let winner = try selectVerifiedPairedRoute(
+            ordered: orderedForeignLanFirst,
+            nearby: { _ in false },
+            discover: { [] },
+            allowRemoteFallbackOnLanPinMismatch: true,
+            check: { candidate, probe in
+                if candidate.routeKind == .lan {
+                    let workerGate = DispatchSemaphore(value: 0)
+                    countLock.lock()
+                    startedLanCount += 1
+                    countLock.unlock()
+                    probe.onCancel {
+                        countLock.lock()
+                        cancelledLanCount += 1
+                        countLock.unlock()
+                        workerGate.signal()
+                        cancelObserved.signal()
+                    }
+                    _ = workerGate.wait(timeout: .now() + 5.0)
+                    throw URLError(.timedOut)
+                }
+                return candidate.routeKind == .relay
+            }
+        )
+        XCTAssertEqual(winner?.routeKind, .relay)
+        let deadline = Date(timeIntervalSinceNow: 2.0)
+        while Date() < deadline {
+            countLock.lock()
+            let s = startedLanCount
+            let c = cancelledLanCount
+            countLock.unlock()
+            if s >= 1 && c == s { break }
+            _ = cancelObserved.wait(timeout: .now() + 0.05)
+        }
+        countLock.lock()
+        let finalStarted = startedLanCount
+        let finalCancelled = cancelledLanCount
+        countLock.unlock()
+        XCTAssertGreaterThanOrEqual(finalStarted, 1)
+        XCTAssertEqual(finalCancelled, finalStarted)
+    }
+
+    func testSameSubnetForeignWifiCollidingCertIsolatesLanAndPreservesStrictFailClosedModes() throws {
+        let base = try makeMultiRouteSession(routeMode: .lanFirst)
+        var lanCandidate = base
+        lanCandidate.lanRoute = lanHome
+        lanCandidate.relayRoute = nil
+        var relayCandidate = base
+        relayCandidate.lanRoute = nil
+        relayCandidate.relayRoute = try makeRelay()
+
+        let clock = RoamFakeClock()
+        let coordinator = PhoneRoamingCoordinator(clock: clock)
+        let pinLock = NSLock()
+        var foreignPins = 0
+
+        // 1) Same-subnet foreign Wi-Fi colliding host cert: rejected & never trusted, Relay wins cleanly!
+        let winner = try selectVerifiedPairedRoute(
+            ordered: [lanCandidate, relayCandidate],
+            nearby: { $0.routeKind == .lan },
+            discover: nil,
+            allowRemoteFallbackOnLanPinMismatch: true,
+            check: { candidate, probe in
+                if candidate.routeKind == .lan {
+                    let pinErr = PinMismatchError("colliding foreign host certificate")
+                    _ = probe.reportPinFailure(pinErr)
+                    throw pinErr
+                }
+                return true
+            },
+            onForeignLanPinMismatch: { _, _ in
+                pinLock.lock()
+                foreignPins += 1
+                pinLock.unlock()
+                coordinator.recordForeignLanPinObserved(self.wifiHome)
+            }
+        )
+        XCTAssertEqual(winner?.routeKind, .relay)
+        XCTAssertEqual(foreignPins, 1)
+        XCTAssertEqual(coordinator.cooldownRemainingMs(networkKey: wifiHome), PhoneRoamingCoordinator.initialBackoffMs)
+
+        // 2) LAN_ONLY mode MUST still fail closed with pin mismatch error.
+        var lanOnlyCandidate = lanCandidate
+        lanOnlyCandidate.routeMode = .lanOnly
+        XCTAssertThrowsError(
+            try selectVerifiedPairedRoute(
+                ordered: [lanOnlyCandidate],
+                nearby: { _ in true },
+                discover: nil,
+                allowRemoteFallbackOnLanPinMismatch: false,
+                check: { _, probe in
+                    let pinErr = PinMismatchError("colliding foreign host certificate")
+                    _ = probe.reportPinFailure(pinErr)
+                    throw pinErr
+                }
+            )
+        ) { error in
+            XCTAssertTrue(isPinMismatchError(error))
+        }
+
+        // 3) Remote route (.relay / .tailscale) pin mismatch MUST still fail closed!
+        XCTAssertThrowsError(
+            try selectVerifiedPairedRoute(
+                ordered: [lanCandidate, relayCandidate],
+                nearby: { $0.routeKind == .lan },
+                discover: nil,
+                allowRemoteFallbackOnLanPinMismatch: true,
+                check: { candidate, probe in
+                    if candidate.routeKind != .lan {
+                        let pinErr = PinMismatchError("colliding foreign host certificate")
+                        _ = probe.reportPinFailure(pinErr)
+                        throw pinErr
+                    }
+                    throw URLError(.cannotConnectToHost)
+                }
+            )
+        ) { error in
+            XCTAssertTrue(isPinMismatchError(error))
+        }
+
+        // 4) Colliding LAN + temporarily unreachable remote stays transient (no permanent pin security lockout).
+        XCTAssertThrowsError(
+            try selectVerifiedPairedRoute(
+                ordered: [lanCandidate, relayCandidate],
+                nearby: { $0.routeKind == .lan },
+                discover: nil,
+                allowRemoteFallbackOnLanPinMismatch: true,
+                check: { candidate, _ in
+                    if candidate.routeKind == .lan {
+                        throw PinMismatchError("colliding foreign host certificate")
+                    }
+                    throw URLError(.timedOut)
+                }
+            )
+        ) { error in
+            XCTAssertFalse(isPinMismatchError(error))
+        }
+    }
+
+    func testSwitchingForeignWifiToReachableWifiClearsDwellAndRetriesTransientDropFast() throws {
+        let clock = RoamFakeClock()
+        let coordinator = PhoneRoamingCoordinator(clock: clock)
+        let foreignWifi = "local:10.88.0.0/16"
+        let newHomeWifi = "local:192.168.88.0/24"
+        let newHomeLan = "https://192.168.88.9:4547"
+        var activeRelay = try makeMultiRouteSession(routeMode: .auto, lanUrls: [lanHome, lanOther])
+        activeRelay.relayRoute = try makeRelay()
+
+        // Cross-subnet Wi-Fi switch with remote fallback starts parallel standby immediately (0ms).
+        XCTAssertEqual(
+            coordinator.evaluateTopologyChange(
+                hasConnectedSocket: true,
+                activeRouteKind: .lan,
+                routeMode: .follow,
+                currentNetworkKey: foreignWifi,
+                isActiveLanOnCurrentSubnet: false,
+                allowsRemoteFallback: true
+            ),
+            .verifyRemoteWithParallelStandby(
+                standbyDelayMs: 0,
+                maxWaitMs: PhoneRoamingCoordinator.lanCrossSubnetVerifyMs,
+                scheduleLanUpgradeOnConfirm: false
+            )
+        )
+
+        // Same-subnet topology change with remote fallback delays parallel standby by 1.0s.
+        XCTAssertEqual(
+            coordinator.evaluateTopologyChange(
+                hasConnectedSocket: true,
+                activeRouteKind: .lan,
+                routeMode: .follow,
+                currentNetworkKey: wifiHome,
+                isActiveLanOnCurrentSubnet: true,
+                allowsRemoteFallback: true
+            ),
+            .verifyRemoteWithParallelStandby(
+                standbyDelayMs: PhoneRoamingCoordinator.lanSameSubnetStandbyDelayMs,
+                maxWaitMs: PhoneRoamingCoordinator.lanSameSubnetVerifyMs,
+                scheduleLanUpgradeOnConfirm: false
+            )
+        )
+
+        // Auto mode on unknown Wi-Fi subnet allows up to 2 bounded routed LAN candidates.
+        let unknownSubnetCandidates = lanUpgradeCandidateUrls(session: activeRelay) { _ in false }
+        XCTAssertTrue(unknownSubnetCandidates.sameSubnetUrls.isEmpty)
+        XCTAssertEqual(unknownSubnetCandidates.routedFallbackUrls, [lanHome, lanOther])
+
+        // First transient Unreachable retries in 3s (not 30s!), then commits LAN upgrade.
+        coordinator.onNetworkKeyObserved(newHomeWifi)
+        clock.advance(PhoneRoamingCoordinator.lanUpgradeSettleMs)
+        guard case .probeNow(let token1) = coordinator.planLanUpgrade(
+            session: activeRelay,
+            connectedRouteKind: .relay,
+            networkKey: newHomeWifi,
+            pairingGeneration: 1,
+            defaultNetworkBlocked: false,
+            hasSecurityBlock: false,
+            hasInFlightProtectedWork: false
+        ) else {
+            return XCTFail("Expected .probeNow")
+        }
+        _ = coordinator.evaluateLanUpgradeOutcome(
+            token: token1,
+            outcome: .unreachable(reason: "wifi_arp_settling"),
+            currentPairingGeneration: 1,
+            currentNetworkKey: newHomeWifi,
+            currentSession: activeRelay,
+            connectedRouteKind: .relay,
+            sameSourceSocket: true,
+            hasInFlightProtectedWork: false
+        )
+        XCTAssertEqual(
+            coordinator.cooldownRemainingMs(networkKey: newHomeWifi),
+            PhoneRoamingCoordinator.transientUnreachableInitialBackoffMs
+        )
+
+        clock.advance(PhoneRoamingCoordinator.transientUnreachableInitialBackoffMs)
+        guard case .probeNow(let token2) = coordinator.planLanUpgrade(
+            session: activeRelay,
+            connectedRouteKind: .relay,
+            networkKey: newHomeWifi,
+            pairingGeneration: 1,
+            defaultNetworkBlocked: false,
+            hasSecurityBlock: false,
+            hasInFlightProtectedWork: false
+        ) else {
+            return XCTFail("Expected second .probeNow after 3s transient retry")
+        }
+        var upgradedLan = activeRelay
+        upgradedLan.lanRoute = newHomeLan
+        upgradedLan.relayRoute = nil
+        XCTAssertEqual(
+            coordinator.evaluateLanUpgradeOutcome(
+                token: token2,
+                outcome: .authenticated(session: upgradedLan),
+                currentPairingGeneration: 1,
+                currentNetworkKey: newHomeWifi,
+                currentSession: activeRelay,
+                connectedRouteKind: .relay,
+                sameSourceSocket: true,
+                hasInFlightProtectedWork: false
+            ),
+            .commitSwitch(target: upgradedLan)
+        )
+
+        // Leaving to 5G cellular and returning to newHomeWifi 2s later clears min_dwell.
+        clock.advance(2_000)
+        coordinator.onNetworkKeyObserved(CELLULAR_NETWORK_KEY)
+        clock.advance(1_000)
+        coordinator.onNetworkKeyObserved(newHomeWifi)
+        clock.advance(PhoneRoamingCoordinator.lanUpgradeSettleMs)
+        let postReturnPlan = coordinator.planLanUpgrade(
+            session: activeRelay,
+            connectedRouteKind: .relay,
+            networkKey: newHomeWifi,
+            pairingGeneration: 1,
+            defaultNetworkBlocked: false,
+            hasSecurityBlock: false,
+            hasInFlightProtectedWork: false
+        )
+        guard case .probeNow = postReturnPlan else {
+            return XCTFail("Expected immediate .probeNow after returning from cellular, got \(postReturnPlan)")
+        }
+    }
+
+    func testStaleDualStackNetworkResultNeverWedgesFutureProbeAndPreservesNewerGeneration() throws {
+        // Also verify IPv6 subnet masking matches Android phoneRouteNetworkKey behavior.
+        let v6KeyA = phoneRouteNetworkKey(wifiEthernetSubnets: [(ip: "2001:db8:1:2::99", prefixLength: 64)])
+        let v6KeyB = phoneRouteNetworkKey(wifiEthernetSubnets: [(ip: "2001:db8:1:2::7", prefixLength: 64)])
+        let v6KeyC = phoneRouteNetworkKey(wifiEthernetSubnets: [(ip: "2001:db8:1:3::7", prefixLength: 64)])
+        XCTAssertTrue(v6KeyA.hasPrefix("local:"))
+        XCTAssertEqual(v6KeyA, v6KeyB)
+        XCTAssertNotEqual(v6KeyA, v6KeyC)
+
+        let clock = RoamFakeClock()
+        let coordinator = PhoneRoamingCoordinator(clock: clock)
+        let dualStackWifi = "\(wifiHome),2001:db8:1::/64"
+        var activeRelay = try makeMultiRouteSession(routeMode: .follow, preferred: "lan")
+        activeRelay.relayRoute = try makeRelay()
+        var verifiedLan = activeRelay
+        verifiedLan.lanRoute = lanHome
+        verifiedLan.relayRoute = nil
+
+        // Scenario A: Current-generation token aborted when Wi-Fi gains IPv6 SLAAC mid-probe (IPv4 -> IPv4+IPv6).
+        coordinator.onNetworkKeyObserved(wifiHome)
+        clock.advance(PhoneRoamingCoordinator.lanUpgradeSettleMs)
+        guard case .probeNow(let firstToken) = coordinator.planLanUpgrade(
+            session: activeRelay,
+            connectedRouteKind: .relay,
+            networkKey: wifiHome,
+            pairingGeneration: 1,
+            defaultNetworkBlocked: false,
+            hasSecurityBlock: false,
+            hasInFlightProtectedWork: false
+        ) else {
+            return XCTFail("Expected initial .probeNow")
+        }
+        XCTAssertTrue(coordinator.upgradeInFlight)
+
+        let staleDecision = coordinator.evaluateLanUpgradeOutcome(
+            token: firstToken,
+            outcome: .cancelled,
+            currentPairingGeneration: 1,
+            currentNetworkKey: dualStackWifi,
+            currentSession: activeRelay,
+            connectedRouteKind: .relay,
+            sameSourceSocket: true,
+            hasInFlightProtectedWork: false
+        )
+        guard case .ignoreStale = staleDecision else {
+            return XCTFail("Expected .ignoreStale, got \(staleDecision)")
+        }
+        XCTAssertFalse(coordinator.upgradeInFlight)
+
+        let immediate = coordinator.planLanUpgrade(
+            session: activeRelay,
+            connectedRouteKind: .relay,
+            networkKey: dualStackWifi,
+            pairingGeneration: 1,
+            defaultNetworkBlocked: false,
+            hasSecurityBlock: false,
+            hasInFlightProtectedWork: false
+        )
+        XCTAssertEqual(immediate, .delay(delayMs: PhoneRoamingCoordinator.lanUpgradeSettleMs, reason: "wifi_settle"))
+
+        clock.advance(PhoneRoamingCoordinator.lanUpgradeSettleMs)
+        guard case .probeNow(let secondToken) = coordinator.planLanUpgrade(
+            session: activeRelay,
+            connectedRouteKind: .relay,
+            networkKey: dualStackWifi,
+            pairingGeneration: 1,
+            defaultNetworkBlocked: false,
+            hasSecurityBlock: false,
+            hasInFlightProtectedWork: false
+        ) else {
+            return XCTFail("Expected .probeNow on dual-stack Wi-Fi after settle")
+        }
+
+        // Scenario B: planLanUpgrade observes changed network key BEFORE checking upgradeInFlight;
+        // late old-generation callback (secondToken) MUST NOT clear thirdToken's upgradeInFlight!
+        let nextWifi = "local:192.168.88.0/24"
+        let settleNext = coordinator.planLanUpgrade(
+            session: activeRelay,
+            connectedRouteKind: .relay,
+            networkKey: nextWifi,
+            pairingGeneration: 1,
+            defaultNetworkBlocked: false,
+            hasSecurityBlock: false,
+            hasInFlightProtectedWork: false
+        )
+        XCTAssertEqual(settleNext, .delay(delayMs: PhoneRoamingCoordinator.lanUpgradeSettleMs, reason: "wifi_settle"))
+        XCTAssertFalse(coordinator.upgradeInFlight)
+
+        clock.advance(PhoneRoamingCoordinator.lanUpgradeSettleMs)
+        guard case .probeNow(let thirdToken) = coordinator.planLanUpgrade(
+            session: activeRelay,
+            connectedRouteKind: .relay,
+            networkKey: nextWifi,
+            pairingGeneration: 1,
+            defaultNetworkBlocked: false,
+            hasSecurityBlock: false,
+            hasInFlightProtectedWork: false
+        ) else {
+            return XCTFail("Expected .probeNow for thirdToken")
+        }
+        XCTAssertTrue(coordinator.upgradeInFlight)
+
+        let lateOld = coordinator.evaluateLanUpgradeOutcome(
+            token: secondToken,
+            outcome: .authenticated(session: verifiedLan),
+            currentPairingGeneration: 1,
+            currentNetworkKey: nextWifi,
+            currentSession: activeRelay,
+            connectedRouteKind: .relay,
+            sameSourceSocket: true,
+            hasInFlightProtectedWork: false
+        )
+        guard case .ignoreStale = lateOld else {
+            return XCTFail("Expected .ignoreStale for old generation")
+        }
+        XCTAssertTrue(coordinator.upgradeInFlight)
+
+        let commit = coordinator.evaluateLanUpgradeOutcome(
+            token: thirdToken,
+            outcome: .authenticated(session: verifiedLan),
+            currentPairingGeneration: 1,
+            currentNetworkKey: nextWifi,
+            currentSession: activeRelay,
+            connectedRouteKind: .relay,
+            sameSourceSocket: true,
+            hasInFlightProtectedWork: false
+        )
+        XCTAssertEqual(commit, .commitSwitch(target: verifiedLan))
+        XCTAssertFalse(coordinator.upgradeInFlight)
+
+        // Scenario C: Current-generation !sameSourceSocket also clears upgradeInFlight cleanly.
+        let nextWifi2 = "local:192.168.99.0/24"
+        coordinator.onNetworkKeyObserved(nextWifi2)
+        clock.advance(PhoneRoamingCoordinator.lanUpgradeSettleMs)
+        guard case .probeNow(let fourthToken) = coordinator.planLanUpgrade(
+            session: activeRelay,
+            connectedRouteKind: .relay,
+            networkKey: nextWifi2,
+            pairingGeneration: 1,
+            defaultNetworkBlocked: false,
+            hasSecurityBlock: false,
+            hasInFlightProtectedWork: false
+        ) else {
+            return XCTFail("Expected .probeNow for fourthToken")
+        }
+        XCTAssertTrue(coordinator.upgradeInFlight)
+        _ = coordinator.evaluateLanUpgradeOutcome(
+            token: fourthToken,
+            outcome: .authenticated(session: verifiedLan),
+            currentPairingGeneration: 1,
+            currentNetworkKey: nextWifi2,
+            currentSession: activeRelay,
+            connectedRouteKind: .relay,
+            sameSourceSocket: false,
+            hasInFlightProtectedWork: false
+        )
+        XCTAssertFalse(coordinator.upgradeInFlight)
+    }
+
+    func testProbeIdentitySlotCleanupAndPostStaleRetryReschedule() throws {
+        let clock = RoamFakeClock()
+        let coordinator = PhoneRoamingCoordinator(clock: clock)
+        let slot = LanUpgradeProbeSlot()
+        let dualStackWifi = "\(wifiHome),2001:db8:1::/64"
+        var activeRelay = try makeMultiRouteSession(routeMode: .follow, preferred: "lan")
+        activeRelay.relayRoute = try makeRelay()
+        var verifiedLan = activeRelay
+        verifiedLan.lanRoute = lanHome
+        verifiedLan.relayRoute = nil
+
+        // 1) Probe A starts on IPv4 Wi-Fi; IPv6 SLAAC arrives mid-probe -> release by identity + reschedule retry.
+        coordinator.onNetworkKeyObserved(wifiHome)
+        clock.advance(PhoneRoamingCoordinator.lanUpgradeSettleMs)
+        guard case .probeNow(let tokenA) = coordinator.planLanUpgrade(
+            session: activeRelay,
+            connectedRouteKind: .relay,
+            networkKey: wifiHome,
+            pairingGeneration: 1,
+            defaultNetworkBlocked: false,
+            hasSecurityBlock: false,
+            hasInFlightProtectedWork: false
+        ) else {
+            return XCTFail("Expected .probeNow for tokenA")
+        }
+        let probeA = PhoneRouteProbe { _ in }
+        slot.register(probe: probeA, generation: tokenA.upgradeGeneration)
+        XCTAssertTrue(slot.releaseIfOwned(probe: probeA, generation: tokenA.upgradeGeneration))
+        XCTAssertNil(slot.activeProbe)
+        XCTAssertEqual(slot.activeGeneration, -1)
+
+        let staleA = coordinator.evaluateLanUpgradeOutcome(
+            token: tokenA,
+            outcome: .cancelled,
+            currentPairingGeneration: 1,
+            currentNetworkKey: dualStackWifi,
+            currentSession: activeRelay,
+            connectedRouteKind: .relay,
+            sameSourceSocket: true,
+            hasInFlightProtectedWork: false
+        )
+        guard case .ignoreStale = staleA else {
+            return XCTFail("Expected .ignoreStale for staleA")
+        }
+        XCTAssertTrue(
+            shouldRescheduleLanUpgradeAfterIgnoreStale(
+                socketConnected: true,
+                socketOpened: true,
+                shouldMaintainSocket: true,
+                defaultNetworkBlocked: false,
+                hasSecurityBlock: false,
+                connectedRouteKind: .relay,
+                activeSocketCookie: activeRelay.cookie,
+                latestSession: activeRelay,
+                currentNetworkKey: dualStackWifi,
+                hasScheduledTimer: false,
+                upgradeInFlight: coordinator.upgradeInFlight
+            )
+        )
+        // Guard checks: cellular, already LAN, armed timer, or changed session cookie must NOT reschedule.
+        XCTAssertFalse(
+            shouldRescheduleLanUpgradeAfterIgnoreStale(
+                socketConnected: true,
+                socketOpened: true,
+                shouldMaintainSocket: true,
+                defaultNetworkBlocked: false,
+                hasSecurityBlock: false,
+                connectedRouteKind: .relay,
+                activeSocketCookie: activeRelay.cookie,
+                latestSession: activeRelay,
+                currentNetworkKey: CELLULAR_NETWORK_KEY,
+                hasScheduledTimer: false,
+                upgradeInFlight: false
+            )
+        )
+        XCTAssertFalse(
+            shouldRescheduleLanUpgradeAfterIgnoreStale(
+                socketConnected: true,
+                socketOpened: true,
+                shouldMaintainSocket: true,
+                defaultNetworkBlocked: false,
+                hasSecurityBlock: false,
+                connectedRouteKind: .lan,
+                activeSocketCookie: activeRelay.cookie,
+                latestSession: activeRelay,
+                currentNetworkKey: dualStackWifi,
+                hasScheduledTimer: false,
+                upgradeInFlight: false
+            )
+        )
+        XCTAssertFalse(
+            shouldRescheduleLanUpgradeAfterIgnoreStale(
+                socketConnected: true,
+                socketOpened: true,
+                shouldMaintainSocket: true,
+                defaultNetworkBlocked: false,
+                hasSecurityBlock: false,
+                connectedRouteKind: .relay,
+                activeSocketCookie: activeRelay.cookie,
+                latestSession: activeRelay,
+                currentNetworkKey: dualStackWifi,
+                hasScheduledTimer: true,
+                upgradeInFlight: false
+            )
+        )
+        var changedCookie = activeRelay
+        changedCookie.cookie = "codex_remote_session=other"
+        XCTAssertFalse(
+            shouldRescheduleLanUpgradeAfterIgnoreStale(
+                socketConnected: true,
+                socketOpened: true,
+                shouldMaintainSocket: true,
+                defaultNetworkBlocked: false,
+                hasSecurityBlock: false,
+                connectedRouteKind: .relay,
+                activeSocketCookie: activeRelay.cookie,
+                latestSession: changedCookie,
+                currentNetworkKey: dualStackWifi,
+                hasScheduledTimer: false,
+                upgradeInFlight: false
+            )
+        )
+
+        // Rescheduled plan waits settle then launches Probe B on dual-stack Wi-Fi.
+        XCTAssertEqual(
+            coordinator.planLanUpgrade(
+                session: activeRelay,
+                connectedRouteKind: .relay,
+                networkKey: dualStackWifi,
+                pairingGeneration: 1,
+                defaultNetworkBlocked: false,
+                hasSecurityBlock: false,
+                hasInFlightProtectedWork: false
+            ),
+            .delay(delayMs: PhoneRoamingCoordinator.lanUpgradeSettleMs, reason: "wifi_settle")
+        )
+        clock.advance(PhoneRoamingCoordinator.lanUpgradeSettleMs)
+        guard case .probeNow(let tokenB) = coordinator.planLanUpgrade(
+            session: activeRelay,
+            connectedRouteKind: .relay,
+            networkKey: dualStackWifi,
+            pairingGeneration: 1,
+            defaultNetworkBlocked: false,
+            hasSecurityBlock: false,
+            hasInFlightProtectedWork: false
+        ) else {
+            return XCTFail("Expected .probeNow for tokenB")
+        }
+        let probeB = PhoneRouteProbe { _ in }
+        slot.register(probe: probeB, generation: tokenB.upgradeGeneration)
+
+        // 2) Late callback from probeA MUST NOT clear probeB or reschedule over active probeB!
+        XCTAssertFalse(slot.releaseIfOwned(probe: probeA, generation: tokenA.upgradeGeneration))
+        XCTAssertTrue(slot.activeProbe === probeB)
+        XCTAssertEqual(slot.activeGeneration, tokenB.upgradeGeneration)
+        XCTAssertTrue(coordinator.upgradeInFlight)
+        XCTAssertFalse(
+            shouldRescheduleLanUpgradeAfterIgnoreStale(
+                socketConnected: true,
+                socketOpened: true,
+                shouldMaintainSocket: true,
+                defaultNetworkBlocked: false,
+                hasSecurityBlock: false,
+                connectedRouteKind: .relay,
+                activeSocketCookie: activeRelay.cookie,
+                latestSession: activeRelay,
+                currentNetworkKey: dualStackWifi,
+                hasScheduledTimer: false,
+                upgradeInFlight: coordinator.upgradeInFlight
+            )
+        )
+
+        // 3) Probe B releases its own slot and commits LAN switch cleanly.
+        XCTAssertTrue(slot.releaseIfOwned(probe: probeB, generation: tokenB.upgradeGeneration))
+        XCTAssertNil(slot.activeProbe)
+        XCTAssertEqual(
+            coordinator.evaluateLanUpgradeOutcome(
+                token: tokenB,
+                outcome: .authenticated(session: verifiedLan),
+                currentPairingGeneration: 1,
+                currentNetworkKey: dualStackWifi,
+                currentSession: activeRelay,
+                connectedRouteKind: .relay,
+                sameSourceSocket: true,
+                hasInFlightProtectedWork: false
+            ),
+            .commitSwitch(target: verifiedLan)
+        )
+        XCTAssertFalse(coordinator.upgradeInFlight)
+    }
+}

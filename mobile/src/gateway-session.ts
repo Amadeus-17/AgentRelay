@@ -2,13 +2,36 @@ import type { PluginListenerHandle } from '@capacitor/core';
 import type { GatewayState } from './gateway';
 import { recoverPairingReset } from './pairing-reset';
 
+export interface RouteChangedEvent {
+  interrupted?: boolean;
+  reason?: string;
+  reselect?: boolean;
+  managedSwitch?: boolean;
+  connectionVersion?: number;
+}
+
+const NATIVE_MANAGED_ROUTE_REASONS = new Set([
+  'lan_upgrade',
+  'remote_roam_standby',
+  'roam_timeout_standby',
+  'lan_cellular_cutoff',
+  'roam_timeout',
+  'roam_send_failed',
+]);
+
+export function isNativeManagedRouteChange(event: RouteChangedEvent): boolean {
+  if (event.reselect === true) return false;
+  if (event.reselect === false || event.managedSwitch === true) return true;
+  return event.reason !== undefined && NATIVE_MANAGED_ROUTE_REASONS.has(event.reason);
+}
+
 export interface GatewaySessionPlugin {
   connect(options?: { reselect?: boolean }): Promise<GatewayState>;
   resumeConnection(): Promise<GatewayState>;
   restorePairing(): Promise<GatewayState>;
   disconnect(options?: { backgroundOnly?: boolean }): Promise<GatewayState>;
   addListener(event: 'connection', handler: (state: GatewayState) => void): Promise<PluginListenerHandle>;
-  addListener(event: 'routeChanged', handler: (event: { interrupted?: boolean; reason?: string }) => void): Promise<PluginListenerHandle>;
+  addListener(event: 'routeChanged', handler: (event: RouteChangedEvent) => void): Promise<PluginListenerHandle>;
 }
 
 export interface GatewaySessionApp {
@@ -58,6 +81,7 @@ export function createGatewaySession(deps: GatewaySessionDeps) {
 
   let open = true, refreshing = false, restored = false, reselect = false, refreshQueued = false;
   let routeVersion = 0;
+  let lastSyncedConnectionVersion = -1;
   let resume: { generation: number; connected?: GatewayState } | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let backoff = 800;
@@ -106,6 +130,7 @@ export function createGatewaySession(deps: GatewaySessionDeps) {
         if (saved.recoveryReason === 'PAIRING_UPGRADE_REQUIRED') securityBlocked.current = true;
         if (saved.phase === 'unpaired') {
           phase = 'unpaired';
+          lastSyncedConnectionVersion = -1;
           setAwaitingForegroundSync(false);
           setWritesReady(false);
           return;
@@ -152,6 +177,11 @@ export function createGatewaySession(deps: GatewaySessionDeps) {
             refreshQueued = true;
             return;
           }
+          lastSyncedConnectionVersion = Math.max(
+            lastSyncedConnectionVersion,
+            effective.connectionVersion ?? -1,
+            latest.current?.connectionVersion ?? -1,
+          );
           setAwaitingForegroundSync(false);
         } else if (phase !== 'connected') {
           setAwaitingForegroundSync(false);
@@ -239,12 +269,49 @@ export function createGatewaySession(deps: GatewaySessionDeps) {
     if (phase !== 'connected') setAwaitingForegroundSync(false);
     if (foreground) setWritesReady(phase === 'connected' && !resume && !awaitingForegroundSync.current && !securityBlocked.current);
     if (phase === 'connected') resetRetry();
-    else if (phase === 'unpaired') clearRetry();
-    else if (phase === 'offline') scheduleRetry();
+    else if (phase === 'unpaired') {
+      lastSyncedConnectionVersion = -1;
+      clearRetry();
+    } else if (phase === 'offline') scheduleRetry();
   }));
-  handles.push(plugin.addListener('routeChanged', ({ interrupted, reason }) => {
+  handles.push(plugin.addListener('routeChanged', event => {
+    const { interrupted, reason, connectionVersion } = event;
     if (reason === 'FRAME_TOO_LARGE') onResyncRequired?.();
     if (securityBlocked.current) return;
+    if (isNativeManagedRouteChange(event)) {
+      const currentState = latest.current;
+      const currentVer = currentState?.connectionVersion;
+      const alreadyOpenedReplacement =
+        currentState?.phase === 'connected' &&
+        currentVer !== undefined &&
+        (connectionVersion === undefined ? currentVer > 1 : currentVer >= connectionVersion);
+      if (alreadyOpenedReplacement) {
+        if (awaitingForegroundSync.current ||
+            (resume?.connected?.connectionVersion ?? -1) >= currentVer ||
+            lastSyncedConnectionVersion >= currentVer) {
+          if (!refreshing && resume) void refresh();
+          return;
+        }
+        setWritesReady(false);
+        setAwaitingForegroundSync(true);
+        resume = { generation: activity.current.generation, connected: currentState };
+        void refresh();
+        return;
+      }
+      if (open) {
+        routeVersion++;
+        syncAttempt?.abort();
+        if (resume) resume.connected = undefined;
+        setWritesReady(false);
+        setAwaitingForegroundSync(false);
+        if (interrupted && currentState?.phase !== 'connecting') {
+          setState(current => current.origin ? { ...current, phase: 'offline' } : current);
+        }
+        resume = { generation: activity.current.generation };
+      }
+      void refresh();
+      return;
+    }
     if (interrupted && open) {
       routeVersion++;
       syncAttempt?.abort();

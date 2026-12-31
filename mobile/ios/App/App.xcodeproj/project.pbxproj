@@ -19,6 +19,7 @@
 		A6BC822316122071D54A20B7 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 690418A20147C3FC06ECC47C /* PrivacyInfo.xcprivacy */; };
 		F8BBE2FAEBACE6209387CA7E /* LanDiscovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = 32FE5783B3E6F21633AF5BF6 /* LanDiscovery.swift */; };
 		92B08A6DA8A364FB4F86ABDA /* PhoneReconnectCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E2571BBCA499AE1C502644A /* PhoneReconnectCoordinator.swift */; };
+		B7F02D8C3E6A5194A27F3C21 /* PhoneRoamingCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = A4E91C7B2D5F4083916E2B10 /* PhoneRoamingCoordinator.swift */; };
 		F93C697A2AD4DC6FB1CCF801 /* PhoneRoutePolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 121AA2E96417F208AE8E55D7 /* PhoneRoutePolicy.swift */; };
 		6490205889FC367CFC9C170E /* PhoneRoutes.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6B6D78BBC8EEE7B2866AC1E8 /* PhoneRoutes.swift */; };
 		2CB94CC4B9AC40008C95DC21 /* PinnedTLS.swift in Sources */ = {isa = PBXBuildFile; fileRef = A68B0F73DC2B6E2C19C66FB6 /* PinnedTLS.swift */; };
@@ -58,6 +59,7 @@
 		690418A20147C3FC06ECC47C /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		32FE5783B3E6F21633AF5BF6 /* LanDiscovery.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LanDiscovery.swift; sourceTree = "<group>"; };
 		4E2571BBCA499AE1C502644A /* PhoneReconnectCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneReconnectCoordinator.swift; sourceTree = "<group>"; };
+		A4E91C7B2D5F4083916E2B10 /* PhoneRoamingCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneRoamingCoordinator.swift; sourceTree = "<group>"; };
 		121AA2E96417F208AE8E55D7 /* PhoneRoutePolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneRoutePolicy.swift; sourceTree = "<group>"; };
 		6B6D78BBC8EEE7B2866AC1E8 /* PhoneRoutes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneRoutes.swift; sourceTree = "<group>"; };
 		A68B0F73DC2B6E2C19C66FB6 /* PinnedTLS.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PinnedTLS.swift; sourceTree = "<group>"; };
@@ -153,6 +155,7 @@
 			children = (
 				32FE5783B3E6F21633AF5BF6 /* LanDiscovery.swift */,
 				4E2571BBCA499AE1C502644A /* PhoneReconnectCoordinator.swift */,
+				A4E91C7B2D5F4083916E2B10 /* PhoneRoamingCoordinator.swift */,
 				121AA2E96417F208AE8E55D7 /* PhoneRoutePolicy.swift */,
 				6B6D78BBC8EEE7B2866AC1E8 /* PhoneRoutes.swift */,
 				A68B0F73DC2B6E2C19C66FB6 /* PinnedTLS.swift */,
@@ -318,6 +321,7 @@
 				B13D4321C1E8C123CE112D8D /* AgentRelayViewController.swift in Sources */,
 				F8BBE2FAEBACE6209387CA7E /* LanDiscovery.swift in Sources */,
 				92B08A6DA8A364FB4F86ABDA /* PhoneReconnectCoordinator.swift in Sources */,
+				B7F02D8C3E6A5194A27F3C21 /* PhoneRoamingCoordinator.swift in Sources */,
 				F93C697A2AD4DC6FB1CCF801 /* PhoneRoutePolicy.swift in Sources */,
 				6490205889FC367CFC9C170E /* PhoneRoutes.swift in Sources */,
 				2CB94CC4B9AC40008C95DC21 /* PinnedTLS.swift in Sources */,
@@ -476,11 +480,11 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 111;
+				CURRENT_PROJECT_VERSION = 112;
 				INFOPLIST_FILE = App/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
-				MARKETING_VERSION = 0.8.3;
+				MARKETING_VERSION = 0.8.4;
 				OTHER_SWIFT_FLAGS = "$(inherited) \"-D\" \"COCOAPODS\" \"-DDEBUG\"";
 				PRODUCT_BUNDLE_IDENTIFIER = local.deskduo.app;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -496,11 +500,11 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 111;
+				CURRENT_PROJECT_VERSION = 112;
 				INFOPLIST_FILE = App/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
-				MARKETING_VERSION = 0.8.3;
+				MARKETING_VERSION = 0.8.4;
 				PRODUCT_BUNDLE_IDENTIFIER = local.deskduo.app;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "";

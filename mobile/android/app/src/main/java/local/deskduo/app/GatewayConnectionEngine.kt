@@ -46,6 +46,7 @@ import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -137,11 +138,13 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
     private val notificationLookup = NotificationThreadLookup()
     private val phoneClock: PhoneClock = SystemPhoneClock
     private val reconnectCoordinator = PhoneReconnectCoordinator(phoneClock)
+    private val roamingCoordinator = PhoneRoamingCoordinator(phoneClock)
     private val attemptBinder = PhoneAttemptBinder(reconnectCoordinator)
     private val heartbeat = LinkHeartbeat()
     private val retention = ForegroundSocketRetention()
-    private val watchGate = SyncWatchGate()
+    private val watchGate = SyncWatchGate { phoneClock.elapsedRealtime() }
     private val recoveryCoalescer = RecoveryCoalescer<GatewaySession>(1_500L) { phoneClock.elapsedRealtime() }
+    private val activeHttpWrites = AtomicInteger(0)
 
     @Volatile private var foregroundBridge: ForegroundBridge? = null
     @Volatile private var uiForeground = false
@@ -182,6 +185,13 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
     private var networkDebounce: ScheduledFuture<*>? = null
     private var routeVerifyTimer: ScheduledFuture<*>? = null
     private var routeVerifySocket: WebSocket? = null
+    private var routeVerifyScheduleLanUpgrade = false
+    private var roamStandbyTimer: ScheduledFuture<*>? = null
+    private var roamStandbyTask: Future<*>? = null
+    private var roamStandbyRoute: GatewaySession? = null
+    private var roamStandbyGeneration = 0L
+    private var lanUpgradeTimer: ScheduledFuture<*>? = null
+    private val lanUpgradeSlot = LanUpgradeProbeSlot<Future<*>>()
     private var backgroundRetry: ScheduledFuture<*>? = null
     private var connectInFlight: MutableList<(GatewaySession?, Throwable?, PhoneAttemptBinder.BoundAttempt) -> Unit>? = null
     private var connectInFlightAttempt: PhoneAttemptBinder.BoundAttempt? = null
@@ -228,9 +238,8 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
                 recordNetwork(if (blocked) "network_blocked" else "network_unblocked")
                 if (blocked) {
                     cancelResume()
-                    routeVerifyTimer?.cancel(false)
-                    routeVerifyTimer = null
-                    routeVerifySocket = null
+                    cancelRouteVerifyAndStandby()
+                    cancelLanUpgrade()
                 } else {
                     heartbeat.reset()
                     val current = socket
@@ -369,6 +378,9 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
             ) {
                 if (sendPing(current, now)) heartbeat.probed(now)
             }
+            if (current != null && connection == "connected" && connectedRouteKind != "lan") {
+                scheduleLanUpgradeCheck("foreground_return")
+            }
             armProbeTimer()
         }
         BackgroundMonitor.activity(appContext, true)
@@ -454,7 +466,9 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
 
     private fun pathSignature(): String =
         localLinks().map { it.address.hostAddress.orEmpty() + "/" + it.prefixLength }
-            .distinct().sorted().joinToString(",") + ":active=" + connectivity.activeNetwork?.toString() +
+            .distinct().sorted().joinToString(",") +
+            ":netKey=" + routeNetworkKey() +
+            ":active=" + connectivity.activeNetwork?.toString() +
             ":vpn=" + connectivity.activeNetwork?.let {
                 connectivity.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
             }
@@ -463,6 +477,11 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
         synchronized(timerLock) {
             networkDebounce?.cancel(false)
             if (scheduler.isShutdown) return
+            val delayMs = if (socketSession?.routeKind == RouteKind.LAN && routeNetworkKey() == CELLULAR_NETWORK_KEY) {
+                250L
+            } else {
+                450L
+            }
             try {
                 networkDebounce = scheduler.schedule({
                     submit {
@@ -471,11 +490,42 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
                         topology = next
                         onNetworkTopologyChanged(reason)
                     }
-                }, 450, TimeUnit.MILLISECONDS)
+                }, delayMs, TimeUnit.MILLISECONDS)
             } catch (_: RejectedExecutionException) {
                 /* Engine shutting down. */
             }
         }
+    }
+
+    private fun isVpnTransportActive(): Boolean = runCatching {
+        val active = connectivity.activeNetwork?.let(connectivity::getNetworkCapabilities)
+        if (active?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true) return@runCatching true
+        connectivity.allNetworks.any { network ->
+            connectivity.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+        }
+    }.getOrDefault(false)
+
+    private fun hasInFlightProtectedWork(now: Long = phoneClock.elapsedRealtime()): Boolean =
+        activeHttpWrites.get() > 0 || watchGate.hasPendingReceipts(now) || resumeCheck != null || watchGate.holdJournal()
+
+    private fun cancelRouteVerifyAndStandby() {
+        routeVerifyTimer?.cancel(false)
+        routeVerifyTimer = null
+        routeVerifySocket = null
+        routeVerifyScheduleLanUpgrade = false
+        roamStandbyTimer?.cancel(false)
+        roamStandbyTimer = null
+        roamStandbyTask?.cancel(true)
+        roamStandbyTask = null
+        roamStandbyRoute = null
+        roamStandbyGeneration++
+    }
+
+    private fun cancelLanUpgrade() {
+        lanUpgradeTimer?.cancel(false)
+        lanUpgradeTimer = null
+        lanUpgradeSlot.cancelAll { it.cancel(true) }
+        roamingCoordinator.invalidateUpgrade()
     }
 
     private fun onNetworkTopologyChanged(reason: String) {
@@ -483,73 +533,226 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
         checkedRoutesAt = null
         discoveredLanCache = null
         phoneNetwork.evictPools()
+        cancelLanUpgrade()
         val current = socket
-        // A Wi-Fi handover must not send the old private IP over cellular while
-        // waiting for a heartbeat timeout in explicit LAN-only mode.
-        if (socketSession?.routeMode == PhoneRouteMode.LAN_ONLY && routeNetworkKey() == CELLULAR_NETWORK_KEY) {
-            client.dispatcher.cancelAll()
-            tearDownAfterNetworkChange()
-            return
-        }
-        // Wi-Fi, cellular and VPN callbacks arrive separately. Test the authenticated
-        // socket before retiring it, even when Android briefly reports no active VPN.
-        if (current != null && connection == "connected") {
-            if (defaultNetworkBlocked) return
-            if (connectedRouteKind != "lan") {
-                lanEligibleAt = SystemClock.elapsedRealtime() + TimeUnit.MINUTES.toMillis(1)
+        val activeSession = socketSession
+        val networkKey = routeNetworkKey()
+        val activeLanOnSubnet = activeSession?.lanRoute?.let { sameSubnet(gatewayHost(it)) } == true
+        val allowsRemote = activeSession != null &&
+            activeSession.routeMode != PhoneRouteMode.LAN_ONLY &&
+            runCatching { phoneCandidates(activeSession).any { it.routeKind != RouteKind.LAN } }.getOrDefault(false)
+        val decision = roamingCoordinator.evaluateTopologyChange(
+            hasConnectedSocket = current != null && connection == "connected",
+            activeRouteKind = activeSession?.routeKind,
+            routeMode = activeSession?.routeMode ?: PhoneRouteMode.AUTO,
+            currentNetworkKey = networkKey,
+            isActiveLanOnCurrentSubnet = activeLanOnSubnet,
+            reason = reason,
+            allowsRemoteFallback = allowsRemote,
+        )
+        when (decision) {
+            is TopologyChangeDecision.TearDownAndReconnect -> {
+                tearDownAfterNetworkChange(decision.reason)
             }
-            verifyRouteAfterNetworkChange(current)
-            socketSession?.let(::scheduleAddressRefresh)
-            emitConnectionState()
-            return
+            is TopologyChangeDecision.ImmediateCutoffAndReconnect -> {
+                recordNetwork("lan_cellular_cutoff")
+                client.dispatcher.cancelAll()
+                tearDownAfterNetworkChange(decision.reason, immediateReconnect = true)
+            }
+            is TopologyChangeDecision.VerifyExistingLan -> {
+                if (defaultNetworkBlocked || current == null) return
+                verifyRouteAfterNetworkChange(current, budgetMs = decision.timeoutMs, standbyDelayMs = null, scheduleLanUpgrade = false)
+                activeSession?.let(::scheduleAddressRefresh)
+                emitConnectionState()
+            }
+            is TopologyChangeDecision.VerifyRemoteWithParallelStandby -> {
+                if (defaultNetworkBlocked || current == null) return
+                if (connectedRouteKind != "lan") {
+                    lanEligibleAt = SystemClock.elapsedRealtime() + PhoneRoamingCoordinator.LAN_UPGRADE_SETTLE_MS
+                }
+                verifyRouteAfterNetworkChange(
+                    current = current,
+                    budgetMs = decision.maxWaitMs,
+                    standbyDelayMs = decision.standbyDelayMs,
+                    scheduleLanUpgrade = decision.scheduleLanUpgradeOnConfirm,
+                )
+                activeSession?.let(::scheduleAddressRefresh)
+                if (decision.scheduleLanUpgradeOnConfirm && connectedRouteKind != "lan") {
+                    // Schedule Wi-Fi settle + bounded LAN preflight immediately in parallel instead of
+                    // waiting up to 4.5s for the previous 5G remote socket to reply to ping first.
+                    scheduleLanUpgradeCheck("wifi_topology_entered")
+                }
+                emitConnectionState()
+            }
         }
-        tearDownAfterNetworkChange()
     }
 
-    private fun verifyRouteAfterNetworkChange(current: WebSocket) {
-        routeVerifyTimer?.cancel(false)
-        routeVerifyTimer = null
-        routeVerifySocket = null
+    private fun verifyRouteAfterNetworkChange(
+        current: WebSocket,
+        budgetMs: Long,
+        standbyDelayMs: Long?,
+        scheduleLanUpgrade: Boolean,
+    ) {
+        cancelRouteVerifyAndStandby()
         val routeTag = connectedRouteKind ?: connectedRoute
         recordNetwork("${routeTag}_roam_probe")
-        val now = SystemClock.elapsedRealtime()
+        val now = phoneClock.elapsedRealtime()
         if (!sendPing(current, now)) {
-            tearDownAfterNetworkChange()
+            tearDownAfterNetworkChange("roam_send_failed", immediateReconnect = true)
             return
         }
         routeVerifySocket = current
+        routeVerifyScheduleLanUpgrade = scheduleLanUpgrade
         updateLinkIndicator()
-        val budget = if (socketSession?.routeKind != RouteKind.LAN) ROUTE_VERIFY_TIMEOUT_MS else ForegroundSocketRetention.PING_TIMEOUT_MS
-        routeVerifyTimer = scheduleOnActor(budget) {
-            if (routeVerifySocket !== current || socket !== current || connection != "connected") return@scheduleOnActor
-            routeVerifyTimer = null
-            routeVerifySocket = null
-            if (defaultNetworkBlocked) return@scheduleOnActor
-            recordNetwork("${routeTag}_roam_timeout")
-            tearDownAfterNetworkChange()
+        val standbyGen = ++roamStandbyGeneration
+        if (standbyDelayMs != null) {
+            roamStandbyTimer = scheduleOnActor(standbyDelayMs) {
+                if (roamStandbyGeneration != standbyGen || routeVerifySocket !== current ||
+                    socket !== current || connection != "connected" || defaultNetworkBlocked
+                ) return@scheduleOnActor
+                roamStandbyTimer = null
+                startParallelRoamStandbyProbe(current, standbyGen)
+            }
+        }
+        val verifyStartedAt = now
+        fun scheduleVerifyExpiry(waitMs: Long) {
+            routeVerifyTimer = scheduleOnActor(waitMs.coerceAtLeast(100L)) {
+                if (routeVerifySocket !== current || socket !== current || connection != "connected") return@scheduleOnActor
+                if (defaultNetworkBlocked) {
+                    cancelRouteVerifyAndStandby()
+                    return@scheduleOnActor
+                }
+                val elapsed = (phoneClock.elapsedRealtime() - verifyStartedAt).coerceAtLeast(0L)
+                val isRemote = socketSession?.routeKind != RouteKind.LAN
+                if (isRemote && hasInFlightProtectedWork() &&
+                    elapsed < PhoneRoamingCoordinator.REMOTE_ROAM_INFLIGHT_HARD_CAP_MS
+                ) {
+                    recordNetwork("${routeTag}_roam_inflight_grace")
+                    val remaining = PhoneRoamingCoordinator.REMOTE_ROAM_INFLIGHT_HARD_CAP_MS - elapsed
+                    scheduleVerifyExpiry(minOf(PhoneRoamingCoordinator.REMOTE_ROAM_INFLIGHT_GRACE_MS, remaining))
+                    return@scheduleOnActor
+                }
+                val verifiedStandby = roamStandbyRoute
+                cancelRouteVerifyAndStandby()
+                recordNetwork("${routeTag}_roam_timeout")
+                val latest = runCatching { secureStore.session() }.getOrNull()
+                val revalidated = verifiedStandby?.let {
+                    revalidateStandbyCandidate(latest, it, routeNetworkKey())
+                }
+                if (revalidated != null) {
+                    commitVerifiedRoamStandby(revalidated, "roam_timeout_standby")
+                } else {
+                    tearDownAfterNetworkChange("roam_timeout", immediateReconnect = true)
+                }
+            }
+        }
+        scheduleVerifyExpiry(budgetMs)
+    }
+
+    private fun startParallelRoamStandbyProbe(sourceSocket: WebSocket, standbyGen: Long) {
+        val saved = runCatching { secureStore.session() }.getOrNull() ?: return
+        val generation = pairingGeneration
+        roamingCoordinator.recordStandbyProbeStarted()
+        recordNetwork("remote_roam_standby_start")
+        val stable = saved.copy(identityOrigin = displayedGateway(saved))
+        try {
+            roamStandbyTask = coordPool.submit {
+                val candidate = runCatching {
+                    chooseRoute(stable, avoid = null, remember = false) { route, probe ->
+                        isAuthenticated(route, budget = 2_500L, probe = probe)
+                    }
+                }.getOrNull()
+                submit {
+                    if (roamStandbyGeneration != standbyGen || pairingGeneration != generation ||
+                        routeVerifySocket !== sourceSocket || socket !== sourceSocket || connection != "connected"
+                    ) return@submit
+                    roamStandbyTask = null
+                    if (candidate == null) return@submit
+                    roamStandbyRoute = candidate
+                    if (!hasInFlightProtectedWork()) {
+                        recordNetwork("remote_roam_standby_cutover")
+                        commitVerifiedRoamStandby(candidate, "remote_roam_standby")
+                    }
+                }
+            }
+        } catch (_: RejectedExecutionException) {
+            /* Pool shutting down. */
         }
     }
 
-    private fun tearDownAfterNetworkChange(reason: String = "network_changed") {
-        routeVerifyTimer?.cancel(false)
-        routeVerifyTimer = null
-        routeVerifySocket = null
+    private fun commitVerifiedRoamStandby(verified: GatewaySession, cause: String) {
+        val networkKey = routeNetworkKey()
+        val latest = runCatching { secureStore.session() }.getOrNull()
+        val updated = revalidateStandbyCandidate(latest, verified, networkKey)
+        if (updated == null) {
+            recordNetwork("standby_revalidation_rejected", detail = cause)
+            tearDownAfterNetworkChange(cause, immediateReconnect = true)
+            return
+        }
+        cancelRouteVerifyAndStandby()
+        cancelLanUpgrade()
+        cancelConnectInFlight(IOException("Route switched"))
+        failedRoute = null
+        secureStore.saveSession(updated)
+        routeMemory.remember(networkKey, phoneRouteKey(updated))
+        watchGate.park()
+        reconnectCause = cause
+        stopSocket(cause)
+        var managedSwitch = false
+        if (shouldMaintainSocket() && !defaultNetworkBlocked) {
+            val attempt = attemptBinder.captureAttempt()
+            startSocket(updated, directFallback = true, attempt = attempt)
+            managedSwitch = true
+        }
+        emitConnectionState(state(updated))
+        emitRouteChanged(
+            JSObject()
+                .put("interrupted", true)
+                .put("reason", cause)
+                .put("reselect", !managedSwitch)
+                .put("managedSwitch", managedSwitch)
+                .put("connectionVersion", connectionVersion),
+        )
+    }
+
+    private fun tearDownAfterNetworkChange(reason: String = "network_changed", immediateReconnect: Boolean = false) {
+        cancelRouteVerifyAndStandby()
+        cancelLanUpgrade()
         reconnectCause = reason
         // A probe on the old network must not hold up the new VPN or commit a stale route.
         cancelConnectInFlight(IOException("Network changed"))
         failedRoute = null
         lanEligibleAt = Long.MAX_VALUE
+        if (socket != null) watchGate.park()
         stopSocket(reason)
         reconnectCoordinator.setBackgroundActive(backgroundActive())
         val netDecision = reconnectCoordinator.onNetworkChanged()
         backgroundRetry?.cancel(false)
         backgroundRetry = null
-        if (netDecision is PhoneReconnectDecision.RetryAfter) {
+        var managedReconnectStarted = false
+        if (immediateReconnect && shouldMaintainSocket() && !defaultNetworkBlocked && backgroundSecurityError == null) {
+            if (uiForeground) {
+                managedReconnectStarted = true
+                connectGatewayWithAttemptAsync(force = false) { _, error, attempt ->
+                    if (error != null) handleBackgroundConnectError(error, attempt)
+                    if (socket == null) emitConnectionState()
+                }
+            } else if (netDecision is PhoneReconnectDecision.RetryAfter) {
+                scheduleBackgroundConnect(netDecision.delayMs)
+            }
+        } else if (netDecision is PhoneReconnectDecision.RetryAfter) {
             scheduleBackgroundConnect(netDecision.delayMs)
         }
         runningReads.forEach(Call::cancel)
         emitConnectionState()
-        emitRouteChanged(JSObject().put("interrupted", true))
+        emitRouteChanged(
+            JSObject()
+                .put("interrupted", true)
+                .put("reason", reason)
+                .put("reselect", !managedReconnectStarted)
+                .put("managedSwitch", managedReconnectStarted)
+                .put("connectionVersion", connectionVersion),
+        )
     }
 
     private fun routeName(session: GatewaySession): String = phoneRouteDisplayName(session)
@@ -672,6 +875,14 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
             JSObject().put("counts", counts).put("events", linkHistory())
                 .put("readFailures", failureHistory()).put("historyTimings", timings)
                 .put("mediaTransfers", mediaTransferRecorder.toJsonArray())
+                .put(
+                    "roaming",
+                    roamingCoordinator.diagnosticsJson(
+                        networkKey = routeNetworkKey(),
+                        vpnActive = isVpnTransportActive(),
+                        connectedRouteKind = connectedRouteKind,
+                    ),
+                )
         }
         call.resolve(reply)
     }
@@ -746,6 +957,7 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
                     }
                     backgroundSecurityError = null
                     reconnectCoordinator.resetForNewPairing()
+                    roamingCoordinator.resetForPairingChange()
                     watchGate.resetPairing()
                     recoveryCoalescer.reset()
                     cancelConnectInFlight()
@@ -1000,6 +1212,7 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
 
     private fun reselectForNewPolicy() {
         pairingGeneration++
+        roamingCoordinator.onManualReconnect()
         recoveryCoalescer.reset()
         routeMemory.clear()
         checkedRoutesAt = null
@@ -1029,7 +1242,7 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
                 ?: throw GatewayError("SESSION_EXPIRED", "会话已失效，请重新扫码配对。")
             requireSecurePhoneSession(session)
             if (!session.allowsRoute(RouteKind.LAN)) throw GatewayError("ROUTE_DISABLED", "当前设置不允许局域网连接。")
-            if (session.routeMode == PhoneRouteMode.LAN_ONLY && routeNetworkKey() == CELLULAR_NETWORK_KEY) {
+            if (routeNetworkKey() == CELLULAR_NETWORK_KEY) {
                 throw GatewayError("OFFLINE", "请先连接电脑所在的局域网。")
             }
         } catch (error: Throwable) {
@@ -1201,22 +1414,29 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
         // Start fresh. An idle pooled HTTPS connection may have expired while parked.
         phoneNetwork.evictPools()
         if (force) {
+            roamingCoordinator.onManualReconnect()
             checkedRoutesAt = null
             discoveredLanCache = null
         }
         val networkKey = routeNetworkKey()
         val cellular = networkKey == CELLULAR_NETWORK_KEY
+        val vpnActive = isVpnTransportActive()
         if ((!force || cellular) && (failedRoute == null || (force && cellular)) &&
             phoneClock.currentTimeMillis() - stable.issuedAt < TimeUnit.DAYS.toMillis(1)) {
             val preferred = routeMemory.remembered(networkKey)
             val ordered = orderPhoneRoutes(
                 phoneCandidates(stable), preferred, stable.lanRoute, failedRoute,
                 onCellular = cellular,
+                vpnActive = vpnActive,
             ) { sameSubnet(gatewayHost(it)) }
-            // A paired WebSocket authenticates the same cookie and certificate. On mobile
-            // data avoid opening two extra TLS connections just to preflight that socket.
-            val direct = directRememberedRoute(ordered, networkKey, preferred) { sameSubnet(gatewayHost(it)) }
-                ?: if (cellular) directRemoteRoute(ordered) else null
+            // Only bypass route racing when doing so cannot starve a backup route behind
+            // an un-VPN'd Tailscale blackhole or stale cellular memory.
+            val direct = selectDirectRouteShortcut(
+                ordered = ordered,
+                networkKey = networkKey,
+                remembered = preferred,
+                vpnActive = vpnActive,
+            ) { sameSubnet(gatewayHost(it)) }
             if (direct != null) {
                 recordNetwork("route_direct " + routeName(direct), detail = probeKind(direct))
                 if (direct != saved) secureStore.saveSession(direct)
@@ -1344,6 +1564,7 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
         networkKey: String,
         fingerprint: String,
         avoid: GatewaySession?,
+        timeoutMs: Long = 2_200L,
     ): List<String> {
         val avoidedLan = avoid?.lanRoute
         discoveredLanCache?.takeIf { (key, urls) ->
@@ -1360,7 +1581,7 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
             }?.let { return@synchronized it.second }
             val generationBefore = pairingGeneration
             val startedAt = SystemClock.elapsedRealtime()
-            val discovered = lanDiscovery.discoverMatchingUrls(fingerprint, 2_200L)
+            val discovered = lanDiscovery.discoverMatchingUrls(fingerprint, timeoutMs.coerceIn(300L, 2_200L))
                 .mapNotNull { it.toHttpUrlOrNull()?.toString() }
                 .filter { sameSubnet(gatewayHost(it)) }
                 .distinct()
@@ -1381,6 +1602,7 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
     ): GatewaySession? {
         val networkKey = routeNetworkKey()
         val local = networkKey != CELLULAR_NETWORK_KEY
+        val vpnActive = isVpnTransportActive()
         // One topology snapshot for the entire selection. Old leases only
         // influence priority; actual availability is verified by pinned TLS.
         val nearby = if (local) (session.lanUrls + listOfNotNull(session.lanRoute))
@@ -1389,7 +1611,13 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
         val ordered = orderPhoneRoutes(
             phoneCandidates(session), preferred, session.lanRoute, avoid,
             onCellular = !local,
+            vpnActive = vpnActive,
         ) { it in nearby }
+        val runnable = filterProbingCandidatesForNetwork(ordered, networkKey)
+        if (runnable.isEmpty() && !local && ordered.any { it.routeKind == RouteKind.LAN }) {
+            recordNetwork("route_skip_lan_on_cellular")
+            throw IOException("Local network unavailable on cellular")
+        }
         val discovery: (() -> List<GatewaySession>)? = if (local && session.allowsRoute(RouteKind.LAN) && session.fingerprint != null) {
             {
                 val urls = discoverLanUrlsForNetwork(networkKey, session.fingerprint, avoid)
@@ -1397,15 +1625,18 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
                 urls.filterNot { it in nearby }.map { session.copy(lanRoute = it, relayRoute = null, lanUrls = refreshed) }
             }
         } else null
-        val first = ordered.firstOrNull()
+        val first = runnable.firstOrNull()
+        val allowRemoteOnLanPin = session.routeMode != PhoneRouteMode.LAN_ONLY &&
+            runnable.any { it.routeKind != RouteKind.LAN }
         recordNetwork("route_select " + (first?.let(::routeName) ?: "unknown"), detail = first?.let(::probeKind))
         val route = try {
-            selectPairedRoute(
-                ordered,
-                probePool,
-                { it.routeKind == RouteKind.LAN && it.lanRoute in nearby },
-                discovery,
-                check,
+            selectVerifiedPairedRoute(
+                ordered = runnable,
+                executor = probePool,
+                nearby = { it.routeKind == RouteKind.LAN && it.lanRoute in nearby },
+                discover = discovery,
+                allowRemoteFallbackOnLanPinMismatch = allowRemoteOnLanPin,
+                check = check,
                 observe = { candidate, accepted, error, elapsed ->
                     val name = routeName(candidate)
                     if (accepted == true) recordNetwork("probe_ok $name", elapsed, probeKind(candidate))
@@ -1414,6 +1645,10 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
                         elapsed,
                         probeKind(candidate),
                     )
+                },
+                onForeignLanPinMismatch = { badCandidate, _ ->
+                    recordNetwork("lan_foreign_host_pin_skipped", detail = badCandidate.lanRoute)
+                    submit { roamingCoordinator.recordForeignLanPinObserved(networkKey) }
                 },
             )
         } catch (error: IOException) {
@@ -1514,10 +1749,16 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
         return null
     }
 
-    private fun fetchAddresses(session: GatewaySession): AddressRefreshResult {
+    private fun fetchAddresses(
+        session: GatewaySession,
+        budgetMs: Long? = null,
+        probe: PhoneRouteProbe? = null,
+    ): AddressRefreshResult {
         return try {
-            phoneNetwork.forRoute(session, probe = true).newCall(gatewayRequest(session, "api/app/routes").build())
-                .execute().use { parseAddressRefresh(session, it) }
+            val transport = phoneNetwork.forRoute(session, probe = true, budgetMs = budgetMs)
+            val request = gatewayRequest(session, "api/app/routes").build()
+            val call = probe?.newCall(transport, request) ?: transport.newCall(request)
+            call.execute().use { parseAddressRefresh(session, it) }
         } catch (_: IOException) {
             AddressRefreshResult(session, null, succeeded = false)
         } catch (_: IllegalArgumentException) {
@@ -1588,15 +1829,22 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
                         relayRoute = refreshed.relayRoute,
                     )
                     if (updated != saved) {
+                        val lanChanged = updated.lanUrls != saved.lanUrls
                         secureStore.saveSession(updated)
                         if (saved.needsPolicyReconnect(updated)) {
                             reselectForNewPolicy()
                             return@submit
                         }
                         if (socketSession?.cookie == saved.cookie) socketSession = updated
+                        if (lanChanged) {
+                            roamingCoordinator.onNewLanAddressesAvailable(routeNetworkKey())
+                        }
                         changed = true
                     }
                     if (changed) emitConnectionState()
+                    if (socket != null && connection == "connected" && connectedRouteKind != "lan") {
+                        scheduleLanUpgradeCheck("routes_refreshed")
+                    }
                 }
             }
         })
@@ -1652,6 +1900,14 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
         onFailure: (Throwable) -> Unit,
     ) {
         val generation = pairingGeneration
+        val writeTracked = !readOnly
+        val writeFinished = AtomicBoolean(false)
+        if (writeTracked) activeHttpWrites.incrementAndGet()
+        fun releaseWrite() {
+            if (writeTracked && writeFinished.compareAndSet(false, true)) {
+                activeHttpWrites.decrementAndGet()
+            }
+        }
         fun attemptAsync(route: GatewaySession, retry: Boolean, ok: (T) -> Unit, fail: (Throwable) -> Unit) {
             val httpRequest = try { requestBuilder(route) } catch (error: Throwable) {
                 if (error is IOException && !readOnly) phoneNetwork.evictPools()
@@ -1696,20 +1952,31 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
                 fail = fail,
             )
         }
-        recoverPhoneRequestAsync(
-            readOnly = readOnly,
-            scheduler = scheduler,
-            pairingStillCurrent = { generation == pairingGeneration },
-            initialAttempt = { ok, fail -> attemptAsync(session, retry = false, ok = ok, fail = fail) },
-            recoverRoute = {
-                if (cancelled()) CompletableFuture.completedFuture<GatewaySession?>(null)
-                else requestRouteRecovery(session, generation)
-            },
-            retryAttempt = { route, ok, fail -> attemptAsync(route, retry = true, ok = ok, fail = fail) },
-            onResult = onSuccess,
-            onFailure = onFailure,
-            timeoutMs = ASYNC_RECOVERY_TIMEOUT_MS,
-        )
+        try {
+            recoverPhoneRequestAsync(
+                readOnly = readOnly,
+                scheduler = scheduler,
+                pairingStillCurrent = { generation == pairingGeneration },
+                initialAttempt = { ok, fail -> attemptAsync(session, retry = false, ok = ok, fail = fail) },
+                recoverRoute = {
+                    if (cancelled()) CompletableFuture.completedFuture<GatewaySession?>(null)
+                    else requestRouteRecovery(session, generation)
+                },
+                retryAttempt = { route, ok, fail -> attemptAsync(route, retry = true, ok = ok, fail = fail) },
+                onResult = { value ->
+                    releaseWrite()
+                    onSuccess(value)
+                },
+                onFailure = { error ->
+                    releaseWrite()
+                    onFailure(error)
+                },
+                timeoutMs = ASYNC_RECOVERY_TIMEOUT_MS,
+            )
+        } catch (error: Throwable) {
+            releaseWrite()
+            throw error
+        }
     }
 
     // --- Provider & Codex Async HTTP APIs ---
@@ -2498,10 +2765,12 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
         }
         heartbeat.reply()
         if (routeVerifySocket === current) {
-            routeVerifyTimer?.cancel(false)
-            routeVerifyTimer = null
-            routeVerifySocket = null
+            val shouldCheckLan = routeVerifyScheduleLanUpgrade
+            cancelRouteVerifyAndStandby()
             recordNetwork("${connectedRoute}_roam_ok")
+            if (shouldCheckLan && connectedRouteKind != "lan") {
+                scheduleLanUpgradeCheck("remote_roam_confirmed")
+            }
         }
         val check = resumeCheck
         if (check == null || check.socket !== current) {
@@ -2649,17 +2918,265 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
         if (checkedRoutesAt == null || now - checkedRoutesAt!! >= 60_000L) {
             checkedRoutesAt = now
             scheduleAddressRefresh(activeSession)
-        } else if (uiForeground && connectedRouteKind != "lan" && now >= lanEligibleAt && activeSession.allowsRoute(RouteKind.LAN)) {
+        } else if (connectedRouteKind != "lan" && now >= lanEligibleAt && activeSession.allowsRoute(RouteKind.LAN)) {
             refreshNearbyRoutes(activeSession, now)
         }
     }
 
-    // Refresh the verified candidate list, but never cancel a working
-    // socket just to change routes. The next connect prefers nearby LAN.
+    // Refresh candidate addresses and run controlled background LAN upgrade preflight when policy allows.
     private fun refreshNearbyRoutes(session: GatewaySession, now: Long) {
         if (localLinks(lanOnly = true).isEmpty()) return
         lanEligibleAt = now + TimeUnit.MINUTES.toMillis(1)
         scheduleAddressRefresh(session)
+        scheduleLanUpgradeCheck("periodic_lan_check")
+    }
+
+    private fun scheduleLanUpgradeCheck(trigger: String) {
+        val current = socket ?: return
+        val rawSocketSession = socketSession ?: return
+        if (connection != "connected" || !socketOpened || !shouldMaintainSocket()) return
+        val activeSession = runCatching { secureStore.session() }.getOrNull()
+            ?.takeIf { it.cookie == rawSocketSession.cookie }
+            ?: rawSocketSession
+        val networkKey = routeNetworkKey()
+        val plan = roamingCoordinator.planLanUpgrade(
+            session = activeSession,
+            connectedRouteKind = rawSocketSession.routeKind,
+            networkKey = networkKey,
+            pairingGeneration = pairingGeneration,
+            defaultNetworkBlocked = defaultNetworkBlocked,
+            hasSecurityBlock = backgroundSecurityError != null,
+            hasInFlightProtectedWork = hasInFlightProtectedWork(),
+        )
+        when (plan) {
+            is LanUpgradePlan.Skip -> Unit
+            is LanUpgradePlan.Delay -> {
+                if (plan.reason == "inflight_write") recordNetwork("lan_upgrade_deferred_inflight_write")
+                if (plan.reason == "flap_backoff") recordNetwork("lan_upgrade_flap_backoff")
+                lanUpgradeTimer?.cancel(false)
+                lanUpgradeTimer = scheduleOnActor(plan.delayMs.coerceAtLeast(100L)) {
+                    lanUpgradeTimer = null
+                    scheduleLanUpgradeCheck("delayed_${plan.reason}")
+                }
+            }
+            is LanUpgradePlan.ProbeNow -> {
+                lanUpgradeTimer?.cancel(false)
+                lanUpgradeTimer = null
+                recordNetwork("lan_upgrade_probe_start", detail = trigger)
+                runControlledLanUpgradePreflight(plan.token, activeSession, current)
+            }
+        }
+    }
+
+    private fun runControlledLanUpgradePreflight(
+        token: UpgradeProbeToken,
+        sourceSession: GatewaySession,
+        sourceSocket: WebSocket,
+    ) {
+        val probe = PhoneRouteProbe { /* Opportunistic upgrade never aborts primary pairing with pin error. */ }
+        lanUpgradeSlot.register(probe, token.upgradeGeneration)
+        try {
+            val submitted = coordPool.submit {
+                val outcome = try {
+                    executeLanUpgradePreflightBlocking(token, sourceSession, probe)
+                } catch (_: Throwable) {
+                    LanUpgradeProbeOutcome.Unreachable("exception")
+                }
+                submit {
+                    lanUpgradeSlot.releaseIfOwned(probe, token.upgradeGeneration)
+                    val latest = runCatching { secureStore.session() }.getOrNull()
+                    val currentNetKey = routeNetworkKey()
+                    val decision = roamingCoordinator.evaluateLanUpgradeOutcome(
+                        token = token,
+                        outcome = outcome,
+                        currentPairingGeneration = pairingGeneration,
+                        currentNetworkKey = currentNetKey,
+                        currentSession = latest,
+                        connectedRouteKind = socketSession?.routeKind,
+                        sameSourceSocket = socket === sourceSocket && connection == "connected",
+                        hasInFlightProtectedWork = hasInFlightProtectedWork(),
+                    )
+                    when (decision) {
+                        is LanUpgradeCommitDecision.IgnoreStale -> {
+                            when (outcome) {
+                                is LanUpgradeProbeOutcome.PinMismatchSkipped -> recordNetwork("lan_upgrade_skip_pin_mismatch")
+                                is LanUpgradeProbeOutcome.AuthRejected,
+                                is LanUpgradeProbeOutcome.Unreachable,
+                                -> recordNetwork("lan_upgrade_probe_fail", detail = decision.reason)
+                                else -> recordNetwork("lan_upgrade_stale_ignored", detail = decision.reason)
+                            }
+                            val active = socketSession
+                            if (shouldRescheduleLanUpgradeAfterIgnoreStale(
+                                    socketConnected = socket != null && connection == "connected",
+                                    socketOpened = socketOpened,
+                                    shouldMaintainSocket = shouldMaintainSocket(),
+                                    defaultNetworkBlocked = defaultNetworkBlocked,
+                                    hasSecurityBlock = backgroundSecurityError != null,
+                                    connectedRouteKind = active?.routeKind,
+                                    activeSocketCookie = active?.cookie,
+                                    latestSession = latest ?: active,
+                                    currentNetworkKey = currentNetKey,
+                                    hasScheduledTimer = lanUpgradeTimer != null,
+                                    upgradeInFlight = roamingCoordinator.upgradeInFlight,
+                                )
+                            ) {
+                                scheduleLanUpgradeCheck("retry_after_${decision.reason}")
+                            }
+                        }
+                        is LanUpgradeCommitDecision.DeferInFlight -> {
+                            recordNetwork("lan_upgrade_deferred_inflight_write")
+                            lanUpgradeTimer?.cancel(false)
+                            lanUpgradeTimer = scheduleOnActor(decision.delayMs) {
+                                lanUpgradeTimer = null
+                                scheduleLanUpgradeCheck("post_inflight_write")
+                            }
+                        }
+                        is LanUpgradeCommitDecision.CommitSwitch -> {
+                            recordNetwork("lan_upgrade_probe_ok")
+                            commitLanUpgradeSwitch(decision.target, token.networkKey)
+                        }
+                    }
+                }
+            }
+            lanUpgradeSlot.attachTaskIfOwned(probe, token.upgradeGeneration, submitted)
+        } catch (_: RejectedExecutionException) {
+            lanUpgradeSlot.releaseIfOwned(probe, token.upgradeGeneration)
+            roamingCoordinator.invalidateUpgrade()
+        }
+    }
+
+    private fun executeLanUpgradePreflightBlocking(
+        token: UpgradeProbeToken,
+        sourceSession: GatewaySession,
+        probe: PhoneRouteProbe,
+    ): LanUpgradeProbeOutcome {
+        val deadlineElapsed = phoneClock.elapsedRealtime() + PhoneRoamingCoordinator.LAN_UPGRADE_TOTAL_BUDGET_MS
+        fun remainingBudgetMs(): Long = deadlineElapsed - phoneClock.elapsedRealtime()
+        fun isAborted(): Boolean =
+            probe.isCancelled() ||
+                Thread.currentThread().isInterrupted ||
+                pairingGeneration != token.pairingGeneration ||
+                roamingCoordinator.upgradeGeneration != token.upgradeGeneration ||
+                routeNetworkKey() != token.networkKey
+
+        if (isAborted()) return LanUpgradeProbeOutcome.Cancelled
+        var working = sourceSession.copy(identityOrigin = displayedGateway(sourceSession))
+        val initialCandidates = lanUpgradeCandidateUrls(working) { sameSubnet(gatewayHost(it)) }
+        val routesStale = checkedRoutesAt == null || (phoneClock.elapsedRealtime() - checkedRoutesAt!!) >= 5_000L
+        if (initialCandidates.sameSubnetUrls.isEmpty() && routesStale) {
+            val refreshBudget = minOf(PhoneRoamingCoordinator.LAN_UPGRADE_ROUTE_REFRESH_BUDGET_MS, remainingBudgetMs())
+            if (refreshBudget > 250L && !isAborted()) {
+                val refreshed = fetchAddresses(working, budgetMs = refreshBudget, probe = probe)
+                if (refreshed.succeeded && refreshed.needsLanPairing != true &&
+                    refreshed.session.allowsRoute(RouteKind.LAN)
+                ) {
+                    working = working.copy(
+                        lanUrls = refreshed.session.lanUrls,
+                        routePolicy = refreshed.session.routePolicy,
+                    )
+                }
+            }
+        }
+        if (isAborted()) return LanUpgradeProbeOutcome.Cancelled
+        runCatching { secureStore.session() }.getOrNull()?.takeIf { it.cookie == working.cookie }?.let { latest ->
+            working = working.copy(
+                lanUrls = (latest.lanUrls + working.lanUrls).distinct().take(12),
+                routeMode = latest.routeMode,
+                routePolicy = latest.routePolicy ?: working.routePolicy,
+            )
+        }
+        if (!isLanUpgradeDesired(working, working.routeKind, token.networkKey)) {
+            return LanUpgradeProbeOutcome.Cancelled
+        }
+        val candidates = lanUpgradeCandidateUrls(working) { sameSubnet(gatewayHost(it)) }
+
+        var sawPinMismatch = false
+        var sawAuthRejected = false
+        var attempts = 0
+        val triedUrls = LinkedHashSet<String>()
+        fun probeUrl(url: String, requestedBudgetMs: Long): GatewaySession? {
+            if (isAborted() || attempts >= PhoneRoamingCoordinator.LAN_UPGRADE_MAX_CANDIDATES) return null
+            if (!triedUrls.add(url)) return null
+            val remaining = remainingBudgetMs()
+            if (remaining <= 150L) return null
+            attempts++
+            val budgetMs = minOf(requestedBudgetMs, remaining)
+            val candidate = working.copy(
+                lanRoute = url,
+                relayRoute = null,
+                lanUrls = (listOf(url) + working.lanUrls).distinct().take(12),
+            )
+            return try {
+                val ok = isAuthenticated(candidate, budget = budgetMs, probe = probe)
+                if (ok) candidate else {
+                    sawAuthRejected = true
+                    null
+                }
+            } catch (error: Throwable) {
+                if (phonePinMismatch(error)) sawPinMismatch = true
+                null
+            }
+        }
+
+        for (url in candidates.sameSubnetUrls) {
+            if (isAborted() || attempts >= PhoneRoamingCoordinator.LAN_UPGRADE_MAX_CANDIDATES || remainingBudgetMs() <= 150L) break
+            probeUrl(url, PhoneRoamingCoordinator.LAN_UPGRADE_PROBE_BUDGET_MS)?.let {
+                return LanUpgradeProbeOutcome.Authenticated(it)
+            }
+        }
+        val fp = working.fingerprint
+        if (fp != null && !isAborted() &&
+            attempts < PhoneRoamingCoordinator.LAN_UPGRADE_MAX_CANDIDATES &&
+            remainingBudgetMs() > 350L
+        ) {
+            val mdnsTimeout = minOf(1_500L, remainingBudgetMs() - 150L)
+            val discovered = discoverLanUrlsForNetwork(token.networkKey, fp, avoid = null, timeoutMs = mdnsTimeout)
+                .filterNot { it in triedUrls }
+            for (url in discovered) {
+                if (isAborted() || attempts >= PhoneRoamingCoordinator.LAN_UPGRADE_MAX_CANDIDATES || remainingBudgetMs() <= 150L) break
+                probeUrl(url, PhoneRoamingCoordinator.LAN_UPGRADE_PROBE_BUDGET_MS)?.let {
+                    return LanUpgradeProbeOutcome.Authenticated(it)
+                }
+            }
+        }
+        for (url in candidates.routedFallbackUrls) {
+            if (isAborted() || attempts >= PhoneRoamingCoordinator.LAN_UPGRADE_MAX_CANDIDATES || remainingBudgetMs() <= 150L) break
+            probeUrl(url, PhoneRoamingCoordinator.LAN_UPGRADE_ROUTED_BUDGET_MS)?.let {
+                return LanUpgradeProbeOutcome.Authenticated(it)
+            }
+        }
+        return when {
+            isAborted() -> LanUpgradeProbeOutcome.Cancelled
+            sawPinMismatch -> LanUpgradeProbeOutcome.PinMismatchSkipped
+            sawAuthRejected -> LanUpgradeProbeOutcome.AuthRejected("auth_rejected")
+            else -> LanUpgradeProbeOutcome.Unreachable("unreachable")
+        }
+    }
+
+    private fun commitLanUpgradeSwitch(verifiedLan: GatewaySession, networkKey: String) {
+        val latest = runCatching { secureStore.session() }.getOrNull() ?: return
+        val upgraded = revalidateStandbyCandidate(latest, verifiedLan, networkKey) ?: return
+        secureStore.saveSession(upgraded)
+        routeMemory.remember(networkKey, phoneRouteKey(upgraded))
+        watchGate.park()
+        reconnectCause = "lan_upgrade"
+        recordNetwork("lan_upgrade_switch")
+        stopSocket("lan_upgrade")
+        var managedSwitch = false
+        if (shouldMaintainSocket() && !defaultNetworkBlocked) {
+            val attempt = attemptBinder.captureAttempt()
+            startSocket(upgraded, directFallback = true, attempt = attempt)
+            managedSwitch = true
+        }
+        emitConnectionState(state(upgraded))
+        emitRouteChanged(
+            JSObject()
+                .put("interrupted", false)
+                .put("reason", "lan_upgrade")
+                .put("reselect", !managedSwitch)
+                .put("managedSwitch", managedSwitch)
+                .put("connectionVersion", connectionVersion),
+        )
     }
 
     // --- Single WebSocket Ownership ---
@@ -2716,6 +3233,9 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
                         emitConnectionState()
                         if (checkedRoutesAt == null || now - checkedRoutesAt!! >= 45_000L) {
                             scheduleAddressRefresh(session)
+                        }
+                        if (routeKind != "lan" && routeNetworkKey() != CELLULAR_NETWORK_KEY) {
+                            scheduleLanUpgradeCheck("connected_remote_on_wifi")
                         }
                     }
                 }
@@ -2851,6 +3371,9 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
             if (fallbackDirect || markFailed) {
                 failedRoute = session
             }
+            if (roamingCoordinator.onSocketDisconnected(session.routeKind, routeNetworkKey(), reason)) {
+                recordNetwork("lan_upgrade_flap_backoff")
+            }
             stopSocket(reason)
             if (reason == "device_paused") reportAccessRefusal("paused")
             if (decision is PhoneReconnectDecision.ClearUnauthorizedSession) {
@@ -2889,7 +3412,14 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
             }
             emitConnectionState()
             if (reason == "frame_too_large") {
-                emitRouteChanged(JSObject().put("interrupted", true).put("reason", "FRAME_TOO_LARGE"))
+                emitRouteChanged(
+                    JSObject()
+                        .put("interrupted", true)
+                        .put("reason", "FRAME_TOO_LARGE")
+                        .put("reselect", true)
+                        .put("managedSwitch", false)
+                        .put("connectionVersion", connectionVersion),
+                )
             }
         }
     }
@@ -2904,9 +3434,8 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
         deactivateBackgroundWatcher()
         notificationLookup.clear()
         cancelResume()
-        routeVerifyTimer?.cancel(false)
-        routeVerifyTimer = null
-        routeVerifySocket = null
+        cancelRouteVerifyAndStandby()
+        if (reason != "lan_upgrade") cancelLanUpgrade()
         cancelProbeTimer()
         heartbeat.reset()
         socket?.cancel()
@@ -3209,6 +3738,7 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
         stopSocket()
         pairingGeneration++
         reconnectCoordinator.resetForNewPairing()
+        roamingCoordinator.resetForPairingChange()
         routeMemory.clear()
         secureStore.clearSession(forgetPairing)
         synchronized(diagnosticsLock) { diagnostics.edit().clear().apply() }

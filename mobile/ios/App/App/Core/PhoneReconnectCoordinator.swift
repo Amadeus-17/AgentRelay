@@ -603,6 +603,7 @@ final class ForegroundSocketRetention {
 
 /// `sync.ready` has no request id. Pair acknowledgements with sends in wire order.
 final class SyncWatchGate {
+    static let defaultReceiptGuardMs: Int64 = 30_000
     static let antigravityOperationChanged = "provider/antigravity/operation/changed"
     static let antigravityControlOperationChanged = "provider/antigravity/control/operation/changed"
     static let claudeOperationChanged = "provider/claude/operation/changed"
@@ -614,9 +615,10 @@ final class SyncWatchGate {
     ]
 
     private let lock = NSLock()
+    private let clock: () -> Int64
     private var backgroundRequests: [Bool] = []
     private var pendingReceiptsOrder: [String] = []
-    private var pendingReceiptsSet = Set<String>()
+    private var pendingReceiptsTimestamps: [String: Int64] = [:]
     private var unsolicitedSyncReady: Int = 0
     private var _needsForegroundSync: Bool = false
 
@@ -626,7 +628,9 @@ final class SyncWatchGate {
         return _needsForegroundSync
     }
 
-    init() {}
+    init(clock: @escaping () -> Int64 = { SystemPhoneClock.shared.elapsedRealtime() }) {
+        self.clock = clock
+    }
 
     func park() {
         lock.lock()
@@ -707,14 +711,17 @@ final class SyncWatchGate {
         default:
             return
         }
+        let now = clock()
         lock.lock()
         defer { lock.unlock() }
-        if pendingReceiptsSet.insert(key).inserted {
-            pendingReceiptsOrder.append(key)
+        if let existingIdx = pendingReceiptsOrder.firstIndex(of: key) {
+            pendingReceiptsOrder.remove(at: existingIdx)
         }
+        pendingReceiptsOrder.append(key)
+        pendingReceiptsTimestamps[key] = now
         while pendingReceiptsOrder.count > 1024 {
             let oldest = pendingReceiptsOrder.removeFirst()
-            pendingReceiptsSet.remove(oldest)
+            pendingReceiptsTimestamps.removeValue(forKey: oldest)
         }
     }
 
@@ -726,7 +733,7 @@ final class SyncWatchGate {
         case "rpc.result", "rpc.error":
             let id = frame["id"].map { "\($0)" } ?? ""
             let key = "rpc:\(id)"
-            if pendingReceiptsSet.remove(key) != nil {
+            if pendingReceiptsTimestamps.removeValue(forKey: key) != nil {
                 if let idx = pendingReceiptsOrder.firstIndex(of: key) {
                     pendingReceiptsOrder.remove(at: idx)
                 }
@@ -736,7 +743,7 @@ final class SyncWatchGate {
         case "server.request.resolved", "server.request.failed":
             let reqId = frame["requestId"].map { "\($0)" } ?? ""
             let key = "approval:\(reqId)"
-            if pendingReceiptsSet.remove(key) != nil {
+            if pendingReceiptsTimestamps.removeValue(forKey: key) != nil {
                 if let idx = pendingReceiptsOrder.firstIndex(of: key) {
                     pendingReceiptsOrder.remove(at: idx)
                 }
@@ -751,13 +758,26 @@ final class SyncWatchGate {
         }
     }
 
+    /// Returns whether any outgoing RPC or approval response is still awaiting its gateway receipt
+    /// within `maxAgeMs`. Intentionally non-destructive so late receipts arriving after `maxAgeMs`
+    /// remain recognized by `consumeReceipt(frame:)` while parked instead of being dropped.
+    func hasPendingReceipts(
+        nowMs: Int64? = nil,
+        maxAgeMs: Int64 = SyncWatchGate.defaultReceiptGuardMs
+    ) -> Bool {
+        let now = nowMs ?? clock()
+        lock.lock()
+        defer { lock.unlock() }
+        return pendingReceiptsTimestamps.values.contains { now - $0 <= maxAgeMs }
+    }
+
     /// Discard acknowledgements for a closed transport but retain the missed-journal requirement.
     func clear() {
         lock.lock()
         defer { lock.unlock() }
         backgroundRequests.removeAll()
         pendingReceiptsOrder.removeAll()
-        pendingReceiptsSet.removeAll()
+        pendingReceiptsTimestamps.removeAll()
         unsolicitedSyncReady = 0
     }
 
@@ -766,7 +786,7 @@ final class SyncWatchGate {
         defer { lock.unlock() }
         backgroundRequests.removeAll()
         pendingReceiptsOrder.removeAll()
-        pendingReceiptsSet.removeAll()
+        pendingReceiptsTimestamps.removeAll()
         unsolicitedSyncReady = 0
         _needsForegroundSync = false
     }

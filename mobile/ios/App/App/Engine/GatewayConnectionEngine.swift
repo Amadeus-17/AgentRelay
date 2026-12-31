@@ -6,7 +6,7 @@ import os.log
 
 // MARK: - Constants & Foreground Bridge Protocol
 
-public let AGENTRELAY_IOS_USER_AGENT = "AgentRelay-iOS/0.8.3"
+public let AGENTRELAY_IOS_USER_AGENT = "AgentRelay-iOS/0.8.4"
 public let MAX_PHONE_INBOUND_FRAME = 4 * 1024 * 1024
 public let MAX_CHAT_FRAME_CHARS = 65_536
 public let MAX_CLAUDE_TEXT_CHARS = 98_304
@@ -329,6 +329,7 @@ public final class GatewayConnectionEngine {
     private let routeMemory = PhoneRouteMemory()
     private let lanDiscovery = LanDiscovery()
     private let reconnectCoordinator = PhoneReconnectCoordinator()
+    private let roamingCoordinator = PhoneRoamingCoordinator()
     private lazy var attemptBinder = PhoneAttemptBinder(coordinator: reconnectCoordinator)
     private let heartbeat = LinkHeartbeat()
     private let retention = ForegroundSocketRetention()
@@ -345,6 +346,9 @@ public final class GatewayConnectionEngine {
                     self.reportAccessRefusalLocked(notice)
                 }
             }
+        },
+        localNetworkAvailable: {
+            currentPhoneRouteNetworkKey() != CELLULAR_NETWORK_KEY
         }
     )
 
@@ -367,6 +371,28 @@ public final class GatewayConnectionEngine {
     private var _currentPathUsesWifi = false
     private var _currentPathUsesCellular = false
     private var _currentPathSatisfied = true
+    private var _activeHttpWrites: Int = 0
+    private var _activeUpgradeGeneration: Int64 = 0
+
+    private func incrementActiveHttpWrites() {
+        stateLock.locked { _activeHttpWrites += 1 }
+    }
+
+    private func decrementActiveHttpWrites() {
+        stateLock.locked { _activeHttpWrites = max(0, _activeHttpWrites - 1) }
+    }
+
+    private func activeHttpWriteCount() -> Int {
+        stateLock.locked { _activeHttpWrites }
+    }
+
+    private func publishUpgradeGeneration(_ generation: Int64) {
+        stateLock.locked { _activeUpgradeGeneration = generation }
+    }
+
+    private func activeUpgradeGenerationSnapshot() -> Int64 {
+        stateLock.locked { _activeUpgradeGeneration }
+    }
 
     private var uiForeground: Bool {
         get { stateLock.locked { _uiForeground } }
@@ -423,6 +449,13 @@ public final class GatewayConnectionEngine {
     private var networkDebounceWorkItem: DispatchWorkItem?
     private var routeVerifyWorkItem: DispatchWorkItem?
     private weak var routeVerifySocket: ActiveWebSocket?
+    private var routeVerifyScheduleLanUpgrade = false
+    private var roamStandbyWorkItem: DispatchWorkItem?
+    private var roamStandbyCancelled: (() -> Void)?
+    private var roamStandbyRoute: GatewaySession?
+    private var roamStandbyGeneration: Int64 = 0
+    private var lanUpgradeWorkItem: DispatchWorkItem?
+    private let lanUpgradeSlot = LanUpgradeProbeSlot()
     private var probeWorkItem: DispatchWorkItem?
     private var probeGeneration: Int64 = 0
     private var backgroundSinceMs: Int64?
@@ -524,6 +557,9 @@ public final class GatewayConnectionEngine {
                     self.heartbeat.probed(now: now)
                 }
             }
+            if self.activeSocket != nil && self.connection == "connected" && self.connectedRouteKind != "lan" {
+                self.scheduleLanUpgradeCheckLocked(trigger: "foreground_return")
+            }
             self.armProbeTimerLocked()
         }
     }
@@ -545,6 +581,7 @@ public final class GatewayConnectionEngine {
         foregroundSocketWanted = false
         reconnectCoordinator.onBackgroundEntered()
         cancelResumeLocked()
+        cancelLanUpgradeLocked()
         watchGate.parkPendingSync()
         let now = Self.elapsedRealtimeMs()
         if backgroundSinceMs == nil {
@@ -586,7 +623,9 @@ public final class GatewayConnectionEngine {
         let (wifi, cell, sat) = stateLock.locked {
             (_currentPathUsesWifi, _currentPathUsesCellular, _currentPathSatisfied)
         }
-        return "\(addrPart):wifi=\(wifi):cell=\(cell):sat=\(sat)"
+        let netKey = currentPhoneRouteNetworkKey()
+        let vpn = isVpnTransportActive()
+        return "\(addrPart):netKey=\(netKey):wifi=\(wifi):cell=\(cell):vpn=\(vpn):sat=\(sat)"
     }
 
     private func scheduleRoutesChanged(reason: String) {
@@ -605,74 +644,297 @@ public final class GatewayConnectionEngine {
         }
     }
 
+    private func isVpnTransportActive() -> Bool {
+        currentEngineIPv4Interfaces().contains { $0.isVpn }
+    }
+
+    private func hasInFlightProtectedWorkLocked(nowMs: Int64 = GatewayConnectionEngine.elapsedRealtimeMs()) -> Bool {
+        activeHttpWriteCount() > 0
+            || watchGate.hasPendingReceipts(nowMs: nowMs)
+            || resumeCheck != nil
+            || watchGate.holdJournal()
+    }
+
+    private func cancelRouteVerifyAndStandbyLocked() {
+        routeVerifyWorkItem?.cancel()
+        routeVerifyWorkItem = nil
+        routeVerifySocket = nil
+        routeVerifyScheduleLanUpgrade = false
+        roamStandbyWorkItem?.cancel()
+        roamStandbyWorkItem = nil
+        roamStandbyCancelled?()
+        roamStandbyCancelled = nil
+        roamStandbyRoute = nil
+        roamStandbyGeneration += 1
+    }
+
+    private func cancelLanUpgradeLocked() {
+        lanUpgradeWorkItem?.cancel()
+        lanUpgradeWorkItem = nil
+        lanUpgradeSlot.cancelAll()
+        let gen = roamingCoordinator.invalidateUpgrade()
+        publishUpgradeGeneration(gen)
+    }
+
     private func onNetworkTopologyChangedLocked(reason: String) {
         recordNetwork(reason)
         checkedRoutesAtMs = nil
         clearLanCache()
+        phoneNetwork.evictAll()
+        cancelLanUpgradeLocked()
 
-        if activeSocket?.session.routeMode == .lanOnly && currentPhoneRouteNetworkKey() == CELLULAR_NETWORK_KEY {
-            cancelAllRunningReads()
-            phoneNetwork.evictAll()
-            tearDownAfterNetworkChangeLocked(reason: reason)
-            return
+        let current = activeSocket
+        let activeSession = current?.session
+        let networkKey = currentPhoneRouteNetworkKey()
+        let activeLanOnSubnet = activeSession?.lanRoute.map { isIPv4OnLocalSubnet($0) } == true
+        let allowsRemote: Bool
+        if let activeSession, activeSession.routeMode != .lanOnly {
+            allowsRemote = ((try? phoneCandidates(activeSession)) ?? []).contains(where: { $0.routeKind != .lan })
+        } else {
+            allowsRemote = false
         }
+        let decision = roamingCoordinator.evaluateTopologyChange(
+            hasConnectedSocket: current != nil && connection == "connected",
+            activeRouteKind: activeSession?.routeKind,
+            routeMode: activeSession?.routeMode ?? .auto,
+            currentNetworkKey: networkKey,
+            isActiveLanOnCurrentSubnet: activeLanOnSubnet,
+            reason: reason,
+            allowsRemoteFallback: allowsRemote
+        )
 
-        if let current = activeSocket, connection == "connected" {
-            if defaultNetworkBlocked { return }
-            if connectedRouteKind != "lan" {
-                lanEligibleAtMs = Self.elapsedRealtimeMs() + 60_000
-            }
-            verifyRouteAfterNetworkChangeLocked(current)
+        switch decision {
+        case .tearDownAndReconnect(let tearDownReason):
+            tearDownAfterNetworkChangeLocked(reason: tearDownReason, immediateReconnect: false)
+
+        case .immediateCutoffAndReconnect(let cutoffReason):
+            recordNetwork("lan_cellular_cutoff")
+            cancelAllRunningReads()
+            tearDownAfterNetworkChangeLocked(reason: cutoffReason, immediateReconnect: true)
+
+        case .verifyExistingLan(let timeoutMs):
+            guard !defaultNetworkBlocked, let current else { return }
+            verifyRouteAfterNetworkChangeLocked(
+                current,
+                budgetMs: timeoutMs,
+                standbyDelayMs: nil,
+                scheduleLanUpgrade: false
+            )
             scheduleAddressRefresh(current.session)
             emitConnectionStateLocked()
-            return
+
+        case .verifyRemoteWithParallelStandby(let standbyDelayMs, let maxWaitMs, let scheduleLanUpgradeOnConfirm):
+            guard !defaultNetworkBlocked, let current else { return }
+            if connectedRouteKind != "lan" {
+                lanEligibleAtMs = Self.elapsedRealtimeMs() + PhoneRoamingCoordinator.lanUpgradeSettleMs
+            }
+            verifyRouteAfterNetworkChangeLocked(
+                current,
+                budgetMs: maxWaitMs,
+                standbyDelayMs: standbyDelayMs,
+                scheduleLanUpgrade: scheduleLanUpgradeOnConfirm
+            )
+            scheduleAddressRefresh(current.session)
+            if scheduleLanUpgradeOnConfirm && connectedRouteKind != "lan" {
+                scheduleLanUpgradeCheckLocked(trigger: "wifi_topology_entered")
+            }
+            emitConnectionStateLocked()
         }
-        phoneNetwork.evictAll()
-        tearDownAfterNetworkChangeLocked(reason: reason)
     }
 
-    private func verifyRouteAfterNetworkChangeLocked(_ current: ActiveWebSocket) {
-        routeVerifyWorkItem?.cancel()
-        routeVerifyWorkItem = nil
-        routeVerifySocket = nil
+    private func verifyRouteAfterNetworkChangeLocked(
+        _ current: ActiveWebSocket,
+        budgetMs: Int64,
+        standbyDelayMs: Int64?,
+        scheduleLanUpgrade: Bool
+    ) {
+        cancelRouteVerifyAndStandbyLocked()
         let routeTag = connectedRouteKind ?? connectedRoute ?? "unknown"
         recordNetwork("\(routeTag)_roam_probe")
         let now = Self.elapsedRealtimeMs()
         if !sendPingLocked(current, nowMs: now) {
-            tearDownAfterNetworkChangeLocked()
+            tearDownAfterNetworkChangeLocked(reason: "roam_send_failed", immediateReconnect: true)
             return
         }
         routeVerifySocket = current
+        routeVerifyScheduleLanUpgrade = scheduleLanUpgrade
         updateLinkIndicatorLocked()
-        let budgetMs = current.session.routeKind != .lan ? Self.routeVerifyTimeoutMs : ForegroundSocketRetention.pingTimeoutMs
-        let work = DispatchWorkItem { [weak self, weak current] in
-            guard let self, let current,
-                  self.routeVerifySocket === current,
-                  self.activeSocket === current,
-                  self.connection == "connected" else { return }
-            self.routeVerifyWorkItem = nil
-            self.routeVerifySocket = nil
-            if self.defaultNetworkBlocked { return }
-            self.recordNetwork("\(routeTag)_roam_timeout")
-            self.tearDownAfterNetworkChangeLocked()
+
+        roamStandbyGeneration += 1
+        let standbyGen = roamStandbyGeneration
+        if let standbyDelayMs {
+            let standbyItem = DispatchWorkItem { [weak self, weak current] in
+                guard let self, let current,
+                      self.roamStandbyGeneration == standbyGen,
+                      self.routeVerifySocket === current,
+                      self.activeSocket === current,
+                      self.connection == "connected",
+                      !self.defaultNetworkBlocked else { return }
+                self.roamStandbyWorkItem = nil
+                self.startParallelRoamStandbyProbeLocked(sourceSocket: current, standbyGen: standbyGen)
+            }
+            roamStandbyWorkItem = standbyItem
+            actor.asyncAfter(deadline: .now() + .milliseconds(Int(standbyDelayMs)), execute: standbyItem)
         }
-        routeVerifyWorkItem = work
-        actor.asyncAfter(deadline: .now() + .milliseconds(Int(budgetMs)), execute: work)
+
+        let verifyStartedAt = now
+        func scheduleVerifyExpiry(_ waitMs: Int64) {
+            let clamped = max(100, waitMs)
+            let work = DispatchWorkItem { [weak self, weak current] in
+                guard let self, let current,
+                      self.routeVerifySocket === current,
+                      self.activeSocket === current,
+                      self.connection == "connected" else { return }
+                if self.defaultNetworkBlocked {
+                    self.cancelRouteVerifyAndStandbyLocked()
+                    return
+                }
+                let elapsed = max(0, Self.elapsedRealtimeMs() - verifyStartedAt)
+                let isRemote = current.session.routeKind != .lan
+                if isRemote && self.hasInFlightProtectedWorkLocked()
+                    && elapsed < PhoneRoamingCoordinator.remoteRoamInflightHardCapMs
+                {
+                    self.recordNetwork("\(routeTag)_roam_inflight_grace")
+                    let remaining = PhoneRoamingCoordinator.remoteRoamInflightHardCapMs - elapsed
+                    scheduleVerifyExpiry(min(PhoneRoamingCoordinator.remoteRoamInflightGraceMs, remaining))
+                    return
+                }
+                let verifiedStandby = self.roamStandbyRoute
+                self.cancelRouteVerifyAndStandbyLocked()
+                self.recordNetwork("\(routeTag)_roam_timeout")
+                let latest = self.secureStore.session()
+                let revalidated = verifiedStandby.flatMap {
+                    revalidateStandbyCandidate(
+                        latest: latest,
+                        verified: $0,
+                        currentNetworkKey: currentPhoneRouteNetworkKey()
+                    )
+                }
+                if let revalidated {
+                    self.commitVerifiedRoamStandbyLocked(revalidated, cause: "roam_timeout_standby")
+                } else {
+                    self.tearDownAfterNetworkChangeLocked(reason: "roam_timeout", immediateReconnect: true)
+                }
+            }
+            routeVerifyWorkItem = work
+            actor.asyncAfter(deadline: .now() + .milliseconds(Int(clamped)), execute: work)
+        }
+        scheduleVerifyExpiry(budgetMs)
     }
 
-    private func tearDownAfterNetworkChangeLocked(reason: String = "network_changed") {
-        routeVerifyWorkItem?.cancel()
-        routeVerifyWorkItem = nil
-        routeVerifySocket = nil
+    private func startParallelRoamStandbyProbeLocked(sourceSocket: ActiveWebSocket, standbyGen: Int64) {
+        guard let saved = secureStore.session() else { return }
+        let generation = pairingGeneration
+        roamingCoordinator.recordStandbyProbeStarted()
+        recordNetwork("remote_roam_standby_start")
+        var stable = saved
+        stable.identityOrigin = displayedGateway(saved)
+        let cancelLock = NSLock()
+        var cancelled = false
+        var activeProbe: PhoneRouteProbe?
+        roamStandbyCancelled = {
+            let probeToCancel: PhoneRouteProbe? = cancelLock.locked {
+                cancelled = true
+                return activeProbe
+            }
+            probeToCancel?.cancel()
+        }
+
+        coordQueue.async { [weak self, weak sourceSocket] in
+            guard let self else { return }
+            let candidate: GatewaySession? = try? self.chooseRouteBlocking(stable, avoid: nil, remember: false) { route, probe in
+                let shouldCancel = cancelLock.locked { () -> Bool in
+                    activeProbe = probe
+                    return cancelled
+                }
+                if shouldCancel {
+                    probe.cancel()
+                    throw URLError(.cancelled)
+                }
+                return try self.isAuthenticatedBlocking(route, timeoutSeconds: 2.5, probe: probe)
+            }
+            self.actor.async { [weak self, weak sourceSocket] in
+                guard let self, let sourceSocket,
+                      self.roamStandbyGeneration == standbyGen,
+                      self.pairingGeneration == generation,
+                      self.routeVerifySocket === sourceSocket,
+                      self.activeSocket === sourceSocket,
+                      self.connection == "connected" else { return }
+                self.roamStandbyCancelled = nil
+                guard let candidate else { return }
+                self.roamStandbyRoute = candidate
+                if !self.hasInFlightProtectedWorkLocked() {
+                    self.recordNetwork("remote_roam_standby_cutover")
+                    self.commitVerifiedRoamStandbyLocked(candidate, cause: "remote_roam_standby")
+                }
+            }
+        }
+    }
+
+    private func commitVerifiedRoamStandbyLocked(_ verified: GatewaySession, cause: String) {
+        let networkKey = currentPhoneRouteNetworkKey()
+        let latest = secureStore.session()
+        guard let updated = revalidateStandbyCandidate(
+            latest: latest,
+            verified: verified,
+            currentNetworkKey: networkKey
+        ) else {
+            recordNetwork("standby_revalidation_rejected", detail: cause)
+            tearDownAfterNetworkChangeLocked(reason: cause, immediateReconnect: true)
+            return
+        }
+        cancelRouteVerifyAndStandbyLocked()
+        cancelLanUpgradeLocked()
+        cancelConnectInFlightLocked(error: URLError(.networkConnectionLost))
+        failedRoute = nil
+        secureStore.saveSession(updated)
+        routeMemory.remember(networkKey: networkKey, routeKey: phoneRouteKey(updated))
+        watchGate.park()
+        reconnectCause = cause
+        stopSocketLocked(reason: cause)
+        var managedSwitch = false
+        if shouldMaintainSocketLocked() && !defaultNetworkBlocked {
+            let attempt = attemptBinder.captureAttempt()
+            startSocketLocked(updated, directFallback: true, attempt: attempt)
+            managedSwitch = true
+        }
+        emitConnectionStateLocked(buildStateLocked(updated))
+        emitRouteChanged([
+            "interrupted": true,
+            "reason": cause,
+            "reselect": !managedSwitch,
+            "managedSwitch": managedSwitch,
+            "connectionVersion": connectionVersion,
+        ])
+    }
+
+    private func tearDownAfterNetworkChangeLocked(reason: String = "network_changed", immediateReconnect: Bool = false) {
+        cancelRouteVerifyAndStandbyLocked()
+        cancelLanUpgradeLocked()
         reconnectCause = reason
         cancelConnectInFlightLocked(error: URLError(.networkConnectionLost))
         failedRoute = nil
         lanEligibleAtMs = Int64.max
+        if activeSocket != nil { watchGate.park() }
         stopSocketLocked(reason: reason)
         _ = reconnectCoordinator.onNetworkChanged()
+        var managedReconnectStarted = false
+        if immediateReconnect && shouldMaintainSocketLocked() && !defaultNetworkBlocked && backgroundSecurityError == nil {
+            managedReconnectStarted = true
+            connectGatewayAsyncLocked(force: false) { [weak self] _, _, _ in
+                guard let self else { return }
+                if self.activeSocket == nil { self.emitConnectionStateLocked() }
+            }
+        }
         cancelAllRunningReads()
         emitConnectionStateLocked()
-        emitRouteChanged(["interrupted": true])
+        emitRouteChanged([
+            "interrupted": true,
+            "reason": reason,
+            "reselect": !managedReconnectStarted,
+            "managedSwitch": managedReconnectStarted,
+            "connectionVersion": connectionVersion,
+        ])
     }
 
     private func probeKind(_ session: GatewaySession) -> String {
@@ -740,6 +1002,8 @@ public final class GatewayConnectionEngine {
                 }
                 self.backgroundSecurityError = nil
                 self.reconnectCoordinator.resetForNewPairing()
+                self.roamingCoordinator.resetForPairingChange()
+                self.publishUpgradeGeneration(self.roamingCoordinator.upgradeGeneration)
                 self.watchGate.resetPairing()
                 self.resetRecoveryCoalescerLocked()
                 self.cancelConnectInFlightLocked(error: nil)
@@ -1177,6 +1441,8 @@ public final class GatewayConnectionEngine {
 
     private func reselectForNewPolicyLocked() {
         pairingGeneration += 1
+        roamingCoordinator.onManualReconnect()
+        publishUpgradeGeneration(roamingCoordinator.upgradeGeneration)
         resetRecoveryCoalescerLocked()
         routeMemory.clear()
         checkedRoutesAtMs = nil
@@ -1184,7 +1450,7 @@ public final class GatewayConnectionEngine {
         lastHttpSuccessAtMs = 0
         cancelAllRunningReads()
         phoneNetwork.evictAll()
-        tearDownAfterNetworkChangeLocked(reason: "route_policy")
+        tearDownAfterNetworkChangeLocked(reason: "route_policy", immediateReconnect: false)
     }
 
     public func probeLanAddress(call: CAPPluginCall) {
@@ -1210,7 +1476,7 @@ public final class GatewayConnectionEngine {
             guard existing.allowsRoute(.lan) else {
                 throw GatewayError("ROUTE_DISABLED", "当前设置不允许局域网连接。")
             }
-            if existing.routeMode == .lanOnly && currentPhoneRouteNetworkKey() == CELLULAR_NETWORK_KEY {
+            if currentPhoneRouteNetworkKey() == CELLULAR_NETWORK_KEY {
                 throw GatewayError("OFFLINE", "请先连接电脑所在的局域网。")
             }
             session = existing
@@ -1366,12 +1632,15 @@ public final class GatewayConnectionEngine {
         var stable = saved
         stable.identityOrigin = displayedGateway(saved)
         if force {
+            roamingCoordinator.onManualReconnect()
+            publishUpgradeGeneration(roamingCoordinator.upgradeGeneration)
             checkedRoutesAtMs = nil
             clearLanCache()
         }
 
         let networkKey = currentPhoneRouteNetworkKey()
         let cellular = networkKey == CELLULAR_NETWORK_KEY
+        let vpnActive = isVpnTransportActive()
         if (!force || cellular) && (failedRoute == nil || (force && cellular))
             && (Self.currentTimeMillis() - stable.issuedAt) < Self.dayMs {
             let preferred = routeMemory.remembered(networkKey)
@@ -1381,14 +1650,15 @@ public final class GatewayConnectionEngine {
                 remembered: preferred,
                 preferredLan: stable.lanRoute,
                 avoid: failedRoute,
-                onCellular: cellular
+                onCellular: cellular,
+                vpnActive: vpnActive
             ) { isIPv4OnLocalSubnet($0) }
-            let direct = directRememberedRoute(
+            let direct = selectDirectRouteShortcut(
                 ordered: ordered,
                 networkKey: networkKey,
-                remembered: preferred
+                remembered: preferred,
+                vpnActive: vpnActive
             ) { isIPv4OnLocalSubnet($0) }
-                ?? (cellular ? directRemoteRoute(ordered) : nil)
             if let direct {
                 recordNetwork("route_direct \(phoneRouteDisplayName(direct))", detail: probeKind(direct))
                 if direct != saved {
@@ -1526,7 +1796,8 @@ public final class GatewayConnectionEngine {
     private func discoverLanUrlsForNetwork(
         networkKey: String,
         fingerprint: String,
-        avoid: GatewaySession?
+        avoid: GatewaySession?,
+        timeoutMs: Int64 = 2_200
     ) -> [String] {
         let avoidedLan = avoid?.lanRoute
         if let cached = lanCacheLock.locked({ discoveredLanCache }),
@@ -1541,7 +1812,8 @@ public final class GatewayConnectionEngine {
         }
         let genBefore = pairingGeneration
         let started = Self.elapsedRealtimeMs()
-        let rawDiscovered = lanDiscovery.discoverMatchingUrls(expectedFingerprint: fingerprint, timeoutMs: 2_200)
+        let clampedTimeout = max(300, min(timeoutMs, 2_200))
+        let rawDiscovered = lanDiscovery.discoverMatchingUrls(expectedFingerprint: fingerprint, timeoutMs: clampedTimeout)
         var discovered: [String] = []
         for raw in rawDiscovered {
             guard let url = parseSafeHttpsOriginURL(raw) else { continue }
@@ -1565,6 +1837,7 @@ public final class GatewayConnectionEngine {
     ) throws -> GatewaySession? {
         let networkKey = currentPhoneRouteNetworkKey()
         let local = networkKey != CELLULAR_NETWORK_KEY
+        let vpnActive = isVpnTransportActive()
         let nearbyList = local
             ? (session.lanUrls + (session.lanRoute.map { [$0] } ?? [])).filter { isIPv4OnLocalSubnet($0) }
             : []
@@ -1576,8 +1849,14 @@ public final class GatewayConnectionEngine {
             remembered: preferred,
             preferredLan: session.lanRoute,
             avoid: avoid,
-            onCellular: !local
+            onCellular: !local,
+            vpnActive: vpnActive
         ) { nearby.contains($0) }
+        let runnable = filterProbingCandidatesForNetwork(candidates: ordered, networkKey: networkKey)
+        if runnable.isEmpty && !local && ordered.contains(where: { $0.routeKind == .lan }) {
+            recordNetwork("route_skip_lan_on_cellular")
+            throw URLError(.networkConnectionLost)
+        }
 
         let discoverBlock: (() -> [GatewaySession])? = (local && session.allowsRoute(.lan) && session.fingerprint != nil)
             ? { [weak self] in
@@ -1596,16 +1875,19 @@ public final class GatewayConnectionEngine {
             }
             : nil
 
-        if let first = ordered.first {
+        if let first = runnable.first {
             recordNetwork("route_select \(phoneRouteDisplayName(first))", detail: probeKind(first))
         }
+        let allowRemoteOnLanPin = session.routeMode != .lanOnly
+            && runnable.contains(where: { $0.routeKind != .lan })
 
         let winner: GatewaySession?
         do {
-            winner = try selectPairedRoute(
-                ordered: ordered,
+            winner = try selectVerifiedPairedRoute(
+                ordered: runnable,
                 nearby: { $0.routeKind == .lan && $0.lanRoute.map { nearby.contains($0) } == true },
                 discover: discoverBlock,
+                allowRemoteFallbackOnLanPinMismatch: allowRemoteOnLanPin,
                 check: check,
                 observe: { [weak self] candidate, accepted, error, elapsed in
                     guard let self else { return }
@@ -1618,6 +1900,13 @@ public final class GatewayConnectionEngine {
                             elapsedMs: elapsed,
                             detail: self.probeKind(candidate)
                         )
+                    }
+                },
+                onForeignLanPinMismatch: { [weak self] badCandidate, _ in
+                    guard let self else { return }
+                    self.recordNetwork("lan_foreign_host_pin_skipped", detail: badCandidate.lanRoute)
+                    self.actor.async {
+                        self.roamingCoordinator.recordForeignLanPinObserved(networkKey)
                     }
                 }
             )
@@ -1767,14 +2056,19 @@ public final class GatewayConnectionEngine {
         return nil
     }
 
-    private func fetchAddressesBlocking(_ session: GatewaySession) -> AddressRefreshResult {
+    private func fetchAddressesBlocking(
+        _ session: GatewaySession,
+        timeoutSeconds: TimeInterval = 6.0,
+        probe: PhoneRouteProbe? = nil
+    ) -> AddressRefreshResult {
         do {
+            let clampedTimeout = max(0.3, timeoutSeconds)
             let prepared = try phoneNetwork.prepare(
                 session: session,
                 path: "api/app/routes",
                 queryItems: nil,
                 schemeOverride: nil,
-                timeoutSeconds: 6.0,
+                timeoutSeconds: clampedTimeout,
                 pairing: nil,
                 policyOnly: false
             )
@@ -1783,7 +2077,8 @@ public final class GatewayConnectionEngine {
             req.httpMethod = "GET"
             req.setValue(session.cookie, forHTTPHeaderField: "Cookie")
             req.setValue(AGENTRELAY_IOS_USER_AGENT, forHTTPHeaderField: "User-Agent")
-            let (data, http) = try performSyncRequest(prepared: prepared, request: req, timeout: 8.0)
+            let syncTimeout = probe != nil ? clampedTimeout : (clampedTimeout + 2.0)
+            let (data, http) = try performSyncRequest(prepared: prepared, request: req, timeout: syncTimeout, probe: probe)
             return try parseAddressRefresh(session: session, statusCode: http.statusCode, data: data)
         } catch {
             return AddressRefreshResult(session: session, needsLanPairing: nil, succeeded: false)
@@ -1845,15 +2140,22 @@ public final class GatewayConnectionEngine {
                 updated.knownRelays = refreshed.knownRelays
                 updated.relayRoute = refreshed.relayRoute
                 if updated != saved {
+                    let lanChanged = updated.lanUrls != saved.lanUrls
                     self.secureStore.saveSession(updated)
                     if saved.needsPolicyReconnect(updated: updated) {
                         self.reselectForNewPolicyLocked()
                         return
                     }
+                    if lanChanged {
+                        self.roamingCoordinator.onNewLanAddressesAvailable(currentPhoneRouteNetworkKey())
+                    }
                     changed = true
                 }
                 if changed {
                     self.emitConnectionStateLocked()
+                }
+                if self.activeSocket != nil && self.connection == "connected" && self.connectedRouteKind != "lan" {
+                    self.scheduleLanUpgradeCheckLocked(trigger: "routes_refreshed")
                 }
             }
         }
@@ -1986,6 +2288,9 @@ public final class GatewayConnectionEngine {
         emitConnectionStateLocked()
         if checkedRoutesAtMs == nil || (now - checkedRoutesAtMs!) >= 45_000 {
             scheduleAddressRefresh(box.session)
+        }
+        if routeKind != "lan" && currentPhoneRouteNetworkKey() != CELLULAR_NETWORK_KEY {
+            scheduleLanUpgradeCheckLocked(trigger: "connected_remote_on_wifi")
         }
     }
 
@@ -2120,10 +2425,12 @@ public final class GatewayConnectionEngine {
         }
         heartbeat.reply()
         if routeVerifySocket === box {
-            routeVerifyWorkItem?.cancel()
-            routeVerifyWorkItem = nil
-            routeVerifySocket = nil
+            let shouldCheckLan = routeVerifyScheduleLanUpgrade
+            cancelRouteVerifyAndStandbyLocked()
             recordNetwork("\(connectedRoute ?? "unknown")_roam_ok")
+            if shouldCheckLan && connectedRouteKind != "lan" {
+                scheduleLanUpgradeCheckLocked(trigger: "remote_roam_confirmed")
+            }
         }
         guard let check = resumeCheck, check.socket === box else {
             updateLinkIndicatorLocked()
@@ -2158,6 +2465,13 @@ public final class GatewayConnectionEngine {
         } else if fallbackDirect {
             failedRoute = box.session
         }
+        if roamingCoordinator.onSocketDisconnected(
+            routeKind: box.session.routeKind,
+            networkKey: currentPhoneRouteNetworkKey(),
+            reason: reason
+        ) {
+            recordNetwork("lan_upgrade_flap_backoff")
+        }
 
         stopSocketLocked(reason: reason)
         if reason == "device_paused" {
@@ -2188,7 +2502,13 @@ public final class GatewayConnectionEngine {
         }
         emitConnectionStateLocked()
         if reason == "frame_too_large" {
-            emitRouteChanged(["interrupted": true, "reason": "FRAME_TOO_LARGE"])
+            emitRouteChanged([
+                "interrupted": true,
+                "reason": "FRAME_TOO_LARGE",
+                "reselect": true,
+                "managedSwitch": false,
+                "connectionVersion": connectionVersion,
+            ])
         }
     }
 
@@ -2200,9 +2520,10 @@ public final class GatewayConnectionEngine {
             recordDisconnectionLocked(reason: reason, atMs: Self.elapsedRealtimeMs())
         }
         cancelResumeLocked()
-        routeVerifyWorkItem?.cancel()
-        routeVerifyWorkItem = nil
-        routeVerifySocket = nil
+        cancelRouteVerifyAndStandbyLocked()
+        if reason != "lan_upgrade" {
+            cancelLanUpgradeLocked()
+        }
         cancelProbeTimerLocked()
         heartbeat.reset()
         activeSocket?.closeAndInvalidate()
@@ -2314,8 +2635,294 @@ public final class GatewayConnectionEngine {
             if currentPhoneRouteNetworkKey() != CELLULAR_NETWORK_KEY {
                 lanEligibleAtMs = now + 60_000
                 scheduleAddressRefresh(current.session)
+                scheduleLanUpgradeCheckLocked(trigger: "periodic_lan_check")
             }
         }
+    }
+
+    // MARK: - Controlled Non-Disruptive LAN Upgrade
+
+    private func scheduleLanUpgradeCheckLocked(trigger: String) {
+        guard let current = activeSocket,
+              connection == "connected",
+              current.opened,
+              shouldMaintainSocketLocked() else { return }
+        let activeSession = secureStore.session().flatMap { latest in
+            latest.cookie == current.session.cookie ? latest : nil
+        } ?? current.session
+        let networkKey = currentPhoneRouteNetworkKey()
+        let plan = roamingCoordinator.planLanUpgrade(
+            session: activeSession,
+            connectedRouteKind: current.session.routeKind,
+            networkKey: networkKey,
+            pairingGeneration: pairingGeneration,
+            defaultNetworkBlocked: defaultNetworkBlocked,
+            hasSecurityBlock: backgroundSecurityError != nil,
+            hasInFlightProtectedWork: hasInFlightProtectedWorkLocked()
+        )
+        switch plan {
+        case .skip:
+            break
+
+        case .delay(let delayMs, let reason):
+            if reason == "inflight_write" { recordNetwork("lan_upgrade_deferred_inflight_write") }
+            if reason == "flap_backoff" { recordNetwork("lan_upgrade_flap_backoff") }
+            lanUpgradeWorkItem?.cancel()
+            let item = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.lanUpgradeWorkItem = nil
+                self.scheduleLanUpgradeCheckLocked(trigger: "delayed_\(reason)")
+            }
+            lanUpgradeWorkItem = item
+            actor.asyncAfter(deadline: .now() + .milliseconds(Int(max(100, delayMs))), execute: item)
+
+        case .probeNow(let token):
+            lanUpgradeWorkItem?.cancel()
+            lanUpgradeWorkItem = nil
+            recordNetwork("lan_upgrade_probe_start", detail: trigger)
+            runControlledLanUpgradePreflightLocked(
+                token: token,
+                sourceSession: activeSession,
+                sourceSocket: current
+            )
+        }
+    }
+
+    private func runControlledLanUpgradePreflightLocked(
+        token: UpgradeProbeToken,
+        sourceSession: GatewaySession,
+        sourceSocket: ActiveWebSocket
+    ) {
+        let probe = PhoneRouteProbe { _ in
+            // Opportunistic LAN upgrade never aborts primary pairing on pin mismatch.
+        }
+        lanUpgradeSlot.register(probe: probe, generation: token.upgradeGeneration)
+        publishUpgradeGeneration(token.upgradeGeneration)
+        coordQueue.async { [weak self, weak sourceSocket] in
+            guard let self else { return }
+            let outcome = self.executeLanUpgradePreflightBlocking(
+                token: token,
+                sourceSession: sourceSession,
+                sourceRouteKind: sourceSocket?.session.routeKind ?? sourceSession.routeKind,
+                probe: probe
+            )
+            self.actor.async { [weak self, weak sourceSocket] in
+                guard let self else { return }
+                self.lanUpgradeSlot.releaseIfOwned(probe: probe, generation: token.upgradeGeneration)
+                let latest = self.secureStore.session()
+                let currentNetKey = currentPhoneRouteNetworkKey()
+                let sameSocket = sourceSocket != nil && self.activeSocket === sourceSocket && self.connection == "connected"
+                let decision = self.roamingCoordinator.evaluateLanUpgradeOutcome(
+                    token: token,
+                    outcome: outcome,
+                    currentPairingGeneration: self.pairingGeneration,
+                    currentNetworkKey: currentNetKey,
+                    currentSession: latest,
+                    connectedRouteKind: self.activeSocket?.session.routeKind,
+                    sameSourceSocket: sameSocket,
+                    hasInFlightProtectedWork: self.hasInFlightProtectedWorkLocked()
+                )
+                self.publishUpgradeGeneration(self.roamingCoordinator.upgradeGeneration)
+                switch decision {
+                case .ignoreStale(let reason):
+                    switch outcome {
+                    case .pinMismatchSkipped:
+                        self.recordNetwork("lan_upgrade_skip_pin_mismatch")
+                    case .authRejected, .unreachable:
+                        self.recordNetwork("lan_upgrade_probe_fail", detail: reason)
+                    default:
+                        self.recordNetwork("lan_upgrade_stale_ignored", detail: reason)
+                    }
+                    if let active = self.activeSocket,
+                       shouldRescheduleLanUpgradeAfterIgnoreStale(
+                        socketConnected: self.connection == "connected",
+                        socketOpened: active.opened,
+                        shouldMaintainSocket: self.shouldMaintainSocketLocked(),
+                        defaultNetworkBlocked: self.defaultNetworkBlocked,
+                        hasSecurityBlock: self.backgroundSecurityError != nil,
+                        connectedRouteKind: active.session.routeKind,
+                        activeSocketCookie: active.session.cookie,
+                        latestSession: latest ?? active.session,
+                        currentNetworkKey: currentNetKey,
+                        hasScheduledTimer: self.lanUpgradeWorkItem != nil,
+                        upgradeInFlight: self.roamingCoordinator.upgradeInFlight
+                       )
+                    {
+                        self.scheduleLanUpgradeCheckLocked(trigger: "retry_after_\(reason)")
+                    }
+
+                case .deferInFlight(let delayMs, _):
+                    self.recordNetwork("lan_upgrade_deferred_inflight_write")
+                    self.lanUpgradeWorkItem?.cancel()
+                    let item = DispatchWorkItem { [weak self] in
+                        guard let self else { return }
+                        self.lanUpgradeWorkItem = nil
+                        self.scheduleLanUpgradeCheckLocked(trigger: "post_inflight_write")
+                    }
+                    self.lanUpgradeWorkItem = item
+                    self.actor.asyncAfter(deadline: .now() + .milliseconds(Int(max(100, delayMs))), execute: item)
+
+                case .commitSwitch(let target):
+                    self.recordNetwork("lan_upgrade_probe_ok")
+                    self.commitLanUpgradeSwitchLocked(target, networkKey: token.networkKey)
+                }
+            }
+        }
+    }
+
+    private func executeLanUpgradePreflightBlocking(
+        token: UpgradeProbeToken,
+        sourceSession: GatewaySession,
+        sourceRouteKind: RouteKind,
+        probe: PhoneRouteProbe
+    ) -> LanUpgradeProbeOutcome {
+        let deadlineElapsed = Self.elapsedRealtimeMs() + PhoneRoamingCoordinator.lanUpgradeTotalBudgetMs
+        func remainingBudgetMs() -> Int64 {
+            deadlineElapsed - Self.elapsedRealtimeMs()
+        }
+        func isAborted() -> Bool {
+            probe.isCancelled
+                || pairingGeneration != token.pairingGeneration
+                || activeUpgradeGenerationSnapshot() != token.upgradeGeneration
+                || currentPhoneRouteNetworkKey() != token.networkKey
+        }
+
+        if isAborted() { return .cancelled }
+        var working = sourceSession
+        working.identityOrigin = displayedGateway(sourceSession)
+        let initialCandidates = lanUpgradeCandidateUrls(session: working) { isIPv4OnLocalSubnet($0) }
+        let routesStale = checkedRoutesAtMs == nil || (Self.elapsedRealtimeMs() - checkedRoutesAtMs!) >= 5_000
+        if initialCandidates.sameSubnetUrls.isEmpty && routesStale {
+            let refreshBudgetMs = min(PhoneRoamingCoordinator.lanUpgradeRouteRefreshBudgetMs, remainingBudgetMs())
+            if refreshBudgetMs > 250 && !isAborted() {
+                let refreshed = fetchAddressesBlocking(
+                    working,
+                    timeoutSeconds: TimeInterval(refreshBudgetMs) / 1000.0,
+                    probe: probe
+                )
+                if refreshed.succeeded && refreshed.needsLanPairing != true && refreshed.session.allowsRoute(.lan) {
+                    working.lanUrls = refreshed.session.lanUrls
+                    working.routePolicy = refreshed.session.routePolicy
+                }
+            }
+        }
+        if isAborted() { return .cancelled }
+        if let latest = secureStore.session(), latest.cookie == working.cookie {
+            var mergedLan: [String] = []
+            var seen = Set<String>()
+            for u in latest.lanUrls + working.lanUrls where seen.insert(u).inserted {
+                mergedLan.append(u)
+                if mergedLan.count >= 12 { break }
+            }
+            working.lanUrls = mergedLan
+            working.routeMode = latest.routeMode
+            working.routePolicy = latest.routePolicy ?? working.routePolicy
+        }
+        if !isLanUpgradeDesired(session: working, connectedRouteKind: sourceRouteKind, networkKey: token.networkKey) {
+            return .cancelled
+        }
+
+        let candidates = lanUpgradeCandidateUrls(session: working) { isIPv4OnLocalSubnet($0) }
+        var sawPinMismatch = false
+        var sawAuthRejected = false
+        var attempts = 0
+        var triedUrls = Set<String>()
+
+        func probeUrl(_ url: String, requestedBudgetMs: Int64) -> GatewaySession? {
+            if isAborted() || attempts >= PhoneRoamingCoordinator.lanUpgradeMaxCandidates { return nil }
+            guard triedUrls.insert(url).inserted else { return nil }
+            let remaining = remainingBudgetMs()
+            guard remaining > 150 else { return nil }
+            attempts += 1
+            let budgetMs = min(requestedBudgetMs, remaining)
+            var candidate = working
+            candidate.lanRoute = url
+            candidate.relayRoute = nil
+            candidate.lanUrls = Array(([url] + working.lanUrls).reduce(into: [String]()) { acc, u in
+                if !acc.contains(u) { acc.append(u) }
+            }.prefix(12))
+            do {
+                let ok = try isAuthenticatedBlocking(
+                    candidate,
+                    timeoutSeconds: TimeInterval(budgetMs) / 1000.0,
+                    probe: probe
+                )
+                if ok { return candidate }
+                sawAuthRejected = true
+                return nil
+            } catch {
+                if isPinMismatchError(error) { sawPinMismatch = true }
+                return nil
+            }
+        }
+
+        for url in candidates.sameSubnetUrls {
+            if isAborted() || attempts >= PhoneRoamingCoordinator.lanUpgradeMaxCandidates || remainingBudgetMs() <= 150 { break }
+            if let hit = probeUrl(url, requestedBudgetMs: PhoneRoamingCoordinator.lanUpgradeProbeBudgetMs) {
+                return .authenticated(session: hit)
+            }
+        }
+        if let fp = working.fingerprint,
+           !isAborted(),
+           attempts < PhoneRoamingCoordinator.lanUpgradeMaxCandidates,
+           remainingBudgetMs() > 350
+        {
+            let mdnsTimeout = min(1_500, remainingBudgetMs() - 150)
+            let discovered = discoverLanUrlsForNetwork(
+                networkKey: token.networkKey,
+                fingerprint: fp,
+                avoid: nil,
+                timeoutMs: mdnsTimeout
+            ).filter { !triedUrls.contains($0) }
+            for url in discovered {
+                if isAborted() || attempts >= PhoneRoamingCoordinator.lanUpgradeMaxCandidates || remainingBudgetMs() <= 150 { break }
+                if let hit = probeUrl(url, requestedBudgetMs: PhoneRoamingCoordinator.lanUpgradeProbeBudgetMs) {
+                    return .authenticated(session: hit)
+                }
+            }
+        }
+        for url in candidates.routedFallbackUrls {
+            if isAborted() || attempts >= PhoneRoamingCoordinator.lanUpgradeMaxCandidates || remainingBudgetMs() <= 150 { break }
+            if let hit = probeUrl(url, requestedBudgetMs: PhoneRoamingCoordinator.lanUpgradeRoutedBudgetMs) {
+                return .authenticated(session: hit)
+            }
+        }
+
+        if isAborted() { return .cancelled }
+        if sawPinMismatch { return .pinMismatchSkipped }
+        if sawAuthRejected { return .authRejected(reason: "auth_rejected") }
+        return .unreachable(reason: "unreachable")
+    }
+
+    private func commitLanUpgradeSwitchLocked(_ verifiedLan: GatewaySession, networkKey: String) {
+        let latest = secureStore.session()
+        guard let upgraded = revalidateStandbyCandidate(
+            latest: latest,
+            verified: verifiedLan,
+            currentNetworkKey: networkKey
+        ) else {
+            return
+        }
+        secureStore.saveSession(upgraded)
+        routeMemory.remember(networkKey: networkKey, routeKey: phoneRouteKey(upgraded))
+        watchGate.park()
+        reconnectCause = "lan_upgrade"
+        recordNetwork("lan_upgrade_switch")
+        stopSocketLocked(reason: "lan_upgrade")
+        var managedSwitch = false
+        if shouldMaintainSocketLocked() && !defaultNetworkBlocked {
+            let attempt = attemptBinder.captureAttempt()
+            startSocketLocked(upgraded, directFallback: true, attempt: attempt)
+            managedSwitch = true
+        }
+        emitConnectionStateLocked(buildStateLocked(upgraded))
+        emitRouteChanged([
+            "interrupted": false,
+            "reason": "lan_upgrade",
+            "reselect": !managedSwitch,
+            "managedSwitch": managedSwitch,
+            "connectionVersion": connectionVersion,
+        ])
     }
 
     // MARK: - Outgoing WebSocket Frame Sending
@@ -2435,6 +3042,27 @@ public final class GatewayConnectionEngine {
         onFailure: @escaping (Error) -> Void
     ) {
         let generation = pairingGeneration
+        let writeTracked = !readOnly
+        let writeLock = NSLock()
+        var writeFinished = false
+        if writeTracked { incrementActiveHttpWrites() }
+        func releaseWrite() {
+            guard writeTracked else { return }
+            let shouldDecrement = writeLock.locked { () -> Bool in
+                if writeFinished { return false }
+                writeFinished = true
+                return true
+            }
+            if shouldDecrement { decrementActiveHttpWrites() }
+        }
+        let finishSuccess: (T) -> Void = { value in
+            releaseWrite()
+            onSuccess(value)
+        }
+        let finishFailure: (Error) -> Void = { error in
+            releaseWrite()
+            onFailure(error)
+        }
 
         func executeAttempt(route: GatewaySession, isRetry: Bool, ok: @escaping (T) -> Void, fail: @escaping (Error) -> Void) {
             let prepared: PhoneNetworkClient.PreparedRoute
@@ -2501,9 +3129,9 @@ public final class GatewayConnectionEngine {
             task.resume()
         }
 
-        executeAttempt(route: session, isRetry: false, ok: onSuccess) { [weak self] initialError in
+        executeAttempt(route: session, isRetry: false, ok: finishSuccess) { [weak self] initialError in
             guard let self else {
-                onFailure(initialError)
+                finishFailure(initialError)
                 return
             }
             let isTransportError = initialError is URLError
@@ -2511,7 +3139,7 @@ public final class GatewayConnectionEngine {
                   !isPinMismatchError(initialError),
                   !isRelayAuthUnauthorizedError(initialError),
                   (readOnly || self.requestDefinitelyNotSent(initialError)) else {
-                onFailure(initialError)
+                finishFailure(initialError)
                 return
             }
             let settleLock = NSLock()
@@ -2522,7 +3150,7 @@ public final class GatewayConnectionEngine {
                     settled = true
                     return true
                 }
-                if shouldFail { onFailure(initialError) }
+                if shouldFail { finishFailure(initialError) }
             }
             self.actor.asyncAfter(deadline: .now() + .milliseconds(Int(Self.asyncRecoveryTimeoutMs)), execute: timeoutItem)
 
@@ -2536,17 +3164,17 @@ public final class GatewayConnectionEngine {
                 guard shouldProceed else { return }
                 if let recoveryError {
                     if generation == self.pairingGeneration && isPinMismatchError(recoveryError) {
-                        onFailure(recoveryError)
+                        finishFailure(recoveryError)
                     } else {
-                        onFailure(initialError)
+                        finishFailure(initialError)
                     }
                     return
                 }
                 guard let recovered, generation == self.pairingGeneration else {
-                    onFailure(initialError)
+                    finishFailure(initialError)
                     return
                 }
-                executeAttempt(route: recovered, isRetry: true, ok: onSuccess, fail: onFailure)
+                executeAttempt(route: recovered, isRetry: true, ok: finishSuccess, fail: finishFailure)
             }
         }
     }
@@ -3562,6 +4190,11 @@ public final class GatewayConnectionEngine {
                 "readFailures": readFailures,
                 "historyTimings": timings,
                 "mediaTransfers": mediaTransferRecorder.toJSArray(),
+                "roaming": roamingCoordinator.diagnosticsDictionary(
+                    networkKey: currentPhoneRouteNetworkKey(),
+                    vpnActive: isVpnTransportActive(),
+                    connectedRouteKind: connectedRouteKind
+                ),
             ]
         }
         call.resolve(payload)
@@ -3738,6 +4371,8 @@ public final class GatewayConnectionEngine {
         phoneNetwork.evictAll()
         pairingGeneration += 1
         reconnectCoordinator.resetForNewPairing()
+        roamingCoordinator.resetForPairingChange()
+        publishUpgradeGeneration(roamingCoordinator.upgradeGeneration)
         routeMemory.clear()
         secureStore.clearSession(forgetPairing: forgetPairing)
         clearDiagnostics()

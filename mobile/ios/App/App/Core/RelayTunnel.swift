@@ -1130,6 +1130,7 @@ final class PhoneNetworkClient {
     private let lock = NSLock()
     private let currentSession: (() -> GatewaySession?)?
     private let onAccessNotice: ((GatewaySession, String) -> Void)?
+    private let localNetworkAvailable: () -> Bool
 
     private var tunnelOrder: [TunnelCacheKey] = []
     private var tunnels: [TunnelCacheKey: RelayLoopbackTunnel] = [:]
@@ -1137,10 +1138,12 @@ final class PhoneNetworkClient {
 
     init(
         currentSession: (() -> GatewaySession?)? = nil,
-        onAccessNotice: ((GatewaySession, String) -> Void)? = nil
+        onAccessNotice: ((GatewaySession, String) -> Void)? = nil,
+        localNetworkAvailable: @escaping () -> Bool = { true }
     ) {
         self.currentSession = currentSession
         self.onAccessNotice = onAccessNotice
+        self.localNetworkAvailable = localNetworkAvailable
     }
 
     deinit {
@@ -1164,6 +1167,9 @@ final class PhoneNetworkClient {
         let kind = session.routeKind
         guard session.routeMode.allows(kind) && (policyOnly || session.allowsRoute(kind)) else {
             throw GatewayError("ROUTE_DISABLED", "Route disabled")
+        }
+        if kind == .lan && !localNetworkAvailable() {
+            throw URLError(.networkConnectionLost)
         }
 
         let normalizedPath: String

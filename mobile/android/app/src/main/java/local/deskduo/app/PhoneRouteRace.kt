@@ -15,6 +15,8 @@ internal class PhoneRouteProbe(private val publishPinFailure: (IOException) -> U
     private val cancellation = mutableListOf<() -> Unit>()
     private var cancelled = false
 
+    fun isCancelled(): Boolean = synchronized(this) { cancelled }
+
     fun onCancel(action: () -> Unit) {
         val cancelNow = synchronized(this) {
             if (cancelled) true else {
