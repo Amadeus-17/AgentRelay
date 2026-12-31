@@ -122,6 +122,7 @@ export function threadRouter({ requireAuth, codexBridge, workspaceSnapshots,
       if (isHeadPage && limit > 1 && recordQuestionsSummary && 'questionEntries' in result) {
         const entries = Array.isArray(result.questionEntries) ? result.questionEntries : [];
         recordQuestionsSummary(threadId, entries.map(entry => entry.item));
+        recordQuestions(threadId, result.items.map(entry => entry.item), 'current');
       } else {
         recordQuestions(threadId, result.items.map(entry => entry.item), position);
       }

@@ -2,7 +2,13 @@ import { asyncQuestions, parseQuestionReplies, questionItemId } from '../shared/
 import { conversationInputId, QuestionContinuation, type QuestionPage } from '../shared/question-continuation.js';
 
 export const questionTrackerLimits = { threads: 1000, idsPerThread: 1000 } as const;
-interface Questions { pending: Set<string>; closed: Set<string>; dismissed: Set<string>; continuation: QuestionContinuation }
+interface Questions {
+  pending: Set<string>;
+  closed: Set<string>;
+  answered: Set<string>;
+  dismissed: Set<string>;
+  continuation: QuestionContinuation;
+}
 const record = (value: unknown): Record<string, unknown> | null =>
   value !== null && typeof value === 'object' ? value as Record<string, unknown> : null;
 
@@ -29,6 +35,7 @@ export class QuestionTracker {
     const state = this.threads.get(threadId) ?? {
       pending: new Set<string>(),
       closed: new Set<string>(),
+      answered: new Set<string>(),
       dismissed: new Set<string>(),
       continuation: new QuestionContinuation(this.limits.idsPerThread),
     };
@@ -39,7 +46,7 @@ export class QuestionTracker {
       state.closed.add(id);
       state.pending.delete(id);
     }
-    for (const set of [state.pending, state.closed, state.dismissed]) {
+    for (const set of [state.pending, state.closed, state.answered, state.dismissed]) {
       while (set.size > this.limits.idsPerThread) set.delete(set.values().next().value!);
     }
     while (this.threads.size > this.limits.threads) this.threads.delete(this.threads.keys().next().value!);
@@ -66,8 +73,9 @@ export class QuestionTracker {
     if (!relevant.length && !existing?.pending.size) return false;
     const before = this.snapshot();
     const dismissed = existing?.dismissed ?? new Set<string>();
+    const answered = new Set<string>(existing?.answered ?? []);
     const pending = new Set<string>();
-    const closed = new Set<string>(dismissed);
+    const closed = new Set<string>([...dismissed, ...answered]);
     const continuation = new QuestionContinuation(this.limits.idsPerThread);
     for (const item of relevant) {
       if (item?.type === 'userMessage') {
@@ -79,6 +87,7 @@ export class QuestionTracker {
           const text = record(input);
           if (text?.type !== 'text' || typeof text.text !== 'string') continue;
           for (const reply of parseQuestionReplies(text.text)) {
+            answered.add(reply.questionItemId);
             closed.add(reply.questionItemId);
             pending.delete(reply.questionItemId);
           }
@@ -86,15 +95,15 @@ export class QuestionTracker {
       } else if (item?.type === 'agentMessage' && typeof item.id === 'string') {
         for (const [index] of asyncQuestions(item.questions).entries()) {
           const id = questionItemId(item.id, index);
-          if (!closed.has(id) && !dismissed.has(id)) pending.add(id);
+          if (!closed.has(id) && !dismissed.has(id) && !answered.has(id)) pending.add(id);
         }
       }
     }
     continuation.observe(relevant, pending, 'current');
-    const state: Questions = { pending, closed, dismissed, continuation };
+    const state: Questions = { pending, closed, answered, dismissed, continuation };
     this.threads.delete(threadId);
     this.threads.set(threadId, state);
-    for (const ids of [state.pending, state.closed, state.dismissed]) {
+    for (const ids of [state.pending, state.closed, state.answered, state.dismissed]) {
       while (ids.size > this.limits.idsPerThread) ids.delete(ids.values().next().value!);
     }
     while (this.threads.size > this.limits.threads) this.threads.delete(this.threads.keys().next().value!);
@@ -118,6 +127,7 @@ export class QuestionTracker {
     const state = this.threads.get(threadId) ?? {
       pending: new Set<string>(),
       closed: new Set<string>(),
+      answered: new Set<string>(),
       dismissed: new Set<string>(),
       continuation: new QuestionContinuation(this.limits.idsPerThread),
     };
@@ -133,6 +143,7 @@ export class QuestionTracker {
           const text = record(input);
           if (text?.type !== 'text' || typeof text.text !== 'string') continue;
           for (const reply of parseQuestionReplies(text.text)) {
+            state.answered.add(reply.questionItemId);
             state.closed.add(reply.questionItemId);
             state.pending.delete(reply.questionItemId);
           }
@@ -140,11 +151,11 @@ export class QuestionTracker {
       } else if (item?.type === 'agentMessage') {
         for (const [index] of asyncQuestions(item.questions).entries()) {
           const id = questionItemId(item.id as string, index);
-          if (!state.closed.has(id) && !state.dismissed.has(id)) state.pending.add(id);
+          if (!state.closed.has(id) && !state.dismissed.has(id) && !state.answered.has(id)) state.pending.add(id);
         }
       }
     }
-    for (const ids of [state.pending, state.closed, state.dismissed]) {
+    for (const ids of [state.pending, state.closed, state.answered, state.dismissed]) {
       while (ids.size > this.limits.idsPerThread) ids.delete(ids.values().next().value!);
     }
     while (this.threads.size > this.limits.threads) this.threads.delete(this.threads.keys().next().value!);

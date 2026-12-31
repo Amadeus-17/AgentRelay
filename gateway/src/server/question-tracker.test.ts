@@ -108,4 +108,16 @@ describe('count-only native question summaries', () => {
     expect(tracker.reconcileSummary('chat', [initial, question('q1'), followUp])).toBe(true);
     expect(tracker.snapshot()).toEqual({});
   });
+  it('never resurrects an explicitly replied mid-turn question when summary omits the mid-turn reply', () => {
+    const initial = { type: 'userMessage', id: 'u0', content: [{ type: 'text', text: '.' }] };
+    const tracker = new QuestionTracker();
+    expect(tracker.reconcileSummary('chat', [initial, question('synthetic-question')])).toBe(true);
+    expect(tracker.snapshot()).toEqual({ chat: 2 });
+    // Real mid-turn reply arrives via live item/completed or thread/items/list.
+    expect(tracker.ingest('chat', [reply([0, 1])])).toBe(true);
+    expect(tracker.snapshot()).toEqual({});
+    // Later probeActiveThreadQuestions summary omits mid-turn reply: must remain closed!
+    expect(tracker.reconcileSummary('chat', [initial, question('synthetic-question')])).toBe(false);
+    expect(tracker.snapshot()).toEqual({});
+  });
 });

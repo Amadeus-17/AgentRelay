@@ -282,3 +282,27 @@ test('passes through optionPicker, interactive tool/call and future requestAppro
   expect(requestCard(dynamicCall, false)).toMatchObject({ kind: 'desktop', title: '需要在 Desktop 处理' });
   expect(requestCard(futureApproval, false)).toMatchObject({ kind: 'desktop', title: '需要在 Desktop 处理' });
 });
+
+test('command approval folds always-allow policy rules into compact disclosure separate from primary buttons', () => {
+  const ruleA = { acceptWithExecpolicyAmendment: { execpolicy_amendment: ['run', 'python', '-m', 'very_long_command_arg'] } };
+  const ruleB = { acceptWithExecpolicyAmendment: { execpolicy_amendment: ['run', 'npm', 'test'] } };
+  const row: CodexServerRequest = {
+    requestId: 'cmd-1',
+    method: 'item/commandExecution/requestApproval',
+    params: {
+      threadId: 'main',
+      command: 'python -m very_long_command_arg',
+      availableDecisions: ['decline', 'acceptForSession', 'accept', ruleA, ruleA, ruleB],
+    },
+  };
+  const html = render(row);
+  expect(html).toContain('approval-policy-disclosure');
+  expect(html).toContain('始终允许规则 (2)');
+  expect(html).toContain('run python -m very_long_command_arg');
+  expect(html).toContain('run npm test');
+  // Primary action row only contains short decisions, not policy items.
+  const actionsPart = html.slice(html.indexOf('class="approval-actions"'), html.indexOf('class="approval-policy-disclosure"'));
+  expect(actionsPart).toContain('允许一次');
+  expect(actionsPart).toContain('拒绝');
+  expect(actionsPart).not.toContain('approval-policy-detail');
+});

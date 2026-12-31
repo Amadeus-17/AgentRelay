@@ -59,6 +59,9 @@ function ApprovalCard({
     : Array.isArray(offered) ? offered.filter(decision => decision === 'accept' || decision === 'decline') : [];
 
   if (request.method === 'item/commandExecution/requestApproval') {
+    const allOptions = commandApprovalOptions(available);
+    const primaryOptions = allOptions.filter((option) => !option.detail);
+    const policyOptions = allOptions.filter((option) => Boolean(option.detail));
     return (
       <div className="approval-card">
         <ApprovalHeading
@@ -67,16 +70,45 @@ function ApprovalCard({
           description={String(request.params.reason ?? `${agentName} 请求在这台电脑上执行命令。`)}
         />
         <pre className="approval-command">{String(request.params.command ?? '')}</pre>
-        <div className="approval-actions">
-          {commandApprovalOptions(available).map((option, index) => (
-            <button type="button" key={index}
-              className={option.decision === 'accept' ? 'primary-button' : 'secondary-button'}
-              disabled={working} onClick={() => void respond({ decision: option.decision })}>
-              <span>{option.label}</span>
-              {option.detail && <code className="approval-policy-detail">{option.detail}</code>}
-            </button>
-          ))}
-        </div>
+        {primaryOptions.length > 0 && (
+          <div className="approval-actions">
+            {primaryOptions.map((option, index) => (
+              <button type="button" key={index}
+                className={option.decision === 'accept' ? 'primary-button' : 'secondary-button'}
+                disabled={working} onClick={() => void respond({ decision: option.decision })}>
+                <span>{option.label}</span>
+              </button>
+            ))}
+          </div>
+        )}
+        {policyOptions.length > 0 && (
+          <details className="approval-policy-disclosure">
+            <summary className="approval-policy-summary">
+              <span className="approval-policy-summary-title">
+                {policyOptions.length === 1 ? policyOptions[0]!.label : `始终允许规则 (${policyOptions.length})`}
+              </span>
+              {policyOptions.length === 1 && policyOptions[0]!.detail ? (
+                <code className="approval-policy-summary-preview">{policyOptions[0]!.detail}</code>
+              ) : (
+                <span className="approval-policy-summary-hint">展开选择</span>
+              )}
+            </summary>
+            <div className="approval-policy-list">
+              {policyOptions.map((option, index) => (
+                <button type="button" key={index}
+                  className="secondary-button approval-policy-item"
+                  title={option.detail}
+                  disabled={working} onClick={() => void respond({ decision: option.decision })}>
+                  <span className="approval-policy-item-head">
+                    <span>{option.label}</span>
+                    <small>应用</small>
+                  </span>
+                  {option.detail && <code className="approval-policy-detail">{option.detail}</code>}
+                </button>
+              ))}
+            </div>
+          </details>
+        )}
       </div>
     );
   }

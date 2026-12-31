@@ -28,6 +28,22 @@ describe('native history paging', () => {
     ]);
   });
 
+  it('merges mid-turn question replies from thread/items/list when turn summaries omit them', async () => {
+    const q = { type: 'agentMessage', id: 'call_q2', questions: [{ title: 'Continue?', options: ['Yes', 'No'] }] };
+    const u = { type: 'userMessage', id: 'u1', content: [{ type: 'text', text: 'Start task' }] };
+    const replyText = '<send_user_message_question_reply>\n[{"questionItemId":"[\\"request_user_input_async\\",\\"call_q2\\",0]","question":"Continue?","answer":"Yes"}]\n</send_user_message_question_reply>';
+    const midTurnReply = { type: 'userMessage', id: 'u_reply', content: [{ type: 'text', text: replyText }] };
+    const request = vi.fn(async (method: string) => method === 'thread/items/list'
+      ? { data: [{ turnId: 't1', item: { type: 'commandExecution', id: 'cmd_1' } }, { turnId: 't1', item: midTurnReply }], nextCursor: null }
+      : { data: [{ id: 't1', status: 'inProgress', items: [u, q] }], nextCursor: null });
+    const page = await readThreadHistoryPage(request, 'thread', null, 40);
+    expect(page.questionEntries).toEqual([
+      { turnId: 't1', item: { type: 'userMessage', id: 'u1', content: [{ type: 'text', text: '.' }] } },
+      { turnId: 't1', item: q },
+      { turnId: 't1', item: midTurnReply },
+    ]);
+  });
+
   it('preserves opaque cursors and avoids fetching turn metadata for older pages', async () => {
     const request = vi.fn(async () => ({ data: [], nextCursor: null }));
     await readThreadHistoryPage(request, 'thread', '{"ordinal":7000}', 200);

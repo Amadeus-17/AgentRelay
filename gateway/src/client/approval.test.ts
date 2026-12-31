@@ -43,4 +43,13 @@ describe('permission approval responses', () => {
     expect(options.at(-1)?.detail).toBe('example.com');
     expect(commandApprovalOptions(['cancel', 'accept'])).toHaveLength(2);
   });
+
+  it('deduplicates repeated execpolicy command prefix rules', () => {
+    const cmd1 = { acceptWithExecpolicyAmendment: { execpolicy_amendment: ['run', 'python', 'train.py'] } };
+    const cmd2 = { acceptWithExecpolicyAmendment: { execpolicy_amendment: ['run', 'python', 'train.py'] } };
+    const cmd3 = { acceptWithExecpolicyAmendment: { execpolicy_amendment: ['run', 'pytest'] } };
+    const options = commandApprovalOptions(['decline', 'accept', cmd1, cmd2, cmd3]);
+    expect(options.filter(o => o.detail)).toHaveLength(2);
+    expect(options.filter(o => o.detail).map(o => o.detail)).toEqual(['run python train.py', 'run pytest']);
+  });
 });

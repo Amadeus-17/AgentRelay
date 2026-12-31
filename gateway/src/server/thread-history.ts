@@ -15,9 +15,20 @@ interface Entry {
 }
 type SummaryTurn = TurnTiming & { items?: unknown[] };
 
-export function extractSummaryQuestionEntries(turns: readonly SummaryTurn[] | undefined): Array<{ turnId: string; item: unknown }> {
+function hasQuestionReply(item: Record<string, unknown>): boolean {
+  return item.type === 'userMessage' && Array.isArray(item.content) && item.content.some(part => {
+    const text = part && typeof part === 'object' ? (part as Record<string, unknown>) : null;
+    return text?.type === 'text' && typeof text.text === 'string' && parseQuestionReplies(text.text).length > 0;
+  });
+}
+
+export function extractSummaryQuestionEntries(
+  turns: readonly SummaryTurn[] | undefined,
+  extraEntries?: readonly { turnId: string; item: unknown }[],
+): Array<{ turnId: string; item: unknown }> {
   if (!Array.isArray(turns) || !turns.length) return [];
   const chronological: Array<{ turnId: string; item: unknown }> = [];
+  const seenReplyIds = new Set<string>();
   let sawQuestion = false;
   // thread/turns/list returns newest-first; reverse turns to preserve chronological order.
   for (const turn of [...turns].reverse()) {
@@ -29,11 +40,8 @@ export function extractSummaryQuestionEntries(turns: readonly SummaryTurn[] | un
         sawQuestion = true;
         chronological.push({ turnId: turn.id, item: { type: 'agentMessage', id: item.id, questions: item.questions } });
       } else if (item.type === 'userMessage' && Array.isArray(item.content)) {
-        const hasReply = item.content.some(part => {
-          const text = part && typeof part === 'object' ? (part as Record<string, unknown>) : null;
-          return text?.type === 'text' && typeof text.text === 'string' && parseQuestionReplies(text.text).length > 0;
-        });
-        if (hasReply) {
+        if (hasQuestionReply(item)) {
+          if (typeof item.id === 'string') seenReplyIds.add(item.id);
           chronological.push({ turnId: turn.id, item: { type: 'userMessage', id: item.id, content: item.content } });
         } else if (conversationInputId(item)) {
           // Only retain a lightweight marker for ordinary follow-up messages so continuation closes earlier prompts without sending full prompt bodies.
@@ -45,7 +53,20 @@ export function extractSummaryQuestionEntries(turns: readonly SummaryTurn[] | un
       }
     }
   }
-  return sawQuestion ? chronological : [];
+  if (!sawQuestion) return [];
+  // Native thread/turns/list(itemsView:'summary') can omit mid-turn steered question replies
+  // while the turn is still inProgress. Merge any reply envelopes present in thread/items/list.
+  if (Array.isArray(extraEntries)) {
+    for (const entry of extraEntries) {
+      if (!entry || typeof entry.turnId !== 'string' || !entry.item || typeof entry.item !== 'object') continue;
+      const item = entry.item as Record<string, unknown>;
+      if (!hasQuestionReply(item)) continue;
+      if (typeof item.id === 'string' && seenReplyIds.has(item.id)) continue;
+      if (typeof item.id === 'string') seenReplyIds.add(item.id);
+      chronological.push({ turnId: entry.turnId, item: { type: 'userMessage', id: item.id, content: item.content } });
+    }
+  }
+  return chronological;
 }
 
 export async function readThreadHistoryPage(
@@ -63,10 +84,11 @@ export async function readThreadHistoryPage(
       itemsView: limit > 1 ? 'summary' : 'notLoaded',
     })
   ]) as [{ data: Entry[]; nextCursor: string | null }, { data: SummaryTurn[]; nextCursor?: string | null } | null];
+  const ordered = direction === 'desc' ? [...history.data].reverse() : history.data;
   const questionEntries = !cursor && limit > 1 && Array.isArray(turns?.data)
-    ? extractSummaryQuestionEntries(turns.data) : undefined;
+    ? extractSummaryQuestionEntries(turns.data, ordered) : undefined;
   return {
-    items: compactHistoryEntries(direction === 'desc' ? [...history.data].reverse() : history.data),
+    items: compactHistoryEntries(ordered),
     nextCursor: history.nextCursor,
     activeTurnId: turns?.data.find((turn) => turn.status === 'inProgress')?.id ?? null,
     turns: turns?.data.map(projectTurnTiming) ?? [],

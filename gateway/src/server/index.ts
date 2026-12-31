@@ -663,10 +663,18 @@ function probeActiveThreadQuestions(rows: unknown): void {
     const threadId = row.id;
     launched++;
     void codexBridge.request('thread/turns/list', { threadId, limit: 10, itemsView: 'summary' })
-      .then((res) => {
+      .then(async (res) => {
         const data = (res as { data?: Array<{ id: string; items?: unknown[] }> } | null)?.data;
         if (!Array.isArray(data)) return;
-        const entries = extractSummaryQuestionEntries(data as never);
+        let entries = extractSummaryQuestionEntries(data as never);
+        if (entries.length) {
+          // Summary view can omit mid-turn steered question replies; check recent full items before publishing.
+          const recent = await codexBridge.request('thread/items/list', { threadId, limit: 200, sortDirection: 'desc' })
+            .catch(() => null) as { data?: Array<{ turnId: string; item: unknown }> } | null;
+          if (Array.isArray(recent?.data) && recent.data.length) {
+            entries = extractSummaryQuestionEntries(data as never, [...recent.data].reverse());
+          }
+        }
         recordQuestionsSummary(threadId, entries.map(entry => entry.item));
       })
       .catch(() => { /* Best-effort background active-question probe. */ });
