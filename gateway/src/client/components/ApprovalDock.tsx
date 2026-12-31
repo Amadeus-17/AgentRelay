@@ -1,5 +1,6 @@
 import { CircleAlert, Copy, FileCode2, LoaderCircle, MessageSquareText, ShieldCheck } from 'lucide-react';
 import { useRef, useState, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import { copyText } from '../clipboard';
 
 import { approvalDecisions, commandApprovalOptions, permissionApprovalResponse, type PermissionDecision } from '../approval';
@@ -40,6 +41,7 @@ function ApprovalCard({
   onError: (error: unknown) => void;
 }) {
   const [working, setWorking] = useState(false);
+  const [policySheetOpen, setPolicySheetOpen] = useState(false);
   const responding = useRef(false);
   const respond = async (result: unknown) => {
     if (responding.current) return;
@@ -47,6 +49,7 @@ function ApprovalCard({
     setWorking(true);
     try {
       await onRespond(request, result);
+      setPolicySheetOpen(false);
     } catch (error) {
       onError(error);
     } finally {
@@ -62,6 +65,33 @@ function ApprovalCard({
     const allOptions = commandApprovalOptions(available);
     const primaryOptions = allOptions.filter((option) => !option.detail);
     const policyOptions = allOptions.filter((option) => Boolean(option.detail));
+    const singlePolicy = policyOptions.length === 1 ? policyOptions[0] : undefined;
+    const policySheet = policySheetOpen && policyOptions.length > 1 ? (
+      <div className="approval-policy-sheet-backdrop" role="presentation" onClick={() => !working && setPolicySheetOpen(false)}>
+        <div className="approval-policy-sheet" role="dialog" aria-modal="true" aria-label="选择始终允许的规则"
+          onClick={(event) => event.stopPropagation()}>
+          <div className="approval-policy-sheet-head">
+            <strong>选择始终允许的规则</strong>
+            <button type="button" className="approval-policy-sheet-close" disabled={working}
+              onClick={() => setPolicySheetOpen(false)}>关闭</button>
+          </div>
+          <div className="approval-policy-list">
+            {policyOptions.map((option, index) => (
+              <button type="button" key={index}
+                className="secondary-button approval-policy-item"
+                title={option.detail}
+                disabled={working} onClick={() => void respond({ decision: option.decision })}>
+                <span className="approval-policy-item-head">
+                  <span>{option.label}</span>
+                  <small>允许</small>
+                </span>
+                {option.detail && <code className="approval-policy-detail">{option.detail}</code>}
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
+    ) : null;
     return (
       <div className="approval-card">
         <ApprovalHeading
@@ -81,34 +111,22 @@ function ApprovalCard({
             ))}
           </div>
         )}
-        {policyOptions.length > 0 && (
-          <details className="approval-policy-disclosure">
-            <summary className="approval-policy-summary">
-              <span className="approval-policy-summary-title">
-                {policyOptions.length === 1 ? policyOptions[0]!.label : `始终允许规则 (${policyOptions.length})`}
-              </span>
-              {policyOptions.length === 1 && policyOptions[0]!.detail ? (
-                <code className="approval-policy-summary-preview">{policyOptions[0]!.detail}</code>
-              ) : (
-                <span className="approval-policy-summary-hint">展开选择</span>
-              )}
-            </summary>
-            <div className="approval-policy-list">
-              {policyOptions.map((option, index) => (
-                <button type="button" key={index}
-                  className="secondary-button approval-policy-item"
-                  title={option.detail}
-                  disabled={working} onClick={() => void respond({ decision: option.decision })}>
-                  <span className="approval-policy-item-head">
-                    <span>{option.label}</span>
-                    <small>应用</small>
-                  </span>
-                  {option.detail && <code className="approval-policy-detail">{option.detail}</code>}
-                </button>
-              ))}
-            </div>
-          </details>
+        {singlePolicy && (
+          <button type="button" className="secondary-button approval-policy-direct"
+            title={singlePolicy.detail} disabled={working}
+            onClick={() => void respond({ decision: singlePolicy.decision })}>
+            <span className="approval-policy-direct-label">{singlePolicy.label === '始终允许类似命令' ? '始终允许' : singlePolicy.label}</span>
+            {singlePolicy.detail && <code className="approval-policy-inline-preview">{singlePolicy.detail}</code>}
+          </button>
         )}
+        {policyOptions.length > 1 && (
+          <button type="button" className="secondary-button approval-policy-trigger"
+            disabled={working} onClick={() => setPolicySheetOpen(true)}>
+            <span className="approval-policy-direct-label">始终允许（{policyOptions.length} 条规则）</span>
+            <span className="approval-policy-trigger-hint">选择 ›</span>
+          </button>
+        )}
+        {policySheet && (typeof document !== 'undefined' ? createPortal(policySheet, document.querySelector('.dd-app') ?? document.body) : policySheet)}
       </div>
     );
   }
