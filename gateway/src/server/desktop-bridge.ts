@@ -152,7 +152,7 @@ export class DesktopBridge extends EventEmitter {
   private noTargetReported = false;
   private lastActivity = 'connect';
 
-  constructor(debugPorts: number | number[] = DEBUG_PORTS, private readonly commandTimeoutMs = 15_000,
+  constructor(debugPorts: number | number[] = DEBUG_PORTS, private readonly commandTimeoutMs = 20_000,
     private readonly responseTimeoutMs = DEFAULT_RESPONSE_TIMEOUT,
     private readonly discoverDebugPorts = discoverDesktopDebugPorts) {
     super();

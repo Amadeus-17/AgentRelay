@@ -182,8 +182,9 @@ export class PushNotifications {
     try { this.save(); } catch { /* Optional persistence must not fail the native action. */ }
   }
 
-  private async conversationTitle(threadId: string, params: Record<string, unknown>): Promise<string> {
-    if (this.mute.check({ ...params, threadId })) return '';
+  private async conversationTitle(threadId: string, params: Record<string, unknown>, forApproval = false): Promise<string> {
+    const isMuted = (value: unknown) => forApproval ? this.mute.checkApproval(value) : this.mute.check(value);
+    if (isMuted({ ...params, threadId })) return '';
     const fromEvent = threadTitle(params.thread) ?? firstText(params.threadName, params.name);
     if (fromEvent) return truncateReply(fromEvent);
     if (this.readThread) {
@@ -193,7 +194,7 @@ export class PushNotifications {
           Promise.resolve().then(() => this.readThread!(threadId)),
           new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 1500); })
         ]);
-        if (this.mute.check({ threadId, thread: recordValue(result)?.thread })) return '';
+        if (isMuted({ threadId, thread: recordValue(result)?.thread })) return '';
         const fromNative = threadTitle(recordValue(result)?.thread);
         if (fromNative) return truncateReply(fromNative);
       } catch { /* Title metadata must not prevent status delivery. */ }
@@ -232,7 +233,7 @@ export class PushNotifications {
       ? params.questions.map(value => firstText(recordValue(value)?.question)).filter(Boolean).join('；') : null;
     const optionQuestion = method === 'item/tool/requestOptionPicker' ? firstText(params.question) : null;
     const message = method === 'mcpServer/elicitation/request' && firstText(params.message, params.title, params.description);
-    const title = await this.conversationTitle(threadId, params);
+    const title = await this.conversationTitle(threadId, params, true);
     if (!title) return;
     const isQuestion = method === 'item/tool/requestUserInput' || method === 'item/tool/requestOptionPicker';
     const questionText = questions || optionQuestion;
@@ -260,7 +261,7 @@ export class PushNotifications {
     });
     if (!titles.length) return;
     console.debug('[async-questions] notification requested', { count: titles.length });
-    const title = await this.conversationTitle(threadId, params);
+    const title = await this.conversationTitle(threadId, params, true);
     if (!title) return;
     await this.notify({
       title, body: `需要你回答：${truncateReply(titles.join('；'))}`,

@@ -612,6 +612,16 @@ async function resolveCodexMeta(threadId: string) {
   }
 }
 
+async function resolveCodexApprovalMeta(threadId: string) {
+  try {
+    const result = await withReadDeadline(metadataReader.read('thread/read', { threadId, includeTurns: false }));
+    const thread = (result as { thread?: unknown })?.thread;
+    if (!pushNotifications.mute.checkApproval({ threadId, thread })) return thread;
+  } catch (error) {
+    if (!pushNotifications.mute.checkApproval({ threadId })) throw error;
+  }
+}
+
 function reconcileQuestions(threadId: string, previous: Set<string>) {
   const pending = questionTracker.pendingIds(threadId);
   for (const id of previous) if (!pending.has(id)) recentNotifications.resolveCodexQuestion(threadId, id);
@@ -687,8 +697,8 @@ codexBridge.on('event', ({ method, params }) => {
     const added = [...reconcileQuestions(questionThreadId, previousQuestions)].filter(id => !previousQuestions.has(id));
     if (added.length) {
       void pushNotifications.notifyQuestions(params ?? {}, added);
-      if (!pushNotifications.mute.check(params)) {
-        void recentNotifications.observeCodexQuestions(params, added, resolveCodexMeta);
+      if (!pushNotifications.mute.checkApproval(params)) {
+        void recentNotifications.observeCodexQuestions(params, added, resolveCodexApprovalMeta);
       }
     }
   }
@@ -717,8 +727,8 @@ function reportImageFailure(): void {
 codexBridge.on('server-request', ({ requestId, method, params }) => {
   broadcast({ type: 'server.request', requestId, method, params });
   void pushNotifications.notifyApproval(params ?? {}, method);
-  if (!pushNotifications.mute.check(params)) {
-    void recentNotifications.observeCodexApproval(requestId, method, params, resolveCodexMeta);
+  if (!pushNotifications.mute.checkApproval(params)) {
+    void recentNotifications.observeCodexApproval(requestId, method, params, resolveCodexApprovalMeta);
   }
 });
 let bridgeWasReady = codexBridge.getStatus() === 'ready';

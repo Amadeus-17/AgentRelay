@@ -12,7 +12,7 @@ it.each([undefined, 125])('uses the bridge command deadline for Runtime.enable (
   vi.useFakeTimers();
   try {
     const bridge = new DesktopBridge([], timeout);
-    const duration = timeout ?? 15_000;
+    const duration = timeout ?? 20_000;
     expect(bridge['commandTimeoutMs']).toBe(duration);
     const close = vi.fn();
     Object.assign(bridge, { socket: { readyState: 1, send: vi.fn(), close } });

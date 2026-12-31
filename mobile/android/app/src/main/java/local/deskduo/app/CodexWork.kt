@@ -50,6 +50,7 @@ internal class CodexWork(private val now: () -> Long = { System.nanoTime() / 1_0
     }.keys.takeLastSet(100)
 
     private val mutedThreads = linkedSetOf<String>()
+    private val approvalMutedThreads = linkedSetOf<String>()
 
     private fun rememberMuted(id: String) {
         if (!id.matches(threadIdPattern)) return
@@ -58,14 +59,24 @@ internal class CodexWork(private val now: () -> Long = { System.nanoTime() / 1_0
         if (mutedThreads.size > 512) mutedThreads.remove(mutedThreads.first())
     }
 
+    private fun rememberApprovalMuted(id: String) {
+        if (!id.matches(threadIdPattern)) return
+        approvalMutedThreads.remove(id)
+        approvalMutedThreads.add(id)
+        if (approvalMutedThreads.size > 512) approvalMutedThreads.remove(approvalMutedThreads.first())
+    }
+
     fun markMuted(id: String) = rememberMuted(id)
 
     fun muted(id: String) = threads[id]?.main == false || id in mutedThreads || collabTitle.containsMatchIn(title(id))
+
+    fun approvalMuted(id: String) = threads[id]?.main == false || id in approvalMutedThreads || collabTitle.containsMatchIn(title(id))
 
     fun title(id: String): String = threads[id]?.name.orEmpty()
 
     fun clear() {
         mutedThreads.clear()
+        approvalMutedThreads.clear()
         threads.clear(); approvals.clear(); terminalTurns.clear(); resolvedApprovals.clear()
         frameNumbers.clear(); oldEpochs.clear(); epoch = null
     }
@@ -80,8 +91,10 @@ internal class CodexWork(private val now: () -> Long = { System.nanoTime() / 1_0
         val id = thread.optString("id")
         if (!id.matches(threadIdPattern)) return emptyList()
         val t = threads.getOrPut(id) { ThreadState() }
-        if (mutedNotification(thread) || thread.optString("source") == "exec" ||
-            collabTitle.containsMatchIn(thread.optString("name").ifBlank { thread.optString("preview") }.trim())) rememberMuted(id)
+        val titleText = thread.optString("name").ifBlank { thread.optString("preview") }.trim()
+        val hardMuted = thread.optString("source") == "exec" || collabTitle.containsMatchIn(titleText)
+        if (mutedNotification(thread) || hardMuted) rememberMuted(id)
+        if (hardMuted) rememberApprovalMuted(id)
         val wasUnknown = t.main == null
         if (!isMainThread(thread)) {
             t.main = false
@@ -228,8 +241,10 @@ internal class CodexWork(private val now: () -> Long = { System.nanoTime() / 1_0
 
     private fun observeMute(message: JSONObject) {
         val p = message.optJSONObject("params") ?: return
+        val threadId = p.optString("threadId").ifBlank { p.optJSONObject("thread")?.optString("id").orEmpty() }
         if (message.optBoolean("suppressNotification") || mutedNotification(p)) {
-            rememberMuted(p.optString("threadId").ifBlank { p.optJSONObject("thread")?.optString("id").orEmpty() })
+            rememberMuted(threadId)
+            if (message.optString("type") == "server.request") rememberApprovalMuted(threadId)
         }
     }
 

@@ -43,7 +43,8 @@ internal fun isDismissedItem(dismissedAt: Map<String, Long>, key: String, itemAt
 
 internal fun deliverSingle(
     gateway: String, item: JSONObject, muted: (String) -> Boolean, claim: (String) -> Boolean,
-    watching: (String, String) -> Boolean, post: (BackgroundEvent, String, String) -> Unit,
+    watching: (String, String) -> Boolean, approvalMuted: (String) -> Boolean = muted,
+    post: (BackgroundEvent, String, String) -> Unit,
 ): Long {
     val provider = item.opt("provider") as? String ?: return 0L
     val id = item.opt("conversationId") as? String ?: return 0L
@@ -55,7 +56,8 @@ internal fun deliverSingle(
     if (revision.isBlank() || title.isBlank() || at < 0 || kind !in setOf("completed", "failed", "stopped", "approval")) return 0L
     val event = BackgroundEvent(kind, revision, id)
     val key = if (provider == "codex") event.notificationKey() else notificationKey(provider, id, revision)
-    if (!mutedNotification(item) && !(provider == "codex" && muted(id)) &&
+    val isCodexMuted = provider == "codex" && (if (kind == "approval") approvalMuted(id) else muted(id))
+    if (!mutedNotification(item) && !isCodexMuted &&
         claim(key) && !watching(provider, id)) {
         post(event, title, provider)
     }
@@ -323,7 +325,8 @@ internal object BackgroundMonitor {
     private fun deliver(context: Context, events: List<BackgroundEvent>) {
         val gateway = origin ?: return
         for (event in events) {
-            if (work.muted(event.threadId) || !enabled(context) || !hasPermission(context)) continue
+            val isMuted = if (event.kind == "approval") work.approvalMuted(event.threadId) else work.muted(event.threadId)
+            if (isMuted || !enabled(context) || !hasPermission(context)) continue
             if (!claim(context, event.notificationKey()) || watching(context, "codex", event.threadId)) continue
             TaskNotifications.post(context, event, work.title(event.threadId), gateway)
         }
@@ -405,7 +408,7 @@ internal object BackgroundMonitor {
             }
             val parentId = item.optString("parentId").takeIf { it.isNotBlank() }
             val at = deliverSingle(gateway, item, work::muted, { claim(context, it) },
-                { p, cid -> watching(context, p, cid) }) { event, title, p ->
+                { p, cid -> watching(context, p, cid) }, work::approvalMuted) { event, title, p ->
                 TaskNotifications.post(context, event, title, gateway, p, parentId, itemAt)
             }
             latest = maxOf(latest, at)

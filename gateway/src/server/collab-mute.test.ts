@@ -88,6 +88,23 @@ it('keeps list rows intact and marks sparse completions and approvals', () => {
   }
 });
 
+it('mutes completions for collab-thread-ids manifest entries while still allowing blocking approvals', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'mute-approval-'));
+  vi.stubEnv('LOCALAPPDATA', root);
+  try {
+    mkdirSync(path.join(root, 'DeskDuo'));
+    writeFileSync(path.join(root, 'DeskDuo', 'collab-thread-ids.jsonl'), '{"provider":"codex","id":"dispatched-task"}\n');
+    const mute = new CodexMute();
+    expect(isCollabMuted({ provider: 'codex', id: 'dispatched-task' })).toBe(true);
+    expect(isCollabMuted({ provider: 'codex', id: 'dispatched-task' }, { forApproval: true })).toBe(false);
+    expect(mute.check({ threadId: 'dispatched-task' })).toBe(true);
+    expect(mute.checkApproval({ threadId: 'dispatched-task' })).toBe(false);
+    // Non-interactive sources and Swarm titles remain muted even for approvals.
+    expect(mute.checkApproval({ threadId: 'swarm-1', title: 'Swarm task' })).toBe(true);
+    expect(mute.checkApproval({ threadId: 'exec-1', source: 'exec' })).toBe(true);
+  } finally { vi.unstubAllEnvs(); rmSync(root, { recursive: true }); }
+});
+
 it('retains Claude sessions and uses only the first user permission mode', async () => {
   const root = mkdtempSync(path.join(tmpdir(), 'sessions-'));
   try {

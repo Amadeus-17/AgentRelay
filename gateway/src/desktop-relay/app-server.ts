@@ -73,7 +73,7 @@ async function pendingRequest(manager: RpcStub<Manager>, threadId: string, id: R
   return metadata?.requests?.find(item => validServerRequest(item) && String(item.id) === String(id) && item.params?.threadId === threadId);
 }
 
-async function answerManager(manager: RpcStub<Manager>, { threadId, response }: Answer, expected: ServerRequest) {
+async function answerManager(manager: RpcStub<Manager>, service: RpcStub<AppServer>, { threadId, response }: Answer, expected: ServerRequest) {
   const current = await pendingRequest(manager, threadId, response.id);
   if (!current || current.method !== expected.method || threadId !== expected.params.threadId ||
       current.params.turnId !== expected.params.turnId || current.params.itemId !== expected.params.itemId ||
@@ -96,7 +96,7 @@ async function answerManager(manager: RpcStub<Manager>, { threadId, response }: 
     case 'mcpServer/elicitation/request':
       return manager.replyWithMcpServerElicitationResponse(threadId, id, result);
     default:
-      throw new Error('Handle this request in Desktop.');
+      return service.respond({ threadId, response });
   }
 }
 
@@ -260,7 +260,7 @@ window.__agentRelayConnect = async forward => {
         const request = pending.get(id);
         if (manager) {
           if (!request) throw new Error('Desktop approval is no longer active.');
-          await answerManager(manager, input, request);
+          await answerManager(manager, service, input, request);
         } else {
           await service.respond(input);
         }

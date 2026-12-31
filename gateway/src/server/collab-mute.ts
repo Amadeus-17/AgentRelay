@@ -42,9 +42,9 @@ function listed(provider: string, id: string) {
 }
 
 const common = /^Swarm\s+|^\[(?:Claude|Antigravity|Codex)\b|^\[来自\s*(?:Claude|Antigravity|Codex)|\(Verifier\s+[^)]+\)|（(?:Carbon核验|Neon|Claude审计|6 Pro终检)）/i;
-export function isCollabMuted({ provider, id, title, source, claudePlanMode }: Input): boolean {
+export function isCollabMuted({ provider, id, title, source, claudePlanMode }: Input, options?: { forApproval?: boolean }): boolean {
   const name = title?.trim() ?? '';
-  if (common.test(name) || (id && listed(provider, id))) return true;
+  if (common.test(name) || (!options?.forApproval && id && listed(provider, id))) return true;
   switch (provider) {
     case 'codex': return source === 'exec' || !!(source && typeof source === 'object' && 'subAgent' in source);
     case 'antigravity': return false;
@@ -107,6 +107,18 @@ export class CodexMute {
     if (p.thread) this.observe({ ...t, id });
     if (p.source || p.threadName || p.title || p.name) this.observe({ id, source: p.source, title: p.title, name: p.threadName ?? p.name });
     return p.suppressNotification === true || this.muted.has(id) || isCollabMuted({ provider: 'codex', id });
+  }
+  /** Blocking human approvals must still notify for desktop threads listed only in collab-thread-ids.jsonl. */
+  checkApproval(value: unknown) {
+    const p = record(value);
+    const t = record(p.thread);
+    const id = p.threadId ?? t.id;
+    if (typeof id !== 'string') return false;
+    if (p.thread) this.observe({ ...t, id });
+    if (p.source || p.threadName || p.title || p.name) this.observe({ id, source: p.source, title: p.title, name: p.threadName ?? p.name });
+    const title = [p.title, p.threadName, p.name, t.name, t.title, t.preview].find(v => typeof v === 'string' && v.trim());
+    return p.suppressNotification === true || this.muted.has(id)
+      || isCollabMuted({ provider: 'codex', id, title: String(title ?? ''), source: p.source ?? t.source }, { forApproval: true });
   }
   mark<T extends { params?: unknown }>(frame: T): T {
     return this.check(frame.params) ? { ...frame, suppressNotification: true,

@@ -32,14 +32,14 @@ export function isCodexApprovalMethod(method: string, params?: unknown): boolean
   return false;
 }
 
-function mutedThread(thread: Record<string, unknown>, id: string) {
+function mutedThread(thread: Record<string, unknown>, id: string, forApproval = false) {
   if (thread.suppressNotification === true || thread.isSide === true || !isTaskThread(thread) ||
     [thread.threadSource, thread.source].some(value => /^(?:subagent|guardian)/i.test(string(value)))) return true;
   const title = string(thread.name) || string(thread.title) || string(thread.preview);
-  return isCollabMuted({ provider: 'codex', id, title, source: thread.source });
+  return isCollabMuted({ provider: 'codex', id, title, source: thread.source }, { forApproval });
 }
 
-async function codexTitle(id: string, resolveMeta: ResolveMeta, allowTimeout = false) {
+async function codexTitle(id: string, resolveMeta: ResolveMeta, allowTimeout = false, forApproval = false) {
   const fallback = '会话 ' + id.slice(0, 8);
   let thread;
   try {
@@ -47,10 +47,10 @@ async function codexTitle(id: string, resolveMeta: ResolveMeta, allowTimeout = f
   } catch (error) {
     const timeout = error instanceof Error && (error.name === 'TimeoutError' ||
       object(error).code === 'ETIMEDOUT' || /\btime(?:d\s+)?out\b/i.test(error.message));
-    if (allowTimeout && timeout && !isCollabMuted({ provider: 'codex', id })) return fallback;
+    if (allowTimeout && timeout && !isCollabMuted({ provider: 'codex', id }, { forApproval })) return fallback;
     return;
   }
-  if (thread.id !== id || mutedThread(thread, id)) return;
+  if (thread.id !== id || mutedThread(thread, id, forApproval)) return;
   return string(thread.name) || string(thread.title) || fallback;
 }
 
@@ -258,7 +258,7 @@ export class RecentNotifications {
   private async observePrompts(type: 'approval' | 'question', params: unknown, revisions: string[], resolveMeta: ResolveMeta) {
     const p = object(params);
     const conversationId = string(p.threadId);
-    if (!conversationId || mutedThread(p, conversationId) || (p.thread && mutedThread(object(p.thread), conversationId))) return;
+    if (!conversationId || mutedThread(p, conversationId, true) || (p.thread && mutedThread(object(p.thread), conversationId, true))) return;
     // Replies and bridge resets can arrive while thread/read is outstanding.
     const token = Symbol();
     const prompts = [];
@@ -271,7 +271,7 @@ export class RecentNotifications {
       prompts.push({ key, id, revision });
     }
     if (!prompts.length) return;
-    const title = await codexTitle(conversationId, resolveMeta, type === 'approval');
+    const title = await codexTitle(conversationId, resolveMeta, type === 'approval', true);
     for (const { key, id, revision } of prompts) {
       if (this.resolvingPrompts.get(key) !== token) continue;
       this.resolvingPrompts.delete(key);

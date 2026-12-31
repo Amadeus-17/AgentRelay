@@ -228,8 +228,11 @@ export function createPeerHub({ codexBridge, eventJournal, recentNotifications, 
   }
 
   function broadcast(message: ServerMessage): void {
-    if (message.type === 'server.request' || (message.type === 'event' &&
-        /^(thread|turn)\//.test(message.method))) message = mute.mark(message);
+    if (message.type === 'server.request') {
+      if (mute.checkApproval(message.params)) message = mute.mark(message);
+    } else if (message.type === 'event' && /^(thread|turn)\//.test(message.method)) {
+      message = mute.mark(message);
+    }
     const entry = eventJournal.append(message);
     const threadId = entry.threadId;
     const recipients = [...clients].filter((client) =>
