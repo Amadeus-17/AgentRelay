@@ -8,6 +8,7 @@
 // - Devices & Settings gateway controls & redacted logs
 
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/material.dart';
 
@@ -233,6 +234,19 @@ class WorkbenchController extends ChangeNotifier {
     '${task.composer?.canSend ?? ''}:${task.composer?.canStop ?? ''}:${task.composer?.expectedRevision ?? ''}:${task.composer?.expectedTurnId ?? ''}',
   ].join('\u001f');
 
+  static const String _appsCacheKey = 'ar_desktop_apps_cache_v1';
+  static const int _maxAppsCacheChars = 65536;
+
+  void _persistAppsCache(AppsDiscoveryPayload payload) {
+    if (!payload.ok) return;
+    try {
+      final encoded = jsonEncode(payload.toJson());
+      if (encoded.length <= _maxAppsCacheChars) {
+        bridge.writeLocalSetting(_appsCacheKey, encoded);
+      }
+    } catch (_) {}
+  }
+
   void _loadLocalPrefs() {
     try {
       final modeStr = bridge.readLocalSetting('ar_desktop_theme_mode');
@@ -247,6 +261,22 @@ class WorkbenchController extends ChangeNotifier {
         folded: folded,
         loaded: true,
       );
+      final cachedAppsRaw = bridge.readLocalSetting(_appsCacheKey);
+      if (cachedAppsRaw.isNotEmpty && cachedAppsRaw.length <= _maxAppsCacheChars) {
+        try {
+          final decoded = jsonDecode(cachedAppsRaw);
+          if (decoded is Map) {
+            final map = decoded.map((k, v) => MapEntry(k.toString(), v));
+            if (map['ok'] == true) {
+              final parsed = AppsDiscoveryPayload.fromJson(map);
+              if (parsed.ok) {
+                _rawDiscovery = parsed;
+                _recomputeEffectiveDiscovery();
+              }
+            }
+          }
+        } catch (_) {}
+      }
     } catch (_) {
       layout = const DesktopLayout(loaded: true);
     }
@@ -281,10 +311,10 @@ class WorkbenchController extends ChangeNotifier {
       notifyListeners();
     } catch (_) {}
     _hostReady = true;
-    await Future.wait([
-      refreshSnapshot(fresh: false),
-      if (section==DesktopSection.apps || bridge is! NetworkBridge) scanApps(force: false),
-    ]);
+    if (!hostInfo.relayCheckOnly) {
+      unawaited(scanApps(force: false));
+    }
+    await refreshSnapshot(fresh: false);
   }
 
   void _onPushEvent(HostPushEvent event) {
@@ -572,6 +602,7 @@ class WorkbenchController extends ChangeNotifier {
       } else {
         snapshot = _statusCache;
       }
+      _recomputeEffectiveDiscovery();
       triggerSnapshotRefresh(immediate:true);
     }
     notifyListeners();
@@ -1189,7 +1220,29 @@ class WorkbenchController extends ChangeNotifier {
       final offlineOrErr =
           st == 'offline' || st == 'error' || st == 'unconfigured' || (provider.error?.isNotEmpty ?? false);
       final liveBridge = !offlineOrErr && (st == 'online' || st == 'ready' || st == 'degraded');
-      final liveSessions = liveBridge && (!provider.partial || provider.totalLoaded > 0);
+      final statusOnlyHealthy =
+          isStatusOnlyProviderProbe(provider) && !offlineOrErr && (st == 'ready' || st == 'online');
+
+      WorkbenchProviderSummary? cachedTaskProvider;
+      if (statusOnlyHealthy && _taskCache != null && _taskCache!.gateway.online) {
+        for (final tp in _taskCache!.providers) {
+          if (tp.agent == agent) {
+            cachedTaskProvider = tp;
+            break;
+          }
+        }
+      }
+      final cachedTaskExplicitFailure =
+          cachedTaskProvider != null &&
+          !isStatusOnlyProviderProbe(cachedTaskProvider) &&
+          ((cachedTaskProvider.error?.isNotEmpty ?? false) ||
+              cachedTaskProvider.status.toLowerCase() == 'error' ||
+              ((cachedTaskProvider.partial || cachedTaskProvider.status.toLowerCase() == 'degraded') &&
+                  cachedTaskProvider.totalLoaded == 0));
+
+      final liveSessions = statusOnlyHealthy
+          ? !cachedTaskExplicitFailure
+          : (liveBridge && (!provider.partial || provider.totalLoaded > 0));
 
       // Structurally reconcile bridgeNote whenever live snapshot provider state supersedes the raw scan
       // (zero brittle substring filtering — derived strictly from live WorkbenchProviderSummary!).
@@ -1199,7 +1252,7 @@ class WorkbenchController extends ChangeNotifier {
       }
 
       if (liveBridge && liveSessions) {
-        if (provider.partial && (provider.partialReason?.isNotEmpty ?? false)) {
+        if (!statusOnlyHealthy && provider.partial && (provider.partialReason?.isNotEmpty ?? false)) {
           return rec.copyWith(
             bridgeConnected: true,
             sessionsReadable: true,
@@ -1214,7 +1267,12 @@ class WorkbenchController extends ChangeNotifier {
       }
 
       if (liveBridge && !liveSessions) {
-        final reason = (provider.partialReason?.isNotEmpty ?? false) ? '（${provider.partialReason}）' : '';
+        final rawReason = statusOnlyHealthy
+            ? (cachedTaskProvider?.error?.isNotEmpty == true
+                  ? cachedTaskProvider!.error
+                  : cachedTaskProvider?.partialReason)
+            : provider.partialReason;
+        final reason = (rawReason?.isNotEmpty ?? false) ? '（$rawReason）' : '';
         return rec.copyWith(
           bridgeConnected: true,
           sessionsReadable: false,
@@ -1254,16 +1312,19 @@ class WorkbenchController extends ChangeNotifier {
       _rawDiscovery = res;
       _recomputeEffectiveDiscovery();
       _appsScannedOnce = true;
+      if (res.ok) _persistAppsCache(res);
     } catch (err) {
       if (_disposed) return;
-      _rawDiscovery = AppsDiscoveryPayload(
-        ok: false,
-        codex: AppBindingRecord.empty('codex', 'Codex Desktop'),
-        antigravity: AppBindingRecord.empty('antigravity', 'Antigravity'),
-        claude: AppBindingRecord.empty('claude', 'Claude'),
-        error: err.toString(),
-      );
-      _recomputeEffectiveDiscovery();
+      if (_rawDiscovery == null) {
+        _rawDiscovery = AppsDiscoveryPayload(
+          ok: false,
+          codex: AppBindingRecord.empty('codex', 'Codex Desktop'),
+          antigravity: AppBindingRecord.empty('antigravity', 'Antigravity'),
+          claude: AppBindingRecord.empty('claude', 'Claude'),
+          error: err.toString(),
+        );
+        _recomputeEffectiveDiscovery();
+      }
     } finally {
       scanningApps = false;
       if (!_disposed) notifyListeners();
@@ -1294,6 +1355,7 @@ class WorkbenchController extends ChangeNotifier {
     if (!_disposed && res.discovery != null) {
       _rawDiscovery = res.discovery;
       _recomputeEffectiveDiscovery();
+      if (res.discovery!.ok) _persistAppsCache(res.discovery!);
       notifyListeners();
     } else if (!_disposed && res.ok) {
       unawaited(scanApps(force: true));
@@ -1306,6 +1368,7 @@ class WorkbenchController extends ChangeNotifier {
     if (!_disposed && res.discovery != null) {
       _rawDiscovery = res.discovery;
       _recomputeEffectiveDiscovery();
+      if (res.discovery!.ok) _persistAppsCache(res.discovery!);
       notifyListeners();
     } else if (!_disposed && res.ok) {
       unawaited(scanApps(force: true));

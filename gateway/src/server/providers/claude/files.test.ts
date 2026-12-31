@@ -9,13 +9,17 @@ async function fixture() {
   await mkdir(project); onTestFinished(() => rm(root, { recursive: true, force: true }));
   return { root, project };
 }
-it('previews project source and HTML as inert text, with a bounded text response', async () => {
+it('previews project source, markdown, and HTML with typed kinds and bounded text response', async () => {
   const { project } = await fixture();
   await writeFile(path.join(project, 'main.py'), 'print("hello")');
+  await writeFile(path.join(project, 'readme.md'), '# Title');
   await writeFile(path.join(project, 'page.html'), '<script>never executed</script>');
+  await writeFile(path.join(project, 'legacy.htm'), '<h1>Legacy</h1>');
   await writeFile(path.join(project, 'large.txt'), 'a'.repeat(2 * 1024 * 1024));
   expect(await readClaudeFile(project, 'main.py')).toMatchObject({ kind: 'text', text: 'print("hello")', truncated: false });
-  expect(await readClaudeFile(project, 'page.html')).toMatchObject({ kind: 'text', text: '<script>never executed</script>' });
+  expect(await readClaudeFile(project, 'readme.md')).toMatchObject({ kind: 'markdown', text: '# Title', truncated: false });
+  expect(await readClaudeFile(project, 'page.html')).toMatchObject({ kind: 'html', text: '<script>never executed</script>', truncated: false });
+  expect(await readClaudeFile(project, 'legacy.htm')).toMatchObject({ kind: 'html', text: '<h1>Legacy</h1>', truncated: false });
   const large = await readClaudeFile(project, 'large.txt');
   expect(large.truncated).toBe(true); expect(large.text!.length).toBe(1024 * 1024);
 });

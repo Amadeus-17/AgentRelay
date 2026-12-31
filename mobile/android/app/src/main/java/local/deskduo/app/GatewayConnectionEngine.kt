@@ -2682,6 +2682,7 @@ internal class GatewayConnectionEngine private constructor(context: Context) {
                 put("name", document.name)
                 put("text", document.text)
                 put("truncated", document.truncated)
+                put("kind", document.kind)
                 document.sanitizedNulls?.let { nulls ->
                     put("sanitizedNulls", JSObject().apply {
                         put("count", nulls.count)

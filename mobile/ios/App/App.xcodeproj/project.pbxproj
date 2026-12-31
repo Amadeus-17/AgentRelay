@@ -38,6 +38,7 @@
 		754B194960CCBFC4FA21AF63 /* RelayClipboardPlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = B82FA33253CFCE54963675B1 /* RelayClipboardPlugin.swift */; };
 		5DD190526320B03BA5610E95 /* SystemAppearancePlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = 700193BBC704ABD661A74C5C /* SystemAppearancePlugin.swift */; };
 		B3D1071598B6D9B574522BE3 /* ComputerPageViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 17A0CC5D60FC0043E4BA3ADC /* ComputerPageViewController.swift */; };
+		6C3F1B84A2D95E078B41C63E /* HtmlPreviewViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9D4E8A12F3B760C54E19A72B /* HtmlPreviewViewController.swift */; };
 		075F56002801D837980A2089 /* PdfViewerViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = B022AA68CF4A82D3D2F928F8 /* PdfViewerViewController.swift */; };
 		7A2C1B285D2095D9B5225E35 /* QrScannerViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = E2AF7A9876B07DBA2C4A2A60 /* QrScannerViewController.swift */; };
 /* End PBXBuildFile section */
@@ -78,6 +79,7 @@
 		B82FA33253CFCE54963675B1 /* RelayClipboardPlugin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RelayClipboardPlugin.swift; sourceTree = "<group>"; };
 		700193BBC704ABD661A74C5C /* SystemAppearancePlugin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SystemAppearancePlugin.swift; sourceTree = "<group>"; };
 		17A0CC5D60FC0043E4BA3ADC /* ComputerPageViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ComputerPageViewController.swift; sourceTree = "<group>"; };
+		9D4E8A12F3B760C54E19A72B /* HtmlPreviewViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HtmlPreviewViewController.swift; sourceTree = "<group>"; };
 		B022AA68CF4A82D3D2F928F8 /* PdfViewerViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PdfViewerViewController.swift; sourceTree = "<group>"; };
 		E2AF7A9876B07DBA2C4A2A60 /* QrScannerViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QrScannerViewController.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
@@ -195,6 +197,7 @@
 			isa = PBXGroup;
 			children = (
 				17A0CC5D60FC0043E4BA3ADC /* ComputerPageViewController.swift */,
+				9D4E8A12F3B760C54E19A72B /* HtmlPreviewViewController.swift */,
 				B022AA68CF4A82D3D2F928F8 /* PdfViewerViewController.swift */,
 				E2AF7A9876B07DBA2C4A2A60 /* QrScannerViewController.swift */,
 			);
@@ -340,6 +343,7 @@
 				754B194960CCBFC4FA21AF63 /* RelayClipboardPlugin.swift in Sources */,
 				5DD190526320B03BA5610E95 /* SystemAppearancePlugin.swift in Sources */,
 				B3D1071598B6D9B574522BE3 /* ComputerPageViewController.swift in Sources */,
+				6C3F1B84A2D95E078B41C63E /* HtmlPreviewViewController.swift in Sources */,
 				075F56002801D837980A2089 /* PdfViewerViewController.swift in Sources */,
 				7A2C1B285D2095D9B5225E35 /* QrScannerViewController.swift in Sources */,
 			);
@@ -480,11 +484,11 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 112;
+				CURRENT_PROJECT_VERSION = 113;
 				INFOPLIST_FILE = App/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
-				MARKETING_VERSION = 0.8.4;
+				MARKETING_VERSION = 0.8.5;
 				OTHER_SWIFT_FLAGS = "$(inherited) \"-D\" \"COCOAPODS\" \"-DDEBUG\"";
 				PRODUCT_BUNDLE_IDENTIFIER = local.deskduo.app;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -500,11 +504,11 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 112;
+				CURRENT_PROJECT_VERSION = 113;
 				INFOPLIST_FILE = App/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
-				MARKETING_VERSION = 0.8.4;
+				MARKETING_VERSION = 0.8.5;
 				PRODUCT_BUNDLE_IDENTIFIER = local.deskduo.app;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "";

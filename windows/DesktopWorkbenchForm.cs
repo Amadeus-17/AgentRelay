@@ -583,6 +583,7 @@ namespace DeskDuoTray
         private string activePairingId;
         private int pairingEpoch;
         private bool initializingWebView;
+        private int appsPrewarmStarted;
         private bool forceClosing;
         private bool isUiVisible;
         private bool trayGatewayOnline;
@@ -1043,10 +1044,26 @@ namespace DeskDuoTray
             }
         }
 
+        private void TriggerAppsPrewarmOnce()
+        {
+            if (options.RelayCheckOnly || !String.IsNullOrEmpty(options.MockFilePath) ||
+                String.IsNullOrWhiteSpace(options.DataDirectory))
+                return;
+            if (Interlocked.Exchange(ref appsPrewarmStarted, 1) != 0)
+                return;
+            string dataDir = options.DataDirectory;
+            Task.Run(() =>
+            {
+                try { DesktopBindings.ScanAll(dataDir, GetCachedGatewaySnapshotJson(), false); }
+                catch { /* Best-effort background prewarm. */ }
+            });
+        }
+
         private async void InitializeWebViewIfNeeded()
         {
             if (IsDisposed || webViewReady || initializingWebView) return;
             initializingWebView = true;
+            TriggerAppsPrewarmOnce();
 
             try
             {
@@ -1495,8 +1512,9 @@ namespace DeskDuoTray
 
             if (action == "apps.scan")
             {
+                bool force = ReadBool(payload, "force", false);
                 string gwJson = GetCachedGatewaySnapshotJson();
-                var raw = await Task.Run(() => DesktopBindings.ScanAll(options.DataDirectory, gwJson));
+                var raw = await Task.Run(() => DesktopBindings.ScanAll(options.DataDirectory, gwJson, force));
                 var adapted = AdaptDiscoveryForUi(raw);
                 SendRpcOk(id, adapted);
                 return;
@@ -1528,7 +1546,7 @@ namespace DeskDuoTray
                     if (res != null && ReadBool(res, "ok", false))
                     {
                         res["saved"] = true;
-                        res["discovery"] = AdaptDiscoveryForUi(DesktopBindings.ScanAll(options.DataDirectory, gwJson));
+                        res["discovery"] = AdaptDiscoveryForUi(DesktopBindings.ScanAll(options.DataDirectory, gwJson, true));
                     }
                     return res;
                 });
@@ -1546,7 +1564,7 @@ namespace DeskDuoTray
                     if (res != null && ReadBool(res, "ok", false))
                     {
                         res["message"] = "已恢复自动发现，其他应用绑定与授权项目未受影响。";
-                        res["discovery"] = AdaptDiscoveryForUi(DesktopBindings.ScanAll(options.DataDirectory, gwJson));
+                        res["discovery"] = AdaptDiscoveryForUi(DesktopBindings.ScanAll(options.DataDirectory, gwJson, true));
                     }
                     return res;
                 });

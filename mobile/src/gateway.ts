@@ -350,7 +350,9 @@ interface GatewayClientPlugin {
     historyTimings?: GatewayHistoryTiming[];
     mediaTransfers?: GatewayMediaTransferRecord[];
   }>;
-  getClaudeFile(input: { gateway: string; conversationId: string; path: string }): Promise<ClaudeFile>;
+  getClaudeFile(input: { gateway: string; conversationId: string; path: string }): Promise<
+    Omit<ClaudeFile, 'kind'> & { kind: 'text' | 'markdown' | 'html' | 'image' }
+  >;
   getClaudeStatus(input: { gateway: string }): Promise<ClaudeStatus>;
   listClaudeModels(input: { gateway: string }): Promise<ClaudeModels>;
   listClaudeProjects(input: { gateway: string }): Promise<{ provider: 'claude'; data: ClaudeProject[] }>;
@@ -415,9 +417,10 @@ interface GatewayClientPlugin {
   readHistoryItem(input: { threadId: string; turnId: string; itemId: string }): Promise<{ data: unknown[] }>;
   readHistoryImage(input: { gateway: string; path: string; transferId?: string }): Promise<{ url: string }>;
   openComputerPage(input: { gateway: string; url: string }): Promise<void>;
+  openHtmlPreview(options: { title: string; html: string; truncated?: boolean }): Promise<void>;
   openHistoryPdf(input: { gateway: string; path: string; page: number }): Promise<void>;
   readHistoryDocument(input: { gateway: string; path: string }): Promise<{
-    name: string; text: string; truncated: boolean; sanitizedNulls?: PreviewSanitizedNulls;
+    name: string; text: string; truncated: boolean; kind?: 'text' | 'markdown' | 'html'; sanitizedNulls?: PreviewSanitizedNulls;
   }>;
   listCodexModels(input: { fresh?: boolean }): Promise<unknown>;
   readCodexModelDefaults(input: { cwd?: string }): Promise<unknown>;

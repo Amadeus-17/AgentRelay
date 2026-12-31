@@ -13,6 +13,7 @@ import com.getcapacitor.annotation.CapacitorPlugin
 @CapacitorPlugin(name = "GatewayClient")
 class GatewayClientPlugin : Plugin() {
     private var computerPage: ComputerPageDialog? = null
+    private var htmlPreview: HtmlPreviewDialog? = null
     private var pdf: PdfViewerDialog? = null
     private val engine by lazy { GatewayConnectionEngine.get(context.applicationContext) }
     private val foregroundBridge = object : GatewayConnectionEngine.ForegroundBridge {
@@ -48,6 +49,8 @@ class GatewayClientPlugin : Plugin() {
     override fun handleOnDestroy() {
         computerPage?.dismiss()
         computerPage = null
+        htmlPreview?.dismiss()
+        htmlPreview = null
         pdf?.dismiss()
         pdf = null
         engine.detachForeground(foregroundBridge)
@@ -196,6 +199,38 @@ class GatewayClientPlugin : Plugin() {
             } catch (_: Exception) {
                 computerPage?.dismiss()
                 call.reject("电脑网页未能打开。")
+            }
+        }
+    }
+
+    @PluginMethod
+    fun openHtmlPreview(call: PluginCall) {
+        val host = activity ?: return call.reject("请回到对话后重试。")
+        val html = call.getString("html")
+        if (html == null || '\u0000' in html) {
+            return call.reject("HTML 内容无效。", "INVALID_HTML")
+        }
+        if (html.length > MAX_HISTORY_DOCUMENT_TEXT) {
+            return call.reject("HTML 文件过大，请在电脑查看。", "DOCUMENT_TOO_LARGE")
+        }
+        val title = (call.getString("title")?.trim()?.takeIf { it.isNotEmpty() } ?: "HTML 预览").take(255)
+        val truncated = call.getBoolean("truncated") ?: false
+        host.runOnUiThread {
+            if (host.isDestroyed || host.isFinishing) {
+                call.reject("请重新打开对话。")
+                return@runOnUiThread
+            }
+            try {
+                htmlPreview?.dismiss()
+                val dialog = HtmlPreviewDialog(host, title, html, truncated)
+                dialog.setOnDismissListener { if (htmlPreview === dialog) htmlPreview = null }
+                htmlPreview = dialog
+                dialog.show()
+                call.resolve()
+            } catch (_: Exception) {
+                htmlPreview?.dismiss()
+                htmlPreview = null
+                call.reject("HTML 预览未能打开。")
             }
         }
     }

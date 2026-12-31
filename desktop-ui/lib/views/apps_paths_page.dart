@@ -17,6 +17,12 @@ import '../state/workbench_semantics.dart';
 import '../theme/theme.dart';
 import 'brand_mark.dart';
 
+bool _isHealthyStatusOnlyProbe(WorkbenchProviderSummary? provider) {
+  if (provider == null || !isStatusOnlyProviderProbe(provider)) return false;
+  final st = provider.status.toLowerCase();
+  return (st == 'ready' || st == 'online') && (provider.error == null || provider.error!.isEmpty);
+}
+
 class AppsPathsPage extends StatefulWidget {
   const AppsPathsPage({super.key, required this.controller});
 
@@ -383,8 +389,10 @@ class _AppsPathsPageState extends State<AppsPathsPage> {
     if (rec.bindingStatus == 'invalid') return colors.danger;
     if (!rec.discovered) return colors.textDisabled;
     if (rec.bridgeConnected && rec.sessionsReadable) return colors.success;
-    final providerUnverified =
-        !widget.controller.gatewayOnline || (provider != null && (provider.partial || provider.status == 'degraded'));
+    final providerUnverified = !widget.controller.gatewayOnline ||
+        (provider != null &&
+            !_isHealthyStatusOnlyProbe(provider) &&
+            (provider.partial || provider.status == 'degraded'));
     if (providerUnverified || !rec.bridgeConnected || !rec.sessionsReadable) return colors.warning;
     return colors.success;
   }
@@ -395,7 +403,9 @@ class _AppsPathsPageState extends State<AppsPathsPage> {
     String? extraSource,
   }) {
     final providerUnverified = !widget.controller.gatewayOnline ||
-        (provider != null && (provider.partial || provider.status == 'degraded'));
+        (provider != null &&
+            !_isHealthyStatusOnlyProbe(provider) &&
+            (provider.partial || provider.status == 'degraded'));
 
     if (record.bindingStatus == 'invalid') {
       return sanitizePlainText(record.bindingInvalidReason, '手动绑定已失效 · 点击重新校验或恢复自动');
@@ -1504,7 +1514,9 @@ class _SixStatusStrip extends StatelessWidget {
   Widget build(BuildContext context) {
     final badge = bindingStatusDisplay(record);
     final providerUnverified = !gatewayOnline ||
-        (provider != null && (provider!.partial || provider!.status == 'degraded'));
+        (provider != null &&
+            !_isHealthyStatusOnlyProbe(provider) &&
+            (provider!.partial || provider!.status == 'degraded'));
 
     final discoveredLabel = record.discovered ? '已发现安装' : '未发现安装';
     final verifiedLabel = record.pathVerified

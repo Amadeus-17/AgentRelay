@@ -224,12 +224,27 @@ namespace DeskDuoTray
 
         public static Dictionary<string, object> ScanAll(string dataDirectory, string gatewayProviderStatusJson = null)
         {
-            return DefaultService.ScanAll(dataDirectory, gatewayProviderStatusJson);
+            return DefaultService.ScanAll(dataDirectory, gatewayProviderStatusJson, true);
+        }
+
+        public static Dictionary<string, object> ScanAll(string dataDirectory, string gatewayProviderStatusJson, bool force)
+        {
+            return DefaultService.ScanAll(dataDirectory, gatewayProviderStatusJson, force);
         }
 
         public static string ScanAllJson(string dataDirectory, string gatewayProviderStatusJson = null)
         {
-            return DefaultService.ScanAllJson(dataDirectory, gatewayProviderStatusJson);
+            return DefaultService.ScanAllJson(dataDirectory, gatewayProviderStatusJson, true);
+        }
+
+        public static string ScanAllJson(string dataDirectory, string gatewayProviderStatusJson, bool force)
+        {
+            return DefaultService.ScanAllJson(dataDirectory, gatewayProviderStatusJson, force);
+        }
+
+        public static void InvalidateScanCache(string dataDirectory = null)
+        {
+            DefaultService.InvalidateScanCache(dataDirectory);
         }
 
         public static string CompactGatewayProviderStatusJson(string rawSnapshotJson)
@@ -327,11 +342,52 @@ namespace DeskDuoTray
             "node.exe"
         };
 
+        private const int MaxFileMetadataCacheEntries = 256;
+        private const int MaxHeavyDiscoveryCacheEntries = 32;
+        private static readonly TimeSpan HeavyDiscoveryCacheTtl = TimeSpan.FromSeconds(120);
+
+        private sealed class HeavyDiscoveryCacheEntry
+        {
+            public DateTime CachedAtUtc;
+            public string ScannedAtIso = "";
+            public string StoreStamp = "";
+            public string ClaudeConfigStamp = "";
+            public List<AppCandidate> CodexCandidates = new List<AppCandidate>();
+            public List<AppCandidate> AntigravityCandidates = new List<AppCandidate>();
+            public List<AppCandidate> ClaudeDesktopCandidates = new List<AppCandidate>();
+            public List<AppCandidate> ClaudeCliCandidates = new List<AppCandidate>();
+            public List<string> WslDistros = new List<string>();
+        }
+
         private readonly DesktopBindingEnvironment env;
+        private readonly object fileMetaCacheLock = new object();
+        private readonly Dictionary<string, SignatureCheckResult> authenticodeCache = new Dictionary<string, SignatureCheckResult>(StringComparer.Ordinal);
+        private readonly Queue<string> authenticodeCacheOrder = new Queue<string>();
+        private readonly Dictionary<string, FileVersionSnapshot> fileVersionCache = new Dictionary<string, FileVersionSnapshot>(StringComparer.Ordinal);
+        private readonly Queue<string> fileVersionCacheOrder = new Queue<string>();
+
+        private readonly object scanCacheLock = new object();
+        private readonly object discoveryGate = new object();
+        private readonly Dictionary<string, HeavyDiscoveryCacheEntry> scanCache = new Dictionary<string, HeavyDiscoveryCacheEntry>(StringComparer.OrdinalIgnoreCase);
 
         public DesktopBindingService(DesktopBindingEnvironment environment = null)
         {
             env = environment ?? new DesktopBindingEnvironment();
+        }
+
+        public void InvalidateScanCache(string dataDirectory = null)
+        {
+            lock (scanCacheLock)
+            {
+                if (String.IsNullOrWhiteSpace(dataDirectory))
+                {
+                    scanCache.Clear();
+                    return;
+                }
+                var dirKey = TryNormalizeDirectoryKey(dataDirectory);
+                if (dirKey != null)
+                    scanCache.Remove(dirKey);
+            }
         }
 
         private DateTime NowUtc()
@@ -842,13 +898,198 @@ namespace DeskDuoTray
             return letter && path[1] == ':' && (path[2] == '\\' || path[2] == '/');
         }
 
+        private static string TryBuildFileCacheKey(string normalizedPath)
+        {
+            if (String.IsNullOrWhiteSpace(normalizedPath)) return null;
+            try
+            {
+                var info = new FileInfo(normalizedPath);
+                if (!info.Exists) return null;
+                return normalizedPath.ToLowerInvariant() + "|" +
+                    info.Length.ToString(CultureInfo.InvariantCulture) + "|" +
+                    info.LastWriteTimeUtc.Ticks.ToString(CultureInfo.InvariantCulture);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static SignatureCheckResult CloneSignatureResult(SignatureCheckResult src)
+        {
+            if (src == null) return new SignatureCheckResult();
+            return new SignatureCheckResult
+            {
+                Trusted = src.Trusted,
+                SimpleName = src.SimpleName ?? "",
+                Subject = src.Subject ?? "",
+                HasCodeSigningEku = src.HasCodeSigningEku,
+                StatusMessage = src.StatusMessage ?? ""
+            };
+        }
+
+        private static FileVersionSnapshot CloneFileVersionSnapshot(FileVersionSnapshot src)
+        {
+            if (src == null) return new FileVersionSnapshot();
+            return new FileVersionSnapshot
+            {
+                ProductName = src.ProductName ?? "",
+                FileDescription = src.FileDescription ?? "",
+                CompanyName = src.CompanyName ?? "",
+                ProductVersion = src.ProductVersion ?? "",
+                FileVersion = src.FileVersion ?? "",
+                OriginalFilename = src.OriginalFilename ?? ""
+            };
+        }
+
+        private static string TryNormalizeDirectoryKey(string dataDirectory)
+        {
+            if (String.IsNullOrWhiteSpace(dataDirectory) || !IsLocalDriveAbsolutePath(dataDirectory))
+                return null;
+            try
+            {
+                return Path.GetFullPath(dataDirectory).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar).ToLowerInvariant();
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static string ComputeFileStamp(string path)
+        {
+            if (String.IsNullOrWhiteSpace(path)) return "missing";
+            try
+            {
+                var info = new FileInfo(path);
+                if (!info.Exists) return "missing";
+                return "exists|" +
+                    info.Length.ToString(CultureInfo.InvariantCulture) + "|" +
+                    info.LastWriteTimeUtc.Ticks.ToString(CultureInfo.InvariantCulture);
+            }
+            catch
+            {
+                return "error";
+            }
+        }
+
+        private static List<AppCandidate> CloneCandidates(
+            List<AppCandidate> source,
+            List<RunningProcessRecord> liveProcesses,
+            bool updateRunning)
+        {
+            var copy = new List<AppCandidate>(source != null ? source.Count : 0);
+            if (source == null) return copy;
+            foreach (var c in source)
+            {
+                if (c == null) continue;
+                copy.Add(new AppCandidate
+                {
+                    Id = c.Id,
+                    App = c.App,
+                    Kind = c.Kind,
+                    ProductName = c.ProductName,
+                    Version = c.Version,
+                    Source = c.Source,
+                    Path = c.Path,
+                    PackageFamilyName = c.PackageFamilyName,
+                    Aumid = c.Aumid,
+                    Verified = c.Verified,
+                    VerificationLabel = c.VerificationLabel,
+                    VerificationError = c.VerificationError,
+                    Running = updateRunning ? IsPathRunning(liveProcesses, c.Path) : c.Running
+                });
+            }
+            return copy;
+        }
+
+        private HeavyDiscoveryCacheEntry TryGetValidScanCacheEntry(
+            string dirKey,
+            string storeStamp,
+            string claudeStamp,
+            DateTime nowUtc)
+        {
+            lock (scanCacheLock)
+            {
+                HeavyDiscoveryCacheEntry entry;
+                if (!scanCache.TryGetValue(dirKey, out entry)) return null;
+                var age = nowUtc - entry.CachedAtUtc;
+                if (age < TimeSpan.Zero || age > HeavyDiscoveryCacheTtl)
+                {
+                    scanCache.Remove(dirKey);
+                    return null;
+                }
+                if (!String.Equals(entry.StoreStamp, storeStamp, StringComparison.Ordinal) ||
+                    !String.Equals(entry.ClaudeConfigStamp, claudeStamp, StringComparison.Ordinal))
+                {
+                    scanCache.Remove(dirKey);
+                    return null;
+                }
+                return entry;
+            }
+        }
+
+        private void StoreScanCacheEntry(string dirKey, HeavyDiscoveryCacheEntry entry)
+        {
+            lock (scanCacheLock)
+            {
+                if (!scanCache.ContainsKey(dirKey) && scanCache.Count >= MaxHeavyDiscoveryCacheEntries)
+                {
+                    string oldestKey = null;
+                    DateTime oldestTime = DateTime.MaxValue;
+                    foreach (var kv in scanCache)
+                    {
+                        if (kv.Value.CachedAtUtc < oldestTime)
+                        {
+                            oldestTime = kv.Value.CachedAtUtc;
+                            oldestKey = kv.Key;
+                        }
+                    }
+                    if (oldestKey != null) scanCache.Remove(oldestKey);
+                }
+                scanCache[dirKey] = entry;
+            }
+        }
+
         private SignatureCheckResult RunAuthenticodeCheck(string normalizedPath)
         {
             if (env.VerifyAuthenticode != null)
             {
                 return env.VerifyAuthenticode(normalizedPath) ?? new SignatureCheckResult { Trusted = false, StatusMessage = "签名校验未返回结果" };
             }
-            return NativeWinVerifyTrust.VerifyFile(normalizedPath);
+
+            string cacheKey = TryBuildFileCacheKey(normalizedPath);
+            if (cacheKey != null)
+            {
+                lock (fileMetaCacheLock)
+                {
+                    SignatureCheckResult cached;
+                    if (authenticodeCache.TryGetValue(cacheKey, out cached))
+                        return CloneSignatureResult(cached);
+                }
+            }
+
+            var fresh = NativeWinVerifyTrust.VerifyFile(normalizedPath) ?? new SignatureCheckResult { Trusted = false, StatusMessage = "签名校验未返回结果" };
+
+            if (cacheKey != null)
+            {
+                var snapshot = CloneSignatureResult(fresh);
+                lock (fileMetaCacheLock)
+                {
+                    if (!authenticodeCache.ContainsKey(cacheKey))
+                    {
+                        while (authenticodeCache.Count >= MaxFileMetadataCacheEntries && authenticodeCacheOrder.Count > 0)
+                        {
+                            var oldest = authenticodeCacheOrder.Dequeue();
+                            authenticodeCache.Remove(oldest);
+                        }
+                        authenticodeCacheOrder.Enqueue(cacheKey);
+                    }
+                    authenticodeCache[cacheKey] = snapshot;
+                }
+            }
+
+            return CloneSignatureResult(fresh);
         }
 
         private FileVersionSnapshot ReadFileVersionInfo(string normalizedPath)
@@ -857,10 +1098,23 @@ namespace DeskDuoTray
             {
                 return env.ReadFileVersion(normalizedPath) ?? new FileVersionSnapshot();
             }
+
+            string cacheKey = TryBuildFileCacheKey(normalizedPath);
+            if (cacheKey != null)
+            {
+                lock (fileMetaCacheLock)
+                {
+                    FileVersionSnapshot cached;
+                    if (fileVersionCache.TryGetValue(cacheKey, out cached))
+                        return CloneFileVersionSnapshot(cached);
+                }
+            }
+
+            FileVersionSnapshot fresh;
             try
             {
                 var info = FileVersionInfo.GetVersionInfo(normalizedPath);
-                return new FileVersionSnapshot
+                fresh = new FileVersionSnapshot
                 {
                     ProductName = (info.ProductName ?? "").Trim(),
                     FileDescription = (info.FileDescription ?? "").Trim(),
@@ -872,8 +1126,28 @@ namespace DeskDuoTray
             }
             catch
             {
-                return new FileVersionSnapshot();
+                fresh = new FileVersionSnapshot();
             }
+
+            if (cacheKey != null)
+            {
+                var snapshot = CloneFileVersionSnapshot(fresh);
+                lock (fileMetaCacheLock)
+                {
+                    if (!fileVersionCache.ContainsKey(cacheKey))
+                    {
+                        while (fileVersionCache.Count >= MaxFileMetadataCacheEntries && fileVersionCacheOrder.Count > 0)
+                        {
+                            var oldest = fileVersionCacheOrder.Dequeue();
+                            fileVersionCache.Remove(oldest);
+                        }
+                        fileVersionCacheOrder.Enqueue(cacheKey);
+                    }
+                    fileVersionCache[cacheKey] = snapshot;
+                }
+            }
+
+            return CloneFileVersionSnapshot(fresh);
         }
 
         private List<AppxPackageRecord> QueryAppx(string packageFamilyName)
@@ -1422,6 +1696,8 @@ namespace DeskDuoTray
                 return Fail("save_failed", "保存绑定配置失败：" + ex.Message);
             }
 
+            InvalidateScanCache(dataDirectory);
+
             return new Dictionary<string, object>
             {
                 { "ok", true },
@@ -1555,6 +1831,8 @@ namespace DeskDuoTray
                 return Fail("save_failed", ex.Message);
             }
 
+            InvalidateScanCache(dataDirectory);
+
             return new Dictionary<string, object>
             {
                 { "ok", true },
@@ -1590,6 +1868,7 @@ namespace DeskDuoTray
 
             if (!loaded.FileExists)
             {
+                InvalidateScanCache(dataDirectory);
                 return new Dictionary<string, object>
                 {
                     { "ok", true },
@@ -1614,6 +1893,8 @@ namespace DeskDuoTray
                 return Fail("save_failed", "恢复自动设置失败：" + ex.Message);
             }
 
+            InvalidateScanCache(dataDirectory);
+
             return new Dictionary<string, object>
             {
                 { "ok", true },
@@ -1630,6 +1911,7 @@ namespace DeskDuoTray
                 var configPath = ClaudeConfiguration.ConfigPath(dataDirectory);
                 if (!File.Exists(configPath))
                 {
+                    InvalidateScanCache(dataDirectory);
                     return new Dictionary<string, object>
                     {
                         { "ok", true },
@@ -1651,6 +1933,7 @@ namespace DeskDuoTray
                     disabledBecauseAutoNotFound = true;
                 }
                 config.Save(dataDirectory);
+                InvalidateScanCache(dataDirectory);
                 return new Dictionary<string, object>
                 {
                     { "ok", true },
@@ -1669,21 +1952,26 @@ namespace DeskDuoTray
 
         public string ScanAllJson(string dataDirectory, string gatewayProviderStatusJson = null)
         {
-            var payload = ScanAll(dataDirectory, gatewayProviderStatusJson);
+            return ScanAllJson(dataDirectory, gatewayProviderStatusJson, true);
+        }
+
+        public string ScanAllJson(string dataDirectory, string gatewayProviderStatusJson, bool force)
+        {
+            var payload = ScanAll(dataDirectory, gatewayProviderStatusJson, force);
             return new JavaScriptSerializer { MaxJsonLength = 512 * 1024 }.Serialize(payload);
         }
 
         public Dictionary<string, object> ScanAll(string dataDirectory, string gatewayProviderStatusJson = null)
         {
+            return ScanAll(dataDirectory, gatewayProviderStatusJson, true);
+        }
+
+        public Dictionary<string, object> ScanAll(string dataDirectory, string gatewayProviderStatusJson, bool force)
+        {
             var loaded = LoadStore(dataDirectory);
             var store = loaded.IsCorrupt ? new DesktopBindingStore() : loaded.Store;
             var gatewayProviders = ParseGatewayProviderStatus(gatewayProviderStatusJson);
             var runningProcesses = QueryProcesses();
-            var uninstallEntries = QueryUninstallEntries();
-
-            var codexCandidates = DiscoverCodexCandidates(store.Codex, runningProcesses, uninstallEntries);
-            var antigravityCandidates = DiscoverAntigravityCandidates(store.Antigravity, runningProcesses, uninstallEntries);
-            var claudeDesktopCandidates = DiscoverClaudeDesktopCandidates(store.ClaudeDesktop, runningProcesses, uninstallEntries);
 
             ClaudeConfiguration claudeConfig = null;
             string claudeConfigWarning = null;
@@ -1700,8 +1988,84 @@ namespace DeskDuoTray
                 claudeConfig = new ClaudeConfiguration();
             }
 
-            var claudeCliCandidates = DiscoverClaudeCliCandidates(claudeConfig);
-            var wslDistros = QueryWslDistros();
+            string dirKey = TryNormalizeDirectoryKey(dataDirectory);
+            string storeStamp = ComputeFileStamp(loaded.ConfigPath);
+            string claudeStamp = ComputeFileStamp(claudeConfigPath);
+
+            if (force && dirKey != null)
+            {
+                InvalidateScanCache(dataDirectory);
+            }
+
+            List<AppCandidate> codexCandidates = null;
+            List<AppCandidate> antigravityCandidates = null;
+            List<AppCandidate> claudeDesktopCandidates = null;
+            List<AppCandidate> claudeCliCandidates = null;
+            List<string> wslDistros = null;
+            string scannedAtIso = null;
+
+            HeavyDiscoveryCacheEntry hit = !force && dirKey != null
+                ? TryGetValidScanCacheEntry(dirKey, storeStamp, claudeStamp, NowUtc())
+                : null;
+
+            if (hit != null)
+            {
+                codexCandidates = CloneCandidates(hit.CodexCandidates, runningProcesses, true);
+                antigravityCandidates = CloneCandidates(hit.AntigravityCandidates, runningProcesses, true);
+                claudeDesktopCandidates = CloneCandidates(hit.ClaudeDesktopCandidates, runningProcesses, true);
+                claudeCliCandidates = CloneCandidates(hit.ClaudeCliCandidates, null, false);
+                wslDistros = new List<string>(hit.WslDistros);
+                scannedAtIso = hit.ScannedAtIso;
+            }
+            else
+            {
+                lock (discoveryGate)
+                {
+                    if (!force && dirKey != null)
+                    {
+                        hit = TryGetValidScanCacheEntry(dirKey, storeStamp, claudeStamp, NowUtc());
+                    }
+
+                    if (hit != null)
+                    {
+                        codexCandidates = CloneCandidates(hit.CodexCandidates, runningProcesses, true);
+                        antigravityCandidates = CloneCandidates(hit.AntigravityCandidates, runningProcesses, true);
+                        claudeDesktopCandidates = CloneCandidates(hit.ClaudeDesktopCandidates, runningProcesses, true);
+                        claudeCliCandidates = CloneCandidates(hit.ClaudeCliCandidates, null, false);
+                        wslDistros = new List<string>(hit.WslDistros);
+                        scannedAtIso = hit.ScannedAtIso;
+                    }
+                    else
+                    {
+                        var uninstallEntries = QueryUninstallEntries();
+                        codexCandidates = DiscoverCodexCandidates(store.Codex, runningProcesses, uninstallEntries);
+                        antigravityCandidates = DiscoverAntigravityCandidates(store.Antigravity, runningProcesses, uninstallEntries);
+                        claudeDesktopCandidates = DiscoverClaudeDesktopCandidates(store.ClaudeDesktop, runningProcesses, uninstallEntries);
+                        claudeCliCandidates = DiscoverClaudeCliCandidates(claudeConfig);
+                        wslDistros = QueryWslDistros();
+
+                        var nowUtc = NowUtc();
+                        scannedAtIso = nowUtc.ToString("o", CultureInfo.InvariantCulture);
+
+                        if (dirKey != null)
+                        {
+                            StoreScanCacheEntry(dirKey, new HeavyDiscoveryCacheEntry
+                            {
+                                CachedAtUtc = nowUtc,
+                                ScannedAtIso = scannedAtIso,
+                                StoreStamp = storeStamp,
+                                ClaudeConfigStamp = claudeStamp,
+                                CodexCandidates = CloneCandidates(codexCandidates, null, false),
+                                AntigravityCandidates = CloneCandidates(antigravityCandidates, null, false),
+                                ClaudeDesktopCandidates = CloneCandidates(claudeDesktopCandidates, null, false),
+                                ClaudeCliCandidates = CloneCandidates(claudeCliCandidates, null, false),
+                                WslDistros = new List<string>(wslDistros)
+                            });
+                        }
+                    }
+                }
+            }
+
             var agBridgeProbe = ProbeAntigravityBridge(dataDirectory);
 
             var codexSummary = BuildCodexSummary(store.Codex, codexCandidates, runningProcesses, gatewayProviders);
@@ -1747,7 +2111,7 @@ namespace DeskDuoTray
             return new Dictionary<string, object>
             {
                 { "ok", true },
-                { "scannedAt", NowUtc().ToString("o", CultureInfo.InvariantCulture) },
+                { "scannedAt", scannedAtIso },
                 { "configPath", loaded.ConfigPath },
                 { "claudeConfigPath", claudeConfigPath },
                 { "configWarning", combinedWarning },

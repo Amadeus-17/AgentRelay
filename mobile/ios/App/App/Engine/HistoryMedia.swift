@@ -36,7 +36,7 @@ public enum HistoryMedia {
         switch self {
         case .image: return ["png", "jpg", "jpeg", "webp", "gif", "bmp", "avif"]
         case .pdf: return ["pdf"]
-        case .document: return ["md", "markdown", "txt", "csv", "tsv", "json", "log"]
+        case .document: return ["md", "markdown", "txt", "csv", "tsv", "json", "log", "html", "htm"]
         }
     }
 }
@@ -111,12 +111,28 @@ public struct HistoryDocument {
     public let text: String
     public let truncated: Bool
     public let sanitizedNulls: HistorySanitizedNulls?
+    public let kind: String
+
+    public init(
+        name: String,
+        text: String,
+        truncated: Bool,
+        sanitizedNulls: HistorySanitizedNulls? = nil,
+        kind: String = "text"
+    ) {
+        self.name = name
+        self.text = text
+        self.truncated = truncated
+        self.sanitizedNulls = sanitizedNulls
+        self.kind = kind
+    }
 
     public func toJSObject() -> [String: Any] {
         var obj: [String: Any] = [
             "name": name,
             "text": text,
             "truncated": truncated,
+            "kind": kind,
         ]
         if let sanitizedNulls {
             obj["sanitizedNulls"] = sanitizedNulls.toJSObject()
@@ -325,8 +341,10 @@ public struct HistoryMediaRequest {
             )
         }
         let ext = path.split(separator: ".").last.map { String($0).lowercased() } ?? ""
-        let expectedKind = (ext == "md" || ext == "markdown") ? "markdown" : "text"
-        guard returnedKind == expectedKind,
+        let expectedKind = (ext == "md" || ext == "markdown") ? "markdown"
+            : ((ext == "html" || ext == "htm") ? "html" : "text")
+        let kindMatches = returnedKind == expectedKind || (expectedKind == "html" && returnedKind == "text")
+        guard kindMatches,
               let text = payload["text"] as? String,
               !text.contains("\u{0000}"),
               let truncated = strictJSONBool(payload["truncated"]) else {
@@ -344,7 +362,7 @@ public struct HistoryMediaRequest {
             )
         }
         let sanitizedNulls = try parseSanitizedNulls(payload)
-        return HistoryDocument(name: name, text: text, truncated: truncated, sanitizedNulls: sanitizedNulls)
+        return HistoryDocument(name: name, text: text, truncated: truncated, sanitizedNulls: sanitizedNulls, kind: expectedKind)
     }
 
     private func parseSanitizedNulls(_ payload: [String: Any]) throws -> HistorySanitizedNulls? {

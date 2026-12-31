@@ -84,6 +84,14 @@ String sanitizePlainText(Object? input, [String fallback = '']) {
   return s.isEmpty ? fallback : s;
 }
 
+/// Returns true when [provider] comes from a status-only probe (such as `/network/read`)
+/// that intentionally skips loading task lists rather than reflecting a degraded/failing provider.
+bool isStatusOnlyProviderProbe(WorkbenchProviderSummary? provider) =>
+    provider != null &&
+    provider.partial &&
+    provider.totalLoaded == 0 &&
+    provider.partialReason == '仅检查连接，未读取任务。';
+
 /// Computes accurate provider metrics where foreground `runningCount` and background-only
 /// `backgroundCount` are mutually exclusive.
 ProviderMetricsDisplay formatProviderMetrics(

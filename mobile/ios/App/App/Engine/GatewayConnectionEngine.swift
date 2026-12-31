@@ -6,7 +6,7 @@ import os.log
 
 // MARK: - Constants & Foreground Bridge Protocol
 
-public let AGENTRELAY_IOS_USER_AGENT = "AgentRelay-iOS/0.8.4"
+public let AGENTRELAY_IOS_USER_AGENT = "AgentRelay-iOS/0.8.5"
 public let MAX_PHONE_INBOUND_FRAME = 4 * 1024 * 1024
 public let MAX_CHAT_FRAME_CHARS = 65_536
 public let MAX_CLAUDE_TEXT_CHARS = 98_304

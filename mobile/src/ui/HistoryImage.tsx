@@ -1,4 +1,5 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import { Capacitor } from '@capacitor/core';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import type { MarkdownLink } from '../../../gateway/src/client/components/MarkdownText';
 import { PreviewLink } from '../../../gateway/src/client/components/PreviewLinks';
@@ -24,11 +25,12 @@ import './history-media.css';
 
 type FileTarget = NonNullable<ReturnType<typeof historyFile>>;
 type HistoryFile = Exclude<FileTarget, { type: 'pdf' }>;
-type FileKind = 'pdf' | 'image' | 'sheet' | 'doc' | 'code';
+type FileKind = 'pdf' | 'image' | 'sheet' | 'doc' | 'html' | 'code';
 
 function classifyFile(target: FileTarget): FileKind {
   if (target.type === 'pdf') return 'pdf';
   if (target.type === 'image') return 'image';
+  if (target.type === 'html') return 'html';
   if (/\.(?:xlsx?|csv|tsv)$/i.test(target.path)) return 'sheet';
   if (/\.(?:md|markdown|txt|log)$/i.test(target.path)) return 'doc';
   return 'code';
@@ -57,6 +59,12 @@ function FileKindIcon({ kind }: { kind: FileKind }) {
       <rect x="3.5" y="5" width="17" height="14" rx="2.5" />
       <circle cx="9" cy="10" r="1.4" />
       <path d="m20 15.5-4-4a1.5 1.5 0 0 0-2.1 0L7.5 17.8" />
+    </svg>;
+  }
+  if (kind === 'html') {
+    return <svg {...base}>
+      <circle cx="12" cy="12" r="8.5" />
+      <path d="M3.8 12h16.4M12 3.5a12.5 12.5 0 0 1 0 17M12 3.5a12.5 12.5 0 0 0 0 17" />
     </svg>;
   }
   if (kind === 'code') {
@@ -113,10 +121,11 @@ function useHistoryFile(origin: string, { path, type }: HistoryFile, conversatio
           if (value.kind !== 'image' || !value.url || !isInlineHistoryImage(value.url)) throw new Error('图片格式无效。');
           return { type: 'image' as const, url: value.url };
         }
-        if (!['text', 'markdown'].includes(value.kind) || typeof value.text !== 'string') throw new Error('不是可预览的文本文件。');
+        if (!['text', 'markdown', 'html'].includes(value.kind) || typeof value.text !== 'string') throw new Error('不是可预览的文本文件。');
         const sanitizedNulls = normalizeSanitizedNulls((value as { sanitizedNulls?: unknown }).sanitizedNulls);
+        const resolvedType = type === 'html' || value.kind === 'html' ? 'html' as const : 'text' as const;
         return {
-          type: 'text' as const, name: value.name, text: value.text, truncated: value.truncated,
+          type: resolvedType, name: value.name, text: value.text, truncated: value.truncated,
           ...(sanitizedNulls ? { sanitizedNulls } : {}),
         };
       })
@@ -127,8 +136,9 @@ function useHistoryFile(origin: string, { path, type }: HistoryFile, conversatio
       })
       : gateway.readHistoryDocument({ gateway: origin, path }).then(value => {
         const sanitizedNulls = normalizeSanitizedNulls(value.sanitizedNulls);
+        const resolvedType = type === 'html' || value.kind === 'html' ? 'html' as const : 'text' as const;
         return {
-          type: 'text' as const, name: value.name, text: value.text, truncated: value.truncated,
+          type: resolvedType, name: value.name, text: value.text, truncated: value.truncated,
           ...(sanitizedNulls ? { sanitizedNulls } : {}),
         };
       }));
@@ -185,20 +195,112 @@ function ImageFileViewer({ origin, target, title, onClose, conversation }: { ori
 function DocumentViewer({ origin, target, title, onClose, conversation }: { origin: string; target: HistoryFile; title: string; onClose: () => void; conversation?: ConversationRef }) {
   const dialog = useMediaDialog(onClose);
   const { file, retry } = useHistoryFile(origin, target, conversation);
+  const doc = file && (file.type === 'text' || file.type === 'html') ? file : undefined;
   const error = file?.type === 'error' ? file.error : undefined;
   return createPortal(<dialog ref={dialog} className="dd-history-file-viewer" aria-label="文件预览"
     onCancel={event => { event.preventDefault(); onClose(); }}
     onClick={event => { if (event.target === event.currentTarget) onClose(); }}>
-    <header><strong>{file?.type === 'text' ? file.name : title}</strong>
+    <header><strong>{doc ? doc.name : title}</strong>
       <button type="button" aria-label="关闭文件预览" onClick={onClose}><CloseIcon size={19} /></button>
     </header>
-    {file?.type === 'text' && file.sanitizedNulls && (
+    {doc?.sanitizedNulls && (
       <div className="dd-history-file-notice" role="status">
-        {formatSanitizedNullsNotice(file.sanitizedNulls)}
+        {formatSanitizedNullsNotice(doc.sanitizedNulls)}
       </div>
     )}
     <div className="dd-history-file-stage">
-      {file?.type === 'text' && <><pre>{file.text}</pre>{file.truncated && <p>仅显示文件开头，请在电脑上查看完整内容。</p>}</>}
+      {doc && <><pre>{doc.text}</pre>{doc.truncated && <p>仅显示文件开头，请在电脑上查看完整内容。</p>}</>}
+      {error && (
+        <div className="dd-history-file-error" role="alert" data-error-kind={error.kind}>
+          <p className="dd-history-file-error-title">{error.message}</p>
+          {error.detail && <p className="dd-history-file-error-detail">{error.detail}</p>}
+          {error.retryable && (
+            <button type="button" className="dd-history-retry-primary" onClick={retry}>重试</button>
+          )}
+        </div>
+      )}
+      {!file && <span className="dd-history-media-status" role="status">正在读取文件…</span>}
+    </div>
+  </dialog>, document.body);
+}
+
+function HtmlFileViewer({ origin, target, title, onClose, conversation }: { origin: string; target: HistoryFile; title: string; onClose: () => void; conversation?: ConversationRef }) {
+  const dialog = useMediaDialog(onClose);
+  const { file, retry } = useHistoryFile(origin, target, conversation);
+  const [nativeFallback, setNativeFallback] = useState(false);
+  const [viewMode, setViewMode] = useState<'rendered' | 'source'>('rendered');
+  const launchedRef = useRef(false);
+  const mountedRef = useRef(true);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+
+  const canUseNativeViewer = Capacitor.isNativePlatform() && typeof gateway.openHtmlPreview === 'function';
+  const htmlFile = file && (file.type === 'html' || file.type === 'text') ? file : undefined;
+  const error = file?.type === 'error' ? file.error : undefined;
+
+  useEffect(() => {
+    if (!canUseNativeViewer || nativeFallback || launchedRef.current || !htmlFile) return;
+    launchedRef.current = true;
+    void Promise.resolve(gateway.openHtmlPreview({
+      title: htmlFile.name || title,
+      html: htmlFile.text,
+      truncated: htmlFile.truncated,
+    })).then(() => {
+      if (mountedRef.current) onCloseRef.current();
+    }).catch(() => {
+      if (mountedRef.current) setNativeFallback(true);
+    });
+  }, [canUseNativeViewer, nativeFallback, htmlFile, title]);
+
+  const showWebIframe = !canUseNativeViewer && Boolean(htmlFile) && viewMode === 'rendered';
+  const showSource = Boolean(htmlFile) && ((canUseNativeViewer && nativeFallback) || (!canUseNativeViewer && viewMode === 'source'));
+  const waitingNative = canUseNativeViewer && !nativeFallback && Boolean(htmlFile);
+
+  return createPortal(<dialog ref={dialog} className="dd-history-file-viewer"
+    data-html-rendered={showWebIframe ? 'true' : undefined}
+    aria-label="文件预览"
+    onCancel={event => { event.preventDefault(); onClose(); }}
+    onClick={event => { if (event.target === event.currentTarget) onClose(); }}>
+    <header>
+      <strong>{htmlFile ? htmlFile.name : title}</strong>
+      {!canUseNativeViewer && htmlFile && (
+        <div className="dd-history-html-toggle" role="group" aria-label="预览模式">
+          <button type="button" aria-pressed={viewMode === 'rendered'} onClick={() => setViewMode('rendered')}>渲染预览</button>
+          <button type="button" aria-pressed={viewMode === 'source'} onClick={() => setViewMode('source')}>源码</button>
+        </div>
+      )}
+      <button type="button" aria-label="关闭文件预览" onClick={onClose}><CloseIcon size={19} /></button>
+    </header>
+    {htmlFile?.sanitizedNulls && !waitingNative && (
+      <div className="dd-history-file-notice" role="status">
+        {formatSanitizedNullsNotice(htmlFile.sanitizedNulls)}
+      </div>
+    )}
+    <div className="dd-history-file-stage" data-html-rendered={showWebIframe ? 'true' : undefined}>
+      {showWebIframe && htmlFile && (
+        <>
+          <iframe
+            sandbox=""
+            referrerPolicy="no-referrer"
+            title={htmlFile.name || title}
+            srcDoc={htmlFile.text}
+            className="dd-history-html-frame"
+          />
+          {htmlFile.truncated && <p className="dd-history-html-truncated">仅显示文件开头，请在电脑上查看完整内容。</p>}
+        </>
+      )}
+      {showSource && htmlFile && (
+        <>
+          <pre>{htmlFile.text}</pre>
+          {htmlFile.truncated && <p>仅显示文件开头，请在电脑上查看完整内容。</p>}
+        </>
+      )}
+      {waitingNative && <span className="dd-history-media-status" role="status">正在打开 HTML 预览…</span>}
       {error && (
         <div className="dd-history-file-error" role="alert" data-error-kind={error.kind}>
           <p className="dd-history-file-error-title">{error.message}</p>
@@ -253,7 +355,7 @@ export function HistoryFileLink({ origin, cwd, link, conversation }: { origin?: 
   if (target.type === 'pdf') return <PdfLink origin={origin} target={target} link={link} />;
   const kind = classifyFile(target);
   const title = typeof link.children === 'string' ? link.children : target.path.split('/').at(-1) || '文件';
-  const FileViewer = target.type === 'image' ? ImageFileViewer : DocumentViewer;
+  const FileViewer = target.type === 'image' ? ImageFileViewer : target.type === 'html' ? HtmlFileViewer : DocumentViewer;
   return <><button type="button" className="dd-history-file-link" data-file-kind={kind} onClick={() => setOpen(true)}>
     <FileChipContent kind={kind}>{link.children}</FileChipContent>
   </button>

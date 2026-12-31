@@ -30,6 +30,7 @@ public final class GatewayClientPlugin: CAPPlugin, CAPBridgedPlugin, GatewayFore
         CAPPluginMethod(name: "readHistoryDocument", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "openHistoryPdf", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "openComputerPage", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "openHtmlPreview", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "readLocalUsage", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "listCodexModels", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "readCodexModelDefaults", returnType: CAPPluginReturnPromise),
@@ -101,6 +102,7 @@ public final class GatewayClientPlugin: CAPPlugin, CAPBridgedPlugin, GatewayFore
     private let engine = GatewayConnectionEngine.shared
     private weak var presentedPdfViewer: UIViewController?
     private weak var presentedComputerPage: UIViewController?
+    private weak var presentedHtmlPreview: UIViewController?
     private weak var presentedQrScanner: UIViewController?
 
     public override func load() {
@@ -329,6 +331,47 @@ public final class GatewayClientPlugin: CAPPlugin, CAPBridgedPlugin, GatewayFore
             self.presentedComputerPage = viewer
             host.present(viewer, animated: true) {
                 call.resolve()
+            }
+        }
+    }
+
+    @objc func openHtmlPreview(_ call: CAPPluginCall) {
+        guard let html = call.getString("html"), !html.contains("\u{0000}") else {
+            call.reject("HTML 内容无效。", "INVALID_HTML")
+            return
+        }
+        if html.count > MAX_HISTORY_DOCUMENT_TEXT {
+            call.reject("HTML 文件过大，请在电脑查看。", "DOCUMENT_TOO_LARGE")
+            return
+        }
+        let rawTitle = call.getString("title")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let title = String((rawTitle.isEmpty ? "HTML 预览" : rawTitle).prefix(255))
+        let truncated = call.getBool("truncated") ?? false
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.topPresenter() != nil else {
+                call.reject("请回到对话后重试。")
+                return
+            }
+            let presentViewer = { [weak self] in
+                guard let self, let presenter = self.topPresenter() else {
+                    call.reject("请回到对话后重试。")
+                    return
+                }
+                let viewer = HtmlPreviewViewController(title: title, html: html, truncated: truncated)
+                viewer.modalPresentationStyle = .fullScreen
+                self.presentedHtmlPreview = viewer
+                presenter.present(viewer, animated: true) {
+                    call.resolve()
+                }
+            }
+            if let existing = self.presentedHtmlPreview, !existing.isBeingDismissed {
+                self.presentedHtmlPreview = nil
+                existing.dismiss(animated: false) {
+                    presentViewer()
+                }
+            } else {
+                presentViewer()
             }
         }
     }

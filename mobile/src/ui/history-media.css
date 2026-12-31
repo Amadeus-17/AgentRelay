@@ -63,6 +63,10 @@
   background: var(--tool-read-bg, var(--info-bg));
   color: var(--tool-read-fg, var(--info));
 }
+.dd-app .dd-history-file-link .dd-file-badge[data-kind="html"] {
+  background: var(--tool-plan-bg, var(--info-bg));
+  color: var(--tool-plan-fg, var(--info));
+}
 .dd-app .dd-history-file-link .dd-file-badge[data-kind="code"] {
   background: var(--tool-search-bg, var(--dusk-container));
   color: var(--tool-search-fg, var(--on-dusk-container, var(--dusk)));
@@ -214,6 +218,38 @@
   display: flex;
   flex-direction: column;
 }
+.dd-history-file-viewer[data-html-rendered="true"] {
+  width: min(calc(100vw - 24px), 860px);
+  height: min(calc(100dvh - 36px), 760px);
+}
+.dd-history-html-toggle {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--glass-chrome-line, var(--line-2));
+  border-radius: var(--r-pill, 999px);
+  background: var(--surface-2);
+}
+.dd-history-html-toggle > button {
+  min-height: 30px;
+  padding: 0 11px;
+  border: 0;
+  border-radius: var(--r-pill, 999px);
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background .14s ease, color .14s ease;
+}
+.dd-history-html-toggle > button[aria-pressed="true"] {
+  background: var(--accent);
+  color: var(--on-accent);
+}
 .dd-history-file-viewer::backdrop { background: var(--scrim, rgba(0, 0, 0, .5)); }
 .dd-history-file-viewer > header {
   flex: 0 0 auto;
@@ -265,6 +301,29 @@
   overflow: auto;
   max-height: calc(100dvh - 110px);
   background: var(--surface-code);
+}
+.dd-history-file-stage[data-html-rendered="true"] {
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+  overflow: hidden;
+  background: #fff;
+}
+.dd-history-html-frame {
+  flex: 1 1 auto;
+  width: 100%;
+  min-height: min(60dvh, 480px);
+  border: 0;
+  display: block;
+  background: #fff;
+}
+.dd-history-file-stage[data-html-rendered="true"] > .dd-history-html-truncated {
+  flex: 0 0 auto;
+  margin: 0;
+  padding: 8px 14px;
+  border-top: 1px solid var(--glass-chrome-line, var(--line));
+  background: var(--surface-code);
+  color: var(--muted);
 }
 .dd-history-file-stage pre {
   margin: 0;

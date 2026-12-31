@@ -962,6 +962,22 @@ class AppCandidate {
       running: _bool(map['running']),
     );
   }
+
+  Map<String, dynamic> toJson() => {
+    'id': id,
+    'app': app,
+    'kind': kind,
+    'productName': productName,
+    if (version != null) 'version': version,
+    'source': source,
+    'path': path,
+    if (packageFamilyName != null) 'packageFamilyName': packageFamilyName,
+    if (aumid != null) 'aumid': aumid,
+    'verified': verified,
+    if (verificationLabel != null) 'verificationLabel': verificationLabel,
+    if (verificationError != null) 'verificationError': verificationError,
+    'running': running,
+  };
 }
 
 @immutable
@@ -1095,6 +1111,29 @@ class AppBindingRecord {
       ],
     );
   }
+
+  Map<String, dynamic> toJson() => {
+    'app': app,
+    'label': label,
+    'mode': mode,
+    'bindingStatus': bindingStatus,
+    if (bindingInvalidReason != null) 'bindingInvalidReason': bindingInvalidReason,
+    if (selectedKind != null) 'selectedKind': selectedKind,
+    if (selectedPath != null) 'selectedPath': selectedPath,
+    if (selectedPackageFamilyName != null) 'selectedPackageFamilyName': selectedPackageFamilyName,
+    if (selectedAumid != null) 'selectedAumid': selectedAumid,
+    if (displayVersion != null) 'displayVersion': displayVersion,
+    if (verifiedAt != null) 'verifiedAt': verifiedAt,
+    if (bridgeNote != null) 'bridgeNote': bridgeNote,
+    if (multiInstanceNote != null) 'multiInstanceNote': multiInstanceNote,
+    'discovered': discovered,
+    'pathVerified': pathVerified,
+    'bindingSaved': bindingSaved,
+    'processRunning': processRunning,
+    'bridgeConnected': bridgeConnected,
+    'sessionsReadable': sessionsReadable,
+    'candidates': [for (final c in candidates) c.toJson()],
+  };
 }
 
 @immutable
@@ -1129,6 +1168,12 @@ class ClaudeAuthorizedProject {
     }
     return out;
   }
+
+  Map<String, dynamic> toJson() => {
+    if (id != null) 'id': id,
+    if (name != null) 'name': name,
+    'cwd': cwd,
+  };
 }
 
 @immutable
@@ -1210,6 +1255,28 @@ class ClaudeEnvSummary {
           : null,
     );
   }
+
+  Map<String, dynamic> toJson() => {
+    'runtime': runtime,
+    'enabled': enabled,
+    if (configWarning != null) 'configWarning': configWarning,
+    if (nativeExecutable != null) 'nativeExecutable': nativeExecutable,
+    if (nativeResolvedExecutable != null) 'nativeResolvedExecutable': nativeResolvedExecutable,
+    'nativeProjects': [for (final p in nativeProjects) p.toJson()],
+    if (wslDistribution != null) 'wslDistribution': wslDistribution,
+    if (wslUser != null) 'wslUser': wslUser,
+    if (wslExecutable != null) 'wslExecutable': wslExecutable,
+    if (wslNodeExecutable != null) 'wslNodeExecutable': wslNodeExecutable,
+    'wslProjects': [for (final p in wslProjects) p.toJson()],
+    'wslDistrosAvailable': wslDistrosAvailable,
+    if (desktopBindingMode != null) 'desktopBindingMode': desktopBindingMode,
+    if (desktopBindingStatus != null) 'desktopBindingStatus': desktopBindingStatus,
+    if (desktopBindingInvalidReason != null) 'desktopBindingInvalidReason': desktopBindingInvalidReason,
+    if (desktopSelectedPath != null) 'desktopSelectedPath': desktopSelectedPath,
+    'desktopCandidates': [for (final c in desktopCandidates) c.toJson()],
+    'cliCandidates': [for (final c in cliCandidates) c.toJson()],
+    if (desktopBinding != null) 'desktopBinding': desktopBinding!.toJson(),
+  };
 }
 
 @immutable
@@ -1317,6 +1384,20 @@ class AppsDiscoveryPayload {
       error: _str(map['error']),
     );
   }
+
+  Map<String, dynamic> toJson() => {
+    'ok': ok,
+    if (scannedAt != null) 'scannedAt': scannedAt,
+    if (configWarning != null) 'configWarning': configWarning,
+    'apps': {
+      'codex': codex.toJson(),
+      'antigravity': antigravity.toJson(),
+      'claude': claude.toJson(),
+    },
+    if (claudeDesktop != null) 'claudeDesktop': claudeDesktop!.toJson(),
+    if (claudeEnv != null) 'claudeEnv': claudeEnv!.toJson(),
+    if (error != null) 'error': error,
+  };
 }
 
 @immutable

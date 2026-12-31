@@ -389,7 +389,7 @@ public struct ClaudeRequest {
         }
 
         switch payload["kind"] as? String {
-        case "text", "markdown":
+        case "text", "markdown", "html":
             guard let text = payload["text"] as? String,
                   text.count <= 1024 * 1024,
                   !text.contains("\u{0000}") else { return false }

@@ -2,7 +2,8 @@ import type { PreviewSanitizedNulls } from '../../gateway/src/shared/file-previe
 
 export type LoadedHistoryFile =
   | { type: 'image'; url: string }
-  | { type: 'text'; name: string; text: string; truncated: boolean; sanitizedNulls?: PreviewSanitizedNulls };
+  | { type: 'text'; name: string; text: string; truncated: boolean; kind?: 'text' | 'markdown' | 'html'; sanitizedNulls?: PreviewSanitizedNulls }
+  | { type: 'html'; name: string; text: string; truncated: boolean; sanitizedNulls?: PreviewSanitizedNulls };
 
 export type DocumentPreviewErrorKind = 'format' | 'forbidden' | 'not_found' | 'too_large' | 'network';
 
@@ -329,7 +330,7 @@ function prune() {
   }
 }
 function storeImage(value: LoadedHistoryFile): { value: LoadedHistoryFile; bytes: number } {
-  if (value.type === 'text') return { value, bytes: value.text.length * 2 };
+  if (value.type === 'text' || value.type === 'html') return { value, bytes: value.text.length * 2 };
   const match = /^data:(image\/(?:png|jpe?g|webp|gif|bmp|avif));base64,([A-Za-z0-9+/=\r\n]+)$/i.exec(value.url);
   if (!match || match[2].length > 1_500_000) throw new Error('图片超过手机预览限制，请在电脑查看原图。');
   const binary = atob(match[2]);

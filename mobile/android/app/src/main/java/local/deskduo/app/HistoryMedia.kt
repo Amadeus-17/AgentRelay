@@ -6,7 +6,7 @@ import org.json.JSONObject
 
 internal const val MAX_HISTORY_IMAGE_BYTES = 8L * 1024 * 1024
 internal const val MAX_HISTORY_DOCUMENT_RESPONSE = 2L * 1024 * 1024 + 4096
-private const val MAX_HISTORY_DOCUMENT_TEXT = 1024 * 1024
+internal const val MAX_HISTORY_DOCUMENT_TEXT = 1024 * 1024
 private const val MAX_HISTORY_IMAGE_SIDE = 8192
 private const val MAX_HISTORY_IMAGE_PIXELS = 24L * 1024 * 1024
 private val drivePath = Regex("[A-Za-z]:/.+")
@@ -17,7 +17,7 @@ internal enum class HistoryMedia(
     IMAGE("api/local-image", "image/png,image/jpeg,image/webp,image/gif,image/bmp,image/avif",
         setOf("png", "jpg", "jpeg", "webp", "gif", "bmp", "avif")),
     PDF("api/file-preview/content", "application/pdf", setOf("pdf")),
-    DOCUMENT("api/file-preview", "application/json", setOf("md", "markdown", "txt", "csv", "tsv", "json", "log")),
+    DOCUMENT("api/file-preview", "application/json", setOf("md", "markdown", "txt", "csv", "tsv", "json", "log", "html", "htm")),
 }
 
 internal enum class HistoryMediaReason(val wire: String) {
@@ -156,18 +156,20 @@ internal class HistoryMediaRequest(private val gateway: String, private val path
         }
         val text = payload.opt("text") as? String
         val truncated = payload.opt("truncated") as? Boolean
-        val kind = when (path.substringAfterLast('.').lowercase()) {
+        val expectedKind = when (path.substringAfterLast('.').lowercase()) {
             "md", "markdown" -> "markdown"
+            "html", "htm" -> "html"
             else -> "text"
         }
-        if (returnedKind != kind || text == null || '\u0000' in text || truncated == null) {
+        val kindMatches = returnedKind == expectedKind || (expectedKind == "html" && returnedKind == "text")
+        if (!kindMatches || text == null || '\u0000' in text || truncated == null) {
             throw HistoryMediaFailure("DOCUMENT_FORMAT", "电脑返回的文件不符合文本预览格式。", HistoryMediaReason.FORMAT.wire)
         }
         if (text.length > MAX_HISTORY_DOCUMENT_TEXT) {
             throw HistoryMediaFailure("DOCUMENT_TOO_LARGE", "文件过大，请在电脑查看。", HistoryMediaReason.TOO_LARGE.wire)
         }
         val sanitizedNulls = parseSanitizedNulls(payload)
-        return HistoryDocument(name, text, truncated, sanitizedNulls)
+        return HistoryDocument(name, text, truncated, sanitizedNulls, kind = expectedKind)
     }
 }
 
@@ -176,6 +178,7 @@ internal data class HistoryDocument(
     val text: String,
     val truncated: Boolean,
     val sanitizedNulls: HistorySanitizedNulls? = null,
+    val kind: String = "text",
 )
 
 internal fun historyImageMime(value: String?): String? = when (value?.substringBefore(';')?.trim()?.lowercase()) {

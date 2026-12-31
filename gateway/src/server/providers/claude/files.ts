@@ -11,7 +11,7 @@ const imageTypes: Record<string, string> = { '.png': 'image/png', '.jpg': 'image
   '.webp': 'image/webp', '.gif': 'image/gif', '.bmp': 'image/bmp', '.avif': 'image/avif' };
 const maxText = 1024 * 1024, maxImage = 8 * 1024 * 1024;
 export interface ClaudeFile {
-  path: string; name: string; kind: 'text' | 'markdown' | 'image'; truncated: boolean; text?: string; url?: string;
+  path: string; name: string; kind: 'text' | 'markdown' | 'html' | 'image'; truncated: boolean; text?: string; url?: string;
 }
 function inside(root: string, file: string): boolean {
   const relative = path.relative(root, file);
@@ -59,7 +59,9 @@ export async function readClaudeFile(rootValue: string, requested: unknown, priv
       return { path: file, name, kind: 'image', truncated: false, url: `data:${mime};base64,${data.toString('base64')}` };
     }
     if (data.subarray(0, 8192).includes(0)) return fail(422, 'binary_file', '此文件包含二进制内容，不能作为代码预览。');
-    return { path: file, name, kind: extension === '.md' || extension === '.markdown' ? 'markdown' : 'text',
+    const kind = extension === '.md' || extension === '.markdown' ? 'markdown'
+      : extension === '.html' || extension === '.htm' ? 'html' : 'text';
+    return { path: file, name, kind,
       truncated: info.size > data.length, text: data.toString('utf8').replace(/^\uFEFF/, '') };
   } finally { await opened.close(); }
 }

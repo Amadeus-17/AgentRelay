@@ -111,6 +111,8 @@ internal static class DesktopBindingsTestRunner
             TestRealWinVerifyTrustAndReadOnlyProbes(root);
             Console.WriteLine("Running TestLargeSnapshotCompactProviderProjectionAndOversizedGuard...");
             TestLargeSnapshotCompactProviderProjectionAndOversizedGuard(root);
+            Console.WriteLine("Running TestHeavyDiscoveryCacheLiveOverlayAndInvalidation...");
+            TestHeavyDiscoveryCacheLiveOverlayAndInvalidation(root);
             Console.WriteLine("PASS: DesktopBindingsTestRunner (" + passed + " assertions passed)");
             return 0;
         }
@@ -921,5 +923,163 @@ internal static class DesktopBindingsTestRunner
         Expect(!Bool(Dict(Dict(scanOffline, "apps"), "codex"), "bridgeConnected"), "Offline providers JSON reports codex bridgeConnected=false");
         Expect(!Bool(Dict(Dict(scanOffline, "apps"), "antigravity"), "bridgeConnected"), "Offline providers JSON reports antigravity bridgeConnected=false");
         Expect(!Bool(Dict(Dict(scanOffline, "apps"), "claude"), "sessionsReadable"), "Offline providers JSON reports claude sessionsReadable=false");
+    }
+
+    private static void TestHeavyDiscoveryCacheLiveOverlayAndInvalidation(string root)
+    {
+        var caseRoot = Path.Combine(root, "heavy-cache");
+        var dataDir = Path.Combine(caseRoot, "data");
+        var codexExe = WriteDummyFile(Path.Combine(caseRoot, "OpenAI", "Codex", "Codex.exe"));
+        var agExe = WriteDummyFile(Path.Combine(caseRoot, "Antigravity", "Antigravity.exe"));
+        var claudeExe = WriteDummyFile(Path.Combine(caseRoot, "Claude", "Claude.exe"));
+
+        var nowUtc = new DateTime(2026, 12, 31, 6, 0, 0, DateTimeKind.Utc);
+        int uninstallCalls = 0;
+        int verifyCalls = 0;
+        int wslCalls = 0;
+        int processCalls = 0;
+        int bridgeCalls = 0;
+        var runningProcs = new List<RunningProcessRecord>();
+        bool sidecarRunning = false;
+
+        var env = new DesktopBindingEnvironment
+        {
+            SkipDefaultDiscovery = true,
+            UtcNow = () => nowUtc,
+            VerifyAuthenticode = p =>
+            {
+                verifyCalls++;
+                if (String.Equals(p, codexExe, StringComparison.OrdinalIgnoreCase)) return OpenAiSig();
+                if (String.Equals(p, agExe, StringComparison.OrdinalIgnoreCase)) return GoogleSig();
+                if (String.Equals(p, claudeExe, StringComparison.OrdinalIgnoreCase)) return AnthropicSig();
+                return new SignatureCheckResult { Trusted = false };
+            },
+            ReadFileVersion = p =>
+            {
+                if (String.Equals(p, codexExe, StringComparison.OrdinalIgnoreCase))
+                    return new FileVersionSnapshot { ProductName = "Codex", FileDescription = "Codex", ProductVersion = "26.2" };
+                if (String.Equals(p, agExe, StringComparison.OrdinalIgnoreCase))
+                    return new FileVersionSnapshot { ProductName = "Antigravity", FileDescription = "Antigravity", FileVersion = "2.44" };
+                if (String.Equals(p, claudeExe, StringComparison.OrdinalIgnoreCase))
+                    return new FileVersionSnapshot { ProductName = "Claude", FileDescription = "Claude", ProductVersion = "18.2" };
+                return new FileVersionSnapshot();
+            },
+            QueryAppxPackages = _ => new List<AppxPackageRecord>(),
+            DiscoverStandardPaths = app =>
+            {
+                if (app == "codex") return new List<DiscoveredPathEntry> { new DiscoveredPathEntry { Path = codexExe, Source = "常用目录" } };
+                if (app == "antigravity") return new List<DiscoveredPathEntry> { new DiscoveredPathEntry { Path = agExe, Source = "常用目录" } };
+                if (app == "claudeDesktop") return new List<DiscoveredPathEntry> { new DiscoveredPathEntry { Path = claudeExe, Source = "常用目录" } };
+                return new List<DiscoveredPathEntry>();
+            },
+            ReadUninstallEntries = () =>
+            {
+                uninstallCalls++;
+                return new List<UninstallAppRecord>();
+            },
+            QueryRunningProcesses = () =>
+            {
+                processCalls++;
+                return new List<RunningProcessRecord>(runningProcs);
+            },
+            ReadWslDistros = () =>
+            {
+                wslCalls++;
+                return new List<string> { "Ubuntu-24.04" };
+            },
+            ReadAntigravityBridgeStatus = _ =>
+            {
+                bridgeCalls++;
+                return new AntigravityBridgeProbe
+                {
+                    Registered = true,
+                    Enabled = true,
+                    Scope = "global",
+                    SidecarRunning = sidecarRunning
+                };
+            }
+        };
+
+        var svc = new DesktopBindingService(env);
+
+        // 1. Initial force=false populates the heavy discovery cache
+        var first = svc.ScanAll(dataDir, null, false);
+        Expect(Bool(first, "ok"), "Cache test: first force=false scan succeeds");
+        ExpectEqual(uninstallCalls, 1, "Cache test: first scan calls ReadUninstallEntries once");
+        ExpectEqual(wslCalls, 1, "Cache test: first scan calls ReadWslDistros once");
+        ExpectEqual(processCalls, 1, "Cache test: first scan calls QueryRunningProcesses once");
+        ExpectEqual(bridgeCalls, 1, "Cache test: first scan probes Antigravity bridge once");
+        int verifyAfterFirst = verifyCalls;
+        Expect(verifyAfterFirst >= 3, "Cache test: first scan verified discovered binaries");
+        var firstScannedAt = Str(first, "scannedAt");
+        Expect(!Bool(Dict(Dict(first, "apps"), "codex"), "processRunning"), "Cache test: codex initially not running");
+        Expect(!Bool(Dict(Dict(first, "apps"), "antigravity"), "bridgeConnected"), "Cache test: antigravity bridge initially inactive");
+
+        // 2. Processes start + gateway becomes ready -> force=false hits cache, skips heavy discovery, overlays live PIDs & gateway!
+        runningProcs.Add(new RunningProcessRecord { ProcessId = 3001, Name = "Codex", ExecutablePath = codexExe });
+        runningProcs.Add(new RunningProcessRecord { ProcessId = 3002, Name = "Antigravity", ExecutablePath = agExe });
+        sidecarRunning = true;
+        nowUtc = nowUtc.AddSeconds(30);
+        const string gwReadyJson = "{\"ok\":true,\"providers\":[{\"agent\":\"codex\",\"status\":\"ready\",\"capabilities\":{\"list\":true}},{\"agent\":\"antigravity\",\"status\":\"ready\",\"capabilities\":{\"list\":true}}]}";
+
+        var second = svc.ScanAll(dataDir, gwReadyJson, false);
+        ExpectEqual(uninstallCalls, 1, "Cache test: force=false cache hit skips ReadUninstallEntries");
+        ExpectEqual(verifyCalls, verifyAfterFirst, "Cache test: force=false cache hit skips VerifyAuthenticode");
+        ExpectEqual(wslCalls, 1, "Cache test: force=false cache hit skips ReadWslDistros");
+        ExpectEqual(processCalls, 2, "Cache test: force=false cache hit still runs live QueryRunningProcesses");
+        ExpectEqual(bridgeCalls, 2, "Cache test: force=false cache hit still runs live ProbeAntigravityBridge");
+        ExpectEqual(Str(second, "scannedAt"), firstScannedAt, "Cache test: cache hit preserves scannedAt timestamp");
+
+        var codexSecond = Dict(Dict(second, "apps"), "codex");
+        var agSecond = Dict(Dict(second, "apps"), "antigravity");
+        Expect(Bool(codexSecond, "processRunning"), "Cache test: live started Codex process reflected on cache hit");
+        Expect(Bool(codexSecond, "bridgeConnected") && Bool(codexSecond, "sessionsReadable"), "Cache test: live gateway ready reflected for Codex on cache hit");
+        Expect(Bool(agSecond, "processRunning") && Bool(agSecond, "bridgeConnected"), "Cache test: live started Antigravity + bridge reflected on cache hit");
+        var codexCandsSecond = List(codexSecond, "candidates");
+        Expect(codexCandsSecond.Count == 1 && Bool((Dictionary<string, object>)codexCandsSecond[0], "running"),
+            "Cache test: cached candidate running flag refreshes live without mutating cache");
+
+        // 3. Process stops + gateway goes offline -> still cache hit, live state immediately reflects stop!
+        runningProcs.Clear();
+        sidecarRunning = false;
+        nowUtc = nowUtc.AddSeconds(30);
+        var third = svc.ScanAll(dataDir, "{\"ok\":false,\"providers\":[]}", false);
+        ExpectEqual(uninstallCalls, 1, "Cache test: second force=false still hits cache");
+        ExpectEqual(verifyCalls, verifyAfterFirst, "Cache test: second force=false still skips VerifyAuthenticode");
+        ExpectEqual(processCalls, 3, "Cache test: second force=false still calls QueryRunningProcesses");
+        Expect(!Bool(Dict(Dict(third, "apps"), "codex"), "processRunning"), "Cache test: stopped Codex process reflected live");
+        Expect(!Bool(Dict(Dict(third, "apps"), "codex"), "bridgeConnected"), "Cache test: offline gateway reflected live");
+        Expect(!Bool(Dict(Dict(third, "apps"), "antigravity"), "bridgeConnected"), "Cache test: stopped sidecar reflected live");
+
+        // 4. ScanAllJson(dataDir, gwReadyJson, false) also hits heavy discovery cache
+        var jsonThird = svc.ScanAllJson(dataDir, gwReadyJson, false);
+        Expect(!String.IsNullOrEmpty(jsonThird) && jsonThird.Contains("\"ok\":true"), "Cache test: ScanAllJson(..., false) returns valid JSON");
+        ExpectEqual(uninstallCalls, 1, "Cache test: ScanAllJson(..., false) hits heavy discovery cache");
+        ExpectEqual(processCalls, 4, "Cache test: ScanAllJson(..., false) still queries live processes");
+
+        // 5. force=true invalidates cache and re-runs heavy discovery
+        nowUtc = nowUtc.AddSeconds(5);
+        var forced = svc.ScanAll(dataDir, null, true);
+        ExpectEqual(uninstallCalls, 2, "Cache test: force=true invalidates cache and re-calls ReadUninstallEntries");
+        Expect(verifyCalls > verifyAfterFirst, "Cache test: force=true re-runs VerifyAuthenticode");
+        ExpectEqual(wslCalls, 2, "Cache test: force=true re-calls ReadWslDistros");
+        Expect(Str(forced, "scannedAt") != firstScannedAt, "Cache test: force=true updates scannedAt");
+
+        // 6. SaveBinding invalidates cache so next force=false re-scans
+        var saveRes = svc.SaveBinding(dataDir, new Dictionary<string, object> { { "app", "antigravity" }, { "path", agExe } });
+        Expect(Bool(saveRes, "ok"), "Cache test: SaveBinding succeeds");
+        svc.ScanAll(dataDir, null, false);
+        ExpectEqual(uninstallCalls, 3, "Cache test: SaveBinding invalidates cache for next force=false scan");
+
+        // 7. ResetToAuto invalidates cache so next force=false re-scans
+        var resetRes = svc.ResetToAuto(dataDir, "antigravity");
+        Expect(Bool(resetRes, "ok"), "Cache test: ResetToAuto succeeds");
+        svc.ScanAll(dataDir, null, false);
+        ExpectEqual(uninstallCalls, 4, "Cache test: ResetToAuto invalidates cache for next force=false scan");
+
+        // 8. TTL expiry (>120s) invalidates cache automatically
+        nowUtc = nowUtc.AddSeconds(121);
+        svc.ScanAll(dataDir, null, false);
+        ExpectEqual(uninstallCalls, 5, "Cache test: TTL > 120s expires heavy discovery cache");
     }
 }

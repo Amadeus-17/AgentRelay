@@ -36,7 +36,7 @@ class HistoryMediaTest {
             "E:/data/../plot.png", "E:/data//plot.png", "E:/src.txt:plot.png", "E:/plot.svg", "E:/log.txt")) {
             assertThrows(HistoryMediaFailure::class.java) { HistoryMediaRequest(session.origin, path, HistoryMedia.IMAGE) }
         }
-        for (path in listOf("E:/index.html", "E:/report.docx", "E:/report.pdf", "E:/doc.json. ", "E:/doc.csv/")) {
+        for (path in listOf("E:/report.docx", "E:/report.pdf", "E:/doc.json. ", "E:/doc.csv/", "E:/page.html.exe")) {
             assertThrows(HistoryMediaFailure::class.java) { HistoryMediaRequest(session.origin, path, HistoryMedia.DOCUMENT) }
         }
     }
@@ -46,7 +46,7 @@ class HistoryMediaTest {
         val data = JSONObject().put("path", "E:\\样本\\summary.md").put("name", "summary.md")
             .put("kind", "markdown").put("text", "# 标题").put("truncated", true)
             .put("contentUrl", "/api/file-preview/content/E:/summary.md")
-        assertEquals(HistoryDocument("summary.md", "# 标题", true), request.document(data))
+        assertEquals(HistoryDocument("summary.md", "# 标题", true, kind = "markdown"), request.document(data))
         assertThrows(HistoryMediaFailure::class.java) { request.document(JSONObject(data.toString()).put("kind", "html")) }
         assertThrows(HistoryMediaFailure::class.java) { request.document(JSONObject(data.toString()).put("path", "E:/other/summary.md")) }
         assertThrows(HistoryMediaFailure::class.java) { request.document(JSONObject(data.toString()).put("name", "other.md")) }
@@ -65,7 +65,7 @@ class HistoryMediaTest {
             .put("kind", "markdown").put("text", "# 标题\uFFFD正文").put("truncated", false)
             .put("sanitizedNulls", JSONObject().put("count", 1).put("firstOffset", 197).put("firstLine", 3).put("firstColumn", 73))
         assertEquals(
-            HistoryDocument("summary.md", "# 标题\uFFFD正文", false, HistorySanitizedNulls(1, 197, 3, 73)),
+            HistoryDocument("summary.md", "# 标题\uFFFD正文", false, HistorySanitizedNulls(1, 197, 3, 73), kind = "markdown"),
             request.document(sanitized),
         )
 

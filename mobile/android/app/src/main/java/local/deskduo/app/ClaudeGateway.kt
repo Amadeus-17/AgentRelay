@@ -159,7 +159,7 @@ internal class ClaudeRequest(val action: ClaudeAction, options: JSONObject) {
         if ((requested.startsWith('/') || Regex("^[A-Za-z]:/").containsMatchIn(requested)) &&
             !requested.equals(path, ignoreCase = Regex("^[A-Za-z]:/").containsMatchIn(requested))) return false
         return when (payload.opt("kind")) {
-            "text", "markdown" -> (payload.opt("text") as? String)?.let { it.length <= 1024 * 1024 && '\u0000' !in it } == true
+            "text", "markdown", "html" -> (payload.opt("text") as? String)?.let { it.length <= 1024 * 1024 && '\u0000' !in it } == true
             "image" -> (payload.opt("url") as? String)?.let { it.length <= 12 * 1024 * 1024 && claudeDataImage.matches(it) } == true
             else -> false
         }

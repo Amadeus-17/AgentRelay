@@ -174,7 +174,7 @@ class ClaudeGatewayTest {
         assertFalse(action.unknownOperation().definite)
         assertTrue(action.httpError(400, null).definite)
     }
-    @Test fun filePreviewsUseConversationScopedRouteAndTreatHtmlAsText() {
+    @Test fun filePreviewsUseConversationScopedRouteAndAcceptHtmlOrText() {
         val path = "C:/Projects/Example/src/main.ts"
         val action = ClaudeRequest(ClaudeAction.FILE, options().put("path", path).put("url", "https://other.invalid"))
         val request = action.request(session)
@@ -185,10 +185,16 @@ class ClaudeGatewayTest {
         val response = JSONObject().put("provider", "claude").put("conversationId", id).put("path", path)
             .put("name", "main.ts").put("kind", "text").put("text", "<script>literal code</script>").put("truncated", false)
         assertTrue(action.validates(response))
-        assertFalse(action.validates(response.put("kind", "html")))
+        assertFalse(action.validates(response.put("kind", "binary")))
         assertFalse(action.validates(response.put("kind", "text").put("conversationId", op)))
         assertFalse(action.validates(response.put("conversationId", id).put("path", "C:/Other/main.ts")))
         assertFalse(action.validates(response.put("path", path).put("text", "x".repeat(1024 * 1024 + 1))))
+        val htmlPath = "C:/Projects/Example/public/report.html"
+        val htmlAction = ClaudeRequest(ClaudeAction.FILE, options().put("path", htmlPath))
+        val htmlResponse = JSONObject().put("provider", "claude").put("conversationId", id).put("path", htmlPath)
+            .put("name", "report.html").put("kind", "html").put("text", "<h1>Report</h1>").put("truncated", false)
+        assertTrue(htmlAction.validates(htmlResponse))
+        assertFalse(htmlAction.validates(JSONObject(htmlResponse.toString()).put("text", "<h1>\u0000</h1>")))
         assertThrows(ClaudeFailure::class.java) { ClaudeRequest(ClaudeAction.FILE, options().put("path", "https://other.invalid/file.ts")) }
         assertThrows(ClaudeFailure::class.java) { ClaudeRequest(ClaudeAction.FILE, options().put("path", "src/line\nfile.ts")) }
     }
