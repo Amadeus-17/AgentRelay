@@ -17,9 +17,10 @@ const HEAD_TTL_MS = 3_000;
 const MAX_HEAD_ENTRIES = 32;
 const MAX_HEAD_BYTES = 8 * 1024 * 1024;
 const PREWARM_ITEM_CAP = 5200;
-const PREWARM_PAGE_DELAY_MS = 25;
+const PREWARM_PAGE_DELAY_MS = 120;
+const PREWARM_MAX_PAGE_BYTES = 1024 * 1024;
 const PREWARM_RETRY_BACKOFF_MS = 30_000;
-const FOREGROUND_QUIET_MS = 200;
+const FOREGROUND_QUIET_MS = 400;
 const COVERAGE_PAGE_CAP = 50;
 const COVERAGE_TURN_CAP = 20000;
 
@@ -407,6 +408,7 @@ export class ThreadHistoryCache {
       if (!current()) return;
       const page: AnyHistoryResult = await this.historyPage(request, threadId, cursor, 100, true);
       items += page.items.length;
+      if (Buffer.byteLength(JSON.stringify(page)) > PREWARM_MAX_PAGE_BYTES) break;
       cursor = page.nextCursor;
       if (cursor !== null) await sleep(PREWARM_PAGE_DELAY_MS);
     }

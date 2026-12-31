@@ -25,6 +25,7 @@ interface ThreadServices {
   pushNotifications: Pick<PushNotifications, 'watch'>;
   localImages: Pick<LocalImages, 'remember'>;
   recordQuestions(threadId: string, items: unknown[], position?: QuestionPage): void;
+  recordQuestionsSummary?: (threadId: string, items: unknown[]) => void;
   reportImageFailure(): void;
   config: { codexWorkdir: string };
   authorizeDirectory?: (directory: string) => Promise<unknown>;
@@ -32,7 +33,7 @@ interface ThreadServices {
 }
 
 export function threadRouter({ requireAuth, codexBridge, workspaceSnapshots,
-  pushNotifications, localImages, recordQuestions, reportImageFailure, config, historyCache, latestContextUsage, authorizeDirectory }: ThreadServices) {
+  pushNotifications, localImages, recordQuestions, recordQuestionsSummary, reportImageFailure, config, historyCache, latestContextUsage, authorizeDirectory }: ThreadServices) {
   const bridgeRequest = (method: import('../shared/protocol.js').ClientRpcMethod, params: unknown) =>
     codexBridge.request(method, params);
   const foreground = <T>(work: () => Promise<T>): Promise<T> =>
@@ -115,10 +116,15 @@ export function threadRouter({ requireAuth, codexBridge, workspaceSnapshots,
         ? foreground(() => historyCache.headPage(request, threadId, limit))
         : conversation
         ? readConversationHistoryPage(request, threadId, cursor, Math.min(limit, 100))
-        : readThreadHistoryPage(request, threadId, cursor, limit, direction));
+        : readThreadHistoryPage(request, threadId, cursor, limit, direction), 15_000);
       if (historyCache && isHeadPage && limit >= 10) historyCache.prewarm(bridgeRequest, threadId, result.nextCursor);
       const position: QuestionPage = typeof item === 'string' || direction === 'asc' ? 'window' : cursor ? 'older' : 'current';
-      recordQuestions(threadId, result.items.map(entry => entry.item), position);
+      if (isHeadPage && limit > 1 && recordQuestionsSummary && 'questionEntries' in result) {
+        const entries = Array.isArray(result.questionEntries) ? result.questionEntries : [];
+        recordQuestionsSummary(threadId, entries.map(entry => entry.item));
+      } else {
+        recordQuestions(threadId, result.items.map(entry => entry.item), position);
+      }
       for (const entry of result.items) void localImages.remember(entry.item).catch(reportImageFailure);
       const usage = latestContextUsage?.get(threadId);
       res.json(usage ? { ...result, contextUsage: usage } : result);

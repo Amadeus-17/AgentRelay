@@ -11,7 +11,21 @@ describe('native history paging', () => {
     expect(page.activeTurnId).toBeNull();
     expect(page.nextCursor).toBe('opaque:cursor');
     expect(request).toHaveBeenCalledWith('thread/items/list', { threadId: 'thread', limit: 2, sortDirection: 'desc' });
-    expect(request).toHaveBeenCalledWith('thread/turns/list', { threadId: 'thread', limit: 2, itemsView: 'notLoaded' });
+    expect(request).toHaveBeenCalledWith('thread/turns/list', { threadId: 'thread', limit: 2, itemsView: 'summary' });
+  });
+
+  it('extracts buried async question entries from turn summaries even when page 0 only has tool items', async () => {
+    const q = { type: 'agentMessage', id: 'call_q1', questions: [{ title: 'Proceed?', options: ['Yes', 'No'] }] };
+    const u = { type: 'userMessage', id: 'u1', content: [{ type: 'text', text: 'Start task' }] };
+    const request = vi.fn(async (method: string) => method === 'thread/items/list'
+      ? { data: [{ turnId: 't1', item: { type: 'webSearch', id: 'ws_268' } }], nextCursor: 'older' }
+      : { data: [{ id: 't1', status: 'inProgress', items: [u, q] }], nextCursor: null });
+    const page = await readThreadHistoryPage(request, 'thread', null, 40);
+    expect(page.activeTurnId).toBe('t1');
+    expect(page.questionEntries).toEqual([
+      { turnId: 't1', item: { type: 'userMessage', id: 'u1', content: [{ type: 'text', text: '.' }] } },
+      { turnId: 't1', item: q },
+    ]);
   });
 
   it('preserves opaque cursors and avoids fetching turn metadata for older pages', async () => {

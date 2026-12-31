@@ -36,7 +36,7 @@ describe('bounded native workspace snapshots', () => {
     const first = snapshots.list().catch(error => error);
     const fallback = snapshots.list().catch(error => error);
     expect(request).toHaveBeenCalledTimes(1);
-    await vi.advanceTimersByTimeAsync(8000);
+    await vi.advanceTimersByTimeAsync(15000);
     expect(await first).toHaveProperty('message', 'Native read timed out. Please retry.');
     expect(await fallback).toBe(await first);
     request.mockResolvedValueOnce({ data: [{ id: 'current' }], nextCursor: 'current-cursor' });
@@ -54,7 +54,7 @@ describe('bounded native workspace snapshots', () => {
     request.mockImplementationOnce(async () => new Promise(() => {}));
     const snapshots = new WorkspaceSnapshots(request);
     const first = snapshots.list('older-cursor').catch(error => error);
-    await vi.advanceTimersByTimeAsync(8000);
+    await vi.advanceTimersByTimeAsync(15000);
     expect(await first).toHaveProperty('message', 'Native read timed out. Please retry.');
     expect(await snapshots.list('older-cursor')).toEqual({ data: [], nextCursor: null });
     expect(request).toHaveBeenCalledTimes(2);

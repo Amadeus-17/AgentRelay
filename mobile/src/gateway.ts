@@ -303,6 +303,7 @@ interface GatewayClientPlugin {
   listThreads(input: { cursor?: string }): Promise<{ data: unknown[]; nextCursor: string | null }>;
   readHistory(input: { threadId: string; before?: string; limit?: number }): Promise<{
     items: unknown[]; nextCursor: string | null; activeTurnId: string | null; turns?: unknown[]; continuationError?: string;
+    questionEntries?: Array<{ turnId: string; item: unknown }>;
     contextUsage?: import('../../gateway/src/shared/context-usage').ContextWindowUsage;
   }>;
   readHistoryItem(input: { threadId: string; turnId: string; itemId: string }): Promise<{ data: unknown[] }>;

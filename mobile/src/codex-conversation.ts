@@ -135,6 +135,9 @@ export function useCodexConversation(
       }
       const keys = timeline.history(page.items, page.turns, page.activeTurnId, Boolean(before) || initial,
         before ? state.history.anchor : undefined);
+      if (!before && Array.isArray(page.questionEntries) && page.questionEntries.length) {
+        state.questions.history(page.questionEntries, false);
+      }
       state.questions.history(page.items, Boolean(before));
       if (!before && revision === timeline.turnRevision) timeline.setActiveTurn(page.activeTurnId);
       state.history.accept(keys, before, typeof page.nextCursor === 'string' ? page.nextCursor : null, initial);
@@ -484,6 +487,10 @@ export function useCodexConversation(
         const page = await gateway.readHistory({ threadId, before, limit: 100 });
         verifyActionContext(connection);
         if (!before && page.activeTurnId !== visibleTurn) throw new ChatActionError('当前轮次已变化，请核对后再答。');
+        if (!before && Array.isArray(page.questionEntries) && page.questionEntries.length) {
+          fresh.history(page.questionEntries, false);
+          state.questions.history(page.questionEntries, false);
+        }
         fresh.history(page.items, Boolean(before));
         state.questions.history(page.items, Boolean(before));
         if (fresh.groups.has(group.id)) break;

@@ -343,4 +343,13 @@ describe('desktop RPC transport', () => {
     await expect(bridge.requestAutomation('runNow', { id: 'native-1' })).rejects.toThrow('操作结果无法确认');
     expect(commands.filter(c => c.params?.expression?.includes('window.__codexRemoteAutomationRequest('))).toHaveLength(1);
   });
+
+  it('keeps the Codex bridge connected when getActiveDesktopConversation times out', async () => {
+    const { bridge } = await desktop([], (_socket, command) => {
+      if (command.params?.expression?.includes('data-sidebar-archive-thread-id')) return; // hang focus poll
+    }, { commandTimeoutMs: 500 });
+    await bridge.connect();
+    expect(await bridge.getActiveDesktopConversation()).toBeNull();
+    expect(bridge.isConnected()).toBe(true);
+  });
 });

@@ -89,4 +89,23 @@ describe('count-only native question summaries', () => {
     tracker.ingest('chat', [{ ...followUp, id: 'hb', content: [{ type: 'text', text: '<heartbeat><current_time_iso>now</current_time_iso><instructions>hi</instructions></heartbeat>' }] }]);
     expect(tracker.snapshot()).toEqual({ other: 2, chat: 2 });
   });
+  it('reconciles authoritative turn summaries without resurrecting explicitly dismissed questions', () => {
+    const initial = { type: 'userMessage', id: 'u0', content: [{ type: 'text', text: '.' }] };
+    const followUp = { type: 'userMessage', id: 'u1', content: [{ type: 'text', text: '.' }] };
+    const tracker = new QuestionTracker();
+    // Simulate a live question falsely closed when an older initial prompt arrived out-of-order.
+    tracker.ingest('chat', [question('q1')]);
+    tracker.ingest('chat', [initial]);
+    expect(tracker.snapshot()).toEqual({});
+    // Authoritative chronological summary [initial, q1] recovers the still-live question.
+    expect(tracker.reconcileSummary('chat', [initial, question('q1')])).toBe(true);
+    expect(tracker.snapshot()).toEqual({ chat: 2 });
+    // Explicit skip stays dismissed even on subsequent summary reconciliations.
+    expect(tracker.dismiss('chat', [questionItemId('q1', 0)])).toBe(true);
+    expect(tracker.reconcileSummary('chat', [initial, question('q1')])).toBe(false);
+    expect(tracker.snapshot()).toEqual({ chat: 1 });
+    // A newer follow-up message after q1 closes the remaining question.
+    expect(tracker.reconcileSummary('chat', [initial, question('q1'), followUp])).toBe(true);
+    expect(tracker.snapshot()).toEqual({});
+  });
 });

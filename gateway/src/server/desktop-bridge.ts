@@ -93,6 +93,14 @@ const INSTALL_RELAY = `(async () => {
       }));
     }
   };
+  if (window.__codexRemoteRelayListener) {
+    window.removeEventListener('message', window.__codexRemoteRelayListener);
+    delete window.__codexRemoteRelayListener;
+  }
+  if (typeof window.__codexRemoteAppServerDispose === 'function') {
+    try { window.__codexRemoteAppServerDispose(); } catch {}
+    delete window.__codexRemoteAppServerDispose;
+  }
   if (window.__agentRelayListener) {
     window.removeEventListener('message', window.__agentRelayListener);
   }
@@ -388,7 +396,7 @@ export class DesktopBridge extends EventEmitter {
         const codexThreadId = pathMatch?.[1] || findAttr('data-sidebar-archive-thread-id') || findAttr('data-app-action-sidebar-thread-id');
         const chatgptId = findAttr('data-sidebar-archive-chatgpt-id') || (/\\/c\\/([A-Za-z0-9_-]{4,128})/.exec(location.pathname || '')?.[1] || '');
         return { title, codexThreadId, chatgptId };
-      })()`, 1200) as { title?: unknown; codexThreadId?: unknown; chatgptId?: unknown } | null;
+      })()`, 1200, false) as { title?: unknown; codexThreadId?: unknown; chatgptId?: unknown } | null;
       if (!state || typeof state !== 'object') return null;
       const title = typeof state.title === 'string' && state.title.trim() ? state.title.trim() : undefined;
       const codexThreadId = typeof state.codexThreadId === 'string' && state.codexThreadId.trim() ? state.codexThreadId.trim() : undefined;
@@ -427,15 +435,15 @@ export class DesktopBridge extends EventEmitter {
     }
   }
 
-  private async evaluate(expression: string, timeoutMs = this.commandTimeoutMs): Promise<any> {
-    const result = await this.call('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true }, timeoutMs);
+  private async evaluate(expression: string, timeoutMs = this.commandTimeoutMs, disconnectOnTimeout = true): Promise<any> {
+    const result = await this.call('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true }, timeoutMs, disconnectOnTimeout);
     if (result.exceptionDetails) {
       throw new Error(result.exceptionDetails.exception?.description || result.exceptionDetails.text);
     }
     return result.result?.value;
   }
 
-  private call(method: string, params: unknown = {}, timeoutMs = this.commandTimeoutMs): Promise<any> {
+  private call(method: string, params: unknown = {}, timeoutMs = this.commandTimeoutMs, disconnectOnTimeout = true): Promise<any> {
     const id = ++this.nextId;
     const socket = this.socket;
     if (!socket || socket.readyState !== WebSocket.OPEN) {
@@ -445,7 +453,7 @@ export class DesktopBridge extends EventEmitter {
       const timer = setTimeout(() => {
         this.commands.delete(id);
         const error = new Error(`Desktop command timed out: ${method}`);
-        this.disconnectSocket(socket, error);
+        if (disconnectOnTimeout) this.disconnectSocket(socket, error);
         reject(error);
       }, timeoutMs);
       this.commands.set(id, {

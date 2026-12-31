@@ -2,6 +2,8 @@ import type { ClientRpcMethod } from '../shared/protocol.js';
 import { projectTurnTiming, type TurnTiming } from '../shared/turn-timing.js';
 import { outlineMessages, type OutlineItem, type OutlineTurn } from '../shared/thread-outline.js';
 import { isReadableHistoryItem } from '../shared/history-context.js';
+import { asyncQuestions, parseQuestionReplies } from '../shared/async-user-input.js';
+import { conversationInputId } from '../shared/question-continuation.js';
 import { compactHistoryEntries } from './history-payload.js';
 
 type Request = (method: ClientRpcMethod, params: unknown) => Promise<unknown>;
@@ -10,6 +12,40 @@ interface Entry {
   item: unknown;
   startedAtMs: number | null;
   completedAtMs: number | null;
+}
+type SummaryTurn = TurnTiming & { items?: unknown[] };
+
+export function extractSummaryQuestionEntries(turns: readonly SummaryTurn[] | undefined): Array<{ turnId: string; item: unknown }> {
+  if (!Array.isArray(turns) || !turns.length) return [];
+  const chronological: Array<{ turnId: string; item: unknown }> = [];
+  let sawQuestion = false;
+  // thread/turns/list returns newest-first; reverse turns to preserve chronological order.
+  for (const turn of [...turns].reverse()) {
+    if (!turn || typeof turn.id !== 'string' || !Array.isArray(turn.items)) continue;
+    for (const raw of turn.items) {
+      if (!raw || typeof raw !== 'object') continue;
+      const item = raw as Record<string, unknown>;
+      if (item.type === 'agentMessage' && typeof item.id === 'string' && asyncQuestions(item.questions).length) {
+        sawQuestion = true;
+        chronological.push({ turnId: turn.id, item: { type: 'agentMessage', id: item.id, questions: item.questions } });
+      } else if (item.type === 'userMessage' && Array.isArray(item.content)) {
+        const hasReply = item.content.some(part => {
+          const text = part && typeof part === 'object' ? (part as Record<string, unknown>) : null;
+          return text?.type === 'text' && typeof text.text === 'string' && parseQuestionReplies(text.text).length > 0;
+        });
+        if (hasReply) {
+          chronological.push({ turnId: turn.id, item: { type: 'userMessage', id: item.id, content: item.content } });
+        } else if (conversationInputId(item)) {
+          // Only retain a lightweight marker for ordinary follow-up messages so continuation closes earlier prompts without sending full prompt bodies.
+          chronological.push({
+            turnId: turn.id,
+            item: { type: 'userMessage', id: item.id, content: [{ type: 'text', text: '.' }] },
+          });
+        }
+      }
+    }
+  }
+  return sawQuestion ? chronological : [];
 }
 
 export async function readThreadHistoryPage(
@@ -21,14 +57,20 @@ export async function readThreadHistoryPage(
 ) {
   const [history, turns] = await Promise.all([
     request('thread/items/list', { threadId, limit, sortDirection: direction, ...(cursor ? { cursor } : {}) }),
-    cursor ? null : request('thread/turns/list', { threadId, limit: Math.min(limit, 100), itemsView: 'notLoaded' })
-  ]) as [{ data: Entry[]; nextCursor: string | null }, { data: TurnTiming[]; nextCursor?: string | null } | null];
+    cursor ? null : request('thread/turns/list', {
+      threadId,
+      limit: Math.min(limit, 100),
+      itemsView: limit > 1 ? 'summary' : 'notLoaded',
+    })
+  ]) as [{ data: Entry[]; nextCursor: string | null }, { data: SummaryTurn[]; nextCursor?: string | null } | null];
+  const questionEntries = !cursor && limit > 1 ? extractSummaryQuestionEntries(turns?.data) : undefined;
   return {
     items: compactHistoryEntries(direction === 'desc' ? [...history.data].reverse() : history.data),
     nextCursor: history.nextCursor,
     activeTurnId: turns?.data.find((turn) => turn.status === 'inProgress')?.id ?? null,
     turns: turns?.data.map(projectTurnTiming) ?? [],
-    turnsCursor: turns?.nextCursor ?? null
+    turnsCursor: turns?.nextCursor ?? null,
+    ...(questionEntries?.length ? { questionEntries } : {})
   };
 }
 

@@ -43,7 +43,7 @@ class SnapshotCache<T extends object> {
   private load(key: string, entry: Entry<T>, load: () => Promise<T>): Promise<T & { snapshot: Snapshot }> {
     if (entry.pending) return entry.pending;
     const revision = entry.revision;
-    entry.pending = withReadDeadline(load()).then(value => {
+    entry.pending = withReadDeadline(load(), 15_000).then(value => {
       if (entry.removed) throw new Error('This snapshot is no longer available.');
       const savedAt = Date.now();
       const stale = entry.revision !== revision;
@@ -101,13 +101,13 @@ export class WorkspaceSnapshots {
   constructor(private request: Request) {}
 
   list(cursor: string | null = null, archived = false, fresh = false) {
-    if (cursor) return withReadDeadline(readThreadListPage(this.request, cursor, archived));
+    if (cursor) return withReadDeadline(readThreadListPage(this.request, cursor, archived), 15_000);
     return this.lists.read(String(archived),
       () => readThreadListPage(this.request, null, archived) as Promise<ThreadPage>, fresh);
   }
 
   open(threadId: string, mode: 'resume' | 'read' | 'new', fresh = false) {
-    if (mode === 'new') return withReadDeadline(readOpenThread(this.request, threadId, mode));
+    if (mode === 'new') return withReadDeadline(readOpenThread(this.request, threadId, mode), 15_000);
     return this.chats.read(threadId, () => readOpenThread(this.request, threadId, mode), fresh, fresh ? 0 : 2000);
   }
 

@@ -3,13 +3,13 @@ import { readCompleteCatalog } from '../shared/catalog.js';
 
 type Request = (method: ClientRpcMethod, params: unknown) => Promise<unknown>;
 
-export async function withReadDeadline<T>(read: Promise<T>): Promise<T> {
+export async function withReadDeadline<T>(read: Promise<T>, timeoutMs = 8000): Promise<T> {
   let timer: ReturnType<typeof setTimeout>;
   try {
     return await Promise.race([
       read,
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error('Native read timed out. Please retry.')), 8000);
+        timer = setTimeout(() => reject(new Error('Native read timed out. Please retry.')), timeoutMs);
       })
     ]);
   } finally {

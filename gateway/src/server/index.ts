@@ -33,6 +33,7 @@ import { createPcReadWatcher } from './pc-read-watcher.js';
 import { withReadDeadline, MetadataReader, readWorkspaceBootstrap } from './bootstrap.js';
 import { WorkspaceSnapshots } from './workspace-snapshots.js';
 import { ThreadHistoryCache } from './thread-history-cache.js';
+import { extractSummaryQuestionEntries } from './thread-history.js';
 import { readContextWindow, type ContextWindowUsage } from '../shared/context-usage.js';
 import { TerminalManager } from './terminal-manager.js';
 import { handleTerminalSocket } from './terminal-socket.js';
@@ -422,6 +423,7 @@ app.get('/api/threads', requireAuth, asyncRoute(async (req, res) => {
   const cursor = typeof req.query.cursor === 'string' ? req.query.cursor : null;
   res.setHeader('Cache-Control', 'no-store');
   const list = await workspaceSnapshots.list(cursor, req.query.archived === 'true', req.query.fresh === '1');
+  if (!cursor && req.query.archived !== 'true') probeActiveThreadQuestions((list as { data?: unknown } | null)?.data);
   res.json(pushNotifications.mute.markRpcResult('thread/list', {}, list));
 }));
 
@@ -479,7 +481,7 @@ app.get(
 
 app.use(threadRouter({ requireAuth, codexBridge, workspaceSnapshots, pushNotifications,
   authorizeDirectory: directory => fileAccess.authorizeDirectory(directory),
-  localImages, recordQuestions, reportImageFailure, config, historyCache, latestContextUsage }));
+  localImages, recordQuestions, recordQuestionsSummary, reportImageFailure, config, historyCache, latestContextUsage }));
 
 app.use('/api/file-preview', filePreviewRouter(
   requireAuth,
@@ -623,6 +625,41 @@ function recordQuestions(threadId: string, items: unknown[], position?: import('
   }
   // A history read can confirm an answer, but must never announce old questions.
   if (previous.size) reconcileQuestions(threadId, previous);
+}
+
+function recordQuestionsSummary(threadId: string, items: unknown[]): void {
+  const previous = questionTracker.pendingIds(threadId);
+  if (questionTracker.reconcileSummary(threadId, items)) {
+    broadcast({ type: 'questions.snapshot', counts: questionTracker.snapshot() });
+  }
+  if (previous.size) reconcileQuestions(threadId, previous);
+}
+
+const activeQuestionProbes = new Map<string, number>();
+function probeActiveThreadQuestions(rows: unknown): void {
+  if (!Array.isArray(rows) || codexBridge.getStatus() !== 'ready') return;
+  const now = Date.now();
+  let launched = 0;
+  for (const raw of rows) {
+    if (launched >= 4) break;
+    if (!raw || typeof raw !== 'object') continue;
+    const row = raw as { id?: unknown; status?: { type?: unknown } };
+    if (typeof row.id !== 'string' || !row.id || row.status?.type !== 'active') continue;
+    const last = activeQuestionProbes.get(row.id) ?? 0;
+    if (now - last < 5000) continue;
+    activeQuestionProbes.set(row.id, now);
+    if (activeQuestionProbes.size > 128) activeQuestionProbes.delete(activeQuestionProbes.keys().next().value!);
+    const threadId = row.id;
+    launched++;
+    void codexBridge.request('thread/turns/list', { threadId, limit: 10, itemsView: 'summary' })
+      .then((res) => {
+        const data = (res as { data?: Array<{ id: string; items?: unknown[] }> } | null)?.data;
+        if (!Array.isArray(data)) return;
+        const entries = extractSummaryQuestionEntries(data as never);
+        recordQuestionsSummary(threadId, entries.map(entry => entry.item));
+      })
+      .catch(() => { /* Best-effort background active-question probe. */ });
+  }
 }
 
 codexBridge.on('event', ({ method, params }) => {
