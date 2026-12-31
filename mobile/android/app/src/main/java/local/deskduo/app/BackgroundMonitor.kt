@@ -36,6 +36,30 @@ internal fun recordServerDismissal(dismissedAt: MutableMap<String, Long>, key: S
     if (dismissedAt.size > 512) dismissedAt.remove(dismissedAt.keys.first())
 }
 
+internal const val SERVER_RUN_PLACEHOLDER = "server-hydrated"
+
+internal fun reconcileProviderRuns(
+    runs: MutableMap<String, String>,
+    observedAt: MutableMap<String, Long>,
+    serverKeys: Set<String>,
+    fetchStartedAt: Long,
+): Boolean {
+    var changed = false
+    val iterator = runs.entries.iterator()
+    while (iterator.hasNext()) {
+        val key = iterator.next().key
+        if (key !in serverKeys && (observedAt[key] ?: 0L) < fetchStartedAt) {
+            iterator.remove()
+            observedAt.remove(key)
+            changed = true
+        }
+    }
+    for (key in serverKeys) {
+        if (runs.putIfAbsent(key, SERVER_RUN_PLACEHOLDER) == null) changed = true
+    }
+    return changed
+}
+
 internal fun isDismissedItem(dismissedAt: Map<String, Long>, key: String, itemAt: Long): Boolean {
     val dismissedTime = dismissedAt[key] ?: return false
     return itemAt in 0L..dismissedTime
@@ -176,6 +200,7 @@ internal object BackgroundMonitor {
                     visibleThread = null
                 }
                 providerRuns.clear()
+                providerRunObservedAt.clear()
                 dismissedAt.clear()
                 serverActiveCount = 0
                 work.clear()
@@ -257,6 +282,10 @@ internal object BackgroundMonitor {
     }
 
     private val providerRuns = mutableMapOf<String, String>()
+    private val providerRunObservedAt = mutableMapOf<String, Long>()
+
+    @Synchronized fun syncServerProviderRuns(keys: Set<String>, fetchStartedAt: Long): Boolean =
+        reconcileProviderRuns(providerRuns, providerRunObservedAt, keys, fetchStartedAt)
 
     fun readProviderFrame(context: Context, frame: JSONObject): Boolean {
         if (frame.optString("type") != "event") return false
@@ -274,24 +303,29 @@ internal object BackgroundMonitor {
             val gateway = origin ?: return@updateWork
             val status = p.optString("status")
             if (status == "running" || status == "waiting") {
-                if (mutedNotification(p) || frame.optBoolean("suppressNotification")) {
-                    providerRuns.remove(key)
-                    return@updateWork
-                }
                 providerRuns.getOrPut(key) {
                     p.optString("startedAt").ifBlank { p.optString("revision").ifBlank { System.nanoTime().toString() } }
                 }
+                providerRunObservedAt[key] = System.nanoTime() / 1_000_000L
                 return@updateWork
             }
             val completion = p.optJSONObject("completion")
             if (provider == "antigravity" && completion == null) {
-                if (status in setOf("idle", "failed")) providerRuns.remove(key)
+                if (status in setOf("idle", "failed")) {
+                    providerRuns.remove(key)
+                    providerRunObservedAt.remove(key)
+                }
                 return@updateWork
             }
             if (status !in setOf("idle", "failed") && completion == null) return@updateWork
-            val previous = providerRuns.remove(key) ?: providerRuns.remove("$provider:" + p.optString("previousId"))
-            val revision = completion?.optString("revision")?.takeIf { it.isNotBlank() } ?: previous ?: return@updateWork
-            if (!enabled(context) || !hasPermission(context) || mutedNotification(p)) return@updateWork
+            val previousIdKey = "$provider:" + p.optString("previousId")
+            val previous = providerRuns.remove(key) ?: providerRuns.remove(previousIdKey)
+            providerRunObservedAt.remove(key)
+            providerRunObservedAt.remove(previousIdKey)
+            val revision = completion?.optString("revision")?.takeIf { it.isNotBlank() }
+                ?: previous?.takeIf { it != SERVER_RUN_PLACEHOLDER }
+                ?: return@updateWork
+            if (!enabled(context) || !hasPermission(context) || mutedNotification(p) || frame.optBoolean("suppressNotification")) return@updateWork
             if (!claim(context, notificationKey(provider, id, revision)) || watching(context, provider, id)) return@updateWork
             val name = p.optString("title").ifBlank { "会话 " + id.take(8) }
             val rawStatus = completion?.optString("status")?.takeIf { it.isNotBlank() }

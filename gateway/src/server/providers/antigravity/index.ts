@@ -135,6 +135,7 @@ interface RouterOptions {
   publish: (event: AntigravityEvent) => void;
   onHidden?: (id: string) => void;
   onSeedActive?: (ids: string[]) => void;
+  onSeedRunning?: (ids: string[]) => void;
   isHidden?: (id: string) => boolean;
   checkWriteOrigin?: (origin: string | undefined) => void;
   configPath?: string | undefined;
@@ -156,7 +157,7 @@ interface HostView {
 }
 
 export function antigravityRouter({
-  publish, onHidden, onSeedActive, isHidden, checkWriteOrigin, configPath = defaultConfigPath(),
+  publish, onHidden, onSeedActive, onSeedRunning, isHidden, checkWriteOrigin, configPath = defaultConfigPath(),
   clock = Date.now, polling = true, signal,
   readQuota = createAntigravityQuotaReader({ clock }),
   controlMock,
@@ -647,6 +648,7 @@ export function antigravityRouter({
         }
       }
       if (!initialRead && running.length) {
+        onSeedRunning?.(running.map(row => row.id));
         const activeIds = running
           .filter(row => {
             const title = config.scope === 'global' ? scanned.items.get(row.id)?.title

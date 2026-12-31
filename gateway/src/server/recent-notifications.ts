@@ -60,6 +60,7 @@ export class RecentNotifications {
   private readonly seenIds = new Map<string, number>();
 
   private readonly active = new Set<string>();
+  private readonly runningProviders = new Set<string>();
   private readonly pendingApprovals = new Map<string, string>();
   private readonly resolvingPrompts = new Map<string, symbol>();
 
@@ -159,6 +160,7 @@ export class RecentNotifications {
     const now = Date.now();
     this.prune(now);
     return { now, activeCount: this.active.size + this.pendingApprovals.size,
+      runningProviders: [...this.runningProviders],
       items: this.items.filter(item => sinceMs === undefined || item.at > sinceMs),
       dismissed: this.dismissed.filter(entry => sinceMs === undefined || entry.at > sinceMs) };
   }
@@ -177,9 +179,15 @@ export class RecentNotifications {
     const muted = frame.suppressNotification === true || p.suppressNotification === true ||
       isCollabMuted({ provider, id: conversationId, title, isSide: p.isSide === true, claudePlanMode: p.claudePlanMode === true });
     const key = provider + ':' + conversationId;
-    if (string(p.previousId)) this.active.delete(provider + ':' + p.previousId);
+    if (string(p.previousId)) {
+      this.active.delete(provider + ':' + p.previousId);
+      this.runningProviders.delete(provider + ':' + p.previousId);
+    }
     const active = p.status === 'running' || p.status === 'waiting';
-    const clear = muted || !!revision || p.status === 'idle' || p.status === 'failed';
+    const ended = !!revision || p.status === 'idle' || p.status === 'failed';
+    if (active) this.runningProviders.add(key);
+    else if (ended) this.runningProviders.delete(key);
+    const clear = muted || ended;
     const parentId = string(p.parentId) || undefined;
     const parentTitle = string(p.parentTitle) || undefined;
     if (!muted && active) {
@@ -205,12 +213,23 @@ export class RecentNotifications {
   // event will arrive to clear that run or its pending approvals.
   seedActive(provider: RecentNotification['provider'], conversationIds: Iterable<string>) {
     for (const id of conversationIds) {
-      if (id) this.active.add(provider + ':' + id);
+      if (id) {
+        this.active.add(provider + ':' + id);
+        if (provider !== 'codex') this.runningProviders.add(provider + ':' + id);
+      }
+    }
+  }
+
+  seedRunning(provider: RecentNotification['provider'], conversationIds: Iterable<string>) {
+    if (provider === 'codex') return;
+    for (const id of conversationIds) {
+      if (id) this.runningProviders.add(provider + ':' + id);
     }
   }
 
   forgetAntigravityConversation(conversationId: string) {
     this.active.delete('antigravity:' + conversationId);
+    this.runningProviders.delete('antigravity:' + conversationId);
     this.syncProviderApprovals('antigravity', conversationId, '', []);
     this.items = this.items.filter(item => item.provider !== 'antigravity' || item.conversationId !== conversationId);
   }

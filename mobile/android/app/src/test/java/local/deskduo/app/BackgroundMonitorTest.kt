@@ -108,4 +108,26 @@ class BackgroundMonitorTest {
         assertTrue(isDismissedItem(dismissedAt, "antigravity:conv-1", 100_000L))
         assertFalse(isDismissedItem(dismissedAt, "antigravity:conv-1", 100_500L))
     }
+
+    @Test fun reconcileProviderRunsHydratesAndDropsStaleWithoutErasingFreshLocalRuns() {
+        val runs = mutableMapOf("antigravity:stale" to "rev-old", "claude:fresh" to "rev-new")
+        val observedAt = mutableMapOf("antigravity:stale" to 100L, "claude:fresh" to 250L)
+        val changed = reconcileProviderRuns(
+            runs = runs,
+            observedAt = observedAt,
+            serverKeys = setOf("antigravity:collab-running"),
+            fetchStartedAt = 200L,
+        )
+        assertTrue(changed)
+        assertEquals(setOf("claude:fresh", "antigravity:collab-running"), runs.keys)
+        assertEquals(SERVER_RUN_PLACEHOLDER, runs["antigravity:collab-running"])
+        assertFalse(observedAt.containsKey("antigravity:stale"))
+        val unchanged = reconcileProviderRuns(
+            runs = runs,
+            observedAt = observedAt,
+            serverKeys = setOf("antigravity:collab-running"),
+            fetchStartedAt = 200L,
+        )
+        assertFalse(unchanged)
+    }
 }

@@ -320,3 +320,30 @@ test('EventJournal keeps only the newest account/rateLimits/updated per limitId 
     { limitId: 'codex_other', primary: { usedPercent: 18 } },
   ]);
 });
+
+test('tracks runningProviders including collab-muted runs while keeping completion notifications silent', () => {
+  const recorded = vi.fn();
+  const cache = new RecentNotifications(undefined, undefined, recorded);
+  cache.seedRunning('antigravity', ['seeded-collab']);
+  expect(cache.list().runningProviders).toEqual(['antigravity:seeded-collab']);
+  expect(cache.list().activeCount).toBe(0);
+  cache.observeBroadcast(frame('antigravity', '', {
+    conversationId: 'collab-1',
+    title: '[Claude | 论文对比模型预训练] 协作任务',
+    status: 'running',
+    completion: null,
+    suppressNotification: true,
+  }));
+  expect(cache.list().runningProviders.sort()).toEqual(['antigravity:collab-1', 'antigravity:seeded-collab']);
+  expect(cache.list().activeCount).toBe(0);
+  cache.observeBroadcast(frame('antigravity', 'finished', {
+    conversationId: 'collab-1',
+    title: '[Claude | 论文对比模型预训练] 协作任务',
+    status: 'idle',
+    suppressNotification: true,
+  }));
+  expect(cache.list().runningProviders).toEqual(['antigravity:seeded-collab']);
+  expect(recorded).not.toHaveBeenCalled();
+  cache.forgetAntigravityConversation('seeded-collab');
+  expect(cache.list().runningProviders).toEqual([]);
+});

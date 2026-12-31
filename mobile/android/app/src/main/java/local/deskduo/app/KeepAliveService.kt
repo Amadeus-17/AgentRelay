@@ -161,6 +161,7 @@ class KeepAliveService : Service() {
         fetching++
         reconcileExecutor.execute {
             try {
+                val fetchStartedAt = System.nanoTime() / 1_000_000L
                 val request = gatewayRequest(session, "api/notifications/recent").build()
                 val url = request.url.newBuilder().addQueryParameter("since", since.toString()).build()
                 val source = tailnetNetwork(client, session, useFallback)
@@ -169,10 +170,19 @@ class KeepAliveService : Service() {
                     val result = JSONObject(response.body?.string() ?: return@use)
                     val items = result.getJSONArray("items")
                     val dismissed = result.optJSONArray("dismissed")
+                    val runningProviders = result.optJSONArray("runningProviders")
                     val serverNow = result.getLong("now")
                     synchronized(BackgroundMonitor) {
                         if (started && BackgroundMonitor.isCurrentOrigin(session.origin)) {
                             BackgroundMonitor.updateServerActiveCount(result.optInt("activeCount", -1))
+                            if (runningProviders != null) {
+                                val keys = linkedSetOf<String>()
+                                for (i in 0 until runningProviders.length()) {
+                                    val key = runningProviders.optString(i)
+                                    if (key.isNotBlank()) keys.add(key)
+                                }
+                                BackgroundMonitor.syncServerProviderRuns(keys, fetchStartedAt)
+                            }
                             BackgroundMonitor.deliverRecent(this, items, serverNow, seedOnly = cursor == null, dismissed = dismissed)
                         }
                     }
@@ -188,7 +198,7 @@ class KeepAliveService : Service() {
                     fetching--
                     val followUp = pendingReconcile
                     pendingReconcile = false
-                    syncActiveWorkLock()
+                    updateWatch()
                     if (followUp && started) reconcileRecentNotifications(force = true)
                     else releaseIfReady()
                 }
