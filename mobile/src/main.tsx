@@ -1,3 +1,4 @@
+import './ui/theme.css';
 import { createRoot } from 'react-dom/client';
 import { ErrorBoundary } from './ui/ErrorBoundary';
 import { RealApp } from './ui/RealApp';

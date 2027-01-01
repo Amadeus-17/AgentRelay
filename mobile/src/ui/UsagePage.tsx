@@ -9,7 +9,7 @@ import './usage.css';
 
 export type LocalUsageView = ReturnType<typeof useLocalUsage>;
 const weeks = 17;
-const palette = ['#ad9eed', '#72c9cc', '#e4b487', '#7f9cdb', '#dd92a9', '#9ba1ae'];
+const palette = ['var(--cat-1)', 'var(--cat-2)', 'var(--cat-3)', 'var(--cat-4)', 'var(--cat-5)', 'var(--cat-6)'];
 
 function Calendar({ days, selected, select, months = false }: {
   days?: Map<string, UsageCounts>; selected?: string; select?: (day: string) => void; months?: boolean;

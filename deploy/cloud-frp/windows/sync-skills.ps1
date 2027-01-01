@@ -12,8 +12,12 @@ param(
     [string]$WslDistro = 'Decodo-WSL',
     [string]$WslUser = '',
     [string]$AntigravityDir = '',
+    [string]$AntigravityPluginsDir = '',
     [string]$CodexDir = '',
+    [string]$AgentsSharedDir = '',
     [string]$ClaudeDir = '',
+    [string]$ClaudeCommandsDir = '',
+    [string]$ClaudePluginsDir = '',
     [string]$MirrorDir = '',
     [string]$ConfigPath = ''
 )
@@ -65,9 +69,13 @@ function Normalize-List([string[]]$Values) {
 
 function Resolve-AgentRoots {
     $ag = if ($AntigravityDir) { $AntigravityDir } else { Join-Path $env:USERPROFILE '.gemini\config\skills' }
+    $agPlugins = if ($AntigravityPluginsDir) { $AntigravityPluginsDir } else { Join-Path $env:USERPROFILE '.gemini\config\plugins' }
     $cx = if ($CodexDir) { $CodexDir } else { Join-Path $env:USERPROFILE '.codex\skills' }
+    $shared = if ($AgentsSharedDir) { $AgentsSharedDir } else { Join-Path $env:USERPROFILE '.agents\skills' }
     $cl = $ClaudeDir
-    if (-not $cl -and $WslDistro) {
+    $clCmds = $ClaudeCommandsDir
+    $clPlugins = $ClaudePluginsDir
+    if ((-not $cl -or -not $clCmds -or -not $clPlugins) -and $WslDistro) {
         $user = $WslUser
         if (-not $user) {
             try {
@@ -82,13 +90,16 @@ function Resolve-AgentRoots {
             } catch {}
         }
         if ($user -and $user -match '^[A-Za-z0-9._-]+$') {
-            $cl = "\\wsl.localhost\$WslDistro\home\$user\.claude\skills"
+            $wslClaude = "\\wsl.localhost\$WslDistro\home\$user\.claude"
+            if (-not $cl) { $cl = Join-Path $wslClaude 'skills' }
+            if (-not $clCmds) { $clCmds = Join-Path $wslClaude 'commands' }
+            if (-not $clPlugins) { $clPlugins = Join-Path $wslClaude 'plugins' }
         }
     }
     return @{
-        antigravity = $ag
-        codex = $cx
-        claude = $cl
+        antigravity = @{ primary = $ag; plugins = $agPlugins }
+        codex = @{ primary = $cx; shared = $shared }
+        claude = @{ primary = $cl; commands = $clCmds; plugins = $clPlugins }
     }
 }
 
@@ -137,7 +148,7 @@ function Ensure-Mirror([string]$RepoPath, [string]$RemoteUrl) {
 
 function Test-ExcludedPath([string]$RelPath) {
     $norm = $RelPath.Replace('\', '/')
-    if ($norm -match '(^|/)(__pycache__|\.git|node_modules|\.venv|\.DS_Store)(/|$)') { return $true }
+    if ($norm -match '(^|/)(__pycache__|\.git|node_modules|\.venv|\.DS_Store|_backup)(/|$)') { return $true }
     if ($norm -match '\.(pyc|pyo|tmp|bak|log)$') { return $true }
     return $false
 }
@@ -190,11 +201,88 @@ function Copy-SkillFolder([string]$SourceDir, [string]$DestDir) {
     }
 }
 
-function Get-SkillDirs([string]$RootDir) {
+function Get-DirectSkillDirs([string]$RootDir) {
     if (-not $RootDir -or -not [IO.Directory]::Exists($RootDir)) { return @() }
-    return @(Get-ChildItem -LiteralPath $RootDir -Directory -Force | Where-Object {
-        -not $_.Name.StartsWith('.') -and [IO.File]::Exists((Join-Path $_.FullName 'SKILL.md'))
+    return @(Get-ChildItem -LiteralPath $RootDir -Directory -Force -ErrorAction SilentlyContinue | Where-Object {
+        -not $_.Name.StartsWith('.') -and -not $_.Name.StartsWith('_') -and [IO.File]::Exists((Join-Path $_.FullName 'SKILL.md'))
     } | Sort-Object Name)
+}
+
+function Get-PluginSkillDirs([string]$PluginsRoot) {
+    if (-not $PluginsRoot -or -not [IO.Directory]::Exists($PluginsRoot)) { return @() }
+    $found = New-Object System.Collections.Generic.List[object]
+    $seen = @{}
+    $pluginDirs = Get-ChildItem -LiteralPath $PluginsRoot -Directory -Force -ErrorAction SilentlyContinue | Where-Object {
+        -not $_.Name.StartsWith('.') -and -not $_.Name.StartsWith('_') -and $_.Name -notin @('marketplaces', 'tmp', 'temp')
+    } | Sort-Object Name
+    foreach ($plugin in $pluginDirs) {
+        $skillsDir = Join-Path $plugin.FullName 'skills'
+        foreach ($sd in (Get-DirectSkillDirs $skillsDir)) {
+            if (-not $seen.ContainsKey($sd.Name)) {
+                $seen[$sd.Name] = $true
+                $found.Add([pscustomobject]@{ Name = $sd.Name; FullName = $sd.FullName; Source = "plugin:$($plugin.Name)" })
+            }
+        }
+    }
+    $cacheDir = Join-Path $PluginsRoot 'cache'
+    if ([IO.Directory]::Exists($cacheDir)) {
+        $skillFiles = Get-ChildItem -LiteralPath $cacheDir -Recurse -File -Filter 'SKILL.md' -ErrorAction SilentlyContinue
+        foreach ($sf in $skillFiles) {
+            $dir = Split-Path -Parent $sf.FullName
+            if ($dir -match '(\\|/)(_backup|\.git|node_modules|tmp)(\\|/)') { continue }
+            $name = Split-Path -Leaf $dir
+            if ($name.StartsWith('.') -or $seen.ContainsKey($name)) { continue }
+            $seen[$name] = $true
+            $found.Add([pscustomobject]@{ Name = $name; FullName = $dir; Source = 'plugin-cache' })
+        }
+    }
+    return @($found | Sort-Object Name)
+}
+
+function Discover-LocalAgentSkills([string]$Agent, [hashtable]$AgentCfg) {
+    $items = New-Object System.Collections.Generic.List[object]
+    $seen = @{}
+    foreach ($sd in (Get-DirectSkillDirs $AgentCfg.primary)) {
+        $seen[$sd.Name] = $true
+        $items.Add([pscustomobject]@{ Name = $sd.Name; FullName = $sd.FullName; Kind = 'skill'; Source = 'local' })
+    }
+    if ($Agent -eq 'antigravity' -and $AgentCfg.plugins) {
+        foreach ($ps in (Get-PluginSkillDirs $AgentCfg.plugins)) {
+            if (-not $seen.ContainsKey($ps.Name)) {
+                $seen[$ps.Name] = $true
+                $items.Add([pscustomobject]@{ Name = $ps.Name; FullName = $ps.FullName; Kind = 'skill'; Source = $ps.Source })
+            }
+        }
+    }
+    if ($Agent -eq 'codex' -and $AgentCfg.shared) {
+        foreach ($sd in (Get-DirectSkillDirs $AgentCfg.shared)) {
+            if (-not $seen.ContainsKey($sd.Name)) {
+                $seen[$sd.Name] = $true
+                $items.Add([pscustomobject]@{ Name = $sd.Name; FullName = $sd.FullName; Kind = 'skill'; Source = 'agents-shared' })
+            }
+        }
+    }
+    if ($Agent -eq 'claude') {
+        if ($AgentCfg.plugins) {
+            foreach ($ps in (Get-PluginSkillDirs $AgentCfg.plugins)) {
+                if (-not $seen.ContainsKey($ps.Name)) {
+                    $seen[$ps.Name] = $true
+                    $items.Add([pscustomobject]@{ Name = $ps.Name; FullName = $ps.FullName; Kind = 'skill'; Source = $ps.Source })
+                }
+            }
+        }
+        if ($AgentCfg.commands -and [IO.Directory]::Exists($AgentCfg.commands)) {
+            $cmdFiles = Get-ChildItem -LiteralPath $AgentCfg.commands -File -Filter '*.md' -ErrorAction SilentlyContinue | Sort-Object Name
+            foreach ($cf in $cmdFiles) {
+                $cmdName = 'cmd-' + [IO.Path]::GetFileNameWithoutExtension($cf.Name)
+                if (-not $seen.ContainsKey($cmdName)) {
+                    $seen[$cmdName] = $true
+                    $items.Add([pscustomobject]@{ Name = $cmdName; FullName = $cf.FullName; Kind = 'command'; Source = 'claude-command' })
+                }
+            }
+        }
+    }
+    return @($items | Sort-Object Name)
 }
 
 function Read-SkillSummary([string]$SkillDir) {
@@ -245,40 +333,57 @@ if ($Action -eq 'backup') {
     ) -join "`n"
     Write-Utf8NoBom (Join-Path $repoPath '.gitignore') ($ignoreText + "`n")
 
-    $counts = [ordered]@{}
     foreach ($agent in $selectedAgents) {
-        $srcRoot = $roots[$agent]
-        if (-not $srcRoot -or -not [IO.Directory]::Exists($srcRoot)) {
-            Write-Output "[$agent] skipped (local directory not found: $srcRoot)"
-            continue
-        }
-        $skillDirs = Get-SkillDirs $srcRoot
+        $agentCfg = $roots[$agent]
+        $discovered = Discover-LocalAgentSkills $agent $agentCfg
         if ($selectedSkills.Count -gt 0) {
-            $skillDirs = @($skillDirs | Where-Object { $selectedSkills -contains $_.Name })
+            $discovered = @($discovered | Where-Object { $selectedSkills -contains $_.Name })
         }
+        $skillItems = @($discovered | Where-Object { $_.Kind -eq 'skill' })
+        $cmdItems = @($discovered | Where-Object { $_.Kind -eq 'command' })
         $agentMirror = Join-Path $repoPath $agent
+
         if ($selectedSkills.Count -eq 0 -and [IO.Directory]::Exists($agentMirror)) {
             foreach ($existing in (Get-ChildItem -LiteralPath $agentMirror -Directory)) {
-                if ($skillDirs.Name -notcontains $existing.Name) {
-                    if (-not $DryRun) {
-                        Remove-Item -LiteralPath $existing.FullName -Recurse -Force
-                    }
+                if ($existing.Name -eq '_commands') { continue }
+                if ($skillItems.Name -notcontains $existing.Name) {
+                    if (-not $DryRun) { Remove-Item -LiteralPath $existing.FullName -Recurse -Force }
                 }
             }
         }
         if (-not $DryRun -and -not [IO.Directory]::Exists($agentMirror)) {
             [void][IO.Directory]::CreateDirectory($agentMirror)
         }
-        foreach ($dir in $skillDirs) {
-            $dest = Join-Path $agentMirror $dir.Name
+        foreach ($item in $skillItems) {
+            $dest = Join-Path $agentMirror $item.Name
             if ($DryRun) {
-                Write-Output "[dry-run] backup $agent/$($dir.Name)"
+                Write-Output "[dry-run] backup $agent/$($item.Name) ($($item.Source))"
             } else {
-                Copy-SkillFolder $dir.FullName $dest
+                Copy-SkillFolder $item.FullName $dest
             }
         }
-        $counts[$agent] = $skillDirs.Count
-        Write-Output "[$agent] staged $($skillDirs.Count) skill(s) from $srcRoot (original folder untouched)"
+        if ($agent -eq 'claude' -and $cmdItems.Count -gt 0) {
+            $cmdMirror = Join-Path $agentMirror '_commands'
+            if (-not $DryRun) {
+                if ([IO.Directory]::Exists($cmdMirror) -and $selectedSkills.Count -eq 0) {
+                    Remove-Item -LiteralPath $cmdMirror -Recurse -Force
+                }
+                [void][IO.Directory]::CreateDirectory($cmdMirror)
+            }
+            foreach ($cmd in $cmdItems) {
+                $leaf = Split-Path -Leaf $cmd.FullName
+                if (-not $AllowSensitive) {
+                    $issue = Test-SensitiveFile $cmd.FullName "claude/_commands/$leaf"
+                    if ($issue) { throw "Sensitive content guard tripped ($issue)." }
+                }
+                if ($DryRun) {
+                    Write-Output "[dry-run] backup claude/_commands/$leaf"
+                } else {
+                    Copy-Item -LiteralPath $cmd.FullName -Destination (Join-Path $cmdMirror $leaf) -Force
+                }
+            }
+        }
+        Write-Output "[$agent] staged $($skillItems.Count) skill(s) + $($cmdItems.Count) command(s) (original folders untouched)"
     }
 
     if ($DryRun) {
@@ -293,8 +398,7 @@ if ($Action -eq 'backup') {
         exit 0
     }
     $commitMsg = if ($Message.Trim()) { $Message.Trim() } else {
-        $hostLabel = $env:COMPUTERNAME
-        "backup skills from $hostLabel ($([DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')))"
+        "backup skills from $($env:COMPUTERNAME) ($([DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')))"
     }
     [void](Invoke-Git $repoPath @('commit', '-m', $commitMsg))
     [void](Invoke-Git $repoPath @('push', '-u', 'origin', 'main'))
@@ -306,19 +410,22 @@ if ($Action -eq 'list') {
     $total = 0
     foreach ($agent in $selectedAgents) {
         $agentMirror = Join-Path $repoPath $agent
-        $dirs = Get-SkillDirs $agentMirror
-        Write-Output "=== $agent ($($dirs.Count)) ==="
+        $dirs = Get-DirectSkillDirs $agentMirror
+        $cmdMirror = Join-Path $agentMirror '_commands'
+        $cmds = if ([IO.Directory]::Exists($cmdMirror)) { @(Get-ChildItem -LiteralPath $cmdMirror -File -Filter '*.md' | Sort-Object Name) } else { @() }
+        Write-Output "=== $agent ($($dirs.Count) skills, $($cmds.Count) commands) ==="
         foreach ($d in $dirs) {
             $total++
             $summary = Read-SkillSummary $d.FullName
-            if ($summary) {
-                Write-Output "  - $($d.Name) : $summary"
-            } else {
-                Write-Output "  - $($d.Name)"
-            }
+            if ($summary) { Write-Output "  - $($d.Name) : $summary" }
+            else { Write-Output "  - $($d.Name)" }
+        }
+        foreach ($c in $cmds) {
+            $total++
+            Write-Output "  - cmd-$([IO.Path]::GetFileNameWithoutExtension($c.Name)) [claude command]"
         }
     }
-    Write-Output "Total cloud skills listed: $total"
+    Write-Output "Total cloud items listed: $total"
     exit 0
 }
 
@@ -329,34 +436,56 @@ if ($Action -eq 'pull') {
     $pulled = 0
     foreach ($agent in $selectedAgents) {
         $agentMirror = Join-Path $repoPath $agent
-        $cloudDirs = Get-SkillDirs $agentMirror
+        $cloudDirs = Get-DirectSkillDirs $agentMirror
         if ($selectedSkills.Count -gt 0) {
             $cloudDirs = @($cloudDirs | Where-Object { $selectedSkills -contains $_.Name })
         }
-        if ($cloudDirs.Count -eq 0) { continue }
-        $destRoot = $roots[$agent]
-        if (-not $destRoot) {
-            Write-Output "[$agent] skipped (target directory unavailable on this machine)"
-            continue
-        }
-        if (-not $DryRun -and -not [IO.Directory]::Exists($destRoot)) {
-            [void][IO.Directory]::CreateDirectory($destRoot)
-        }
-        foreach ($dir in $cloudDirs) {
-            $target = Join-Path $destRoot $dir.Name
-            if ($DryRun) {
-                Write-Output "[dry-run] pull $agent/$($dir.Name) -> $target"
+        $destRoot = $roots[$agent].primary
+        if ($cloudDirs.Count -gt 0) {
+            if (-not $destRoot) {
+                Write-Output "[$agent] skipped (target directory unavailable on this machine)"
             } else {
-                Copy-SkillFolder $dir.FullName $target
-                Write-Output "[pulled] $agent/$($dir.Name) -> $target"
+                if (-not $DryRun -and -not [IO.Directory]::Exists($destRoot)) {
+                    [void][IO.Directory]::CreateDirectory($destRoot)
+                }
+                foreach ($dir in $cloudDirs) {
+                    $target = Join-Path $destRoot $dir.Name
+                    if ($DryRun) {
+                        Write-Output "[dry-run] pull $agent/$($dir.Name) -> $target"
+                    } else {
+                        Copy-SkillFolder $dir.FullName $target
+                        Write-Output "[pulled] $agent/$($dir.Name) -> $target"
+                    }
+                    $pulled++
+                }
             }
-            $pulled++
+        }
+        if ($agent -eq 'claude') {
+            $cmdMirror = Join-Path $agentMirror '_commands'
+            $destCmds = $roots.claude.commands
+            if ([IO.Directory]::Exists($cmdMirror) -and $destCmds) {
+                $cmds = @(Get-ChildItem -LiteralPath $cmdMirror -File -Filter '*.md' | Sort-Object Name)
+                if ($selectedSkills.Count -gt 0) {
+                    $cmds = @($cmds | Where-Object { $selectedSkills -contains ('cmd-' + [IO.Path]::GetFileNameWithoutExtension($_.Name)) })
+                }
+                if ($cmds.Count -gt 0) {
+                    if (-not $DryRun -and -not [IO.Directory]::Exists($destCmds)) {
+                        [void][IO.Directory]::CreateDirectory($destCmds)
+                    }
+                    foreach ($c in $cmds) {
+                        $target = Join-Path $destCmds $c.Name
+                        if ($DryRun) { Write-Output "[dry-run] pull claude command $($c.Name) -> $target" }
+                        else { Copy-Item -LiteralPath $c.FullName -Destination $target -Force; Write-Output "[pulled] claude command $($c.Name) -> $target" }
+                        $pulled++
+                    }
+                }
+            }
         }
     }
     if ($pulled -eq 0) {
         throw "No matching cloud skills found for agents=($($selectedAgents -join ',')) skills=($($selectedSkills -join ','))."
     }
-    Write-Output "Pull complete: $pulled skill(s)."
+    Write-Output "Pull complete: $pulled item(s)."
     exit 0
 }
 
@@ -364,11 +493,11 @@ if ($Action -eq 'pull') {
 Write-Output "Remote : $remoteUrl"
 Write-Output "Mirror : $repoPath"
 foreach ($agent in $selectedAgents) {
-    $localDirs = @(Get-SkillDirs $roots[$agent] | ForEach-Object { $_.Name })
-    $cloudDirs = @(Get-SkillDirs (Join-Path $repoPath $agent) | ForEach-Object { $_.Name })
-    $localOnly = @($localDirs | Where-Object { $cloudDirs -notcontains $_ })
-    $cloudOnly = @($cloudDirs | Where-Object { $localDirs -notcontains $_ })
-    Write-Output "[$agent] local=$($localDirs.Count) cloud=$($cloudDirs.Count) localOnly=$($localOnly.Count) cloudOnly=$($cloudOnly.Count)"
+    $localItems = @(Discover-LocalAgentSkills $agent $roots[$agent] | Where-Object { $_.Kind -eq 'skill' } | ForEach-Object { $_.Name })
+    $cloudItems = @(Get-DirectSkillDirs (Join-Path $repoPath $agent) | ForEach-Object { $_.Name })
+    $localOnly = @($localItems | Where-Object { $cloudItems -notcontains $_ })
+    $cloudOnly = @($cloudItems | Where-Object { $localItems -notcontains $_ })
+    Write-Output "[$agent] local=$($localItems.Count) cloud=$($cloudItems.Count) localOnly=$($localOnly.Count) cloudOnly=$($cloudOnly.Count)"
     if ($localOnly.Count -gt 0) { Write-Output "  localOnly : $($localOnly -join ', ')" }
     if ($cloudOnly.Count -gt 0) { Write-Output "  cloudOnly : $($cloudOnly -join ', ')" }
 }

@@ -1,3 +1,4 @@
+import { setThemeMode, useThemeMode } from '../theme';
 import { ChoiceSheet } from './ChoiceSheet';
 import type { AppUpdate } from '../app-update';
 import { AppUpdateBanner } from './AppUpdateBanner';
@@ -47,6 +48,7 @@ const phaseText: Record<LinkDisplay, string> = {
 };
 
 export function Settings({ link, actions, onBack, update }: { update?: AppUpdate; link: LinkInfo; actions: SettingsActions; onBack: () => void }) {
+  const theme = useThemeMode();
   const [confirm, setConfirm] = useState(false);
   const [voiceStatus, setVoiceStatus] = useState<VoiceStatus>();
   const [archiveAudio, setArchiveAudio] = useState(() => getVoiceArchiveEnabled(actions.gatewayOrigin));
@@ -76,6 +78,13 @@ export function Settings({ link, actions, onBack, update }: { update?: AppUpdate
               onClick={() => { setConfirm(false); actions.forget(); }}>确认解除配对</button>
             <button type="button" className="dd-secondary" onClick={() => setConfirm(false)}>取消</button>
           </>}
+      </div>
+    </section>
+    <section className="dd-card dd-set-card">
+      <b>外观</b>
+      <div className="dd-use-seg dd-theme-seg" role="group" aria-label="外观">
+        {([['dark', '深色'], ['light', '日间银粉'], ['system', '跟随系统']] as const).map(([mode, label]) =>
+          <button key={mode} type="button" aria-pressed={theme === mode} onClick={() => setThemeMode(mode)}>{label}</button>)}
       </div>
     </section>
     {background?.supported && <section className="dd-card dd-set-card">

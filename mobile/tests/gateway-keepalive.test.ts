@@ -48,20 +48,26 @@ it('keeps a live socket online after a late refresh failure, foregrounding and t
     await vi.advanceTimersByTimeAsync(0);
     const visibility = mock.listeners.get('appStateChange')!;
     visibility({ isActive: false });
+    mock.connect.mockRejectedValueOnce(new Error('probe failed'));
     visibility({ isActive: true });
+    expect(mock.connect).toHaveBeenCalledTimes(2);
+    expect(mock.state.phase).toBe('connected');
+    await vi.advanceTimersByTimeAsync(0);
+    Object.assign(document, { visibilityState: 'visible' });
+    document.dispatchEvent(new Event('visibilitychange'));
     await vi.advanceTimersByTimeAsync(24000);
     expect(mock.state.phase).toBe('connected');
-    expect(mock.connect).toHaveBeenCalledOnce();
+    expect(mock.connect).toHaveBeenCalledTimes(2);
     visibility({ isActive: false });
     connection({ phase: 'offline', name: 'desktop' });
     mock.connect.mockResolvedValueOnce({ phase: 'connected', name: 'desktop' });
     visibility({ isActive: true });
     await vi.advanceTimersByTimeAsync(0);
-    expect(mock.connect).toHaveBeenCalledTimes(2);
+    expect(mock.connect).toHaveBeenCalledTimes(3);
     mock.connect.mockResolvedValueOnce({ phase: 'connected', name: 'desktop' });
     mock.listeners.get('networkStatusChange')!({ connected: true });
     await vi.advanceTimersByTimeAsync(0);
-    expect(mock.connect).toHaveBeenCalledTimes(3);
+    expect(mock.connect).toHaveBeenCalledTimes(4);
     expect(mock.state.phase).toBe('connected');
     visibility({ isActive: false });
     await vi.advanceTimersByTimeAsync(120000);
@@ -69,7 +75,7 @@ it('keeps a live socket online after a late refresh failure, foregrounding and t
     mock.connect.mockResolvedValueOnce({ phase: 'connected', name: 'desktop' });
     visibility({ isActive: true });
     await vi.advanceTimersByTimeAsync(0);
-    expect(mock.connect).toHaveBeenCalledTimes(4);
+    expect(mock.connect).toHaveBeenCalledTimes(5);
     expect(mock.state.phase).toBe('connected');
   } finally {
     mock.cleanup.forEach(cleanup => cleanup());

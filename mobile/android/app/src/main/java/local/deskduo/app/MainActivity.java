@@ -9,17 +9,21 @@ import android.os.Bundle;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewParent;
+import android.view.Window;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebView;
 import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsCompat;
+import androidx.core.view.WindowInsetsControllerCompat;
 import com.getcapacitor.BridgeWebViewClient;
 import com.getcapacitor.BridgeActivity;
 
 public class MainActivity extends BridgeActivity {
-    private static final int APP_BG_COLOR = Color.rgb(11, 11, 14); // #0B0B0E
+    static final String APPEARANCE_PREFS = "agentrelay_appearance";
+    private static final int DARK_BG_COLOR = Color.parseColor("#0B0B0E");
+    private static final int LIGHT_BG_COLOR = Color.parseColor("#F7F3F6");
     private static final int SYSTEM_AND_CUTOUT_TYPES =
         WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout();
     private static final String COMPOSITOR_TICK_JS =
@@ -40,18 +44,17 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     public void onCreate(Bundle state) {
+        registerPlugin(AppAppearancePlugin.class);
         registerPlugin(GatewayClientPlugin.class);
         registerPlugin(BackgroundNotificationsPlugin.class);
         registerPlugin(VoiceRecorderPlugin.class);
         registerPlugin(ButlerSpeechPlugin.class);
         registerPlugin(RelayClipboard.class);
         super.onCreate(state);
-        if (getWindow() != null) {
-            WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
-            getWindow().getDecorView().setBackgroundColor(APP_BG_COLOR);
-        }
+        WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
+        String mode = appearanceMode();
+        applyAppearance("system".equals(mode) ? systemDark(getResources().getConfiguration()) : !"light".equals(mode));
         WebView webView = getBridge().getWebView();
-        webView.setBackgroundColor(APP_BG_COLOR);
         clampWebViewTextZoom(getResources().getConfiguration().fontScale);
         installImeInsetsHandler();
         webView.setWebViewClient(new BridgeWebViewClient(getBridge()) {
@@ -80,9 +83,41 @@ public class MainActivity extends BridgeActivity {
         });
     }
 
+    private String appearanceMode() {
+        return getSharedPreferences(APPEARANCE_PREFS, MODE_PRIVATE).getString("mode", "dark");
+    }
+
+    private static boolean systemDark(Configuration config) {
+        return (config.uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
+    }
+
+    @SuppressWarnings("deprecation")
+    public void applyAppearance(boolean dark) {
+        Window window = getWindow();
+        int color = dark ? DARK_BG_COLOR : LIGHT_BG_COLOR;
+        View decor = window.getDecorView();
+        decor.setBackgroundColor(color);
+        getBridge().getWebView().setBackgroundColor(color);
+        window.setStatusBarColor(color);
+        window.setNavigationBarColor(color);
+        if (android.os.Build.VERSION.SDK_INT >= 29) {
+            window.setNavigationBarContrastEnforced(false);
+        }
+        WindowInsetsControllerCompat bars = WindowCompat.getInsetsController(window, decor);
+        bars.setAppearanceLightStatusBars(!dark);
+        bars.setAppearanceLightNavigationBars(!dark);
+    }
+
     @Override
     public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
+        if ("system".equals(appearanceMode()) && getBridge() != null) {
+            boolean dark = systemDark(newConfig);
+            applyAppearance(dark);
+            // Some WebViews update matchMedia late or skip the change event.
+            getBridge().getWebView().evaluateJavascript(
+                "window.__relayTheme && window.__relayTheme(" + dark + ")", null);
+        }
         clampWebViewTextZoom(newConfig.fontScale);
         requestWebViewInsets();
     }

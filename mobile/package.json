@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "test": "node ../gateway/node_modules/vitest/vitest.mjs run --maxWorkers=2",
     "build": "tsc --noEmit && vite build",
     "sync:android": "npm run build && cap sync android"
   },

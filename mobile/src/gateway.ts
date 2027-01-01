@@ -605,10 +605,12 @@ export function useGateway() {
     handles.push(gateway.addListener('connection', update));
     const visibility = (active: boolean) => {
       if (!open) return;
+      const resumed = active && !foreground;
       foreground = active;
       lockScreen(active);
-      resetRetry();
-      if (active && currentPhase.current !== 'connected') void refresh();
+      if (!active || resumed) resetRetry();
+      // Android and the document can both report one resume. Probe a live socket once.
+      if (active && (currentPhase.current !== 'connected' || (resumed && restored))) void refresh();
     };
     const onVisibility = () => visibility(document.visibilityState === 'visible');
     document.addEventListener('visibilitychange', onVisibility);

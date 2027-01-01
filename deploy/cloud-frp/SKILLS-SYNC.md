@@ -2,7 +2,10 @@
 
 本方案在现有阿里云 VPS 上建立一个私有裸 Git 仓库（复用已有 SSH，不新开任何公网端口、不跑新后台进程）：
 - **本机 Skill 路径保持原位不动**（不做移动、不做软链接）。
-- **云端目录按三家隔离**：`antigravity/`、`codex/`（自动排除 `.system/`）、`claude/`。
+- **完整覆盖三端所有自建与下载安装的 Skill**：
+  - `antigravity/`：包含 `%USERPROFILE%\.gemini\config\skills\` 与已装插件 `%USERPROFILE%\.gemini\config\plugins\*\skills\`（自动排除 `_backup`）。
+  - `codex/`：包含 `%USERPROFILE%\.codex\skills\`（自动排除 `.system/`）与 `%USERPROFILE%\.agents\skills\`。
+  - `claude/`：包含 WSL `~/.claude/skills/`、已装插件 `~/.claude/plugins/*/skills/` 与自定义斜杠指令 `~/.claude/commands/*.md`（存入 `claude/_commands/`）。
 - **上传前内置敏感信息拦截**：自动阻断 `.env`、`*.pem`、`*.key`、私钥头与常见 API Token 格式。
 - **其他电脑按需拉取**：可先 `list` 查看云端清单，再只拉取需要的单个或多个 Skill，不覆盖本机其他无关 Skill。
 

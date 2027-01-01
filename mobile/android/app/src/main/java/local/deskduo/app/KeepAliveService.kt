@@ -77,6 +77,13 @@ class KeepAliveService : Service() {
     private var serviceSession: GatewaySession? = null
     private var fallback: Boolean? = null
     private val reconnect = Runnable { open() }
+    private val networkPolicy = KeepAliveNetworkPolicy(
+        post = { task, delay -> handler.postDelayed(task, delay) },
+        remove = handler::removeCallbacks,
+        blockedClose = Runnable { if (started && networkBlocked) closeSocket() },
+        open = ::open,
+        probe = ::probeSocket,
+    )
     private val workChanged: () -> Unit = { updateWatch() }
     private val recheck = Runnable {
         recheckScheduled = false
@@ -278,7 +285,10 @@ class KeepAliveService : Service() {
                 if (!started || this@KeepAliveService.network != network || networkBlocked == blocked) return@post
                 networkBlocked = blocked
                 handler.removeCallbacks(reconnect)
-                if (blocked) closeSocket() else open()
+                // A pre-block ping must not time out during the grace period.
+                if (blocked && probing) finishProbe()
+                if (!blocked && activeSocket == null) failures = 0
+                networkPolicy.changed(blocked, activeSocket != null, synced)
             }
         }
     }
@@ -346,7 +356,7 @@ class KeepAliveService : Service() {
     private fun open() {
         if (!started || waitingForRenewal) return
         if (!BackgroundMonitor.needsService(this)) { stopSelf(); return }
-        if (network == null || networkBlocked || activeSocket != null) return
+        if (network == null || networkBlocked || networkPolicy.waitingToOpen || activeSocket != null) return
         val session = runCatching { sessions.session() }.getOrNull()
         if (session == null) { stopSelf(); return }
         if (serviceSession != session) fallback = null
@@ -609,6 +619,7 @@ class KeepAliveService : Service() {
     }
 
     private fun lost(unauthorized: Boolean, immediate: Boolean = false) {
+        val delay = if (unauthorized) 0L else keepAliveRetryDelay(opened, failures)
         closeSocket()
         if (!BackgroundMonitor.needsService(this)) { stopSelf(); return }
         val current = runCatching { sessions.session() }.getOrNull()
@@ -628,8 +639,7 @@ class KeepAliveService : Service() {
             return
         }
         if (immediate) { failures = 0; open(); return }
-        if (network != null) {
-            val delay = if (unauthorized) 0 else (2000L shl failures).coerceAtMost(30_000L)
+        if (network != null && !networkBlocked) {
             failures = (failures + 1).coerceAtMost(4)
             handler.postDelayed(reconnect, delay)
         }
@@ -641,6 +651,7 @@ class KeepAliveService : Service() {
     }
 
     private fun closeSocket() {
+        networkPolicy.cancel()
         cancelDeadlines()
         opened = false
         try {
@@ -694,6 +705,7 @@ class KeepAliveService : Service() {
         wifi = null
         if (started) connectivity.unregisterNetworkCallback(networkChanges)
         started = false
+        networkPolicy.cancel()
         syncActiveWorkLock()
         BackgroundMonitor.unlisten(workChanged)
         cancelDeadlines()

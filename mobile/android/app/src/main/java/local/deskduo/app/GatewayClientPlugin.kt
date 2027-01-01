@@ -1550,7 +1550,7 @@ class GatewayClientPlugin : Plugin() {
                     if (lastFrameAt < sentAt) cancelWithReason(ws, "probe_timeout")
                 }
             }
-        }.also { mainHandler.postDelayed(it, 10_000L) }
+        }.also { mainHandler.postDelayed(it, 4_000L) }
     }
 
     // Observe traffic before queued history reads can delay lifecycle callbacks.

@@ -1,3 +1,4 @@
+import { useDarkChrome } from '../theme';
 import { useEffect, useRef, useState } from 'react';
 import {
   useButler,
@@ -18,7 +19,6 @@ import { startVoiceRecorder, transcribeVoiceStream, type Recorder } from '../voi
 import { Live2dStage } from './Live2dStage';
 import { AgentGlyph, ChevronLeft, MicIcon, RefreshIcon, SendIcon } from './icons';
 import { relativeTime } from './format';
-import './butler.css';
 
 const providerNames: Record<ButlerProvider, string> = {
   codex: 'Codex',
@@ -218,6 +218,7 @@ export function ButlerView({
   onBack: () => void;
   onOpenConversation: (ref: ConversationRef) => void;
 }) {
+  useDarkChrome();
   const butler = useButler(origin, connected);
   const mouthLevelRef = useRef(0);
   const [voicePack, setVoicePack] = useState<SyncedVoicePack>({});
@@ -322,7 +323,7 @@ export function ButlerView({
   const pendingCount = overview?.sections.approvals.length ?? 0;
   const runningCount = overview?.sections.running.length ?? 0;
 
-  return <div className="dd-amadeus-root">
+  return <div className="dd-amadeus-root" data-theme="dark">
     {/* Full-Screen Authentic Steins;Gate 0 Amadeus Live2D Stage */}
     <Live2dStage
       origin={origin}

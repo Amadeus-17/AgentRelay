@@ -1,4 +1,5 @@
 // Design preview with mock data. Not part of the app bundle (built via vite.preview.config.ts).
+import './theme.css';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { DeskDuoUI } from './DeskDuoUI';

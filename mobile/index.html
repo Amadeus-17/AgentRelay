@@ -4,7 +4,19 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="theme-color" content="#0b0b0e">
-    <style>html,body{margin:0;background:#0b0b0e;color-scheme:dark}</style>
+    <style>html{background:#0b0b0e;color-scheme:dark}html[data-theme=light]{background:#f7f3f6;color-scheme:light}body{margin:0}</style>
+    <script>
+      window.__relayTheme = function (systemDark, mode) {
+        if (!mode) try { mode = localStorage.getItem('agentrelay.theme') } catch {}
+        if (mode !== 'system' && mode !== 'light') mode = 'dark'
+        const light = mode === 'light' || (mode === 'system' &&
+          !(systemDark ?? matchMedia('(prefers-color-scheme: dark)').matches))
+        document.documentElement.dataset.theme = light ? 'light' : 'dark'
+        document.querySelector('meta[name="theme-color"]').content = light ? '#f7f3f6' : '#0b0b0e'
+        return mode
+      }
+      window.__relayTheme()
+    </script>
     <title>AgentRelay</title>
   </head>
   <body>

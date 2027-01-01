@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import './butler.css';
 import { ComputerSheet } from './Pairing';
 import { AgentGlyph, ChevronRight, RefreshIcon, SettingsIcon, SidebarIcon } from './icons';
 import { relativeTime } from './format';
@@ -147,7 +148,7 @@ export function Workbench({ computers, link, agents, threads, loading, error, us
         <small>汇总四端对话 · 查实验原文 · 跨端开新/续聊（Claude / AG 双脑）</small>
       </span>
       {waitingThreads > 0 ? <span className="dd-butler-entry-pill">待处理 {waitingThreads}</span>
-        : runningThreads > 0 ? <span className="dd-butler-entry-pill" style={{ background: 'rgba(56,189,248,0.18)', color: '#7dd3fc', borderColor: 'rgba(56,189,248,0.4)' }}>运行 {runningThreads}</span>
+        : runningThreads > 0 ? <span className="dd-butler-entry-pill" data-tone="running">运行 {runningThreads}</span>
         : <ChevronRight size={16} />}
     </button>}
     <UsageHeatCard usage={usage} onOpen={onOpenUsage} />

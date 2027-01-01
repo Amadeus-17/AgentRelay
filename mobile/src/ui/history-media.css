@@ -5,7 +5,7 @@
   border: 0;
   border-radius: 0;
   background: transparent;
-  color: #a9caff;
+  color: var(--link);
   text-align: start;
   text-decoration: underline;
   overflow-wrap: anywhere;
@@ -17,15 +17,15 @@
   min-height: 40px;
   margin: 2px 0;
   padding: 4px 10px 4px 6px;
-  border: 1px solid rgba(59, 130, 246, .28);
+  border: 1px solid var(--accent-line);
   border-radius: 11px;
-  background: rgba(59, 130, 246, .10);
-  color: #cfe0ff;
+  background: var(--accent-soft);
+  color: var(--accent-ink);
   text-decoration: none;
   vertical-align: middle;
 }
 .dd-app .dd-history-file-link[data-file-kind="web"]:active {
-  background: rgba(59, 130, 246, .20);
+  background: var(--press);
 }
 .dd-app .dd-history-file-link .dd-file-badge[data-kind="web"] {
   display: inline-flex;
@@ -33,8 +33,8 @@
   justify-content: center;
   padding: 2px 7px;
   border-radius: 7px;
-  background: rgba(59, 130, 246, .22);
-  color: #93c5fd;
+  background: var(--accent-soft);
+  color: var(--link);
   font-size: 12px;
   font-weight: 600;
   line-height: 1.3;
@@ -44,10 +44,10 @@
 .dd-app .dd-history-media-status, .dd-history-file-viewer .dd-history-media-status,
 .dd-image-viewer .dd-history-media-status, .dd-image-viewer-fallback button {
   padding: 5px 9px;
-  border: 1px solid #34353d;
+  border: 1px solid var(--line-2);
   border-radius: 8px;
-  background: #1b1c22;
-  color: #c5c5cf;
+  background: var(--surface-2);
+  color: var(--muted);
   font: inherit;
   font-size: 14.5px;
 }
@@ -64,7 +64,7 @@
 }
 .dd-app .image-thumbnail img { display: block; max-width: 100%; max-height: 260px; object-fit: contain; }
 .dd-app .dd-user-images .image-thumbnail img { object-fit: cover; }
-.dd-app .image-thumbnail-label { position: absolute; right: 4px; bottom: 4px; padding: 2px 5px; background: #101116; font-size: 11px; }
+.dd-app .image-thumbnail-label { position: absolute; right: 4px; bottom: 4px; padding: 2px 5px; background: rgba(16,17,22,.78); color: #fff; font-size: 11px; }
 .dd-app .image-unavailable { padding: 12px; }
 
 .dd-history-file-viewer[open] {
@@ -80,14 +80,14 @@
   max-width: calc(100vw - 24px);
   max-height: calc(100dvh - 36px);
   padding: 0;
-  border: 1px solid #3a3b43;
+  border: 1px solid var(--line-2);
   border-radius: 16px;
-  background: #16171d;
-  color: #f4f4f5;
+  background: var(--surface);
+  color: var(--text);
   font: 14px/1.5 system-ui, sans-serif;
 }
-.dd-history-file-viewer::backdrop { background: #000b; }
-.dd-history-file-viewer > header { flex: none; display: flex; align-items: center; gap: 5px; padding: 5px 8px 5px 14px; border-bottom: 1px solid #ffffff14; }
+.dd-history-file-viewer::backdrop { background: var(--scrim, rgb(0 0 0 / .5)); }
+.dd-history-file-viewer > header { flex: none; display: flex; align-items: center; gap: 5px; padding: 5px 8px 5px 14px; border-bottom: 1px solid var(--line); }
 .dd-history-file-viewer > header > strong, .dd-image-viewer > header > strong { flex: 1; min-width: 0;
   font-size: var(--dd-body-size); font-weight: 600; line-height: 1.3; overflow-wrap: anywhere; max-block-size: 3.9em; overflow-y: auto; }
 .dd-history-file-viewer > header > button, .dd-image-viewer > header > :is(button, a) {
@@ -96,9 +96,9 @@
   min-width: 40px;
   min-height: 40px;
   padding: 0;
-  border: 1px solid #3a3b43;
+  border: 1px solid var(--line-2);
   border-radius: 10px;
-  background: #202128;
+  background: var(--surface-3);
   color: inherit;
 }
 .dd-history-file-stage { flex: 1; min-height: 0; padding: 10px; overflow: auto; }
@@ -118,21 +118,21 @@
   margin: 0;
   padding: 0 0 env(safe-area-inset-bottom, 0px);
   border: 0;
-  background: #0b0b0e;
-  color: #f4f4f5;
+  background: var(--bg);
+  color: var(--text);
   font: var(--dd-body-size)/1.5 system-ui, sans-serif;
   font-variant-numeric: tabular-nums;
   overflow: hidden;
 }
-.dd-image-viewer::backdrop { background: #0b0b0e; }
+.dd-image-viewer::backdrop { background: var(--scrim, rgb(0 0 0 / .5)); }
 .dd-image-viewer > header {
   display: flex;
   align-items: center;
   min-width: 0;
   gap: 6px;
   padding: calc(6px + env(safe-area-inset-top, 0px)) var(--dd-page-gutter) 6px;
-  border-bottom: 1px solid #ffffff18;
-  background: #141519;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
 }
 .dd-image-viewer > header > :is(button, a) { flex: none; min-width: 40px; min-height: 40px; padding: 0; font: inherit; }
 .dd-image-viewer > header > .dd-image-viewer-zoom { padding: 0 8px; font-variant-numeric: tabular-nums; }
@@ -146,32 +146,32 @@
   justify-content: center;
   gap: clamp(6px, 3vw, 16px);
   padding: 6px 8px;
-  background: #141519;
-  border-top: 1px solid #ffffff18;
+  background: var(--surface);
+  border-top: 1px solid var(--line);
   font-size: 14px;
 }
 .dd-doc-pager :is(button, select), .dd-doc-error button {
   min-height: 44px;
   padding: 0 10px;
-  border: 1px solid #3a3b43;
+  border: 1px solid var(--line-2);
   border-radius: 10px;
-  background: #202128;
+  background: var(--surface-3);
   color: inherit;
   font: inherit;
   white-space: nowrap;
 }
 .dd-doc-pager button:disabled { opacity: .4; }
-.dd-doc-pager select { min-width: 0; color-scheme: dark; }
+.dd-doc-pager select { min-width: 0; }
 .dd-doc-error { display: grid; justify-items: center; gap: 14px; padding: 20px; text-align: center; overflow-wrap: anywhere; }
 
 .dd-file-info { padding: 8px 16px 18px; }
 .dd-file-info code { display: block; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
-.dd-file-info button { padding: 8px 14px; border-radius: 8px; background: #2563eb; color: white; border: 0; font: inherit; }
+.dd-file-info button { padding: 8px 14px; border-radius: 8px; background: var(--accent-2); color: #fff; border: 0; font: inherit; }
 .dd-file-info button:disabled { opacity: .55; }
 .dd-file-info-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
-.dd-file-info button.dd-file-info-secondary { background: #272832; border: 1px solid #3a3b43; color: #f4f4f5; }
-.dd-file-info-status { margin: 8px 0 0; font-size: 13px; color: #86efac; }
-.dd-file-info-status[data-tone=error] { color: #fca5a5; }
+.dd-file-info button.dd-file-info-secondary { background: var(--surface-3); border: 1px solid var(--line-2); color: var(--text); }
+.dd-file-info-status { margin: 8px 0 0; font-size: 13px; color: var(--good-ink); }
+.dd-file-info-status[data-tone=error] { color: var(--bad-ink); }
 .dd-download-banner {
   position: absolute;
   top: 10px;
@@ -180,22 +180,22 @@
   z-index: 3;
   padding: 7px 12px;
   border-radius: 10px;
-  background: rgba(20, 21, 25, .92);
-  border: 1px solid #3a3b43;
-  color: #e4e4e7;
+  background: var(--surface);
+  border: 1px solid var(--line-2);
+  color: var(--prose);
   font-size: 13px;
   text-align: center;
   pointer-events: none;
 }
-.dd-download-banner[data-tone=ok], .dd-download-inline[data-tone=ok] { color: #86efac; border-color: rgba(134, 239, 172, .35); }
-.dd-download-banner[data-tone=error], .dd-download-inline[data-tone=error] { color: #fca5a5; border-color: rgba(252, 165, 165, .35); }
+.dd-download-banner[data-tone=ok], .dd-download-inline[data-tone=ok] { color: var(--good-ink); border-color: var(--good-line); }
+.dd-download-banner[data-tone=error], .dd-download-inline[data-tone=error] { color: var(--bad-ink); border-color: var(--bad-line); }
 .dd-download-inline {
   flex: none;
   padding: 6px 12px;
   font-size: 13px;
-  border-bottom: 1px solid #ffffff14;
-  background: #1b1c22;
-  color: #e4e4e7;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--prose);
 }
 .dd-image-viewer > header > button:disabled,
 .dd-history-file-viewer > header > button:disabled { opacity: .45; }
@@ -203,7 +203,7 @@
 .dd-preview-bottom {
   display: flex;
   flex-direction: column;
-  background: #141519;
+  background: var(--surface);
 }
 .dd-preview-composer {
   flex: none;
@@ -211,18 +211,18 @@
   flex-direction: column;
   gap: 6px;
   padding: 8px 10px;
-  border-top: 1px solid #ffffff1a;
-  background: #141519;
+  border-top: 1px solid var(--line);
+  background: var(--surface);
 }
 .dd-preview-composer-status {
   margin: 0;
   padding: 0 4px;
   font-size: 12.5px;
   line-height: 1.35;
-  color: #a1a1aa;
+  color: var(--muted);
 }
-.dd-preview-composer-status[data-tone=ok] { color: #86efac; }
-.dd-preview-composer-status[data-tone=error] { color: #fca5a5; }
+.dd-preview-composer-status[data-tone=ok] { color: var(--good-ink); }
+.dd-preview-composer-status[data-tone=error] { color: var(--bad-ink); }
 .dd-preview-composer-row {
   display: flex;
   align-items: flex-end;
@@ -234,16 +234,16 @@
   min-height: 38px;
   max-height: 112px;
   padding: 8px 11px;
-  border: 1px solid #34353d;
+  border: 1px solid var(--line-2);
   border-radius: 12px;
-  background: #1d1e25;
-  color: #f4f4f5;
+  background: var(--surface-2);
+  color: var(--text);
   font: var(--dd-body-size, 15px)/1.4 system-ui, sans-serif;
   resize: none;
   outline: none;
 }
 .dd-preview-composer-row textarea:focus {
-  border-color: rgba(59, 130, 246, .7);
+  border-color: var(--accent-line);
 }
 .dd-preview-composer-row textarea:disabled {
   opacity: .55;

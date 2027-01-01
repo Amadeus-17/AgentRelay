@@ -1,3 +1,4 @@
+import { useDarkChrome } from '../theme';
 import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent, type ReactNode, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import { CloseIcon, DownloadIcon, FileIcon, RefreshIcon } from './icons';
@@ -191,6 +192,7 @@ export function ImageViewer({ src, title, onClose, fallback, footer, onDownload,
   src?: string; title: string; onClose: () => void; fallback?: ReactNode; footer?: ReactNode;
   onDownload?: () => void; downloading?: boolean; downloadNotice?: string; downloadError?: string;
 }) {
+  useDarkChrome();
   const dialog = useMediaDialog(onClose);
   const g = useImageGestures(onClose, src, !!footer);
   const hasComposer = useHasPreviewComposer();
@@ -201,7 +203,7 @@ export function ImageViewer({ src, title, onClose, fallback, footer, onDownload,
   const center = { x: (g.layout?.width ?? 0) / 2, y: (g.layout?.height ?? 0) / 2 };
   useVisualViewportSize(dialog);
   const showFooter = Boolean(footer || hasComposer);
-  return createPortal(<dialog ref={dialog} className="dd-image-viewer" data-footer={showFooter || undefined} aria-label="图片预览"
+  return createPortal(<dialog ref={dialog} className="dd-image-viewer" data-theme="dark" data-footer={showFooter || undefined} aria-label="图片预览"
     onCancel={event => { event.preventDefault(); onClose(); }}>
     <header>
       <strong>{title || '图片'}</strong>
