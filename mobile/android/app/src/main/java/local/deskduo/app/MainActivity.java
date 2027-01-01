@@ -23,7 +23,7 @@ import com.getcapacitor.BridgeActivity;
 public class MainActivity extends BridgeActivity {
     static final String APPEARANCE_PREFS = "agentrelay_appearance";
     private static final int DARK_BG_COLOR = Color.parseColor("#0B0B0E");
-    private static final int LIGHT_BG_COLOR = Color.parseColor("#F7F3F6");
+    private static final int LIGHT_BG_COLOR = Color.parseColor("#EEE5EB");
     private static final int SYSTEM_AND_CUTOUT_TYPES =
         WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout();
     private static final String COMPOSITOR_TICK_JS =

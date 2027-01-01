@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
-import { expect, it, vi } from 'vitest';
+import { expect, it, onTestFinished, vi } from 'vitest';
 
 const read = (file: string) => readFileSync(new URL('../' + file, import.meta.url), 'utf8');
 const css = read('src/ui/theme.css');
@@ -74,7 +74,7 @@ for (const [name, theme] of Object.entries({ dark, light })) {
       expect(ratio, ink + ' on ' + layers.join(' + ')).toBeGreaterThanOrEqual(kind === 'text' ? 4.5 : 3);
     }
     for (const surface of ['bg', 'surface', 'surface-2', 'drawer-bg']) {
-      for (const ink of ['text', 'prose', 'strong', 'muted', 'dim', 'link', 'warn', 'bad']) check('text', ink, surface);
+      for (const ink of ['text', 'prose', 'strong', 'muted', 'dim', 'icon', 'link', 'warn', 'bad']) check('text', ink, surface);
       for (const tone of ['accent', 'good', 'warn', 'bad', 'interrupt']) check('text', tone + '-ink', surface, tone + '-soft');
       for (const tone of ['good', 'warn', 'bad']) {
         check('dot', 'dot-' + tone, surface);
@@ -111,7 +111,7 @@ it('uses the same canvas before React, in CSS and on Android, even with blocked 
       } };
       runInNewContext(bootstrap, { window: {}, document, localStorage, matchMedia: () => ({ matches }) });
       const day = value === 'light' || (value === 'system' && !matches);
-      const canvas = day ? '#f7f3f6' : '#0b0b0e';
+      const canvas = day ? '#eee5eb' : '#0b0b0e';
       expect(dataset.theme).toBe(day ? 'light' : 'dark');
       expect(meta.content).toBe(canvas);
       expect((day ? light : dark).bg).toBe(canvas);
@@ -121,7 +121,8 @@ it('uses the same canvas before React, in CSS and on Android, even with blocked 
   }
 });
 
-it('restores the current system color only after the last dark overlay closes', async () => {
+async function mountTheme() {
+  vi.resetModules();
   const set = vi.fn().mockResolvedValue(undefined);
   const changes = new EventTarget();
   const matchMedia = () => Object.assign(changes, { matches: false });
@@ -129,34 +130,74 @@ it('restores the current system color only after the last dark overlay closes', 
   const window = { matchMedia } as any;
   const document = { documentElement: { dataset: { theme: '' } }, querySelector: () => ({}) };
   const cleanup: Function[] = [];
-  vi.doMock('react', () => ({ useLayoutEffect: (effect: Function) => cleanup.push(effect()), useSyncExternalStore: vi.fn() }));
+  const notify = vi.fn();
+  vi.doMock('react', () => ({
+    useLayoutEffect: (effect: Function) => cleanup.push(effect()),
+    useSyncExternalStore(subscribe: (listener: () => void) => () => void, snapshot: () => boolean) {
+      cleanup.push(subscribe(() => notify(snapshot())));
+      return snapshot();
+    },
+  }));
   vi.doMock('@capacitor/core', () => ({ Capacitor: { isNativePlatform: () => true }, registerPlugin: () => ({ set }) }));
   vi.stubGlobal('window', window);
   vi.stubGlobal('document', document);
   vi.stubGlobal('localStorage', storage);
-  try {
-    runInNewContext(bootstrap, { window, document, localStorage: storage, matchMedia });
-    const theme = await import('../src/theme');
-    expect(theme.getThemeMode()).toBe('light');
-    expect(set).toHaveBeenLastCalledWith({ mode: 'light', dark: false });
-    theme.setThemeMode('system');
-    expect(storage.setItem).toHaveBeenCalledWith('agentrelay.theme', 'system');
-    changes.dispatchEvent(Object.assign(new Event('change'), { matches: true }));
-    expect(document.documentElement.dataset.theme).toBe('dark');
-    theme.useDarkChrome();
-    theme.useDarkChrome();
-    window.__relayTheme(false);
-    expect(document.documentElement.dataset.theme).toBe('light');
-    cleanup.pop()!();
-    expect(set).toHaveBeenLastCalledWith({ mode: 'system', dark: true });
-    cleanup.pop()!();
-    expect(set).toHaveBeenLastCalledWith({ mode: 'system', dark: false });
-    theme.setThemeMode('dark');
-    changes.dispatchEvent(Object.assign(new Event('change'), { matches: false }));
-    expect(document.documentElement.dataset.theme).toBe('dark');
-  } finally {
+  onTestFinished(() => {
+    cleanup.reverse().forEach(dispose => dispose());
     vi.unstubAllGlobals();
     vi.doUnmock('react');
     vi.doUnmock('@capacitor/core');
+  });
+  runInNewContext(bootstrap, { window, document, localStorage: storage, matchMedia });
+  const theme = await import('../src/theme');
+  return { theme, set, storage, changes, window, document, cleanup, notify };
+}
+
+it('restores the current system color only after the last dark overlay closes', async () => {
+  const { theme, set, storage, changes, window, document, cleanup } = await mountTheme();
+  expect(theme.getThemeMode()).toBe('light');
+  expect(set).toHaveBeenLastCalledWith({ mode: 'light', dark: false });
+  theme.setThemeMode('system');
+  expect(storage.setItem).toHaveBeenCalledWith('agentrelay.theme', 'system');
+  changes.dispatchEvent(Object.assign(new Event('change'), { matches: true }));
+  expect(document.documentElement.dataset.theme).toBe('dark');
+  theme.useDarkChrome();
+  theme.useDarkChrome();
+  window.__relayTheme(false);
+  expect(document.documentElement.dataset.theme).toBe('light');
+  cleanup.pop()!();
+  expect(set).toHaveBeenLastCalledWith({ mode: 'system', dark: true });
+  cleanup.pop()!();
+  expect(set).toHaveBeenLastCalledWith({ mode: 'system', dark: false });
+  theme.setThemeMode('dark');
+  changes.dispatchEvent(Object.assign(new Event('change'), { matches: false }));
+  expect(document.documentElement.dataset.theme).toBe('dark');
+});
+
+it('saves the opposite of the displayed system theme and keeps toggling in manual mode', async () => {
+  const { theme, set, storage, window } = await mountTheme();
+  for (const systemDark of [true, false]) {
+    theme.setThemeMode('system');
+    window.__relayTheme(systemDark);
+    for (const dark of [!systemDark, systemDark]) {
+      theme.toggleTheme();
+      const mode = dark ? 'dark' : 'light';
+      expect(theme.getThemeMode()).toBe(mode);
+      expect(storage.setItem).toHaveBeenLastCalledWith('agentrelay.theme', mode);
+      expect(set).toHaveBeenLastCalledWith({ mode, dark });
+    }
   }
+});
+
+it('updates the toggle on media and Android changes and ignores system changes in manual mode', async () => {
+  const { theme, changes, window, notify } = await mountTheme();
+  theme.setThemeMode('system');
+  expect(theme.useIsDark()).toBe(false);
+  changes.dispatchEvent(Object.assign(new Event('change'), { matches: true }));
+  expect(theme.getThemeMode()).toBe('system');
+  expect(notify.mock.calls).toEqual([[true]]);
+  window.__relayTheme(false);
+  theme.toggleTheme();
+  changes.dispatchEvent(Object.assign(new Event('change'), { matches: false }));
+  expect(notify.mock.calls).toEqual([[true], [false], [true]]);
 });

@@ -5,6 +5,7 @@ import { documentAccept } from '../../../gateway/src/shared/document-formats';
 import { ChoiceSheet } from './ChoiceSheet';
 import { ModelSheet } from './ModelSheet';
 import { PageBar } from './PageBar';
+import { ThemeToggle } from './ThemeToggle';
 import { ChatHistory } from './ChatHistory';
 import { GatewayRestartBanner } from './GatewayRestartBanner';
 import { QuestionCard } from '../../../gateway/src/client/components/QuestionDock';
@@ -470,6 +471,7 @@ function Conversation({ chat, onSwitchConversation, actions, link, agents, threa
         onClick={() => pane.items.length === 1 ? onSwitchConversation?.(pane.items[0].id) : setShowSides(true)}>
         {sideRunning && <span className="dd-dot" data-state="running" />}侧边 ({pane.items.length})
       </button>}
+      <ThemeToggle />
       {onNewThread && <button type="button" className="dd-icon-btn" aria-label="新对话" onClick={onNewThread}><PlusIcon /></button>}
       <button type="button" className="dd-icon-btn" aria-label="回到工作台" onClick={onHome}><HomeIcon /></button>
     </div>}

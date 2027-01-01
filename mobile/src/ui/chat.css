@@ -58,7 +58,6 @@
   min-height: 34px; padding: 0 10px; justify-content: center; gap: 4px; font-size: 13px;
   transition: background .12s ease, border-color .12s ease, transform .1s ease;
 }
-.dd-run-actions .dd-chip:not([data-tone]) { color: var(--text); }
 .dd-run-actions .dd-chip[data-tone=interrupt] {
   color: var(--interrupt-ink); background: var(--interrupt-soft); border-color: var(--interrupt-line);
 }
@@ -329,6 +328,7 @@
 }
 .dd-model-option .dd-side-status { display: flex; align-items: center; gap: 5px; }
 .dd-app .dd-side-toggle { min-height: 34px; padding: 4px 8px; }
+.dd-chat-top:has(.dd-side-toggle ~ .dd-side-toggle) .dd-theme-toggle { display: none; }
 .dd-side-origin {
   padding: 0 var(--dd-page-gutter) 6px; font-size: 13.5px; color: var(--muted);
   overflow: hidden; white-space: nowrap; text-overflow: ellipsis;

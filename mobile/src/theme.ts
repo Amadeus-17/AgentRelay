@@ -15,9 +15,11 @@ const resolveTheme = typeof window !== 'undefined' && window.__relayTheme;
 let mode: ThemeMode = resolveTheme ? resolveTheme() : 'dark';
 let darkChrome = 0;
 
+const isDark = () => document.documentElement.dataset.theme === 'dark';
+
 function syncChrome() {
   if (!Capacitor.isNativePlatform()) return;
-  const dark = darkChrome > 0 || document.documentElement.dataset.theme === 'dark';
+  const dark = darkChrome > 0 || isDark();
   void appearance.set({ mode, dark }).catch(() => { /* Older shells still render the web theme. */ });
 }
 
@@ -29,6 +31,7 @@ function apply(systemDark?: boolean) {
     document.documentElement.dataset.theme = dark ? 'dark' : 'light';
   }
   syncChrome();
+  listeners.forEach(notify => notify());
   return mode;
 }
 
@@ -48,7 +51,6 @@ export function setThemeMode(next: ThemeMode) {
   mode = next;
   try { localStorage.setItem('agentrelay.theme', mode); } catch { /* Keep the in-memory choice. */ }
   apply();
-  listeners.forEach(notify => notify());
 }
 
 function subscribe(notify: () => void) {
@@ -58,6 +60,14 @@ function subscribe(notify: () => void) {
 
 export function useThemeMode() {
   return useSyncExternalStore(subscribe, getThemeMode, getThemeMode);
+}
+
+export function useIsDark() {
+  return useSyncExternalStore(subscribe, isDark, () => true);
+}
+
+export function toggleTheme() {
+  setThemeMode(isDark() ? 'light' : 'dark');
 }
 
 export function useDarkChrome(active = true) {

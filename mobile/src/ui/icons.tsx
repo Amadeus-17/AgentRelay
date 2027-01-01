@@ -12,6 +12,8 @@ function base({ size = 20, ...rest }: IconProps) {
 }
 
 export const SidebarIcon = (p: IconProps) => <svg {...base(p)}><rect x="3.5" y="4.5" width="17" height="15" rx="3" /><path d="M9.5 4.5v15" /></svg>;
+export const SunIcon = (p: IconProps) => <svg {...base(p)}><circle cx="12" cy="12" r="4" /><path d="M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6 7 7M17 17l1.4 1.4M5.6 18.4 7 17M17 7l1.4-1.4" /></svg>;
+export const MoonIcon = (p: IconProps) => <svg {...base(p)}><path d="M20 14.2A8 8 0 0 1 9.8 4 8 8 0 1 0 20 14.2z" /></svg>;
 export const HomeIcon = (p: IconProps) => <svg {...base(p)}><path d="M4 11.2 12 4.5l8 6.7" /><path d="M6.2 9.6V19h11.6V9.6" /><path d="M10 19v-4.5h4V19" /></svg>;
 export const PlusIcon = (p: IconProps) => <svg {...base(p)}><path d="M12 5v14M5 12h14" /></svg>;
 export const MicIcon = (p: IconProps) => <svg {...base(p)}><rect x="8.5" y="2.5" width="7" height="12" rx="3.5" /><path d="M5 10.5v.5a7 7 0 0 0 14 0v-.5M12 18v3.5M9 21.5h6" /></svg>;

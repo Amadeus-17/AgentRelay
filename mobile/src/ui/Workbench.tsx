@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import './butler.css';
+import { ThemeToggle } from './ThemeToggle';
 import { ComputerSheet } from './Pairing';
 import { AgentGlyph, ChevronRight, RefreshIcon, SettingsIcon, SidebarIcon } from './icons';
 import { relativeTime } from './format';
@@ -129,7 +130,8 @@ export function Workbench({ computers, link, agents, threads, loading, error, us
       <button type="button" className="dd-icon-btn" aria-label="全部对话" onClick={onOpenDrawer}><SidebarIcon /></button>
       <div className="dd-workbench-brand"><span aria-hidden="true">AgentRelay</span><h1 aria-label="AgentRelay 工作台">工作台</h1></div>
       <div className="dd-actions">
-        {onNewThread && <button type="button" className="dd-chip dd-create" onClick={onNewThread}>＋ 新对话</button>}
+        {onNewThread && <button type="button" className="dd-chip dd-create" aria-label="新对话" onClick={onNewThread}>＋<span> 新对话</span></button>}
+        <ThemeToggle />
         <button type="button" className="dd-icon-btn" aria-label="设置" onClick={onOpenSettings}><SettingsIcon /></button>
       </div>
     </header>
