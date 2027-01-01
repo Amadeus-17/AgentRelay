@@ -26,8 +26,31 @@ type PendingControlRequest = {
   summary: string;
   serverRequest: ClaudeServerRequest;
 };
-type Options = { model?: unknown; effort?: unknown; expectedRunId?: unknown; opId?: unknown };
-type Admission = {
+export const permissionModes = ['default', 'acceptEdits', 'plan'] as const;
+type PermissionMode = typeof permissionModes[number];
+type PermissionPolicy = { permissionMode: PermissionMode; permissionLocked: boolean };
+const blockedTools = ['Bash', 'Edit', 'Write', 'NotebookEdit'];
+
+export function claudeLocked(session: Session) {
+  return session.permissionLocked === true || (session.permissionLocked === undefined && !!session.collabMuted) ||
+    isCollabMuted({ provider: 'claude', id: session.id, title: session.title });
+}
+
+function permissionPolicy(session: Session, mode: unknown, createId?: string, text?: string): PermissionPolicy {
+  if (mode !== undefined && !permissionModes.some(value => value === mode)) {
+    throw new ClaudeError(400, 'invalid_permission_mode', '不支持此 Claude 权限模式。');
+  }
+  const permissionLocked = createId
+    ? isCollabMuted({ provider: 'claude', id: createId, title: text?.slice(0, 100) })
+    : claudeLocked(session);
+  if (permissionLocked && mode !== undefined && mode !== 'plan') {
+    throw new ClaudeError(403, 'permission_locked', '协作会话仅允许只读规划。');
+  }
+  return { permissionLocked, permissionMode: permissionLocked ? 'plan' : (mode as PermissionMode | undefined) ?? 'default' };
+}
+
+type Options = { permissionMode?: unknown; model?: unknown; effort?: unknown; expectedRunId?: unknown; opId?: unknown };
+type Admission = PermissionPolicy & {
   status: 'running' | 'waiting'; runId: string; startedAt: string;
   requests?: ClaudeServerRequest[];
   pendingApprovals?: Array<{ id: string; summary?: string }>;
@@ -35,7 +58,7 @@ type Admission = {
 };
 type Outcome = 'alive' | 'exited';
 type Signal = 'INT' | 'TERM' | 'KILL' | 'CHECK';
-type Run = {
+type Run = PermissionPolicy & {
   status: 'running'; runId: string; startedAt: string;
   distro: string; wslUser: string; nonce: string; linuxPid: number | null;
   stopped: boolean; superseded: boolean; exited: Promise<void>;
@@ -216,12 +239,13 @@ function waitFor(event: Promise<void>, ms: number) {
   });
 }
 
-function snapshot(run: Pick<Run, 'runId' | 'startedAt'> & { pendingRequests?: Map<string, PendingControlRequest> }): Admission {
+function snapshot(run: Pick<Run, 'runId' | 'startedAt'> & PermissionPolicy & { pendingRequests?: Map<string, PendingControlRequest> }): Admission {
+  const policy = { permissionMode: run.permissionMode, permissionLocked: run.permissionLocked };
   const pending = run.pendingRequests ? [...run.pendingRequests.values()] : [];
   if (pending.length) {
     const waitingDetail = pending[0]?.summary;
     return {
-      status: 'waiting',
+      ...policy, status: 'waiting',
       runId: run.runId,
       startedAt: run.startedAt,
       requests: pending.map(item => item.serverRequest),
@@ -229,7 +253,7 @@ function snapshot(run: Pick<Run, 'runId' | 'startedAt'> & { pendingRequests?: Ma
       ...(waitingDetail ? { waitingDetail } : {}),
     };
   }
-  return { status: 'running', runId: run.runId, startedAt: run.startedAt };
+  return { ...policy, status: 'running', runId: run.runId, startedAt: run.startedAt };
 }
 
 const changed = () => new ClaudeError(409, 'state_changed', '当前运行轮次已变化，草稿已保留。');
@@ -293,10 +317,11 @@ export class ClaudeRunner {
   async admitSend(session: Session, text: unknown, options: Options = {}) {
     validate(text, options);
     const { model, effort } = options;
+    const policy = permissionPolicy(session, options.permissionMode);
     const expectedRunId = validId(options.expectedRunId);
     const opId = validId(options.opId);
     const id = session.id;
-    const fingerprint = JSON.stringify({ text, model, effort, expectedRunId });
+    const fingerprint = JSON.stringify({ text, model, effort, expectedRunId, permissionMode: policy.permissionMode });
     return this.locked(id, async () => {
       const prior = opId && this.admissions.get(opId);
       if (prior) {
@@ -319,7 +344,7 @@ export class ClaudeRunner {
         }
         let next;
         try {
-          next = this.spawnRun(session, text, undefined, { model, effort });
+          next = this.spawnRun(session, text, undefined, { model, effort, permissionMode: options.permissionMode }, policy);
         } catch (error) {
           if (existing) {
             this.completed.set(id, { revision: randomUUID(), completedAt: new Date().toISOString(), status: 'failed' });
@@ -340,13 +365,15 @@ export class ClaudeRunner {
 
   start(session: Session, text: unknown, createId?: string, options: Options = {}) {
     validate(text, options);
-    return this.spawnRun(session, text, createId, options).done;
+    return this.spawnRun(session, text, createId, options, permissionPolicy(session, options.permissionMode, createId, text)).done;
   }
 
-  private spawnRun(session: Session, text: string, createId: string | undefined, { model, effort }: Options) {
+  private spawnRun(session: Session, text: string, createId: string | undefined, { model, effort, permissionMode }: Options, policy: PermissionPolicy) {
     const id = createId ?? session.id;
     const flags = [...(typeof model === 'string' ? ['--model', model] : []),
       ...(typeof effort === 'string' ? ['--effort', effort] : [])];
+    if (permissionMode !== undefined || policy.permissionLocked) flags.push('--permission-mode', policy.permissionMode);
+    if (policy.permissionLocked) flags.push('--disallowedTools', blockedTools.join(','));
     if (this.active.has(id)) throw new ClaudeError(409, 'busy', 'Claude 正在运行。');
     const { distro, wslUser } = session;
     const nonce = randomUUID().replace(/-/g, '');
@@ -389,6 +416,7 @@ export class ClaudeRunner {
     };
     const pendingRequests = new Map<string, PendingControlRequest>();
     const run: Run = {
+      ...policy,
       status: 'running', runId: randomUUID(), startedAt: new Date().toISOString(),
       distro, wslUser, nonce, linuxPid: null, stopped: false, superseded: false, exited,
       pendingRequests,
@@ -470,6 +498,11 @@ export class ClaudeRunner {
       }
       if (msg.type === 'control_request' && typeof msg.request_id === 'string' && msg.request_id) {
         const projected = projectClaudeControlRequest(id, msg.request_id, record(msg.request));
+        if (projected && run.permissionLocked &&
+            (projected.toolName === 'ExitPlanMode' || blockedTools.includes(projected.toolName))) {
+          run.writeControlResponse(projected.requestId, { behavior: 'deny', message: 'Read-only collaboration session.' });
+          return;
+        }
         if (projected) {
           pendingRequests.set(projected.requestId, projected);
           run.publishState();

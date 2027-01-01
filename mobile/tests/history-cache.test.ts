@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  MAX_CACHED_CONVERSATIONS,
+  chatCacheEpoch, MAX_CACHED_CONVERSATIONS,
   clearChatHistoryCache,
   readChatHistoryCache,
   writeChatHistoryCache,
@@ -50,4 +50,18 @@ describe('history-cache', () => {
     expect(readChatHistoryCache({ gateway: 'https://relay.example', provider: 'codex', conversationId: 't-0' }, storage)).toBeUndefined();
     expect(readChatHistoryCache({ gateway: 'https://relay.example', provider: 'codex', conversationId: `t-${MAX_CACHED_CONVERSATIONS + 2}` }, storage)).toHaveLength(1);
   });
+});
+
+it('forgets one computer without losing another identical conversation or accepting stale writes', () => {
+  const storage = memoryStorage();
+  const a = { gateway: 'a', provider: 'claude' as const, conversationId: 'shared' };
+  const b = { ...a, gateway: 'b' };
+  const messages = [{ key: 'turn', kind: 'user' as const, text: 'draft' }];
+  const epoch = chatCacheEpoch();
+  for (const ref of [a, b]) writeChatHistoryCache(ref, messages, storage);
+  clearChatHistoryCache(storage, 'a');
+  expect(readChatHistoryCache(a, storage)).toBeUndefined();
+  expect(readChatHistoryCache(b, storage)).toHaveLength(1);
+  expect(writeChatHistoryCache(a, messages, storage, epoch)).toBe(false);
+  expect(writeChatHistoryCache(b, messages, storage, epoch)).toBe(true);
 });

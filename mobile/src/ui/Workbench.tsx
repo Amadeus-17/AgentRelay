@@ -1,3 +1,5 @@
+import { useState } from 'react';
+import { ComputerSheet } from './Pairing';
 import { AgentGlyph, ChevronRight, RefreshIcon, SettingsIcon, SidebarIcon } from './icons';
 import { relativeTime } from './format';
 import type { AgentCardModel, LinkDisplay, LinkInfo, QuotaBar, ThreadSummaryModel } from './types';
@@ -98,7 +100,8 @@ function AgentCard({ agent, usage, onOpen }: { agent: AgentCardModel; usage?: Us
   </button>;
 }
 
-export function Workbench({ link, agents, threads, loading, error, usage, onOpenUsage, onOpenButler, onOpenThread, onOpenDrawer, onOpenSettings, onRefresh, onOpenAgent, onNewThread }: {
+export function Workbench({ computers, link, agents, threads, loading, error, usage, onOpenUsage, onOpenButler, onOpenThread, onOpenDrawer, onOpenSettings, onRefresh, onOpenAgent, onNewThread }: {
+  computers?: import('./types').SettingsActions['computers'];
   link: LinkInfo;
   agents: AgentCardModel[];
   threads: ThreadSummaryModel[];
@@ -117,6 +120,7 @@ export function Workbench({ link, agents, threads, loading, error, usage, onOpen
   const runningAgents = agents.filter(agent => agent.available && agent.running > 0).length;
   const waitingThreads = threads.filter(t => t.state === 'waiting').length;
   const runningThreads = threads.filter(t => t.state === 'running').length;
+  const [managing, manage] = useState(false);
   const shown = link.display ?? link.phase;
   const recent = threads.slice(0, 6);
   return <div className="dd-page">
@@ -129,8 +133,10 @@ export function Workbench({ link, agents, threads, loading, error, usage, onOpen
       </div>
     </header>
     <div style={{ display: 'flex', marginBottom: 14 }}>
-      <span className="dd-computer"><span className="dd-dot" data-state={shown} />
-        <span>{link.computer ?? '电脑'} · {linkText[shown]}{link.via && shown === 'connected' ? ` · ${link.via}` : ''}</span></span>
+      <button type="button" className="dd-computer" aria-label="我的电脑" aria-haspopup="dialog"
+        style={{ border: 0, maxWidth: '100%' }} onClick={() => computers ? manage(true) : onOpenSettings()}><span className="dd-dot" data-state={shown} />
+        <span>{link.computer ?? '电脑'} · {computers?.state.expired ? '需重新配对' : linkText[shown]}{link.via && shown === 'connected' ? ` · ${link.via}` : ''} ▾</span></button>
+      {managing && computers && <ComputerSheet connection={computers} close={() => manage(false)} />}
     </div>
 
     <GatewayRestartBanner phase={link.restarting} />

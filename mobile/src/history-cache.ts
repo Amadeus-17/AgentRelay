@@ -17,6 +17,7 @@ const validKinds = new Set<ChatMessageModel['kind']>(['user', 'assistant', 'acti
 const DATA_URL_RE = /data:[a-z0-9.+-]+\/[a-z0-9.+-]+(?:;[^,\s)"'`]+)*,[^\s)"'`]+/gi;
 
 let cacheEpoch = 0;
+const clearedAt = new Map<string, number>();
 
 export function chatCacheEpoch(): number {
   return cacheEpoch;
@@ -178,7 +179,7 @@ export function writeChatHistoryCache(
   storage: StorageLike | undefined = defaultStorage(),
   expectedEpoch?: number,
 ): boolean {
-  if (expectedEpoch !== undefined && expectedEpoch !== cacheEpoch) return false;
+  if (expectedEpoch !== undefined && (expectedEpoch < (clearedAt.get(ref.gateway) ?? 0) || expectedEpoch < (clearedAt.get('') ?? 0))) return false;
   const key = chatCacheKey(ref);
   if (!key || !storage) return false;
   const prepared = prepareCachedMessages(messages);
@@ -218,17 +219,19 @@ export function writeChatHistoryCache(
   return true;
 }
 
-export function clearChatHistoryCache(storage: StorageLike | undefined = defaultStorage()) {
-  cacheEpoch++;
+export function clearChatHistoryCache(storage: StorageLike | undefined = defaultStorage(), origin?: string) {
+  clearedAt.set(origin ?? '', ++cacheEpoch);
+  const prefix = origin ? CHAT_CACHE_PREFIX + origin + ':' : CHAT_CACHE_PREFIX;
   if (!storage) return;
   try {
     const keys: string[] = [];
     for (let index = 0; index < storage.length; index++) {
       const key = storage.key(index);
-      if (key?.startsWith(CHAT_CACHE_PREFIX)) keys.push(key);
+      if (key?.startsWith(prefix)) keys.push(key);
     }
     for (const key of keys) storage.removeItem(key);
-    storage.removeItem(CHAT_CACHE_INDEX_KEY);
+    if (origin) writeIndex(readIndex(storage).filter(key => !key.startsWith(prefix)), storage);
+    else storage.removeItem(CHAT_CACHE_INDEX_KEY);
   } catch { /* Storage may be unavailable. */ }
 }
 

@@ -116,7 +116,7 @@ export function DeskDuoUI(props: DeskDuoUIProps) {
       onOpenDrawer={() => openDrawer(selected.provider)} onHome={() => onSelect(null)}
       onNewThread={props.chatIntro ? undefined : create[selected.provider]} intro={props.chatIntro} />;
   } else {
-    body = <Workbench link={link} agents={props.agents} threads={props.threads} loading={props.threadsLoading || Boolean(props.antigravityIndexing)}
+    body = <Workbench computers={props.settings?.computers} link={link} agents={props.agents} threads={props.threads} loading={props.threadsLoading || Boolean(props.antigravityIndexing)}
       error={props.threadsError} usage={props.usage} onOpenUsage={() => setStatistics(true)}
       onOpenButler={props.usageOrigin ? () => setButlerOpen(true) : undefined}
       onOpenThread={open} onOpenDrawer={() => setDrawer(true)}

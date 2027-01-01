@@ -66,7 +66,7 @@ function summarizePendingTool(name: string, input: unknown): string {
 
 type Meta = {
   turnState: 'running' | 'idle'; turnStartedAt?: string; pendingTool?: PendingToolWait;
-  seenUser?: boolean; collabMuted?: boolean; start?: unknown; metrics?: ReturnType<typeof claudeMetrics>;
+  seenUser?: boolean; collabMuted?: boolean; permissionLocked?: boolean; permissionMode?: 'default' | 'acceptEdits' | 'plan'; start?: unknown; metrics?: ReturnType<typeof claudeMetrics>;
   cwd: string; custom: string; first: string; visible: boolean; model: string | null; usage: unknown;
 };
 function trackTurn(meta: Meta, row: Record<string, unknown>) {
@@ -147,8 +147,13 @@ async function metadata(file: string, key: string, size: number, ino: number) {
   try {
     function consume(row: Record<string, unknown>, offset: number) {
       trackTurn(meta, row);
+      if (row.type === 'user' && !row.isSidechain) {
+        const mode = row.permissionMode;
+        if (mode === 'default' || mode === 'plan' || mode === 'acceptEdits') meta.permissionMode = mode;
+        else delete meta.permissionMode;
+      }
       if (offset < headLimit) {
-        if (row.type === 'agent-name' || row.type === 'session-owner') meta.collabMuted = true;
+        if (row.type === 'agent-name' || row.type === 'session-owner') meta.permissionLocked = meta.collabMuted = true;
         if (!meta.seenUser && row.type === 'user' && !row.isSidechain) {
           meta.seenUser = true;
           if (row.permissionMode === 'plan') meta.collabMuted = true;
@@ -234,7 +239,7 @@ async function metadata(file: string, key: string, size: number, ino: number) {
 export interface Session {
   externalRunning?: boolean; externalWaiting?: boolean; externalWaitingId?: string; externalWaitingDetail?: string;
   externalStartedAt?: string; size?: number; mtimeMs?: number;
-  collabMuted?: boolean;
+  collabMuted?: boolean; permissionLocked?: boolean; permissionMode?: 'default' | 'acceptEdits' | 'plan';
   id: string; file: string; title: string; updatedAt: string; distro: string; wslUser: string;
   project: { id: string; name: string; path: string; wslPath: string }; latest: Partial<ReturnType<typeof claudeMetrics>> & Pick<Meta, 'model' | 'usage'>;
 }
@@ -277,6 +282,8 @@ async function readSession(id: string, file: string, now: number): Promise<Sessi
       externalWaitingDetail: meta.pendingTool.summary,
     } : {}),
     ...(externalRunning && meta.turnStartedAt && { externalStartedAt: meta.turnStartedAt }),
+    // A normal user can start in plan mode. Notification muting alone is not an access policy.
+    permissionLocked: !!meta.permissionLocked, ...(meta.permissionMode && { permissionMode: meta.permissionMode }),
     ...(meta.collabMuted && { collabMuted: true }), distro: distro(), wslUser,
     title: title.replace(/\s+/g, ' ').slice(0, 160), latest: { ...meta.metrics, model: meta.model, usage: meta.usage },
     updatedAt: info.mtime.toISOString(), project: {

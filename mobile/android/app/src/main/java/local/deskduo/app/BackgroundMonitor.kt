@@ -204,16 +204,12 @@ internal object BackgroundMonitor {
                 dismissedAt.clear()
                 serverActiveCount = 0
                 work.clear()
-                val prefs = preferences(context)
-                if (newOrigin == null || prefs.getString("notification_origin", newOrigin) != newOrigin) {
-                    prefs.edit().remove("posted_events").remove("last_notification_at").apply()
-                }
-                prefs.edit().putString("notification_origin", newOrigin).apply()
+                connected = false
+                migrateNotifications(context)
                 true
             }
         }
         if (changed) {
-            stopServiceSafely(context.applicationContext)
             reevaluate(context)
         }
     }
@@ -244,8 +240,8 @@ internal object BackgroundMonitor {
         gatewayOverride: String? = null,
     ) {
         if (!NotificationConversation("", provider, conversationId).isValid()) return
-        val gateway = origin ?: gatewayOverride ?: ""
-        recordServerDismissal(dismissedAt, "$provider:$conversationId", at)
+        val gateway = gatewayOverride ?: origin ?: return
+        if (gateway == origin) recordServerDismissal(dismissedAt, "$provider:$conversationId", at)
         TaskNotifications.dismiss(context, gateway, provider, conversationId, at)
     }
 
@@ -387,18 +383,35 @@ internal object BackgroundMonitor {
     @Synchronized fun needsService(context: Context): Boolean =
         origin != null && enabled(context) && hasPermission(context)
 
+    private fun migrateNotifications(context: Context) {
+        val prefs = preferences(context)
+        val old = prefs.getString("notification_origin", null) ?: return
+        val edit = prefs.edit()
+        if (prefs.contains("posted_events")) edit.putString("posted_events:$old", prefs.getString("posted_events", null))
+        if (prefs.contains("last_notification_at")) edit.putLong("last_notification_at:$old", prefs.getLong("last_notification_at", 0))
+        edit.remove("notification_origin").remove("posted_events").remove("last_notification_at").apply()
+    }
+
+    @Synchronized fun forget(context: Context, gateway: String) {
+        migrateNotifications(context)
+        preferences(context).edit().remove("posted_events:$gateway").remove("last_notification_at:$gateway").apply()
+        TaskNotifications.forget(context, gateway)
+    }
+
     // All callers hold the monitor, including WebSocket and HTTP delivery.
     private fun claim(context: Context, key: String): Boolean {
+        migrateNotifications(context)
         val prefs = preferences(context)
-        val keys = JSONArray(prefs.getString("posted_events", "[]") ?: "[]")
+        val keys = JSONArray(prefs.getString("posted_events:$origin", "[]") ?: "[]")
         if (!claimNotification(keys, key)) return false
-        prefs.edit().putString("posted_events", keys.toString()).apply()
+        prefs.edit().putString("posted_events:$origin", keys.toString()).apply()
         return true
     }
 
     @Synchronized fun notificationCursor(context: Context): Long? {
+        migrateNotifications(context)
         val prefs = preferences(context)
-        return if (prefs.contains("last_notification_at")) prefs.getLong("last_notification_at", 0L) else null
+        return if (prefs.contains("last_notification_at:$origin")) prefs.getLong("last_notification_at:$origin", 0L) else null
     }
 
     @Synchronized fun deliverSingle(context: Context, item: JSONObject) {
@@ -426,7 +439,7 @@ internal object BackgroundMonitor {
         val latest = reconcileNotificationCursor(cursor, serverNow, seedOnly) {
             deliverItems(context, items, gateway)
         }
-        if (latest > 0L) preferences(context).edit().putLong("last_notification_at", latest).apply()
+        if (latest > 0L) preferences(context).edit().putLong("last_notification_at:$origin", latest).apply()
     }
 
     private fun deliverItems(context: Context, items: JSONArray, gateway: String): Long {

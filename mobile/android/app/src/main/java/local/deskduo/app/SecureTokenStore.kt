@@ -4,7 +4,7 @@ import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
-import org.json.JSONException
+import java.util.UUID
 import org.json.JSONObject
 import java.security.GeneralSecurityException
 import java.security.KeyStore
@@ -23,6 +23,11 @@ internal data class GatewaySession(
     val fallbackIp: String? = null,
     val useFallback: Boolean = false,
     val certSha256: String? = null,
+    val computerId: String = "",
+    val alias: String = "",
+    val expired: Boolean = false,
+    val connectionVersion: Long = 0,
+    val migrated: Boolean = false,
 )
 
 /** One lock covers every store instance: Android Keystore aliases are process-wide. */
@@ -38,51 +43,94 @@ internal class SecureTokenStore(context: Context) {
         id
     }
 
-    fun session(): GatewaySession? = synchronized(lock) {
-        val stored = prefs.getString("session", null) ?: return@synchronized null
-        if (stored == cachedCiphertext) return@synchronized cachedSession
-        val plaintext = decryptRecoverable("session") ?: return@synchronized null
-        val parsed = try {
-            val json = JSONObject(plaintext)
-            GatewaySession(
-                json.getString("name"),
-                json.getString("origin"),
-                json.getString("cookie"),
-                json.getLong("issuedAt"),
-                json.optString("fallbackIp").takeIf { it.isNotEmpty() },
-                json.optBoolean("useFallback"),
-                json.optString("certSha256").takeIf { it.isNotEmpty() },
-            )
-        } catch (_: JSONException) {
-            recoverUnreadable()
-            return@synchronized null
+    // The encrypted computer.* records are the index. Only opaque ids are stored in clear.
+    private fun migrate() {
+        if (!prefs.contains("session")) return
+        if (!prefs.contains(ACTIVE)) {
+            val old = decryptRecoverable("session") ?: error("无法读取原配对，已保留原记录。")
+            val id = UUID.randomUUID().toString()
+            val migrated = decodeSession(old, id).copy(migrated = true)
+            commitActive(migrated)
         }
-        cachedCiphertext = stored
-        cachedSession = parsed
-        parsed
+        val id = prefs.getString(ACTIVE, null) ?: return
+        val verified = decryptRecoverable(recordKey(id)) ?: error("无法核验迁移结果")
+        decodeSession(verified, id)
+        check(prefs.edit().remove("session").commit())
+    }
+
+    private fun load(id: String): GatewaySession? {
+        val field = recordKey(id)
+        val encrypted = prefs.getString(field, null) ?: return null
+        cache[id]?.takeIf { it.first == encrypted }?.let { return it.second }
+        val decoded = runCatching { decodeSession(decryptRecoverable(field) ?: return null, id) }.getOrNull()
+            ?: return null
+        cache[id] = encrypted to decoded
+        return decoded
+    }
+
+    fun computers(): List<GatewaySession> = synchronized(lock) {
+        migrate()
+        prefs.all.keys.filter { it.startsWith(PREFIX) }.sorted().mapNotNull { load(it.removePrefix(PREFIX)) }
+    }
+
+    fun version(): Long = prefs.getLong(VERSION, 0L)
+
+    fun active(): GatewaySession? = synchronized(lock) {
+        migrate()
+        prefs.getString(ACTIVE, null)?.let(::load)
+    }
+
+    fun session(): GatewaySession? = active()?.takeUnless { it.expired }
+
+    private fun commitActive(value: GatewaySession): GatewaySession {
+        val next = value.copy(connectionVersion = prefs.getLong(VERSION, 0L) + 1)
+        val field = recordKey(next.computerId)
+        check(prefs.edit().putString(field, encrypt(field, encodeSession(next)))
+            .putString(ACTIVE, next.computerId).putLong(VERSION, next.connectionVersion).commit())
+        return next
+    }
+
+    fun pair(value: GatewaySession): GatewaySession = synchronized(lock) {
+        val previous = computers().find { it.origin == value.origin }
+        commitActive(value.copy(computerId = previous?.computerId ?: UUID.randomUUID().toString(),
+            alias = previous?.alias.orEmpty()))
+    }
+
+    fun select(id: String): GatewaySession = synchronized(lock) {
+        migrate()
+        commitActive(requireNotNull(load(id)))
+    }
+
+    fun rename(id: String, name: String) = synchronized(lock) {
+        require(name.isNotBlank() && name.length <= 60 && name.none { it.isISOControl() })
+        saveRecord(requireNotNull(load(id)).copy(alias = name))
     }
 
     fun saveSession(session: GatewaySession) = synchronized(lock) {
-        save(
-            "session",
-            JSONObject()
-                .put("name", session.name)
-                .put("origin", session.origin)
-                .put("cookie", session.cookie)
-                .put("issuedAt", session.issuedAt)
-                .put("fallbackIp", session.fallbackIp)
-                .put("useFallback", session.useFallback)
-                .put("certSha256", session.certSha256)
-                .toString(),
-        )
-        cachedCiphertext = prefs.getString("session", null)
-        cachedSession = session
+        val current = requireNotNull(active())
+        check(current.sameConnection(session))
+        saveRecord(session.copy(alias = current.alias))
     }
 
-    fun clearSession() = synchronized(lock) {
-        check(prefs.edit().remove("session").commit())
-        cachedCiphertext = null
-        cachedSession = null
+    private fun saveRecord(value: GatewaySession) = save(recordKey(value.computerId), encodeSession(value))
+
+    fun expire() = synchronized(lock) {
+        active()?.let { commitActive(it.copy(expired = true, cookie = "")) }
+    }
+
+    fun remove(id: String) = synchronized(lock) {
+        val replacement = computers().filter { it.computerId != id }.minByOrNull { it.expired }
+        val editor = prefs.edit().remove(recordKey(id))
+        if (prefs.getString(ACTIVE, null) == id) {
+            val version = prefs.getLong(VERSION, 0L) + 1
+            editor.putLong(VERSION, version).putString(ACTIVE, replacement?.computerId)
+            if (replacement != null) {
+                val field = recordKey(replacement.computerId)
+                editor.putString(field, encrypt(field, encodeSession(replacement.copy(connectionVersion = version))))
+            }
+        }
+        check(editor.commit())
+        cache.remove(id)
     }
 
     private fun key(create: Boolean): SecretKey {
@@ -101,13 +149,17 @@ internal class SecureTokenStore(context: Context) {
     }
 
     private fun save(field: String, value: String) {
+        check(prefs.edit().putString(field, encrypt(field, value)).commit())
+    }
+
+    private fun encrypt(field: String, value: String): String {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, key(create = true))
         cipher.updateAAD(field.toByteArray(Charsets.UTF_8))
         val cipherText = cipher.doFinal(value.toByteArray(Charsets.UTF_8))
         require(cipher.iv.size == 12) { "Invalid AES-GCM IV" }
         val encoded = Base64.encodeToString(cipher.iv + cipherText, Base64.NO_WRAP)
-        check(prefs.edit().putString(field, encoded).commit())
+        return encoded
     }
 
     private fun decryptRecoverable(field: String): String? {
@@ -120,32 +172,36 @@ internal class SecureTokenStore(context: Context) {
             cipher.updateAAD(field.toByteArray(Charsets.UTF_8))
             cipher.doFinal(bytes.copyOfRange(12, bytes.size)).toString(Charsets.UTF_8)
         } catch (_: GeneralSecurityException) {
-            recoverUnreadable()
             null
         } catch (_: ProviderException) {
-            recoverUnreadable()
             null
         } catch (_: IllegalArgumentException) {
-            recoverUnreadable()
             null
-        }
-    }
-
-    private fun recoverUnreadable() {
-        cachedCiphertext = null
-        cachedSession = null
-        runCatching {
-            prefs.edit().remove("session").remove("installation").commit()
-        }
-        runCatching {
-            val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-            keyStore.deleteEntry(keyAlias)
         }
     }
 
     companion object {
         private val lock = Any()
-        private var cachedCiphertext: String? = null
-        private var cachedSession: GatewaySession? = null
+        private const val ACTIVE = "activeComputerId"
+        private const val VERSION = "connectionVersion"
+        private const val PREFIX = "computer."
+        private fun recordKey(id: String) = PREFIX + id
+        private val cache = mutableMapOf<String, Pair<String, GatewaySession>>()
     }
+}
+
+internal fun GatewaySession.sameConnection(other: GatewaySession?) =
+    computerId == other?.computerId && connectionVersion == other.connectionVersion
+
+internal fun decodeSession(raw: String, id: String): GatewaySession = JSONObject(raw).run {
+    GatewaySession(getString("name"), getString("origin"), getString("cookie"), getLong("issuedAt"),
+        optString("fallbackIp").ifBlank { null }, optBoolean("useFallback"),
+        optString("certSha256").ifBlank { null }, id, optString("alias"), optBoolean("expired"),
+        optLong("connectionVersion", 0), optBoolean("migrated"))
+}
+
+internal fun encodeSession(value: GatewaySession): String = with(value) {
+    JSONObject().put("name", name).put("origin", origin).put("cookie", cookie).put("issuedAt", issuedAt)
+        .put("fallbackIp", fallbackIp).put("useFallback", useFallback).put("certSha256", certSha256)
+        .put("alias", alias).put("expired", expired).put("connectionVersion", connectionVersion).put("migrated", migrated).toString()
 }

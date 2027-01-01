@@ -67,6 +67,11 @@ internal class ClaudeRequest(private val action: ClaudeAction, private val optio
                 val text = options.opt("text") as? String ?: invalid()
                 if (text.length > 32767 || '\u0000' in text || (text.isBlank() && (images?.length() ?: 0) == 0)) invalid()
                 body.put("text", text)
+                if (!chat && options.has("permissionMode")) {
+                    val mode = field("permissionMode", 16)
+                    if (mode !in setOf("default", "acceptEdits", "plan")) invalid()
+                    body.put("permissionMode", mode)
+                }
                 if (!options.isNull("model")) body.put("model", field("model", 81))
                 if (!chat && !options.isNull("effort")) body.put("effort", field("effort", 16))
             }

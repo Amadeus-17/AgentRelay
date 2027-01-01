@@ -630,3 +630,41 @@ it('detects external Claude sessions waiting on AskUserQuestion, ExitPlanMode, o
     externalWaitingDetail: expect.stringContaining('Bash — rm -rf build'),
   });
 });
+
+it('rejects bypass and conflicting permission modes before launching or interrupting Claude', async () => {
+  const { runner, launch, child } = mockRunner();
+  expect(() => runner.start(session, 'hello', randomUUID(), { permissionMode: 'bypassPermissions' })).toThrow();
+  await expect(runner.admitSend(session, 'hello', { permissionMode: 'bypassPermissions' })).rejects.toThrow();
+  expect(launch).not.toHaveBeenCalled();
+  const opId = randomUUID();
+  await runner.admitSend(session, 'hello', { opId, permissionMode: 'acceptEdits' });
+  await expect(runner.admitSend(session, 'hello', { opId, permissionMode: 'default' })).rejects.toThrow();
+  expect(launch).toHaveBeenCalledOnce();
+  child.emit('close', 1);
+});
+
+it.each(['default', 'acceptEdits', 'plan'])('uses a validated %s argument for ordinary CLI runs', async permissionMode => {
+  const { runner, launch, child } = mockRunner();
+  const done = runner.start(session, 'hello', undefined, { permissionMode });
+  const args = (launch.mock.calls[0] as unknown as [string, string[]])[1];
+  expect(args.slice(-2)).toEqual(['--permission-mode', permissionMode]);
+  expect(runner.state(id)).toMatchObject({ permissionMode, permissionLocked: false });
+  child.emit('close', 1);
+  await done;
+});
+
+it('forces protected sessions to plan and denies ExitPlanMode over stdio', async () => {
+  const { runner, launch, child } = mockRunner();
+  const locked = { ...session, permissionLocked: true };
+  await expect(runner.admitSend(locked, 'hello', { permissionMode: 'acceptEdits' })).rejects.toThrow();
+  const done = runner.start(locked, 'hello');
+  const args = (launch.mock.calls[0] as unknown as [string, string[]])[1];
+  expect(args.slice(-4)).toEqual(['--permission-mode', 'plan', '--disallowedTools', 'Bash,Edit,Write,NotebookEdit']);
+  child.stdin.read();
+  child.stdout.write(JSON.stringify({ type: 'control_request', request_id: 'leave',
+    request: { subtype: 'can_use_tool', tool_name: 'ExitPlanMode', input: {} } }) + '\n');
+  expect(JSON.parse(child.stdin.read().toString()).response.response.behavior).toBe('deny');
+  expect(() => runner.respond(id, 'leave', { decision: 'accept' })).toThrow();
+  child.emit('close', 1);
+  await done;
+});

@@ -1,3 +1,4 @@
+import { permissionProfileUpdate } from '../../gateway/src/shared/permissions';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ClientMessage, ClientRpcMethod, ServerMessage } from '../../gateway/src/shared/protocol';
 import { gateway } from './gateway';
@@ -24,9 +25,10 @@ export function useCodexChannel(online: boolean, selectedId: string | null, orig
     const pending = new Map<string, { finish: (reply: Reply | ChatActionError) => void; write: boolean }>();
     const approvals = new Map<string, (error?: ChatActionError) => void>();
     const sync = new CodexSync();
+    let disposed = false;
 
     async function send(message: ClientMessage): Promise<void> {
-      if (!onlineRef.current) throw new ChatActionError('网关连接中断，本次操作没有发出。');
+      if (disposed || !onlineRef.current) throw new ChatActionError('网关连接中断，本次操作没有发出。');
       await gateway.sendChatFrame({ gateway: origin, frame: JSON.stringify(message) }).catch((failure: { message?: string }) => {
         throw new ChatActionError(failure?.message || '网关连接不可用，本次操作没有发出。');
       });
@@ -40,6 +42,7 @@ export function useCodexChannel(online: boolean, selectedId: string | null, orig
 
     return {
       send,
+      mounted(value: boolean) { disposed = !value; },
       watchSelected,
       isLive: (threadId: string) => sync.isLive(threadId),
       accept(raw: string) {
@@ -117,10 +120,12 @@ export function useCodexChannel(online: boolean, selectedId: string | null, orig
 
   useEffect(() => {
     let mounted = true;
-    const listener = gateway.addListener('chatFrame', ({ frame }) => channel.accept(frame));
+    channel.mounted(true);
+    const listener = gateway.addListener('chatFrame', ({ frame }) => { if (mounted) channel.accept(frame); });
     void listener.then(() => { if (mounted) setSequence(value => value + 1); }).catch(() => {});
     return () => {
       mounted = false;
+      channel.mounted(false);
       void listener.then(handle => handle.remove()).catch(() => {});
       channel.disconnected();
     };
@@ -138,8 +143,9 @@ export function useCodexChannel(online: boolean, selectedId: string | null, orig
 }
 
 export type CodexChannel = ReturnType<typeof useCodexChannel>;
-export async function createCodexThread(channel: CodexChannel, cwd?: string) {
-  const result = await channel.rpc<{ thread?: unknown }>('thread/start', cwd ? { cwd } : {}, true);
+export async function createCodexThread(channel: CodexChannel, cwd?: string, permissions?: string) {
+  const result = await channel.rpc<{ thread?: unknown }>('thread/start', { ...(cwd ? { cwd } : {}),
+    ...(permissions ? permissionProfileUpdate(permissions) : {}) }, true);
   const [thread] = projectThreads([result?.thread]);
   if (!thread || !/^[A-Za-z0-9_-]{1,180}$/.test(thread.id)) {
     throw new ChatActionError('桌面端可能已创建对话，请先核对。', true);

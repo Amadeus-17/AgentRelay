@@ -13,7 +13,7 @@ export interface BackgroundNotificationsState {
 }
 
 interface BackgroundNotificationsPlugin {
-  consumeNotificationTarget(): Promise<{ target?: ConversationRef }>;
+  consumeNotificationTarget(): Promise<{ target?: ConversationRef & { computerId?: string } }>;
   requestIgnoreBatteryOptimization(): Promise<BackgroundNotificationsState>;
   getState(): Promise<BackgroundNotificationsState>;
   setEnabled(options: { enabled: boolean }): Promise<BackgroundNotificationsState>;

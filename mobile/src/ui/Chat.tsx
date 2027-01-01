@@ -653,7 +653,7 @@ function Conversation({ chat, onSwitchConversation, actions, link, agents, threa
             voice.edited(event.currentTarget.value);
             changeDraft(event.currentTarget.value);
           }} />
-        {(settings || (relayHost && !intro) || chat.model || chat.effort) && <div className="dd-composer-model-row">
+        {(settings || chat.permissionSettings || chat.thread.agent === 'antigravity' || (relayHost && !intro) || chat.model || chat.effort) && <div className="dd-composer-model-row">
           {settings ? <>
             <Choice name="模型" label={settings.modelLabel} disabled={Boolean(modelDisabled || settings.models.length < 2)}
               onOpen={() => setPicker('model')} />
@@ -672,6 +672,9 @@ function Conversation({ chat, onSwitchConversation, actions, link, agents, threa
               </span> : chat.model && <span className="dd-mini dd-observed-model" title={chat.model}><span>{chat.model}</span></span>}
             {chat.effort && <span className="dd-mini dd-observed-effort"><span>{chat.effort}</span></span>}
           </>}
+          {(chat.permissionSettings || chat.thread.agent === 'antigravity') &&
+            <PermissionButton chat={chat} blocked={modelDisabled || chat.running || chat.thread.state === 'waiting' ||
+              !!chat.requests.length || !!chat.nativeRequests?.length} />}
         </div>}
         <div className="dd-composer-row">
           {actions.addImages && <>
@@ -785,4 +788,51 @@ function Conversation({ chat, onSwitchConversation, actions, link, agents, threa
     {picker && settings && <ModelSheet settings={settings} focus={picker}
       onChanged={() => setChangedWhileRunning(running)} onClose={() => setPicker(undefined)} />}
   </div>;
+}
+
+export function PermissionButton({ chat, blocked }: { chat: ChatModel; blocked: boolean }) {
+  const [open, show] = useState(false);
+  const [confirming, confirm] = useState(false);
+  const [pending, wait] = useState(false);
+  const [error, report] = useState('');
+  const settings = chat.permissionSettings;
+  const disabled = blocked || !settings || settings.disabled || pending;
+  const close = () => { show(false); confirm(false); report(''); };
+  const apply = async (value: string) => {
+    if (!settings || disabled || !settings.options.some(item => item.value === value)) return;
+    if (value === ':danger-full-access' && !confirming) { confirm(true); return; }
+    wait(true);
+    try { await settings.select(value); close(); }
+    catch (e) { report(e instanceof Error ? e.message : '未确认修改结果，请刷新对话。'); confirm(false); }
+    finally { wait(false); }
+  };
+  const label = settings?.label ?? '桌面管理';
+  return <>
+    <button type="button" className="dd-mini dd-model-control" data-choice="permission"
+      aria-haspopup="dialog" aria-label={'权限 · ' + label} onClick={() => show(true)}>
+      <svg width="15" height="16" viewBox="0 0 18 20" aria-hidden="true">
+        <path d="M9 1.5 16 4v5q0 6-7 9.5Q2 15 2 9V4Z" fill="none" stroke="currentColor" strokeWidth="1.6" />
+      </svg><span>{label}</span>
+    </button>
+    {open && <ChoiceSheet title={confirming ? '确认开启完全访问？' : '对话权限'} onClose={close}>
+      <div className="dd-model-list">
+        {confirming ? <>
+          <p>允许访问主机文件和执行命令，不再逐次审批。仅对当前对话生效。</p>
+          <button type="button" className="dd-secondary" onClick={() => confirm(false)}>取消</button>
+          <button type="button" className="dd-primary" disabled={disabled}
+            onClick={() => void apply(':danger-full-access')}>确认开启完全访问</button>
+        </> : <>
+          <p>{settings?.note ?? '桌面管理 · 支持手机端逐项审批'}</p>
+          {settings && blocked && <small>请等待连接、当前任务和待审批事项完成。</small>}
+          {settings?.options.map(item => <button key={item.value} type="button" className="dd-model-option"
+            disabled={disabled || settings.value === item.value} aria-pressed={settings.value === item.value}
+            onClick={() => void apply(item.value)}>
+            <span><strong>{item.label}</strong>{item.description && <small>{item.description}</small>}</span>
+            {settings.value === item.value && <span className="dd-choice-tick">✓</span>}
+          </button>)}
+        </>}
+        {error && <p role="alert">{error}</p>}
+      </div>
+    </ChoiceSheet>}
+  </>;
 }

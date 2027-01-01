@@ -1,3 +1,4 @@
+import { notificationComputer } from '../computers';
 // Connects the DeskDuo UI to the real data hooks (gateway, thread list, conversation).
 import { useAppUpdate } from '../app-update';
 import { App as CapacitorApp } from '@capacitor/app';
@@ -134,6 +135,8 @@ function Conversation({ thread, model, channel, connected, writable, origin, set
     model: settings.modelLabel,
     effort: settings.effortLabel,
     modelSettings: settings,
+    permissionSettings: { ...settings.permissionSettings, disabled: settings.permissionSettings.disabled ||
+      !writable || thread.status !== 'idle' || thread.awaitingInput || !!conv.asyncQuestions.pending.length },
     nativeRequests: conv.requests,
     contextUsage: conv.contextUsage, tokensPerSecond: conv.tokensPerSecond,
     uncertain: conv.uncertain,
@@ -185,6 +188,35 @@ function AntigravityView({ thread, refId, connected, status, channel, children }
 
 export function RealApp() {
   const connection = useGateway();
+  const [notification, setNotification] = useState<ConversationRef & { computerId?: string }>();
+  const { state, busy } = connection;
+  useEffect(() => {
+    let pending = true;
+    const receive = () => { void backgroundNotifications.consumeNotificationTarget().then(({ target }) => {
+      if (pending && target) setNotification(target);
+    }).catch(() => {}); };
+    const listener = backgroundNotifications.addListener('notificationTarget', receive);
+    void listener.then(receive).catch(() => {});
+    return () => { pending = false; void listener.then(handle => handle.remove()).catch(() => {}); };
+  }, []);
+  const attempted = useRef<ConversationRef | undefined>(undefined);
+  useEffect(() => {
+    if (!notification || busy || state.phase === 'restoring') return;
+    const target = notificationComputer(state.computers, notification);
+    if (!target) { setNotification(undefined); return; }
+    if (target.id !== state.computerId && attempted.current !== notification) {
+      attempted.current = notification;
+      void connection.switchComputer(target.id);
+    }
+  }, [notification, state, busy]);
+  return <ComputerWorkspace key={state.connectionVersion ?? 0} connection={connection}
+    notification={notification && notificationComputer(state.computers, notification)?.id === state.computerId ? notification : undefined}
+    consumed={() => setNotification(undefined)} />;
+}
+
+function ComputerWorkspace({ connection, notification, consumed }: {
+  connection: ReturnType<typeof useGateway>; notification?: ConversationRef; consumed(): void;
+}) {
   const { state } = connection;
   const connected = state.phase === 'connected';
   const update = useAppUpdate(connected, state.origin);
@@ -192,7 +224,6 @@ export function RealApp() {
   const list = useCodexThreads(connected, state.origin);
   const [selection, setSelection] = useState<ConversationRef | null>(null);
   const [codexFallback, setCodexFallback] = useState<{ ref: ConversationRef; thread: CodexThread }>();
-  const [notification, setNotification] = useState<ConversationRef>();
   const [destination, setDestination] = useState<ConversationDestination>();
   const [draftTarget, setDraftTarget] = useState<{ gateway: string; provider: ProviderId; entry: number }>();
   // New-conversation receipts can switch views before the composer sees its cleared draft.
@@ -319,18 +350,9 @@ export function RealApp() {
   }, [connected, destination, select, state.origin]);
 
   useEffect(() => {
-    let pending = true;
-    const receive = () => { void backgroundNotifications.consumeNotificationTarget().then(({ target }) => {
-      if (pending && target) setNotification(target);
-    }).catch(() => {}); };
-    const listener = backgroundNotifications.addListener('notificationTarget', receive);
-    void listener.then(receive).catch(() => {});
-    return () => { pending = false; void listener.then(handle => handle.remove()).catch(() => {}); };
-  }, []);
-  useEffect(() => {
-    if (!notification || !connected || !state.origin) return;
-    if (notification.gateway === state.origin) select(notification);
-    setNotification(undefined);
+    if (!notification || !connected || notification.gateway !== state.origin) return;
+    select(notification);
+    consumed();
   }, [connected, notification, select, state.origin]);
 
   const newThread = (provider: ProviderId) => {
@@ -356,7 +378,7 @@ export function RealApp() {
       firstVoice.current = confirm ? { entry: newChat.entry, confirm } : undefined;
     } } : chatActions} chatIntro={chatIntro}
     pairing={{ busy: connection.busy, message: connection.message, scan: () => void connection.scan(), paste: text => void connection.pair(text) }}
-    settings={{ busy: connection.busy, reconnect: () => void connection.connect(), forget: () => { select(null); setDestination(undefined); void connection.forget(); }, version, background, antigravityStatus: ag.statusLabel, gatewayOrigin: state.origin }}
+    settings={{ computers: connection, busy: connection.busy, reconnect: () => void connection.connect(), forget: () => { select(null); setDestination(undefined); void connection.forget(); }, version, background, antigravityStatus: ag.statusLabel, gatewayOrigin: state.origin }}
     onNewThread={connected ? () => newThread('codex') : undefined}
     onNewChatGptThread={connected && !!chatgpt.status?.capabilities.createConversation ? () => newThread('chatgpt') : undefined}
     onNewClaudeThread={connected && !!claude.status?.projects.length ? () => newThread('claude') : undefined}

@@ -1,10 +1,12 @@
+import { belongsToComputer, sameConnection, type Binding, type Computer } from './computers';
+import { clearChatHistoryCache } from './history-cache';
 import { lockScreenPolicy } from './lock-screen';
 import { backgroundNotifications } from './background-notifications';
 import { App } from '@capacitor/app';
 import { Network } from '@capacitor/network';
 import { Capacitor, registerPlugin, type PluginListenerHandle } from '@capacitor/core';
 import { useEffect, useRef, useState } from 'react';
-import { clearCodexDrafts } from './codex-drafts';
+import { clearCodexDrafts, migrateDraftOrigin } from './codex-drafts';
 import type { ConversationRef } from './conversation-ref';
 import type { AgentCommand } from '../../gateway/src/shared/agent-command';
 import type { UsageDetail, UsageSummary } from '../../gateway/src/shared/local-usage';
@@ -183,7 +185,10 @@ export interface AntigravityGatewayError extends Error {
   data: { definite: boolean; httpStatus?: number };
 }
 
-export interface GatewayState {
+export interface GatewayState extends Binding {
+  computers?: Computer[];
+  legacyOrigin?: string;
+  expired?: boolean;
   phase: 'restoring' | 'unpaired' | 'offline' | 'connecting' | 'connected';
   name?: string;
   origin?: string;
@@ -204,7 +209,9 @@ export interface ChatGptHistory extends ClaudeState {
 }
 type Target = { gateway: string; conversationId: string };
 type Prompt = { text: string; model?: string };
+export type ClaudePermission = 'default' | 'acceptEdits' | 'plan';
 export interface ClaudeStatus {
+  permissionModes?: ClaudePermission[];
   commands?: AgentCommand[];
   quota?: AntigravityAccountQuota | null;
   models: AgentModel[]; efforts: string[];
@@ -212,6 +219,8 @@ export interface ClaudeStatus {
   capabilities: { list: boolean; history: boolean; send: boolean; interrupt?: boolean; approve?: boolean };
 }
 export interface ClaudeState {
+  permissionMode?: ClaudePermission;
+  permissionLocked?: boolean;
   external?: boolean;
   runId?: string;
   status: 'running' | 'waiting' | 'idle';
@@ -260,10 +269,10 @@ interface GatewayClientPlugin {
   getClaudeStatus(input: { gateway: string }): Promise<ClaudeStatus>;
   listClaudeConversations(input: { gateway: string; cursor?: string; limit?: number }): Promise<ClaudePage>;
   readClaudeMessages(input: { gateway: string; conversationId: string; before?: string; limit?: number }): Promise<ClaudeHistory>;
-  sendClaudeMessage(input: Target & Prompt & { expectedRunId?: string; opId?: string; effort?: string }): Promise<ClaudeState>;
+  sendClaudeMessage(input: Target & Prompt & { permissionMode?: ClaudePermission; expectedRunId?: string; opId?: string; effort?: string }): Promise<ClaudeState>;
   stopClaude(input: { expectedRunId?: string; gateway: string; conversationId: string }): Promise<void>;
   respondClaude(input: Target & { requestId: string | number; result: unknown }): Promise<ClaudeState>;
-  createClaudeConversation(input: { gateway: string; requestId: string; projectId: string; wslPath: string; text: string; model?: string; effort?: string }):
+  createClaudeConversation(input: { permissionMode?: ClaudePermission; gateway: string; requestId: string; projectId: string; wslPath: string; text: string; model?: string; effort?: string }):
     Promise<{ conversationId: string; result: string; is_error: boolean }>;
   readLocalUsage(input: { gateway: string; refresh?: boolean }): Promise<UsageSummary>;
   readLocalUsage(input: { gateway: string; from: string; hours: number }): Promise<UsageDetail>;
@@ -297,16 +306,19 @@ interface GatewayClientPlugin {
   connect(): Promise<GatewayState>;
   restorePairing(): Promise<GatewayState>;
   disconnect(): Promise<GatewayState>;
-  forget(): Promise<GatewayState>;
+  listComputers(): Promise<GatewayState>;
+  switchComputer(input: { targetId: string }): Promise<GatewayState>;
+  forgetComputer(input: { targetId: string }): Promise<GatewayState>;
+  renameComputer(input: { targetId: string; alias: string }): Promise<GatewayState>;
   scanQr(): Promise<{ rawValue?: string; cancelled?: boolean }>;
   pair(input: { qr: string }): Promise<GatewayState>;
-  listThreads(input: { cursor?: string }): Promise<{ data: unknown[]; nextCursor: string | null }>;
-  readHistory(input: { threadId: string; before?: string; limit?: number }): Promise<{
+  listThreads(input: { gateway?: string; cursor?: string }): Promise<{ data: unknown[]; nextCursor: string | null }>;
+  readHistory(input: { gateway?: string; threadId: string; before?: string; limit?: number }): Promise<{
     items: unknown[]; nextCursor: string | null; activeTurnId: string | null; turns?: unknown[]; continuationError?: string;
     questionEntries?: Array<{ turnId: string; item: unknown }>;
     contextUsage?: import('../../gateway/src/shared/context-usage').ContextWindowUsage;
   }>;
-  readHistoryItem(input: { threadId: string; turnId: string; itemId: string }): Promise<{ data: unknown[] }>;
+  readHistoryItem(input: { gateway?: string; threadId: string; turnId: string; itemId: string }): Promise<{ data: unknown[] }>;
   readHistoryImage(input: { gateway: string; path: string }): Promise<{ url: string }>;
   readHistoryDocument(input: { gateway: string; path: string }): Promise<{ name: string; text: string; truncated: boolean }>;
   readHistoryDocumentPages(input: { gateway: string; path: string }): Promise<{ name: string; pageCount: number; revision: string }>;
@@ -314,8 +326,8 @@ interface GatewayClientPlugin {
   openComputerPage(input: { gateway: string; url: string }): Promise<void>;
   downloadHistoryFile(input: { gateway: string; path: string }): Promise<DownloadedFile>;
   pickAndUploadFiles(input: { gateway: string }): Promise<{ cancelled?: boolean; files: UploadedFile[] }>;
-  listCodexModels(input: { fresh?: boolean }): Promise<unknown>;
-  readCodexModelDefaults(input: { cwd?: string }): Promise<unknown>;
+  listCodexModels(input: { gateway?: string; fresh?: boolean }): Promise<unknown>;
+  readCodexModelDefaults(input: { gateway?: string; cwd?: string }): Promise<unknown>;
   sendChatFrame(input: { frame: string; gateway?: string }): Promise<void>;
   addListener(event: 'connection', handler: (state: GatewayState) => void): Promise<PluginListenerHandle>;
   addListener(event: 'chatFrame', handler: (event: { frame: string }) => void): Promise<PluginListenerHandle>;
@@ -354,7 +366,6 @@ const web: Pick<GatewayClientPlugin, 'uploadAttachmentImage' | 'getChatGptStatus
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ mime, data }),
       credentials: 'same-origin', redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(30000),
     });
-    if (response.status === 401) clearCodexDrafts(gateway);
     if (!response.ok) throw Error('图片上传失败，请检查连接。');
     const { path, wslPath } = await response.json();
     if (typeof path !== 'string' || !path || typeof wslPath !== 'string' || !wslPath) throw Error('图片路径无效。');
@@ -420,7 +431,34 @@ const web: Pick<GatewayClientPlugin, 'uploadAttachmentImage' | 'getChatGptStatus
   sendClaudeMessage: ({ gateway, conversationId, ...body }) => webRequest(gateway, 'claude/conversations/' + encodeURIComponent(conversationId) + '/send', body),
   createClaudeConversation: ({ gateway, ...body }) => webRequest(gateway, 'claude/conversations', body),
 };
-export const gateway = Capacitor.isNativePlatform() ? nativeGateway : new Proxy(nativeGateway, {
+// One binding for the Capacitor bridge. Never resolve a late result into a new workspace.
+let activeBinding: GatewayState = { phase: 'restoring' };
+const management = new Set(['pair', 'restorePairing', 'switchComputer', 'forgetComputer', 'renameComputer', 'listComputers', 'connect', 'disconnect']);
+function adopt(state: GatewayState) {
+  if ((state.connectionVersion ?? 0) < (activeBinding.connectionVersion ?? 0)) return false;
+  activeBinding = state;
+  return true;
+}
+const boundGateway = new Proxy(nativeGateway, {
+  get(target, key) {
+    const invoke = Reflect.get(target, key);
+    if (key === 'addListener') return (name: string, callback: (value: GatewayState) => void) =>
+      invoke(name, (event: GatewayState) => {
+        if (name === 'connection' ? adopt(event) : sameConnection(activeBinding, event)) callback(event);
+      });
+    if (typeof key !== 'string' || typeof invoke !== 'function') return invoke;
+    return async (input: { gateway?: string } = {}) => {
+      const scope = activeBinding;
+      if (input.gateway && input.gateway !== scope.origin) throw Error('连接已切换，请重新打开对话。');
+      const result = await invoke({ ...input, computerId: scope.computerId, connectionVersion: scope.connectionVersion });
+      if (management.has(key)) {
+        if (!adopt(result)) return activeBinding;
+      } else if (!sameConnection(scope, activeBinding)) throw Error('连接已切换，请在原电脑核对结果。');
+      return result;
+    };
+  },
+});
+export const gateway = Capacitor.isNativePlatform() ? boundGateway : new Proxy(nativeGateway, {
   get: (target, key) => Reflect.get(Object.hasOwn(web, key) ? web : target, key),
 });
 export async function uploadBrowserAttachmentFile(origin: string, file: File): Promise<UploadedFile> {
@@ -499,12 +537,6 @@ export function useGateway() {
   const pending = useRef(false);
   const currentPhase = useRef<GatewayState['phase']>(state.phase);
 
-  const lastOrigin = useRef<string | undefined>(undefined);
-  useEffect(() => {
-    if (state.phase === 'unpaired' && lastOrigin.current) clearCodexDrafts(lastOrigin.current);
-    lastOrigin.current = state.origin;
-  }, [state.origin, state.phase]);
-
   function report(error: unknown) {
     const detail = error instanceof Error ? error.message : (error as { message?: string })?.message;
     setMessage(detail || '无法完成连接，请重试。');
@@ -541,17 +573,22 @@ export function useGateway() {
       if (next.phase === 'connected' || next.phase === 'unpaired') resetRetry();
     };
     const refresh = async () => {
-      if (!open || !foreground || refreshing || pending.current) return;
+      if (!open || !foreground || refreshing || pending.current || (restored && activeBinding.expired)) return;
       refreshing = true;
       try {
         if (!restored) {
           // Read the local pairing before DNS, auth or WebSocket startup.
           const saved = await gateway.restorePairing();
+          setMessage('');
+          if (saved.origin && saved.legacyOrigin && !saved.computers?.some(pc => pc.origin === saved.legacyOrigin)) {
+            await migrateDraftOrigin(saved.legacyOrigin, saved.origin).catch(() => {
+              report(Error('旧电脑图片草稿暂时无法迁移，原记录已保留。'));
+            });
+          }
           if (!open || !foreground || pending.current) return;
           restored = true;
-          setMessage('');
-          update(saved.origin ? { ...saved, phase: 'connecting' } : saved);
-          if (saved.phase === 'unpaired') return;
+          update(saved.origin ? { ...saved, phase: saved.expired ? 'offline' : 'connecting' } : saved);
+          if (saved.expired || saved.phase === 'unpaired') return;
         }
         const gatewayState = await gateway.connect();
         update(gatewayState);
@@ -606,13 +643,20 @@ export function useGateway() {
   return {
     state, busy, message,
     connect: () => perform(gateway.connect),
-    forget: () => perform(async () => {
-      const origin = state.origin;
-      const next = await gateway.forget();
-      if (origin && next.phase === 'unpaired') {
-        clearCodexDrafts(origin);
-        try { localStorage.removeItem(antigravityNewChatKey(origin)); } catch { /* Storage can be unavailable. */ }
-      }
+    switchComputer: (targetId: string) => perform(() => gateway.switchComputer({ targetId })),
+    rename: (targetId: string, alias: string) => perform(() => gateway.renameComputer({ targetId, alias })),
+    forget: (targetId = state.computerId) => perform(async () => {
+      const computer = state.computers?.find(item => item.id === targetId);
+      if (!computer) return;
+      const next = await gateway.forgetComputer({ targetId: computer.id });
+      clearCodexDrafts(computer.origin);
+      clearChatHistoryCache(undefined, computer.origin);
+      try {
+        for (let i = localStorage.length - 1; i >= 0; i--) {
+          const key = localStorage.key(i);
+          if (key && belongsToComputer(key, computer.origin)) localStorage.removeItem(key);
+        }
+      } catch { /* Storage may be unavailable. */ }
       return next;
     }),
     pair: (qr: string) => perform(() => gateway.pair({ qr })),

@@ -1,4 +1,4 @@
-import { discardDraftImages, forgetDraftImages, imageLimit, maxImages, type DraftImage } from './codex-images';
+import { migrateDraftImages, discardDraftImages, forgetDraftImages, imageLimit, maxImages, type DraftImage } from './codex-images';
 import { CodexEchoes } from './codex-echo';
 import { conversationKey, type ProviderId } from './conversation-ref';
 import { readingPositions } from './reading-positions';
@@ -226,6 +226,20 @@ export function createCodexDrafts(storage?: DraftStorage, now = Date.now, deboun
         },
       };
     },
+    async migrateOrigin(previous: string, origin: string) {
+      if (previous === origin) return;
+      const move = [...saved.values()].filter(item => item.origin === previous &&
+        !saved.has(keyOf(origin, item.threadId, item.provider)));
+      if (move.some(item => item.images?.length)) {
+        await migrateDraftImages(previous, origin,
+          new Set(move.map(item => JSON.stringify([item.provider ?? 'codex', item.threadId]))));
+      }
+      for (const item of move) {
+        saved.delete(keyOf(previous, item.threadId, item.provider));
+        saved.set(keyOf(origin, item.threadId, item.provider), { ...item, origin });
+      }
+      if (move.length) flush();
+    },
     clearOrigin(origin: string) {
       for (const [key, item] of saved) if (item.origin === origin) saved.delete(key);
       for (const [key, entry] of live) {
@@ -246,6 +260,7 @@ function webViewStorage() {
 
 const drafts = createCodexDrafts(webViewStorage(), Date.now, typeof window === 'undefined' ? 0 : 250);
 export const openCodexDraft = drafts.open;
+export const migrateDraftOrigin = drafts.migrateOrigin;
 export function clearCodexDrafts(origin: string) {
   drafts.clearOrigin(origin);
   readingPositions.clearGateway(origin);

@@ -9,6 +9,7 @@ internal data class NotificationConversation(
     val gateway: String,
     val provider: String,
     val conversationId: String,
+    val computerId: String? = null,
 ) {
     fun isValid(): Boolean = when (provider) {
         "codex" -> conversationId.matches(codexId)
@@ -46,8 +47,7 @@ class NotificationEntryActivity : Activity() {
         val provider = intent.getStringExtra("provider")
         val id = intent.getStringExtra("conversationId")
         if (savedInstanceState == null && gateway != null && provider != null && id != null) {
-            BackgroundMonitor.dismissConversation(applicationContext, provider, id, gatewayOverride = gateway)
-            NotificationTargets.offer(NotificationConversation(gateway, provider, id))
+            NotificationTargets.offer(NotificationConversation(gateway, provider, id, intent.getStringExtra("computerId")))
         }
         startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))
         finish()

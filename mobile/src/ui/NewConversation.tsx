@@ -1,3 +1,4 @@
+import { permissionProfileUpdate } from '../../../gateway/src/shared/permissions';
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { ChatActionError, createCodexThread, type CodexChannel } from '../codex-channel';
 import { openCodexDraft } from '../codex-drafts';
@@ -110,7 +111,7 @@ export function NewConversation({ origin, rows, connected, channel, onSent, chil
           }
         } else {
           operation.dispatched();
-          thread = await createCodexThread(channel, cwd || undefined);
+          thread = await createCodexThread(channel, cwd || undefined, settings.permissionOverride);
           receipt.current = thread;
           saveThread(origin, thread);
           if (mounted.current) setCreated(thread);
@@ -119,6 +120,7 @@ export function NewConversation({ origin, rows, connected, channel, onSent, chil
         operation.dispatched();
         const result = await channel.rpc<{ turn?: { id?: string } }>('turn/start', {
           threadId: thread.id, input, clientUserMessageId: crypto.randomUUID(), ...settings.turnOverrides,
+          ...(settings.permissionOverride ? permissionProfileUpdate(settings.permissionOverride) : {}),
         }, true);
         if (!result?.turn?.id) throw new ChatActionError('首条消息可能已发出，请核对电脑上的对话。', true);
         operation.confirmed();
@@ -138,7 +140,7 @@ export function NewConversation({ origin, rows, connected, channel, onSent, chil
     thread: { id: newChatId, agent: 'codex', ref: { gateway: origin, provider: 'codex', conversationId: newChatId },
       title: '新对话', updatedAt: 0, state: 'idle' },
     messages: [], running: false, hasOlder: false, loadingOlder: false, loading: false, requests: [],
-    modelSettings: settings, ready: connected, working: current.working, uncertain: current.uncertain,
+    permissionSettings: settings.permissionSettings, modelSettings: settings, ready: connected, working: current.working, uncertain: current.uncertain,
     error, draft: current.text, draftImages: current.images, imageOrigin: origin,
     capabilities: { send: true, queue: false, steer: false, stop: false, approve: false },
   };

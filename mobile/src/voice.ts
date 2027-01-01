@@ -32,11 +32,11 @@ export function getVoiceStyleEnabled(): boolean {
 export function setVoiceStyleEnabled(enabled: boolean): void {
   try { localStorage.setItem(stylePrefKey, enabled ? '1' : '0'); } catch {}
 }
-export function getVoiceArchiveEnabled(): boolean {
-  try { return localStorage.getItem(archivePrefKey) !== '0'; } catch { return true; }
+export function getVoiceArchiveEnabled(origin?: string): boolean {
+  try { return ((origin ? localStorage.getItem(archivePrefKey + ':' + origin) : null) ?? localStorage.getItem(archivePrefKey)) !== '0'; } catch { return true; }
 }
-export function setVoiceArchiveEnabled(enabled: boolean): void {
-  try { localStorage.setItem(archivePrefKey, enabled ? '1' : '0'); } catch {}
+export function setVoiceArchiveEnabled(enabled: boolean, origin?: string): void {
+  try { localStorage.setItem(origin ? archivePrefKey + ':' + origin : archivePrefKey, enabled ? '1' : '0'); } catch {}
 }
 type Listener = (event: Stage) => void;
 const android = Capacitor.getPlatform() === 'android';

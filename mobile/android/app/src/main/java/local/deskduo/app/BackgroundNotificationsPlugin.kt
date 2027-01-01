@@ -41,11 +41,14 @@ class BackgroundNotificationsPlugin : Plugin() {
     @PluginMethod
     fun consumeNotificationTarget(call: PluginCall) {
         val target = NotificationTargets.consume()
-        val session = runCatching { sessions.session() }.getOrNull()
+        val session = runCatching { sessions.computers().singleOrNull {
+            it.origin == target?.gateway && (target.computerId == null || it.computerId == target.computerId)
+        } }.getOrNull()
         val reply = JSObject()
-        if (target != null && session != null && target.gateway == session.origin) {
+        if (target != null && session != null && target.isValid()) {
             reply.put("target", JSObject()
                 .put("gateway", displayedGateway(session))
+                .put("computerId", session.computerId)
                 .put("provider", target.provider)
                 .put("conversationId", target.conversationId))
         }

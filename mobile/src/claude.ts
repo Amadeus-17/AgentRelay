@@ -1,5 +1,5 @@
 import { providerImages } from './provider-images';
-import { useAgentModels } from './agent-models';
+import { useAgentModels, useClaudePermissions } from './agent-models';
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { gateway, type ClaudeConversation, type ClaudeHistory, type ClaudeState, type ClaudeStatus } from './gateway';
 import { type ConversationRef } from './conversation-ref';
@@ -154,7 +154,7 @@ export function useClaudeConversation(ref: ConversationRef, thread: ThreadSummar
   const draft = useMemo(() => openCodexDraft(origin, conversationId, 'claude'), [origin, conversationId]);
   const current = useSyncExternalStore(draft.subscribe, draft.get);
   const photos = providerImages(draft, origin, conversationId, 'claude');
-  const pendingOpRef = useRef<{ revision: number; opId: string; expectedRunId?: string } | undefined>(undefined);
+  const pendingOpRef = useRef<{ revision: number; opId: string; permissionMode?: string; expectedRunId?: string } | undefined>(undefined);
   const working = current.working;
   const effectiveState = session?.status ?? thread.state;
   const waiting = effectiveState === 'waiting';
@@ -162,6 +162,7 @@ export function useClaudeConversation(ref: ConversationRef, thread: ThreadSummar
   const nativeRequests = session?.requests?.length ? session.requests : undefined;
   const canInterrupt = Boolean((running || waiting) && status?.capabilities.interrupt === true && session?.runId);
   const { modelSettings } = useAgentModels('claude', origin, conversationId, status?.models, status?.efforts);
+  const { permissionMode, permissionSettings } = useClaudePermissions(origin, conversationId, status?.permissionModes, session);
   const target = { gateway: origin, conversationId };
   const actions: ChatActions = {
     loadOlder: () => read.current?.(true), refresh: () => read.current?.(), draftChanged: draft.edit,
@@ -177,16 +178,16 @@ export function useClaudeConversation(ref: ConversationRef, thread: ThreadSummar
     async send(text) {
       if (!ready || !canRead || !status?.capabilities.send || ((running || waiting) && !canInterrupt) || working || current.uncertain || (!text.trim() && !current.images?.length)) return false;
       const rev = draft.revision();
-      const reused = pendingOpRef.current?.revision === rev ? pendingOpRef.current : undefined;
+      const reused = pendingOpRef.current?.revision === rev && pendingOpRef.current.permissionMode === permissionMode ? pendingOpRef.current : undefined;
       const opId = reused?.opId ?? crypto.randomUUID();
       const expectedRunId = reused ? reused.expectedRunId : ((running || waiting) ? session!.runId : undefined);
-      pendingOpRef.current = { revision: rev, opId, expectedRunId };
+      pendingOpRef.current = { revision: rev, opId, expectedRunId, permissionMode };
       const action = draft.begin(draft.get().text || text);
       if (!action) return false;
       try {
         const prompt = await photos.prompt(text);
         action.dispatched();
-        const admitted = await gateway.sendClaudeMessage({ ...target, text: prompt, opId,
+        const admitted = await gateway.sendClaudeMessage({ ...target, text: prompt, opId, ...(permissionMode && { permissionMode }),
           ...modelSettings.turnOverrides, ...(expectedRunId ? { expectedRunId } : {}) });
         setSession(old => old === session ? admitted : old);
         pendingOpRef.current = undefined;
@@ -206,7 +207,7 @@ export function useClaudeConversation(ref: ConversationRef, thread: ThreadSummar
     } : undefined,
   };
   const deniedList = session?.completion?.deniedTools;
-  const chat: ChatModel = { commands: status?.commands, thread: { ...thread, state: effectiveState }, messages, model, modelSettings,
+  const chat: ChatModel = { permissionSettings, commands: status?.commands, thread: { ...thread, state: effectiveState }, messages, model, modelSettings,
     running, runningSince: Date.parse(session?.startedAt ?? '') || undefined, requests: [], nativeRequests,
     waitingDetail: session?.waitingDetail, hasOlder: older,
     loadingOlder: loading && ready, loading: loading && !ready, ready: ready && canRead, showUsage: true, accountQuota: status?.quota ?? undefined, ...metrics,

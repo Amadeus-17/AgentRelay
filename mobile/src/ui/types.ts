@@ -1,6 +1,6 @@
 import type { AgentCommand } from '../../../gateway/src/shared/agent-command';
 export type { AgentCommand } from '../../../gateway/src/shared/agent-command';
-import type { useCodexModels } from '../codex-models';
+import type { CodexModels } from '../codex-models';
 import type { useBackgroundNotifications } from '../background-notifications';
 import type { ServerRequest } from '../../../gateway/src/client/types';
 import type { MobileQuestionGroup } from '../codex-async-questions';
@@ -14,8 +14,7 @@ import type { HistoryImageSource } from '../history-media';
 
 export type AgentId = ProviderId;
 export type AgentCreationActions = Record<AgentId, (() => void) | undefined>;
-export type ModelSettingsModel = Omit<ReturnType<typeof useCodexModels>, 'speed' | 'canSetSpeed' | 'speedNote' | 'speedLabel' | 'selectSpeed'>
-  & Partial<Pick<ReturnType<typeof useCodexModels>, 'speed' | 'canSetSpeed' | 'speedNote' | 'speedLabel' | 'selectSpeed'>>;
+export type ModelSettingsModel = CodexModels;
 
 export type LinkPhase = 'restoring' | 'unpaired' | 'connecting' | 'connected' | 'offline';
 /** What the status pills show: drops are held back briefly so short reconnects never flash "已断开". */
@@ -115,7 +114,14 @@ export interface QueuedMessageModel {
   text?: string;
 }
 
+export type PermissionControl = {
+  label: string; value: string; note: string; disabled?: boolean;
+  options: Array<{ value: string; label: string; description?: string }>;
+  select(value: string): void | Promise<void>;
+};
+
 export interface ChatModel {
+  permissionSettings?: PermissionControl;
   commands?: AgentCommand[];
   sidePane?: {
     isSide: boolean;
@@ -203,6 +209,7 @@ export interface PairingActions {
 }
 
 export interface SettingsActions {
+  computers?: ReturnType<typeof import('../gateway').useGateway>;
   antigravityStatus?: string;
   gatewayOrigin?: string;
   busy: boolean;

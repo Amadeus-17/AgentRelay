@@ -48,7 +48,7 @@ function conversationState(channel: CodexChannel, threadId: string, origin?: str
   return {
     queue: [] as QueuedSubmission[], queueVersion: 0,
     timeline: new CodexTimeline(threadId), requestSession,
-    questions: new AsyncQuestionIndex(threadId),
+    questions: new AsyncQuestionIndex(threadId, origin),
     liveRate: undefined as { id: string; rate: number } | undefined,
     tokensPerSecond: undefined as number | undefined,
     contextUsage: undefined as ContextWindowUsage | undefined,
@@ -122,7 +122,7 @@ export function useCodexConversation(
     state.error = '';
     render();
     try {
-      const page = await gateway.readHistory({ threadId, ...(before ? { before } : {}) });
+      const page = await gateway.readHistory({ gateway: options.origin, threadId, ...(before ? { before } : {}) });
       if (state.readToken !== token) return;
       if (!before) state.tokensPerSecond = recentTurnRate(page.turns ?? [], state.liveRate);
       const initial = !state.loaded;
@@ -269,7 +269,7 @@ export function useCodexConversation(
     const prior = state.details.get(message.key);
     if (prior) return prior;
     const connection = state.connection;
-    const load = gateway.readHistoryItem({ threadId, turnId: message.turnId, itemId: message.itemId })
+    const load = gateway.readHistoryItem({ gateway: options.origin, threadId, turnId: message.turnId, itemId: message.itemId })
       .then(result => {
         if (latest.current.state !== state || connection !== state.connection) return;
         timeline.detail(message, result.data);
@@ -297,7 +297,7 @@ export function useCodexConversation(
   const sameActiveTurn = async (expected: string | null, connection: symbol | null) => {
     verifyActionContext(connection);
     const revision = timeline.turnRevision;
-    const fresh = await gateway.readHistory({ threadId, limit: 1 });
+    const fresh = await gateway.readHistory({ gateway: options.origin, threadId, limit: 1 });
     verifyActionContext(connection);
     if (fresh.activeTurnId !== expected || timeline.activeTurnId !== expected) {
       if (revision === timeline.turnRevision && (fresh.activeTurnId === null || typeof fresh.activeTurnId === 'string')) {
@@ -450,7 +450,7 @@ export function useCodexConversation(
     const operation = draft.begin();
     if (!operation) throw new ChatActionError('这条对话还有操作等待确认。');
     const connection = state.connection;
-    const fresh = new AsyncQuestionIndex(threadId);
+    const fresh = new AsyncQuestionIndex(threadId, options.origin);
     try {
       verifyActionContext(connection);
       if (visibleTurn === null) {
@@ -459,7 +459,7 @@ export function useCodexConversation(
         if (result.thread?.id !== threadId || !isTaskThread(result.thread)) throw new ChatActionError('原会话已变化。');
       }
       // Verify against Desktop's current head summary so we never duplicate an already-answered prompt.
-      const page = await gateway.readHistory({ threadId, limit: 100 });
+      const page = await gateway.readHistory({ gateway: options.origin, threadId, limit: 100 });
       verifyActionContext(connection);
       if (page.activeTurnId !== visibleTurn) throw new ChatActionError('当前轮次已变化，请核对后再答。');
       if (Array.isArray(page.questionEntries)) {

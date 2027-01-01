@@ -2,7 +2,7 @@ import { openCodexDraft } from '../codex-drafts';
 import { providerImages } from '../provider-images';
 import { ChoiceSheet } from './ChoiceSheet';
 import { FolderIcon, ChevronDown } from './icons';
-import { useAgentModels } from '../agent-models';
+import { useAgentModels, useClaudePermissions } from '../agent-models';
 import { useMemo, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { useClaudeConversation } from '../claude';
 import { gateway } from '../gateway';
@@ -33,7 +33,8 @@ export function NewClaude({ origin, status, onSent, children }: {
   const current = useSyncExternalStore(draft.subscribe, draft.get, draft.get);
   const photos = providerImages(draft, origin, conversationId, 'claude');
   const { modelSettings, remember } = useAgentModels('claude', origin, conversationId, status?.models, status?.efforts);
-  const chat: ChatModel = { commands: status?.commands, modelSettings, working: current.working,
+  const { permissionMode, permissionSettings, rememberPermission } = useClaudePermissions(origin, conversationId, status?.permissionModes);
+  const chat: ChatModel = { permissionSettings, commands: status?.commands, modelSettings, working: current.working,
     draft: current.text, draftImages: current.images, imageOrigin: origin,
     thread: { agent: 'claude', id: conversationId, title: '新建 Claude 对话', updatedAt: 0,
       ref: { provider: 'claude', gateway: origin, conversationId }, state: run ? 'running' : 'idle' },
@@ -53,10 +54,11 @@ export function NewClaude({ origin, status, onSent, children }: {
         const prompt = await photos.prompt(text);
         setRun({ id: requestId, start: Date.now() });
         const response = await gateway.createClaudeConversation({ gateway: origin, requestId, projectId: project.id,
-          wslPath: project.wslPath, text: prompt, ...modelSettings.turnOverrides });
+          wslPath: project.wslPath, text: prompt, ...(permissionMode && { permissionMode }), ...modelSettings.turnOverrides });
         if (response.is_error) throw new Error(response.result || 'Claude 未完成，请检查会话列表。');
         action.confirmed();
         remember(response.conversationId);
+        rememberPermission(response.conversationId);
         onSent(response.conversationId);
         return true;
       } finally { action.finish(); setRun(undefined); }

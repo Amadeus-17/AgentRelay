@@ -727,3 +727,10 @@
 }
 .dd-restore-card h1 { margin: 0; font-size: 18px; }
 .dd-restore-card p { margin: 0; font-size: 13.5px; line-height: 1.5; color: var(--muted); }
+
+.dd-composer-model-row .dd-model-control[data-choice=permission] {
+  margin-left: auto; flex: 0 0 auto; max-width: 32%; padding-inline: 7px;
+}
+.dd-model-control[data-choice=permission] + dialog .dd-model-option small {
+  display: block; margin-top: 4px; white-space: normal; color: var(--muted);
+}

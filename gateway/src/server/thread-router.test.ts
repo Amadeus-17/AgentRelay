@@ -9,7 +9,8 @@ import { threadRouter } from './thread-router';
 function createRouter() {
   const request = vi.fn(async (method: string, params: unknown) => {
     if (method === 'permissionProfile/list') {
-      return { data: [{ id: ':workspace-write', allowed: true, description: 'project files' }], nextCursor: null };
+      return { data: [{ id: ':workspace-write', allowed: true, description: 'project files' },
+        { id: ':danger-full-access', allowed: false }], nextCursor: null };
     }
     if (method === 'config/read') {
       expect(params).toMatchObject({ includeLayers: false });
@@ -43,7 +44,7 @@ afterEach(async () => {
   await Promise.all(servers.splice(0).map(server => new Promise<void>(resolve => server.close(() => resolve()))));
 });
 
-async function invokePermissions(router: ReturnType<typeof threadRouter>, query = 'cwd=%2Ftmp%2Fproject') {
+async function invokePermissions(router: ReturnType<typeof threadRouter>, query = 'cwd=' + encodeURIComponent(process.platform === 'win32' ? 'C:/tmp/project' : '/tmp/project')) {
   const app = express();
   app.use(router);
   const server = createServer(app);

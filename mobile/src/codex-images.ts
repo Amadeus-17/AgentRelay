@@ -82,6 +82,21 @@ export async function discardDraftImages(images: readonly DraftImage[], scope?: 
   });
 }
 
+export function migrateDraftImages(previous: string, origin: string, conversations: Set<string>) {
+  return write(store => {
+    const query = store.index('origin').openCursor(IDBKeyRange.only(previous));
+    query.onsuccess = () => {
+      const cursor = query.result;
+      if (!cursor) return;
+      const image = cursor.value as StoredImage;
+      if (conversations.has(JSON.stringify([image.provider ?? 'codex', image.threadId]))) {
+        cursor.update({ ...image, origin });
+      }
+      cursor.continue();
+    };
+  });
+}
+
 export function forgetDraftImages(origin: string) {
   return write(store => erase(store, 'origin', IDBKeyRange.only(origin)));
 }

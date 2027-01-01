@@ -13,10 +13,10 @@ const object = (value: unknown) => value && typeof value === 'object' ? value as
 const SKIPPED_STORAGE_KEY = 'dd.codex.skippedQuestions';
 const MAX_SKIPPED_IDS = 200;
 
-function readSkippedIds(): Set<string> {
+function readSkippedIds(key: string): Set<string> {
   try {
     if (typeof localStorage === 'undefined') return new Set();
-    const raw = localStorage.getItem(SKIPPED_STORAGE_KEY);
+    const raw = localStorage.getItem(key);
     if (!raw) return new Set();
     const parsed: unknown = JSON.parse(raw);
     if (!Array.isArray(parsed)) return new Set();
@@ -26,17 +26,17 @@ function readSkippedIds(): Set<string> {
   }
 }
 
-function persistSkippedIds(ids: readonly string[]) {
+function persistSkippedIds(key: string, ids: readonly string[]) {
   try {
     if (typeof localStorage === 'undefined' || !ids.length) return;
-    const stored = readSkippedIds();
+    const stored = readSkippedIds(key);
     for (const id of ids) {
       if (!id) continue;
       stored.delete(id);
       stored.add(id);
     }
     const trimmed = [...stored].slice(-MAX_SKIPPED_IDS);
-    localStorage.setItem(SKIPPED_STORAGE_KEY, JSON.stringify(trimmed));
+    localStorage.setItem(key, JSON.stringify(trimmed));
   } catch {
     /* Ignore storage quota or private-mode restrictions. */
   }
@@ -46,13 +46,17 @@ function persistSkippedIds(ids: readonly string[]) {
 export class AsyncQuestionIndex {
   readonly groups = new Map<string, MobileQuestionGroup>();
   private answers = new Map<string, QuestionReply>();
-  private skipped = readSkippedIds();
+  private skipped: Set<string>;
+  private readonly storageKey: string;
   private readonly continued = new Set<string>();
   private continuation = new QuestionContinuation();
   authoritativeSummary = false;
   revision = 0;
 
-  constructor(readonly threadId: string) {}
+  constructor(readonly threadId: string, origin = '') {
+    this.storageKey = SKIPPED_STORAGE_KEY + ':' + JSON.stringify([origin, threadId]);
+    this.skipped = readSkippedIds(this.storageKey);
+  }
 
   recordAnswers(replies: QuestionReply[]) {
     for (const reply of replies) {
@@ -71,7 +75,7 @@ export class AsyncQuestionIndex {
     }
     if (!added.length) return;
     this.revision++;
-    persistSkippedIds(added);
+    persistSkippedIds(this.storageKey, added);
   }
 
   isSkipped(questionId: string): boolean {

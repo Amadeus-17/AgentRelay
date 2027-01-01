@@ -1,3 +1,4 @@
+import { ChoiceSheet } from './ChoiceSheet';
 import type { AppUpdate } from '../app-update';
 import { AppUpdateBanner } from './AppUpdateBanner';
 import { useEffect, useState } from 'react';
@@ -48,7 +49,7 @@ const phaseText: Record<LinkDisplay, string> = {
 export function Settings({ link, actions, onBack, update }: { update?: AppUpdate; link: LinkInfo; actions: SettingsActions; onBack: () => void }) {
   const [confirm, setConfirm] = useState(false);
   const [voiceStatus, setVoiceStatus] = useState<VoiceStatus>();
-  const [archiveAudio, setArchiveAudio] = useState(() => getVoiceArchiveEnabled());
+  const [archiveAudio, setArchiveAudio] = useState(() => getVoiceArchiveEnabled(actions.gatewayOrigin));
   const [styleRewrite, setStyleRewrite] = useState(() => getVoiceStyleEnabled());
   const background = actions.background;
   useEffect(() => {
@@ -111,7 +112,7 @@ export function Settings({ link, actions, onBack, update }: { update?: AppUpdate
       <div className="dd-set-row">
         <div><small>本地语音安全留档</small></div>
         <button type="button" role="switch" aria-label="本地语音安全留档" aria-checked={archiveAudio}
-          className="dd-secondary" onClick={() => { const next = !archiveAudio; setArchiveAudio(next); setVoiceArchiveEnabled(next); }}>
+          className="dd-secondary" onClick={() => { const next = !archiveAudio; setArchiveAudio(next); setVoiceArchiveEnabled(next, actions.gatewayOrigin); }}>
           {archiveAudio ? '已开启' : '已关闭'}
         </button>
       </div>
@@ -129,4 +130,54 @@ export function Settings({ link, actions, onBack, update }: { update?: AppUpdate
       {actions.version && <div className="dd-set-row"><small>版本</small><span>{actions.version}</span></div>}
     </section>
   </div>;
+}
+
+export function ComputerSheet({ connection, close }: {
+  connection: NonNullable<SettingsActions['computers']>; close(): void;
+}) {
+  const { state, busy, message } = connection;
+  const [editing, edit] = useState('');
+  const [alias, rename] = useState('');
+  const [removing, remove] = useState('');
+  const [pasting, paste] = useState(false);
+  const [text, change] = useState('');
+  return <ChoiceSheet title="我的电脑" onClose={close}>
+    <div className="dd-model-list">
+      {state.computers?.map(pc => {
+        const active = pc.id === state.computerId;
+        return <section key={pc.id} style={{ paddingBlock: 8 }}>
+          <button type="button" className="dd-model-option" disabled={busy || active}
+            aria-pressed={active} onClick={() => void connection.switchComputer(pc.id)}>
+            <strong style={{ overflowWrap: 'anywhere' }}>{pc.name}</strong>
+            <small>{pc.expired ? '需重新配对' : active ? '当前 · ' + phaseText[state.phase] : '未检测 · 切换'}</small>
+          </button>
+          <div className="dd-set-actions">
+            {editing === pc.id ? <>
+              <input aria-label="电脑别名" value={alias} maxLength={60} style={{ minWidth: 0 }}
+                onChange={e => rename(e.currentTarget.value)} />
+              <button className="dd-secondary" disabled={busy || !alias.trim()}
+                onClick={() => { void connection.rename(pc.id, alias.trim()); edit(''); }}>保存</button>
+            </> : <button className="dd-link-btn" disabled={busy} onClick={() => {
+              edit(pc.id); rename(pc.name); remove('');
+            }}>改别名</button>}
+            <button className="dd-link-btn" disabled={busy} onClick={() => {
+              if (removing === pc.id) { void connection.forget(pc.id); remove(''); }
+              else { remove(pc.id); edit(''); }
+            }}>{removing === pc.id ? '确认解绑并清除本机草稿和缓存' : '解绑'}</button>
+            {(editing === pc.id || removing === pc.id) &&
+              <button className="dd-link-btn" onClick={() => { edit(''); remove(''); }}>取消</button>}
+          </div>
+        </section>;
+      })}
+      <p>仅当前电脑保持连接。切回时补查近期通知。</p>
+      <button className="dd-primary" disabled={busy} onClick={() => void connection.scan()}>扫码添加电脑</button>
+      <button className="dd-link-btn" onClick={() => paste(!pasting)}>粘贴配对信息</button>
+      {pasting && <div className="dd-paste"><textarea aria-label="配对信息" spellCheck={false} autoComplete="off"
+        maxLength={2048} value={text} onChange={e => change(e.currentTarget.value)} />
+        <button className="dd-secondary" disabled={busy || !text.trim()} onClick={() => {
+          void connection.pair(text.trim()); change('');
+        }}>配对</button></div>}
+      {message && <p role="alert">{message}</p>}
+    </div>
+  </ChoiceSheet>;
 }

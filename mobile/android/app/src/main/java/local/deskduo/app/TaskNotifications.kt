@@ -82,10 +82,12 @@ internal object TaskNotifications {
         val manager = context.getSystemService(NotificationManager::class.java)
         registerChannels(context)
         val key = notificationKey(NotificationConversation(gateway, provider, event.threadId))
+        val session = SecureTokenStore(context).session()?.takeIf { it.origin == gateway } ?: return
         val launch = Intent(context, NotificationEntryActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             .setData(Uri.Builder().scheme("deskduo-notification").authority("conversation").appendPath(key).build())
             .putExtra("gateway", gateway)
+            .putExtra("computerId", session.computerId)
             .putExtra("provider", provider)
             .putExtra("conversationId", event.threadId)
         val content = PendingIntent.getActivity(context, 0, launch, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
@@ -105,6 +107,7 @@ internal object TaskNotifications {
             .setOnlyAlertOnce(false)
             .setVisibility(Notification.VISIBILITY_PUBLIC)
             .setWhen(System.currentTimeMillis())
+            .setSubText(session.alias.ifBlank { session.name })
             .setShowWhen(true)
             .setExtras(extras)
             .setSmallIcon(android.R.drawable.ic_dialog_info).setContentIntent(content)
@@ -126,6 +129,17 @@ internal object TaskNotifications {
         manager.notify(tag, id, notification)
         lastIds[tag] = id
         if (eventAt > 0L) lastEventAt[tag] = eventAt else lastEventAt.remove(tag)
+    }
+
+    @Synchronized
+    fun forget(context: Context, gateway: String) {
+        val manager = context.getSystemService(NotificationManager::class.java) ?: return
+        manager.activeNotifications.filter { it.notification.extras?.getString(EXTRA_GATEWAY) == gateway }
+            .forEach {
+                lastIds.remove(it.tag)
+                lastEventAt.remove(it.tag)
+                manager.cancel(it.tag, it.id)
+            }
     }
 
     @Synchronized

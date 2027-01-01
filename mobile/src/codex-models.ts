@@ -1,8 +1,11 @@
+import { permissionProfileId, permissionProfileUpdate, permissionDescription, permissionLabel, type PermissionProfile } from '../../gateway/src/shared/permissions';
+import type { PermissionControl } from './ui/types';
 import { useEffect, useRef, useState } from 'react';
 import { codexSpeed, offersFast, type CodexSpeed } from '../../gateway/src/shared/codex-speed';
 import type { ModelInfo } from '../../gateway/src/client/types';
 import { findModelInfo, modelDisplayName, reasoningOptionsForModel } from '../../gateway/src/client/workspace-model';
 import { isCatalogSnapshot } from '../../gateway/src/shared/catalog';
+import { isTaskThread } from '../../gateway/src/shared/thread-source';
 import type { CodexChannel } from './codex-channel';
 import { gateway } from './gateway';
 
@@ -20,7 +23,7 @@ export interface CodexTurnOverrides {
 
 type Selection = { model: string; effort: string; speed?: CodexSpeed };
 type ModelDefaults = { model: string | null; effort: string | null; speed?: CodexSpeed };
-type NativeSettings = { model?: string | null; effort?: string | null; speed?: CodexSpeed | null; provider?: string | null; cwd?: string };
+type NativeSettings = { permission?: string | null; model?: string | null; effort?: string | null; speed?: CodexSpeed | null; provider?: string | null; cwd?: string };
 type CatalogState = { origin?: string; models: ModelInfo[]; status: 'loading' | 'ready' | 'error' };
 const inherit: Selection = { model: '', effort: '' };
 const nativeEmpty: NativeSettings = {};
@@ -35,6 +38,12 @@ function record(value: unknown): Record<string, unknown> {
 
 function readString(value: unknown): string | undefined {
   return typeof value === 'string' ? value.trim() || undefined : undefined;
+}
+
+export function allowedProfiles(result: unknown): PermissionProfile[] {
+  const data = record(result).data;
+  return Array.isArray(data) ? data.filter(p =>
+    p?.allowed === true && typeof p.id === 'string' && p.id.trim() && p.id.length <= 512) : [];
 }
 
 export function parseCodexModels(snapshot: unknown): ModelInfo[] {
@@ -80,8 +89,10 @@ export function threadModelSettings(result: unknown, threadId: string): NativeSe
   const effort = settingField('reasoningEffort' in response ? response.reasoningEffort : thread.reasoningEffort);
   const provider = readString(response.modelProvider) ?? readString(thread.modelProvider);
   const cwd = readString(response.cwd) ?? readString(thread.cwd);
+  const permission = permissionProfileId(response) ?? permissionProfileId(thread);
   const tier = 'serviceTier' in response ? response.serviceTier : thread.serviceTier;
   return {
+    ...(permission ? { permission } : {}),
     ...(model !== undefined ? { model } : {}), ...(effort !== undefined ? { effort } : {}),
     ...(provider ? { provider } : {}), ...(cwd ? { cwd } : {}),
     ...(tier !== undefined ? { speed: codexSpeed(tier) ?? null } : {}),
@@ -174,13 +185,17 @@ export function useCodexModels(
   const [selections, setSelections] = useState(() => new Map<string, Selection>());
   const [catalog, setCatalog] = useState<CatalogState>();
   const [thread, setThread] = useState<{ scope: string; settings: NativeSettings }>();
-  const [defaults, setDefaults] = useState<{ scope: string; model: string | null; effort: string | null; speed?: CodexSpeed }>();
+  const [defaults, setDefaults] = useState<{ profiles: PermissionProfile[]; defaultProfile?: string; scope: string; model: string | null; effort: string | null; speed?: CodexSpeed }>();
   const [reloadCount, setReloadCount] = useState(0);
   const lastCatalogReload = useRef(0);
   const threadSettings = thread?.scope === scope ? thread.settings : undefined;
   const directory = threadSettings?.cwd ?? cwd;
   const defaultsScope = JSON.stringify([origin ?? '', directory ?? '']);
-  const needsDefaults = Boolean(draft || directory && (threadSettings?.model == null || threadSettings?.effort === null || threadSettings?.speed == null));
+  const needsDefaults = Boolean(draft || (threadId && directory));
+  const [chosen, choose] = useState<{ scope: string; value: string }>();
+  const [updating, setUpdating] = useState(false);
+  const revision = useRef(0);
+  const confirmPermission = useRef<((value: string) => void) | undefined>(undefined);
   const hasThread = Boolean(threadId);
 
   useEffect(() => {
@@ -193,7 +208,9 @@ export function useCodexModels(
   }, [origin, connected]);
 
   useEffect(() => {
+    revision.current++;
     if (!scope || !threadId || !connected || draft) return;
+    setThread(undefined);
     let active = true;
     let observed: NativeSettings = {};
     let desktopChanges: NativeSettings = {};
@@ -202,19 +219,34 @@ export function useCodexModels(
         ...(settings ?? (previous?.scope === scope ? previous.settings : nativeEmpty)), ...observed, ...desktopChanges,
       } }));
     };
+    confirmPermission.current = permission => {
+      desktopChanges = { ...desktopChanges, permission };
+      commit();
+    };
     const unsubscribe = channel.subscribe(message => {
+      // Invalidate an outstanding preflight before a write can be dispatched.
+      if (message.type === 'event' && (message.method === 'turn/started' || message.method === 'thread/status/changed')
+          && record(message.params).threadId === threadId ||
+          message.type === 'server.request' && record(message.params).threadId === threadId ||
+          message.type === 'server.request.snapshot' && message.requests.some(req => record(req.params).threadId === threadId)) {
+        revision.current++;
+        return;
+      }
       if (message.type === 'event' && message.method === 'thread/settings/updated') {
         const params = record(message.params);
         if (params.threadId !== threadId) return;
         const settings = record(params.threadSettings);
+        const permission = permissionProfileId(settings);
+        if (permission || 'cwd' in settings) revision.current++;
         desktopChanges = {
           ...desktopChanges,
+          ...(permission ? { permission } : {}),
           ...('serviceTier' in settings ? { speed: codexSpeed(settings.serviceTier) ?? null } : {}),
           ...('model' in settings ? { model: settingField(settings.model) } : {}),
           ...('effort' in settings ? { effort: settingField(settings.effort) } : {}),
           ...('cwd' in settings ? { cwd: readString(settings.cwd) } : {}),
         };
-      } else if (message.type === 'rpc.result' && ('model' in record(message.result) || 'serviceTier' in record(message.result))) {
+      } else if (message.type === 'rpc.result') {
         const settings = threadModelSettings(message.result, threadId);
         if (!settings) return;
         observed = { ...observed, ...settings };
@@ -222,9 +254,17 @@ export function useCodexModels(
       commit();
     });
     void channel.rpc<unknown>('thread/read', { threadId, includeTurns: false }).then(result => {
-      commit(threadModelSettings(result, threadId));
+      const settings = threadModelSettings(result, threadId);
+      commit(settings);
+      const thread = record(record(result).thread);
+      if (active && settings && !settings.permission && !desktopChanges.permission &&
+          isTaskThread(thread) && ['idle', 'notLoaded'].includes(String(record(thread.status).type)) && !thread.archived) {
+        // Some Desktop versions expose the effective profile only on resume.
+        void channel.rpc('thread/resume', { threadId, excludeTurns: true }, true)
+          .then(reply => commit(threadModelSettings(reply, threadId)), () => {});
+      }
     }, () => commit());
-    return () => { active = false; unsubscribe(); };
+    return () => { active = false; revision.current++; confirmPermission.current = undefined; unsubscribe(); };
   }, [channel, connected, scope, threadId, reloadCount, draft]);
 
   useEffect(() => {
@@ -234,7 +274,7 @@ export function useCodexModels(
     lastCatalogReload.current = reloadCount;
     const previousModels = (previous: CatalogState | undefined) => previous?.origin === origin ? previous?.models ?? noModels : noModels;
     setCatalog(previous => ({ origin, models: previousModels(previous), status: 'loading' }));
-    void gateway.listCodexModels({ fresh }).then(parseCodexModels).then(models => {
+    void gateway.listCodexModels({ fresh, gateway: origin }).then(parseCodexModels).then(models => {
       if (active) setCatalog({ origin, models, status: 'ready' });
     }, () => {
       if (active) setCatalog(previous => ({ origin, models: previousModels(previous), status: 'error' }));
@@ -243,12 +283,15 @@ export function useCodexModels(
   }, [connected, hasThread, origin, reloadCount]);
 
   useEffect(() => {
+    setDefaults(undefined);
     if (!connected || !needsDefaults) return;
     let active = true;
-    void gateway.readCodexModelDefaults(directory ? { cwd: directory } : {}).then(result => {
+    void gateway.readCodexModelDefaults({ gateway: origin, cwd: directory }).then(result => {
       const data = record(record(result).defaults);
       if (active) setDefaults({
         scope: defaultsScope,
+        profiles: allowedProfiles(result),
+        defaultProfile: readString(record(result).defaultProfile),
         model: readString(data.model) ?? null,
         effort: readString(data.reasoningEffort) ?? null,
         speed: codexSpeed(data.serviceTier),
@@ -258,6 +301,35 @@ export function useCodexModels(
   }, [connected, defaultsScope, directory, needsDefaults, reloadCount]);
 
   const desktop = defaults?.scope === defaultsScope ? defaults : undefined;
+  const profiles = desktop?.profiles ?? [];
+  const override = draft && chosen?.scope === defaultsScope && profiles.some(p => p.id === chosen.value)
+    ? chosen.value : undefined;
+  const current = draft ? override ?? desktop?.defaultProfile : threadSettings?.permission;
+  const permissionSettings: PermissionControl = {
+    label: current ? permissionLabel(current) : draft ? '跟随桌面' : '未确认',
+    note: draft ? '应用于新对话。' : current ? '仅修改当前对话，桌面同步生效。' : '尚未确认当前线程权限，请刷新后重试。',
+    value: current ?? '', disabled: !connected || updating || !profiles.length || (!draft && !current),
+    options: profiles.map(p => ({ value: p.id, label: permissionLabel(p.id),
+      description: permissionDescription(p.id, p.description) })),
+    async select(value) {
+      if (!scope || !threadId || permissionSettings.disabled || !profiles.some(p => p.id === value)) return;
+      if (draft) { choose({ scope: defaultsScope, value }); return; }
+      const version = ++revision.current;
+      setUpdating(true);
+      try {
+        const check = record(await channel.rpc('thread/read', { threadId, includeTurns: false }));
+        const latest = record(check.thread);
+        const effective = threadModelSettings(check, threadId)?.permission;
+        if (!isTaskThread(latest) || (effective && effective !== current) || latest.id !== threadId || record(latest.status).type !== 'idle' || latest.archived ||
+            (latest.cwd && latest.cwd !== directory) || revision.current !== version) throw Error('对话状态已变化，请重新核对。');
+        await channel.rpc('thread/settings/update', { threadId, ...permissionProfileUpdate(value) }, true);
+        if (revision.current === version) confirmPermission.current?.(value);
+      } catch (error) {
+        if (revision.current === version) setReloadCount(n => n + 1);
+        throw error;
+      } finally { setUpdating(false); }
+    },
+  };
   const native = effectiveThreadSettings(draft ? { model: null, effort: null } : threadSettings ?? nativeEmpty, desktop);
   const ownCatalog = catalog?.origin === origin ? catalog : undefined;
   const models = ownCatalog?.models ?? noModels;
@@ -289,6 +361,7 @@ export function useCodexModels(
 
   return {
     ...view,
+    permissionSettings, permissionOverride: override,
     status,
     error: status === 'error' ? '暂时无法读取 Codex 模型列表，请重试。' : undefined,
     selectModel: (value: string) => select('model', value),
@@ -299,5 +372,5 @@ export function useCodexModels(
 }
 
 type FullCodexModels = ReturnType<typeof useCodexModels>;
-export type CodexModels = Omit<FullCodexModels, 'speed' | 'canSetSpeed' | 'speedNote' | 'speedLabel' | 'selectSpeed'>
+export type CodexModels = Omit<FullCodexModels, 'permissionSettings' | 'permissionOverride' | 'speed' | 'canSetSpeed' | 'speedNote' | 'speedLabel' | 'selectSpeed'>
   & Partial<Pick<FullCodexModels, 'speed' | 'canSetSpeed' | 'speedNote' | 'speedLabel' | 'selectSpeed'>>;

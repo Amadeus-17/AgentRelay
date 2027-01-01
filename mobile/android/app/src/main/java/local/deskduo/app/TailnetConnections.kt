@@ -134,7 +134,5 @@ internal fun gatewayRequest(session: GatewaySession, endpoint: String): Request.
     Request.Builder().url(session.origin.toHttpUrl().newBuilder().addPathSegments(endpoint).build())
         .header("Cookie", session.cookie)
 
-internal fun displayedGateway(session: GatewaySession): String =
-    if (session.useFallback && session.fallbackIp != null) {
-        session.origin.toHttpUrl().newBuilder().host(session.fallbackIp).build().toString()
-    } else session.origin
+// Failover affects transport only. Conversation and media keys always use the paired origin.
+internal fun displayedGateway(session: GatewaySession): String = session.origin

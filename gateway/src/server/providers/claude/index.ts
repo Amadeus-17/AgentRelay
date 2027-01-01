@@ -8,7 +8,7 @@ import { record, uuid } from '../antigravity/state.js';
 import { readClaudeQuota } from './quota.js';
 import { discoverClaude, invalidateClaudeDiscoveryCache, type Session } from './discovery.js';
 import { ClaudeError, invalidCursor, readClaudeHistory } from './history.js';
-import { ClaudeRunner, type Completion } from './cli-runner.js';
+import { ClaudeRunner, claudeLocked, permissionModes, type Completion } from './cli-runner.js';
 import type { ClaudeButlerHook } from '../../butler/indexer.js';
 
 function fail(status: number, code: string, message: string): never {
@@ -54,6 +54,11 @@ export function claudeRouter(opts: Options) {
     publish(params);
   });
   function state(s: Session) {
+    const permissionLocked = claudeLocked(s);
+    return { permissionLocked, ...(permissionLocked ? { permissionMode: 'plan' } :
+      s.permissionMode ? { permissionMode: s.permissionMode } : {}), ...activity(s) };
+  }
+  function activity(s: Session) {
     const owned = runner.state(s.id);
     if (owned.status !== 'idle') return owned;
     if (s.externalWaiting) {
@@ -181,7 +186,7 @@ export function claudeRouter(opts: Options) {
     if (!previous.length) await readBefore(scan, 1200, undefined);
     const [quota, commands] = await Promise.all([quotaRead, claudeCommands(process.env.DESKDUO_CLAUDE_WSL_DISTRO, user)]);
     res.json({ provider, projects: previous.length ? previous : projects, quota, commands,
-      models: modelCatalog().claude, efforts, status: 'ready', capabilities: { list: true, history: true, send: true, interrupt: true, approve: true } });
+      models: modelCatalog().claude, efforts, permissionModes, status: 'ready', capabilities: { list: true, history: true, send: true, interrupt: true, approve: true } });
   });
   router.get('/conversations', async (req, res) => {
     const n = limit(req, 30), token = req.query.cursor;
@@ -206,9 +211,9 @@ export function claudeRouter(opts: Options) {
   router.post('/conversations/:id/send', async (req, res) => {
     const s = await session(req);
     const body = record(req.body);
-    const { status, runId, startedAt } = await runner.admitSend(s, body.text, body);
+    const { status, runId, startedAt, permissionMode, permissionLocked } = await runner.admitSend(s, body.text, body);
     invalidateClaudeDiscoveryCache();
-    res.status(202).json({ provider, conversationId: s.id, status, runId, startedAt });
+    res.status(202).json({ provider, conversationId: s.id, status, runId, startedAt, permissionMode, permissionLocked });
   });
   router.post('/conversations/:id/stop', async (req, res) => {
     const conversationId = idOf(req.params.id);

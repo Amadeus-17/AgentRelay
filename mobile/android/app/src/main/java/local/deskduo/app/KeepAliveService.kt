@@ -173,7 +173,8 @@ class KeepAliveService : Service() {
                     val runningProviders = result.optJSONArray("runningProviders")
                     val serverNow = result.getLong("now")
                     synchronized(BackgroundMonitor) {
-                        if (started && BackgroundMonitor.isCurrentOrigin(session.origin)) {
+                        val active = runCatching { sessions.session() }.getOrNull()
+                        if (started && session.sameConnection(active) && BackgroundMonitor.isCurrentOrigin(session.origin)) {
                             BackgroundMonitor.updateServerActiveCount(result.optInt("activeCount", -1))
                             if (runningProviders != null) {
                                 val keys = linkedSetOf<String>()
@@ -424,7 +425,7 @@ class KeepAliveService : Service() {
     }
 
     private fun owns(socket: WebSocket) =
-        started && activeSocket === socket && BackgroundMonitor.isCurrentOrigin(serviceSession?.origin)
+        started && activeSocket === socket && serviceSession?.sameConnection(runCatching { sessions.session() }.getOrNull()) == true && BackgroundMonitor.isCurrentOrigin(serviceSession?.origin)
 
     private fun onOwner(socket: WebSocket, run: () -> Unit) {
         handler.post { if (owns(socket)) run() }
@@ -560,6 +561,21 @@ class KeepAliveService : Service() {
     private fun updateWatch() {
         syncActiveWorkLock()
         if (!started) return
+        val active = runCatching { sessions.session() }.getOrNull()
+        if (active != null && !active.sameConnection(serviceSession)) {
+            closeSocket()
+            serviceSession = active
+            epoch = null
+            sequence = 0L
+            watched.clear()
+            fallback = null
+            lastFetch = null
+            failures = 0
+            retriedUnauthorized = false
+            waitingForRenewal = false
+            open()
+            return
+        }
         val socket = activeSocket
         val previous = watched
         if (synced && socket != null && refreshWatched()) {
@@ -602,6 +618,7 @@ class KeepAliveService : Service() {
                 retriedUnauthorized = true
                 waitingForRenewal = true
                 handler.postDelayed({
+                    if (!current.sameConnection(runCatching { sessions.session() }.getOrNull())) return@postDelayed
                     waitingForRenewal = false
                     val latest = runCatching { sessions.session() }.getOrNull()
                     if (latest != null && latest.cookie != current.cookie) open()
@@ -632,7 +649,7 @@ class KeepAliveService : Service() {
         synced = false
         finishProbe()
         notificationLookup.clear()
-        activeSocket?.cancel()
+        activeSocket?.close(1000, null)
         activeSocket = null
         approvalSnapshot = null
         statusChecks.clear()
@@ -686,7 +703,7 @@ class KeepAliveService : Service() {
             eventLocks.forEach { it.release() }
             eventLocks.clear()
         }
-        activeSocket?.cancel()
+        activeSocket?.close(1000, null)
         activeSocket = null
         reconcileExecutor.shutdownNow()
         socketClient.dispatcher.cancelAll()

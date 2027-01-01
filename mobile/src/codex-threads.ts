@@ -99,7 +99,7 @@ export function useCodexThreads(connected: boolean, origin?: string) {
     listChanges.current = changes;
     if (!quiet) setLoading(true);
     try {
-      const page = await gateway.listThreads(after ? { cursor: after } : {});
+      const page = await gateway.listThreads({ gateway: origin, ...(after ? { cursor: after } : {}) });
       if (current !== pending.current) return;
       const incoming = projectThreads(page.data);
       setRows(previous => {

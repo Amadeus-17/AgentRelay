@@ -131,10 +131,7 @@ class GatewayClientPlugin : Plugin() {
             redeem(route.copy(useFallback = true), code)
         }
         stopSocket()
-        secureStore.saveSession(session)
-        BackgroundMonitor.session(context, null)
-        startSocket(session)
-        state(session)
+        activate(secureStore.pair(session))
     }
 
     private fun pairingRoute(payload: JSONObject, name: String): GatewaySession {
@@ -191,11 +188,55 @@ class GatewayClientPlugin : Plugin() {
         tailnetNetwork(client, session, useFallback)
 
     @PluginMethod
-    fun restorePairing(call: PluginCall) = onWorker(call) { state(secureStore.session()) }
+    fun restorePairing(call: PluginCall) = onWorker(call) {
+        val current = secureStore.active()
+        state(current).apply {
+            if (current?.migrated == true && current.fallbackIp != null) {
+                put("legacyOrigin", current.origin.toHttpUrl().newBuilder().host(current.fallbackIp).build().toString())
+            }
+        }
+    }
+
+    @PluginMethod
+    fun listComputers(call: PluginCall) = restorePairing(call)
+
+    @PluginMethod
+    fun renameComputer(call: PluginCall) = onWorker(call) {
+        secureStore.rename(call.getString("targetId").orEmpty(), call.getString("alias").orEmpty().trim())
+        state(secureStore.active())
+    }
+
+    @PluginMethod
+    fun switchComputer(call: PluginCall) = onWorker(call) {
+        val selected = secureStore.select(call.getString("targetId").orEmpty())
+        stopSocket()
+        activate(selected)
+    }
+
+    private fun activate(selected: GatewaySession): JSObject {
+        lastDropHeader = null
+        mainHandler.post { computerPage?.dismiss() }
+        if (selected.expired) BackgroundMonitor.session(context, null)
+        else startSocket(selected)
+        return state(selected)
+    }
+
+    private fun isCurrentSession(session: GatewaySession): Boolean {
+        val active = secureStore.session()
+        return session.sameConnection(active) && active?.cookie == session.cookie
+    }
+
+    private fun boundSession(call: PluginCall): GatewaySession? {
+        val current = secureStore.session() ?: return null
+        if (call.getString("computerId") != current.computerId ||
+            call.data.optLong("connectionVersion", -1) != current.connectionVersion ||
+            call.getString("gateway")?.let { it != current.origin } == true) return null
+        return current
+    }
 
     @PluginMethod
     fun connect(call: PluginCall) = onWorker(call) {
-        var session = secureStore.session() ?: return@onWorker state(null)
+        var session = boundSession(call) ?: return@onWorker state(secureStore.active())
         if (socket != null && connection == "connecting") return@onWorker state(session)
         val online = socket != null && connection == "connected"
         val due = System.currentTimeMillis() - session.issuedAt >= TimeUnit.DAYS.toMillis(1)
@@ -216,8 +257,8 @@ class GatewayClientPlugin : Plugin() {
             accepted
         }
         if (!authenticated) {
-            forgetSession()
-            return@onWorker state(null)
+            expireSession()
+            return@onWorker state(secureStore.active())
         }
         if (due) {
             val renewed = try { renew(session) } catch (error: IOException) {
@@ -225,8 +266,8 @@ class GatewayClientPlugin : Plugin() {
                 throw error
             }
             if (renewed == null) {
-                forgetSession()
-                return@onWorker state(null)
+                expireSession()
+                return@onWorker state(secureStore.active())
             }
             stopSocket()
             secureStore.saveSession(renewed)
@@ -239,22 +280,22 @@ class GatewayClientPlugin : Plugin() {
     @PluginMethod
     fun disconnect(call: PluginCall) = onWorker(call) {
         stopSocket()
-        state(secureStore.session())
+        state(secureStore.active())
     }
 
     @PluginMethod
     fun setVisibleThread(call: PluginCall) {
         val provider = call.getString("provider", "codex")
         val gateway = call.getString("gateway")
-        val session = runCatching { secureStore.session() }.getOrNull()
-        if (gateway != null && (session == null || gateway != displayedGateway(session))) {
+        val session = runCatching { boundSession(call) }.getOrNull()
+        if (session == null || gateway != null && gateway != session.origin) {
             call.resolve()
             return
         }
-        if (session != null) BackgroundMonitor.restoreOrigin(session.origin)
+        BackgroundMonitor.restoreOrigin(session.origin)
         val id = call.getString("threadId")?.takeIf { NotificationConversation("", provider.orEmpty(), it).isValid() }
         BackgroundMonitor.visibleThread(context.applicationContext, provider, id, session?.origin)
-        if (session != null && provider != null && id != null) {
+        if (provider != null && id != null) {
             readExecutor.execute {
                 runCatching {
                     val body = JSONObject().put("provider", provider).put("conversationId", id)
@@ -335,7 +376,7 @@ class GatewayClientPlugin : Plugin() {
             targetExecutor.execute {
                 try {
                     val request = AntigravityRequest(action, call.data)
-                    val session = secureStore.session()
+                    val session = boundSession(call)
                         ?: throw AntigravityFailure("SESSION_EXPIRED", "会话已失效，请重新配对。")
                     if (displayedGateway(session) != request.gateway) {
                         throw AntigravityFailure("GATEWAY_CHANGED", "配对电脑已变化，请重新打开原对话。")
@@ -362,9 +403,9 @@ class GatewayClientPlugin : Plugin() {
                     }.getOrNull()
                     if (response.code == 401) submit {
                         // A provider response for an expired cookie may arrive after renewal or re-pairing.
-                        if (secureStore.session() == session) {
-                            forgetSession()
-                            notifyListeners("connection", state(null))
+                        if (isCurrentSession(session)) {
+                            expireSession()
+                            notifyListeners("connection", state(secureStore.active()))
                         }
                     }
                     throw request.httpError(response.code, payload)
@@ -424,7 +465,7 @@ class GatewayClientPlugin : Plugin() {
 
     @PluginMethod
     fun butlerRequest(call: PluginCall) = onWorker(call, voiceExecutor) {
-        val session = secureStore.session() ?: throw GatewayError("SESSION_EXPIRED", "请重新配对。")
+        val session = boundSession(call) ?: throw GatewayError("SESSION_EXPIRED", "请重新配对。")
         if (call.getString("gateway") != displayedGateway(session)) {
             throw GatewayError("GATEWAY_CHANGED", "配对电脑已变化，请重新打开管家。")
         }
@@ -462,7 +503,7 @@ class GatewayClientPlugin : Plugin() {
 
     @PluginMethod
     fun syncButlerLive2d(call: PluginCall) = onWorker(call, voiceExecutor) {
-        val session = secureStore.session() ?: throw GatewayError("SESSION_EXPIRED", "请重新配对。")
+        val session = boundSession(call) ?: throw GatewayError("SESSION_EXPIRED", "请重新配对。")
         if (call.getString("gateway") != displayedGateway(session)) {
             throw GatewayError("GATEWAY_CHANGED", "配对电脑已变化，请重新打开管家。")
         }
@@ -527,7 +568,7 @@ class GatewayClientPlugin : Plugin() {
                 }
             }
             doneBytes += expectedSize
-            notifyListeners("butlerAssetProgress", JSObject().apply {
+            notifyListeners("butlerAssetProgress", stamp(session, JSObject()).apply {
                 put("done", i + 1)
                 put("total", totalFiles)
                 put("bytesDone", doneBytes)
@@ -575,7 +616,7 @@ class GatewayClientPlugin : Plugin() {
 
     @PluginMethod
     fun voiceRequest(call: PluginCall) = onWorker(call, voiceExecutor) {
-        val session = secureStore.session() ?: throw GatewayError("SESSION_EXPIRED", "请重新配对。")
+        val session = boundSession(call) ?: throw GatewayError("SESSION_EXPIRED", "请重新配对。")
         if (call.getString("gateway") != displayedGateway(session)) {
             throw GatewayError("GATEWAY_CHANGED", "配对电脑已变化，请重新打开原对话。")
         }
@@ -625,7 +666,7 @@ class GatewayClientPlugin : Plugin() {
                     val first = JSObject(input.readUtf8LineStrict(512 * 1024))
                     if (first.optString("stage") != "asr") throw GatewayError("VOICE", "语音响应格式错误。")
                     first.put("requestId", requestId)
-                    notifyListeners("voiceAsr", first)
+                    notifyListeners("voiceAsr", stamp(session, first))
                     JSObject(input.readUtf8LineStrict(512 * 1024))
                 } else {
                     if (input.request(65537)) throw GatewayError("VOICE", "语音响应过长。")
@@ -640,7 +681,7 @@ class GatewayClientPlugin : Plugin() {
 
     @PluginMethod
     fun uploadAttachmentImage(call: PluginCall) = onReader(call) {
-        val session = secureStore.session() ?: throw GatewayError("SESSION_EXPIRED", "请重新配对。")
+        val session = boundSession(call) ?: throw GatewayError("SESSION_EXPIRED", "请重新配对。")
         if (call.getString("gateway") != displayedGateway(session)) {
             throw GatewayError("GATEWAY_CHANGED", "配对电脑已变化，请重新打开原对话。")
         }
@@ -702,7 +743,7 @@ class GatewayClientPlugin : Plugin() {
             targetExecutor.execute {
                 try {
                     val request = ClaudeRequest(action, call.data, chat)
-                    val session = secureStore.session()
+                    val session = boundSession(call)
                         ?: throw AntigravityFailure("SESSION_EXPIRED", "会话已失效，请重新配对。")
                     if (displayedGateway(session) != request.gateway) {
                         throw AntigravityFailure("GATEWAY_CHANGED", "配对电脑已变化，请重新打开原对话。")
@@ -731,9 +772,9 @@ class GatewayClientPlugin : Plugin() {
                     }.getOrNull()
                     if (response.code == 401) submit {
                         // A provider response for an expired cookie may arrive after renewal or re-pairing.
-                        if (secureStore.session() == session) {
-                            forgetSession()
-                            notifyListeners("connection", state(null))
+                        if (isCurrentSession(session)) {
+                            expireSession()
+                            notifyListeners("connection", state(secureStore.active()))
                         }
                     }
                     throw request.httpError(response.code, payload)
@@ -767,7 +808,7 @@ class GatewayClientPlugin : Plugin() {
             (!from.matches(Regex("[0-9]{1,16}")) || hours == null || hours !in 1..26)) {
             throw GatewayError("INVALID_USAGE", "用量统计日期无效。")
         }
-        readPage("api/local-usage", mapOf("from" to from, "hours" to hours?.toString(),
+        readPage(call, "api/local-usage", mapOf("from" to from, "hours" to hours?.toString(),
             "refresh" to if (call.getBoolean("refresh", false) == true) "1" else null),
             "暂时无法读取用量统计。", origin)
     }
@@ -778,7 +819,7 @@ class GatewayClientPlugin : Plugin() {
         if (cursor != null && cursor.length !in 1..2048) {
             throw GatewayError("INVALID_CURSOR", "对话列表分页标记无效，请刷新。")
         }
-        readPage("api/threads", mapOf("cursor" to cursor,
+        readPage(call, "api/threads", mapOf("cursor" to cursor,
             "fresh" to if (cursor == null) "1" else null), "暂时无法读取 Codex 对话列表。")
     }
 
@@ -790,7 +831,7 @@ class GatewayClientPlugin : Plugin() {
             throw GatewayError("INVALID_HISTORY", "对话或分页标记无效。")
         }
         val limit = call.getInt("limit", 40)?.coerceIn(1, 100) ?: 40
-        readPage("api/thread/history", mapOf("threadId" to threadId, "before" to before,
+        readPage(call, "api/thread/history", mapOf("threadId" to threadId, "before" to before,
             "limit" to limit.toString(), "conversation" to if (before == null) null else "1"), "暂时无法读取这条 Codex 对话。")
     }
 
@@ -803,7 +844,7 @@ class GatewayClientPlugin : Plugin() {
             turnId.length > 512 || itemId.length > 512) {
             throw GatewayError("INVALID_HISTORY", "对话或记录标识无效。")
         }
-        readPage("api/thread/item", mapOf("threadId" to threadId, "turnId" to turnId, "itemId" to itemId),
+        readPage(call, "api/thread/item", mapOf("threadId" to threadId, "turnId" to turnId, "itemId" to itemId),
             "暂时无法读取这条活动的详情。")
     }
 
@@ -829,7 +870,7 @@ class GatewayClientPlugin : Plugin() {
                     if (!isValidTransferPath(path)) {
                         throw HistoryMediaFailure("INVALID_ATTACHMENT", "文件路径无效。")
                     }
-                    val session = secureStore.session()
+                    val session = boundSession(call)
                         ?: throw HistoryMediaFailure("SESSION_EXPIRED", "会话已失效，请重新配对。")
                     if (displayedGateway(session) != gatewayOrigin) {
                         throw HistoryMediaFailure("GATEWAY_CHANGED", "配对电脑已变化，请重新打开对话。")
@@ -848,9 +889,9 @@ class GatewayClientPlugin : Plugin() {
                     val saved = network.newCall(req).execute().use { response ->
                         if (response.code == 401) {
                             submit {
-                                if (secureStore.session() == session) {
-                                    forgetSession()
-                                    notifyListeners("connection", state(null))
+                                if (isCurrentSession(session)) {
+                                    expireSession()
+                                    notifyListeners("connection", state(secureStore.active()))
                                 }
                             }
                             throw HistoryMediaFailure("SESSION_EXPIRED", "会话已失效，请重新配对。")
@@ -955,7 +996,7 @@ class GatewayClientPlugin : Plugin() {
     @PluginMethod
     fun pickAndUploadFiles(call: PluginCall) {
         val gatewayOrigin = call.getString("gateway").orEmpty()
-        val session = runCatching { secureStore.session() }.getOrNull()
+        val session = runCatching { boundSession(call) }.getOrNull()
         if (session == null) {
             call.reject("会话已失效，请重新配对。", "SESSION_EXPIRED")
             return
@@ -1002,7 +1043,7 @@ class GatewayClientPlugin : Plugin() {
         try {
             mediaExecutor.execute {
                 try {
-                    val session = secureStore.session()
+                    val session = boundSession(call)
                         ?: throw GatewayError("SESSION_EXPIRED", "会话已失效，请重新配对。")
                     if (displayedGateway(session) != gatewayOrigin) {
                         throw GatewayError("GATEWAY_CHANGED", "配对电脑已变化，请重新打开对话。")
@@ -1114,7 +1155,7 @@ class GatewayClientPlugin : Plugin() {
                 try {
                     val mediaRequest = HistoryMediaRequest(call.getString("gateway").orEmpty(), call.getString("path").orEmpty(),
                         media, call.getInt("page"), call.getInt("width"), call.getString("revision"))
-                    val session = secureStore.session()
+                    val session = boundSession(call)
                         ?: throw HistoryMediaFailure("SESSION_EXPIRED", "会话已失效，请重新配对。")
                     val request = mediaRequest.request(session)
                     val client = networkFor(session)
@@ -1146,9 +1187,9 @@ class GatewayClientPlugin : Plugin() {
     private fun readHistoryMediaData(session: GatewaySession, request: HistoryMediaRequest, response: Response): JSObject {
         if (response.code == 401) {
             submit {
-                if (secureStore.session() == session) {
-                    forgetSession()
-                    notifyListeners("connection", state(null))
+                if (isCurrentSession(session)) {
+                    expireSession()
+                    notifyListeners("connection", state(secureStore.active()))
                 }
             }
             throw HistoryMediaFailure("SESSION_EXPIRED", "会话已失效，请重新配对。")
@@ -1210,7 +1251,7 @@ class GatewayClientPlugin : Plugin() {
 
     @PluginMethod
     fun listCodexModels(call: PluginCall) = onReader(call) {
-        readPage("api/metadata", mapOf("kind" to "models", "fresh" to if (call.getBoolean("fresh", false) == true) "1" else null),
+        readPage(call, "api/metadata", mapOf("kind" to "models", "fresh" to if (call.getBoolean("fresh", false) == true) "1" else null),
             "暂时无法读取 Codex 模型列表。")
     }
 
@@ -1220,18 +1261,24 @@ class GatewayClientPlugin : Plugin() {
         if (cwd != null && (cwd.isBlank() || cwd.length > 4096 || '\u0000' in cwd)) {
             throw GatewayError("INVALID_DIRECTORY", "对话目录无效，无法读取桌面默认设置。")
         }
-        val result = readPage("api/permissions", mapOf("cwd" to cwd), "暂时无法读取 Codex 桌面默认设置。")
-        JSObject().apply { put("defaults", result.optJSONObject("defaults")) }
+        val result = readPage(call, "api/permissions", mapOf("cwd" to cwd), "暂时无法读取 Codex 桌面默认设置。")
+        JSObject().apply {
+            put("defaults", result.optJSONObject("defaults"))
+            put("data", result.optJSONArray("data"))
+            put("defaultProfile", result.opt("defaultProfile"))
+        }
     }
 
     @PluginMethod
     fun sendChatFrame(call: PluginCall) = onWorker(call) {
+        val session = boundSession(call) ?: throw GatewayError("NOT_SENT", "连接已切换，请重新打开对话。")
         val raw = call.getString("frame") ?: ""
         if (raw.length !in 2..MAX_IMAGE_FRAME) throw GatewayError("INVALID_FRAME", "消息过大，请减少图片或文字。")
         val frame = JSONObject(raw)
         val allowed = when (frame.optString("type")) {
             "thread.watch", "sync.resume", "server.request.respond" -> true
             "rpc" -> when (frame.optString("method")) {
+                "thread/settings/update" -> validPermissionPatch(frame.optJSONObject("params"))
                 "thread/read" -> frame.optJSONObject("params")?.opt("includeTurns") == false
                 "getAuthStatus" -> frame.optJSONObject("params")?.let {
                     it.opt("includeToken") == false && it.opt("refreshToken") == false
@@ -1243,7 +1290,6 @@ class GatewayClientPlugin : Plugin() {
         if (!allowed) throw GatewayError("INVALID_FRAME", "此操作不是安卓对话功能。")
         val input = frame.optJSONObject("params")?.optJSONArray("input")
         if (input != null && (0 until input.length()).any { input.optJSONObject(it)?.optString("type") == "image" }) {
-            val session = secureStore.session() ?: throw GatewayError("NOT_SENT", "请重新配对。")
             if (call.getString("gateway") != displayedGateway(session)) throw GatewayError("NOT_SENT", "配对电脑已变化。")
             requireImageTls(session)
         }
@@ -1264,17 +1310,23 @@ class GatewayClientPlugin : Plugin() {
     )
 
     @PluginMethod
-    fun forget(call: PluginCall) = onWorker(call) {
-        val session = secureStore.session()
-        if (session != null) {
+    fun forgetComputer(call: PluginCall) = onWorker(call) {
+        val target = secureStore.computers().single { it.computerId == call.getString("targetId") }
+        val active = target.computerId == secureStore.active()?.computerId
+        if (active) stopSocket()
+        secureStore.remove(target.computerId)
+        BackgroundMonitor.forget(context, target.origin)
+        if (!target.expired) readExecutor.execute {
             runCatching {
-                val request = request(session, "api/auth/logout")
-                    .post("{}".toRequestBody(json)).build()
-                networkFor(session).newCall(request).execute().close()
+                val logout = request(target, "api/auth/logout").post("{}".toRequestBody(json)).build()
+                networkFor(target).newCall(logout).execute().close()
             }
         }
-        forgetSession()
-        state(null)
+        val next = secureStore.active()
+        if (active && next != null) activate(next) else {
+            if (active) BackgroundMonitor.session(context, null)
+            state(next)
+        }
     }
 
     private fun invalidPairing() = GatewayError("INVALID_QR", "请扫描电脑管理页上的 AgentRelay 配对二维码。")
@@ -1301,9 +1353,9 @@ class GatewayClientPlugin : Plugin() {
     private fun checkSession(response: Response, session: GatewaySession) {
         if (response.code != 401) return
         submit {
-            if (secureStore.session() == session) {
-                forgetSession()
-                notifyListeners("connection", state(null))
+            if (isCurrentSession(session)) {
+                expireSession()
+                notifyListeners("connection", state(secureStore.active()))
             }
         }
         throw GatewayError("SESSION_EXPIRED", "会话已失效，请重新配对。")
@@ -1321,7 +1373,7 @@ class GatewayClientPlugin : Plugin() {
 
     @PluginMethod
     fun checkAppUpdate(call: PluginCall) = onReader(call) {
-        val session = secureStore.session() ?: throw GatewayError("SESSION_EXPIRED", "请重新配对。")
+        val session = boundSession(call) ?: throw GatewayError("SESSION_EXPIRED", "请重新配对。")
         readJson(session, "api/app/update/latest").apply {
             put("currentVersionCode", BuildConfig.VERSION_CODE)
             put("currentVersionName", BuildConfig.VERSION_NAME)
@@ -1366,7 +1418,7 @@ class GatewayClientPlugin : Plugin() {
     }
 
     private fun downloadUpdate(call: PluginCall, hash: String, code: Int) {
-        val session = secureStore.session() ?: throw IOException()
+        val session = boundSession(call) ?: throw IOException()
         val client = networkFor(session).newBuilder().readTimeout(120, TimeUnit.SECONDS)
             .followRedirects(false).build()
         val dir = File(context.cacheDir, "updates").apply { mkdirs() }
@@ -1392,7 +1444,7 @@ class GatewayClientPlugin : Plugin() {
                         val now = SystemClock.elapsedRealtime()
                         if (now - last >= 150 || received == total) {
                             last = now
-                            notifyListeners("appUpdateProgress", JSObject().apply {
+                            notifyListeners("appUpdateProgress", stamp(session, JSObject()).apply {
                                 put("received", received)
                                 put("total", total)
                                 put("percent", received * 100 / total)
@@ -1429,8 +1481,8 @@ class GatewayClientPlugin : Plugin() {
     private fun request(session: GatewaySession, endpoint: String): Request.Builder =
         gatewayRequest(session, endpoint)
 
-    private fun readPage(endpoint: String, query: Map<String, String?>, errorMessage: String, origin: String? = null): JSObject {
-        val session = secureStore.session() ?: throw GatewayError("SESSION_EXPIRED", "请重新配对。")
+    private fun readPage(call: PluginCall, endpoint: String, query: Map<String, String?>, errorMessage: String, origin: String? = null): JSObject {
+        val session = boundSession(call) ?: throw GatewayError("SESSION_EXPIRED", "请重新配对。")
         if (origin != null && displayedGateway(session) != origin) throw GatewayError("SESSION_CHANGED", "连接已切换，请刷新。")
         val url = session.origin.toHttpUrl().newBuilder().addPathSegments(endpoint)
         for ((key, value) in query) {
@@ -1529,7 +1581,8 @@ class GatewayClientPlugin : Plugin() {
                 submit {
                     if (socket !== webSocket || cancelling) return@submit
                     connection = "connected"
-                    notifyListeners("connection", state(session))
+                    syncRecentNotificationsOnResume()
+                    notifyListeners("connection", state(secureStore.active()))
                 }
             }
 
@@ -1571,14 +1624,14 @@ class GatewayClientPlugin : Plugin() {
                         val provider = message.optString("provider")
                         if ((provider.isNotEmpty() && provider != "codex") || message.optString("method").startsWith("provider/")) {
                             BackgroundMonitor.readProviderFrame(context, message)
-                            notifyListeners("chatFrame", JSObject().put("frame", text))
+                            notifyListeners("chatFrame", stamp(session, JSObject().put("frame", text)))
                             return@submit
                         }
                         if (message.optString("type") != "server.request.snapshot" || !BackgroundMonitor.connected) {
                             if (BackgroundMonitor.readFrame(context, message) &&
                                 BackgroundMonitor.enabled(context) && BackgroundMonitor.hasPermission(context)) notificationLookup.request(webSocket)
                         }
-                        notifyListeners("chatFrame", JSObject().apply { put("frame", text) })
+                        notifyListeners("chatFrame", stamp(session, JSObject().apply { put("frame", text) }))
                     }
                 }
             }
@@ -1611,18 +1664,18 @@ class GatewayClientPlugin : Plugin() {
             }
             client.connectionPool.evictAll()
             if (unauthorized) {
-                if (secureStore.session() == session) secureStore.clearSession()
+                if (isCurrentSession(session)) secureStore.expire()
                 BackgroundMonitor.session(context, null)
-                notifyListeners("connection", state(null))
+                notifyListeners("connection", state(secureStore.active()))
             } else {
-                notifyListeners("connection", state(session))
+                notifyListeners("connection", state(secureStore.active()))
             }
         }
     }
 
-    private fun forgetSession() {
+    private fun expireSession() {
         stopSocket()
-        secureStore.clearSession()
+        secureStore.expire()
         BackgroundMonitor.session(context, null)
     }
 
@@ -1632,15 +1685,27 @@ class GatewayClientPlugin : Plugin() {
         probe?.let { mainHandler.removeCallbacks(it) }
         probe = null
         notificationLookup.clear()
-        socket?.cancel()
+        socket?.close(1000, "Switch or disconnect")
         socket = null
         connection = "offline"
     }
 
+    private fun stamp(session: GatewaySession, data: JSObject) = data.apply {
+        put("computerId", session.computerId)
+        put("connectionVersion", session.connectionVersion)
+    }
+
     private fun state(session: GatewaySession?): JSObject = JSObject().apply {
+        put("connectionVersion", secureStore.version())
+        put("computers", JSONArray(secureStore.computers().map {
+            JSONObject().put("id", it.computerId).put("name", it.alias.ifBlank { it.name })
+                .put("origin", it.origin).put("expired", it.expired)
+        }))
         put("phase", if (session == null) "unpaired" else connection)
         if (session != null) {
-            put("name", session.name)
+            stamp(session, this)
+            put("expired", session.expired)
+            put("name", session.alias.ifBlank { session.name })
             put("origin", displayedGateway(session))
         }
     }
@@ -1651,6 +1716,13 @@ class GatewayClientPlugin : Plugin() {
     private fun onWorker(call: PluginCall, pool: java.util.concurrent.Executor = executor, operation: () -> JSObject) {
         submit(pool) {
             try {
+                if (call.methodName !in setOf("restorePairing", "listComputers", "getAppVersion")) {
+                    val active = secureStore.active()
+                    if (call.getString("computerId") != active?.computerId ||
+                        call.data.optLong("connectionVersion", 0) != secureStore.version()) {
+                        throw GatewayError("GATEWAY_CHANGED", "连接已切换，请刷新。")
+                    }
+                }
                 call.resolve(operation())
             } catch (failure: GatewayError) {
                 call.reject(failure.message, failure.kind)
@@ -1683,7 +1755,7 @@ class GatewayClientPlugin : Plugin() {
                     val dismissed = payload.optJSONArray("dismissed")
                     val serverNow = payload.optLong("now", 0L)
                     synchronized(BackgroundMonitor) {
-                        if (BackgroundMonitor.isCurrentOrigin(session.origin)) {
+                        if (session.sameConnection(secureStore.session()) && BackgroundMonitor.isCurrentOrigin(session.origin)) {
                             BackgroundMonitor.updateServerActiveCount(payload.optInt("activeCount", -1))
                             BackgroundMonitor.deliverRecent(
                                 appContext,
@@ -1720,7 +1792,7 @@ class GatewayClientPlugin : Plugin() {
             try {
                 if (computerPage?.isShowing != true) {
                     val page = ComputerPage(url)
-                    fun currentSession(): GatewaySession? = secureStore.session()?.takeIf { displayedGateway(it) == gateway }
+                    fun currentSession(): GatewaySession? = boundSession(call)?.takeIf { displayedGateway(it) == gateway }
                     requireNotNull(currentSession())
                     val reader = ComputerPageReader(page, ::currentSession) { route -> networkFor(route) }
                     val dialog = ComputerPageDialog(host, page, reader::read, reader::close)
@@ -1754,4 +1826,18 @@ class GatewayClientPlugin : Plugin() {
         client.dispatcher.cancelAll()
         client.connectionPool.evictAll()
     }
+}
+
+internal fun validPermissionPatch(params: JSONObject?): Boolean {
+    if (params == null) return false
+    val thread = params.opt("threadId") as? String ?: return false
+    val profile = params.opt("permissions") as? String ?: return false
+    if (!thread.matches(Regex("[A-Za-z0-9_-]{1,180}")) || profile.isBlank() ||
+        profile.length > 512 || profile.any { it.isISOControl() }) return false
+    val approval = when (profile) {
+        ":read-only", ":workspace" -> "on-request"
+        ":danger-full-access" -> "never"
+        else -> return params.length() == 2
+    }
+    return params.length() == 4 && params.opt("approvalPolicy") == approval && params.opt("approvalsReviewer") == "user"
 }

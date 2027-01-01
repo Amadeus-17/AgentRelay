@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { editVoiceDraft, fetchVoiceStatus, getVoiceStyleEnabled, receiveStyle, recognized, startVoiceRecorder, submitVoiceFeedback,
+import { editVoiceDraft, fetchVoiceStatus, getVoiceArchiveEnabled, getVoiceStyleEnabled, receiveStyle, recognized, startVoiceRecorder, submitVoiceFeedback,
   switchVoiceVersion, transcribeVoiceStream, voiceFeedback, type Recorder, type VoiceDraft, type VoiceVersion } from '../voice';
 import type { ConversationRef } from '../conversation-ref';
 import { MicIcon, CloseVoiceIcon } from './icons';
@@ -137,7 +137,7 @@ export function useVoiceComposer(target: ConversationRef, enabled: boolean, draf
     const snapshot = current.current;
     dismiss(); save(undefined);
     if (!snapshot || !text) return;
-    const feedback = voiceFeedback(snapshot, text, target.provider);
+    const feedback = voiceFeedback(snapshot, text, target.provider, getVoiceArchiveEnabled(target.gateway));
     let sent = false;
     return {
       confirm() {
