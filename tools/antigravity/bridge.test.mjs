@@ -610,3 +610,57 @@ test('health probes the largest active transcript and reports native failures wi
     { windowsHide: true, env: { ...process.env, USERPROFILE: f.root } });
     assert.equal(result.status, 0, result.stderr?.toString());
   });
+
+test('pre-dispatch state_changed releases idle and native-idle claim locks so retries are never deadlocked', async t => {
+  const f = await makeFixture(t);
+  await f.hook('Stop', { fullyIdle: true });
+  const [idle] = await f.rows();
+  const cli = { executable: 'unused.exe', idleTransport: 'native' };
+
+  // 1) idle path: first attempt rejected before dispatch (no dispatchedAt) must release idle claim lock
+  let idleAttempt = 0;
+  const controls = {
+    async sendIdleMessage() {
+      idleAttempt++;
+      if (idleAttempt === 1) return { status: 'state_changed', code: 'native_state_changed' };
+      return { status: 'accepted', dispatchedAt: new Date().toISOString() };
+    },
+    async handle(req) {
+      if (req.mode === 'native_model_send') {
+        if (req.text === 'first-fail') return { status: 'state_changed', code: 'native_state_changed' };
+        return { status: 'accepted', dispatchedAt: new Date().toISOString() };
+      }
+      return { status: 'applied', result: {} };
+    },
+  };
+  const firstIdle = await f.queue('idle', idle.id, 'try 1');
+  await idleTick(f.cfg, cli, () => 'accepted', undefined, undefined, controls);
+  assert.equal((await f.receipt(firstIdle)).status, 'state_changed');
+
+  const secondIdle = await f.queue('idle', idle.id, 'try 2');
+  await idleTick(f.cfg, cli, () => 'accepted', undefined, undefined, controls);
+  assert.equal((await f.receipt(secondIdle)).status, 'accepted');
+
+  // 2) native_model_send path: pre-dispatch rejection releases native-idle claim lock; dispatched send keeps lock
+  f.cfg.scope = 'global';
+  f.cfg.installationId = randomUUID();
+  f.cfg.enabledAt = new Date().toISOString();
+  await writeFile(f.below('permit.json'), JSON.stringify({
+    scope: 'global', installationId: f.cfg.installationId, enabledAt: f.cfg.enabledAt,
+  }));
+  await writeFile(f.below('catalog.json'), JSON.stringify({
+    installationId: f.cfg.installationId, items: [{ id: f.conversationId }],
+  }));
+  const token = 'a'.repeat(64);
+  const firstNative = await f.queue('native_model_send', undefined, 'first-fail', { model: 'm1', stateToken: token });
+  await idleTick(f.cfg, {}, undefined, undefined, undefined, controls);
+  assert.equal((await f.receipt(firstNative)).status, 'state_changed');
+
+  const secondNative = await f.queue('native_model_send', undefined, 'second-ok', { model: 'm1', stateToken: token });
+  await idleTick(f.cfg, {}, undefined, undefined, undefined, controls);
+  assert.equal((await f.receipt(secondNative)).status, 'accepted');
+
+  const duplicateNative = await f.queue('native_model_send', undefined, 'third-dup', { model: 'm1', stateToken: token });
+  await idleTick(f.cfg, {}, undefined, undefined, undefined, controls);
+  assert.equal((await f.receipt(duplicateNative)).status, 'state_changed');
+});

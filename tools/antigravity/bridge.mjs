@@ -808,13 +808,19 @@ export async function idleTick(cfg, cli, send = launch, readMetadata = readNativ
     return result.createdConversationId;
   }
   if (isDesktopControlMode(request.mode)) {
-    if (request.mode === 'native_model_send' &&
-        !await claim(state, 'native-idle-' + request.conversationId + '-' + request.stateToken)) {
+    const nativeIdleClaim = request.mode === 'native_model_send'
+      ? 'native-idle-' + request.conversationId + '-' + request.stateToken
+      : undefined;
+    if (nativeIdleClaim && !await claim(state, nativeIdleClaim)) {
       await receipt(state, request, 'state_changed', 'execution_changed');
       return;
     }
     const result = await controls.handle(request, async () => !expired(request) && await enabled(cfg) &&
       (await globalIds(cfg)).has(request.conversationId));
+    // Release the idle send claim if the pre-send guard rejected before any RPC was dispatched.
+    if (nativeIdleClaim && !result.dispatchedAt && (result.status === 'state_changed' || result.status === 'failed')) {
+      await unlink(path.join(state, 'claims', nativeIdleClaim)).catch(() => {});
+    }
     const nowFn = options.now ?? Date.now;
     const idleSyncSettleMs = options.idleSyncSettleMs ?? 2_500;
     if (request.mode === 'native_cancel' && (result.status === 'accepted' || result.status === 'applied')) {
@@ -858,7 +864,10 @@ export async function idleTick(cfg, cli, send = launch, readMetadata = readNativ
   const latest = lastExecutionEvent(await readEvents(state), request.conversationId);
   const stateOkay = request.mode === 'native'
     ? nativeStateUnobserved(cfg, latest) && (await globalIds(cfg)).has(request.conversationId) : latest?.id === idleRevision;
+  const idleClaim = idleRevision ? 'idle-' + request.conversationId + '-' + idleRevision : undefined;
+  const releaseIdleClaim = () => idleClaim ? unlink(path.join(state, 'claims', idleClaim)).catch(() => {}) : Promise.resolve();
   if (!await enabled(cfg) || expired(request) || !stateOkay) {
+    await releaseIdleClaim();
     await receipt(state, request, 'state_changed', 'execution_changed');
     return;
   }
@@ -867,13 +876,22 @@ export async function idleTick(cfg, cli, send = launch, readMetadata = readNativ
     const allowed = async () => !expired(request) && await enabled(cfg);
     const result = await controls.sendIdleMessage(request, allowed);
     if (result.fallback !== true) {
+      if (!result.dispatchedAt && (result.status === 'state_changed' || result.status === 'failed')) {
+        await releaseIdleClaim();
+      }
       await receipt(state, request, result.status, result.code, result.dispatchedAt);
       return;
     }
-    if (!await allowed()) return receipt(state, request, 'state_changed', 'execution_changed');
+    if (!await allowed()) {
+      await releaseIdleClaim();
+      return receipt(state, request, 'state_changed', 'execution_changed');
+    }
   }
-  if (!command) return receipt(state, request, 'failed',
-    cli.idleTransport === 'native' ? 'text_exceeds_native_limit' : 'native_sender_unavailable');
+  if (!command) {
+    await releaseIdleClaim();
+    return receipt(state, request, 'failed',
+      cli.idleTransport === 'native' ? 'text_exceeds_native_limit' : 'native_sender_unavailable');
+  }
   const status = await send(command);
   await receipt(state, request, status, status === 'unknown' ? 'agentapi_no_confirmation' : undefined, dispatchedAt);
 }
