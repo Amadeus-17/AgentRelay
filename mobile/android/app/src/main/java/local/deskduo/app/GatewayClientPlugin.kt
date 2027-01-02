@@ -12,6 +12,7 @@ import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.provider.Settings
 import androidx.core.content.FileProvider
+import androidx.core.content.pm.PackageInfoCompat
 import java.io.File
 import java.io.FileOutputStream
 import java.net.URLEncoder
@@ -1342,11 +1343,19 @@ class GatewayClientPlugin : Plugin() {
     private val updateExecutor = Executors.newSingleThreadExecutor()
     private val updating = AtomicBoolean()
 
+    private fun installedAppVersion(): Pair<Int, String> {
+        val info = runCatching { context.packageManager.getPackageInfo(context.packageName, 0) }.getOrNull()
+        val code = info?.let { PackageInfoCompat.getLongVersionCode(it).toInt() } ?: BuildConfig.VERSION_CODE
+        val name = info?.versionName?.takeIf { it.isNotBlank() } ?: BuildConfig.VERSION_NAME
+        return code to name
+    }
+
     @PluginMethod
     fun getAppVersion(call: PluginCall) {
+        val (code, name) = installedAppVersion()
         call.resolve(JSObject().apply {
-            put("versionCode", BuildConfig.VERSION_CODE)
-            put("versionName", BuildConfig.VERSION_NAME)
+            put("versionCode", code)
+            put("versionName", name)
         })
     }
 
@@ -1374,9 +1383,10 @@ class GatewayClientPlugin : Plugin() {
     @PluginMethod
     fun checkAppUpdate(call: PluginCall) = onReader(call) {
         val session = boundSession(call) ?: throw GatewayError("SESSION_EXPIRED", "请重新配对。")
+        val (code, name) = installedAppVersion()
         readJson(session, "api/app/update/latest").apply {
-            put("currentVersionCode", BuildConfig.VERSION_CODE)
-            put("currentVersionName", BuildConfig.VERSION_NAME)
+            put("currentVersionCode", code)
+            put("currentVersionName", name)
         }
     }
 
@@ -1384,7 +1394,8 @@ class GatewayClientPlugin : Plugin() {
     fun installAppUpdate(call: PluginCall) {
         val hash = call.data.opt("sha256") as? String
         val code = call.data.opt("versionCode") as? Int
-        if (hash == null || !hash.matches(Regex("[a-f0-9]{64}")) || code == null || code <= BuildConfig.VERSION_CODE) {
+        val (currentCode, _) = installedAppVersion()
+        if (hash == null || !hash.matches(Regex("[a-f0-9]{64}")) || code == null || code <= currentCode) {
             call.reject("更新信息无效。")
             return
         }
@@ -1462,7 +1473,8 @@ class GatewayClientPlugin : Plugin() {
             }
             if (!part.renameTo(apk)) throw IOException()
             val info = context.packageManager.getPackageArchiveInfo(apk.absolutePath, 0)
-            if (info == null || info.packageName != context.packageName || info.versionCode != code) {
+            val archiveCode = info?.let { PackageInfoCompat.getLongVersionCode(it).toInt() }
+            if (info == null || info.packageName != context.packageName || archiveCode != code) {
                 apk.delete()
                 call.reject("安装包应用或版本不匹配。")
                 return

@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { isNewerUpdate } from '../src/app-update';
@@ -18,4 +19,15 @@ test('requires an available release with a lowercase SHA-256', () => {
   }
   assert.equal(isNewerUpdate(41, { available: false }), false);
   assert.equal(isNewerUpdate(41, null), false);
+});
+
+test('Android update plugin reads live PackageManager version instead of inlined BuildConfig constants', () => {
+  const plugin = readFileSync(new URL('../android/app/src/main/java/local/deskduo/app/GatewayClientPlugin.kt', import.meta.url), 'utf8');
+  assert.match(plugin, /fun installedAppVersion\(\)/);
+  assert.match(plugin, /context\.packageManager\.getPackageInfo\(context\.packageName, 0\)/);
+  assert.match(plugin, /PackageInfoCompat\.getLongVersionCode/);
+  const getVer = plugin.split('fun getAppVersion(')[1].split('private fun checkSession(')[0];
+  const checkUp = plugin.split('fun checkAppUpdate(')[1].split('fun installAppUpdate(')[0];
+  assert.doesNotMatch(getVer, /BuildConfig\.VERSION_/);
+  assert.doesNotMatch(checkUp, /BuildConfig\.VERSION_/);
 });
