@@ -10,9 +10,8 @@ import { markdownHistoryImage } from '../history-media';
 import type { ReadingPosition } from '../reading-positions';
 import { AgentGlyph, BrainIcon, ChevronDown, ChevronRight, FileIcon, SelectTextIcon, SparkIcon, TerminalIcon } from './icons';
 import type { AgentId, ChatActions, ChatMessageModel } from './types';
-import { CopyButton, copyText } from './CopyButton';
+import { CopyButton } from './CopyButton';
 import { HistoryFileLink, HistoryImage } from './HistoryImage';
-import { readContainedSelection } from './TextSelectSheet';
 
 function stepIcon(label?: string) {
   if (/命令|终端/.test(label ?? '')) return <TerminalIcon size={14} />;
@@ -227,14 +226,13 @@ interface HistoryProps {
   loadOlder: ChatActions['loadOlder'];
   loadDetails?: ChatActions['loadDetails'];
   onSelectText?: (text: string) => void;
-  onInsertDraft?: (text: string) => void;
 }
 
 export function ChatHistory(props: HistoryProps) {
   return <ChatHistoryPanel key={props.conversationRef ? conversationKey(props.conversationRef) : ''} {...props} />;
 }
 
-function ChatHistoryPanel({ conversationRef, cwd, messages, agent, agentName, hasOlder, loadingOlder, loading, ready, loadOlder, loadDetails, onSelectText, onInsertDraft }: HistoryProps) {
+function ChatHistoryPanel({ conversationRef, cwd, messages, agent, agentName, hasOlder, loadingOlder, loading, ready, loadOlder, loadDetails, onSelectText }: HistoryProps) {
   const scroller = useRef<HTMLDivElement>(null);
   const following = useRef(true);
   const [followOnAppend, setFollowOnAppend] = useState(true);
@@ -466,31 +464,6 @@ function ChatHistoryPanel({ conversationRef, cwd, messages, agent, agentName, ha
     return next;
   });
 
-  const [nativeSelection, setNativeSelection] = useState('');
-  const [selectionCopied, setSelectionCopied] = useState(false);
-  const selectionTimer = useRef<number | undefined>(undefined);
-  useEffect(() => () => window.clearTimeout(selectionTimer.current), []);
-  useEffect(() => {
-    const sync = () => {
-      if (document.querySelector('dialog[open]')) { setNativeSelection(''); return; }
-      setNativeSelection(readContainedSelection(scroller.current));
-    };
-    document.addEventListener('selectionchange', sync);
-    return () => document.removeEventListener('selectionchange', sync);
-  }, []);
-
-  const copyNativeSelection = () => {
-    const text = readContainedSelection(scroller.current) || nativeSelection;
-    if (!text) return;
-    window.clearTimeout(selectionTimer.current);
-    void copyText(text).then(() => {
-      window.getSelection()?.removeAllRanges();
-      setNativeSelection('');
-      setSelectionCopied(true);
-      selectionTimer.current = window.setTimeout(() => setSelectionCopied(false), 1500);
-    }, () => {});
-  };
-
   const userReading = () => {
     interacted.current = true;
   };
@@ -537,23 +510,5 @@ function ChatHistoryPanel({ conversationRef, cwd, messages, agent, agentName, ha
       })}
     </div>}
     {!messages.length && <div className="dd-empty" role="status">{loading ? '正在读取对话…' : '这个对话还没有消息'}</div>}
-    {(nativeSelection || selectionCopied) && <div className="dd-selection-bar" role="region" aria-label="已选文本操作">
-      {selectionCopied && !nativeSelection
-        ? <span className="dd-selection-done" role="status">已复制选中内容</span>
-        : <>
-          <button type="button" className="dd-selection-btn" data-tone="primary"
-            onMouseDown={event => event.preventDefault()} onClick={copyNativeSelection}>
-            复制已选（{nativeSelection.length} 字）
-          </button>
-          {onInsertDraft && <button type="button" className="dd-selection-btn"
-            onMouseDown={event => event.preventDefault()} onClick={() => {
-              const snippet = readContainedSelection(scroller.current) || nativeSelection;
-              if (!snippet) return;
-              window.getSelection()?.removeAllRanges();
-              setNativeSelection('');
-              onInsertDraft(snippet);
-            }}>填入输入框</button>}
-        </>}
-    </div>}
   </div>;
 }

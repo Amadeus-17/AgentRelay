@@ -272,14 +272,6 @@ function Conversation({ chat, onSwitchConversation, actions, link, agents, threa
     setDraft(text);
     actions.draftChanged?.(text);
   }
-  function insertSnippet(snippet: string) {
-    const clean = snippet.trim();
-    if (!clean) return;
-    const next = draft.trim() ? `${draft}\n${clean}` : clean;
-    caret.current = next.length;
-    changeDraft(next);
-    area.current?.focus({ preventScroll: true });
-  }
   function insertCommand(item: AgentCommand) {
     const insert = item.insertText ?? item.command + ' ';
     const rest = draft.replace(/^[/$]\S*/, '');
@@ -517,10 +509,9 @@ function Conversation({ chat, onSwitchConversation, actions, link, agents, threa
         <ChatHistory conversationRef={chat.thread.ref} cwd={chat.thread.cwd} messages={displayMessages} agent={chat.thread.agent} agentName={agentName}
           hasOlder={chat.hasOlder} loadingOlder={chat.loadingOlder} loading={chat.loading} ready={chat.ready ?? !chat.loading}
           loadOlder={actions.loadOlder} loadDetails={actions.loadDetails}
-          onSelectText={setSelectText} onInsertDraft={canCompose ? insertSnippet : undefined} />
+          onSelectText={setSelectText} />
       </PreviewComposerProvider>)}
-    {selectText !== null && <TextSelectSheet text={selectText} onClose={() => setSelectText(null)}
-      onInsertDraft={canCompose ? snippet => { insertSnippet(snippet); setSelectText(null); } : undefined} />}
+    {selectText !== null && <TextSelectSheet text={selectText} onClose={() => setSelectText(null)} />}
 
     <div className="dd-dock">
       {(chat.error || localError) && <p className="dd-notice" data-tone="error" role="alert">{chat.error || localError}</p>}

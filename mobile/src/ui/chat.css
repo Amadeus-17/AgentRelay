@@ -734,7 +734,7 @@
   display: block; margin-top: 4px; white-space: normal; color: var(--muted);
 }
 
-/* ---------- native text selection isolation & free-select sheet ---------- */
+/* ---------- native text selection isolation & clean free-select panel ---------- */
 .dd-app :is(.dd-md, .dd-msg-user > div, .dd-think-body, .dd-step-detail, .dd-select-free) {
   user-select: text;
   -webkit-user-select: text;
@@ -763,164 +763,22 @@
   min-height: 30px;
   padding: 2px 7px;
 }
-.dd-selection-bar {
-  position: sticky;
-  bottom: 8px;
-  z-index: 6;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  width: fit-content;
-  max-width: calc(100% - 12px);
-  margin: 10px auto 2px;
-  padding: 6px 8px;
-  border-radius: 999px;
-  background: var(--surface);
-  border: 1px solid var(--accent-line);
-  box-shadow: var(--shadow-pop);
-}
-.dd-selection-btn {
-  display: inline-flex;
-  align-items: center;
-  min-height: 34px;
-  padding: 0 13px;
-  border-radius: 999px;
-  border: 1px solid var(--line);
-  background: var(--surface-2);
-  color: var(--text);
-  font-size: 13px;
-  font-weight: 600;
-  white-space: nowrap;
-}
-.dd-selection-btn[data-tone="primary"] {
-  border: 0;
-  background: var(--accent-2);
-  color: #fff;
-}
-.dd-selection-done {
-  padding: 4px 10px;
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--good-ink);
-}
-
-.dd-select-sheet-body {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding-top: 4px;
-}
-.dd-select-mode {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-}
-.dd-select-mode button { min-height: 38px; }
-.dd-select-hint {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  font-size: 12.5px;
-  color: var(--muted);
-}
-.dd-select-clear {
-  border: 0;
-  background: none;
-  color: var(--link);
-  font-size: 12.5px;
-  font-weight: 600;
-  padding: 2px 4px;
+.dd-choice-sheet:has(.dd-select-free) {
+  max-height: 88dvh;
 }
 .dd-select-free {
-  max-height: 48dvh;
+  min-height: 54dvh;
+  max-height: calc(88dvh - 80px);
   overflow-y: auto;
-  padding: 14px 14px 18px;
+  margin: 4px 0 6px;
+  padding: 16px 16px 56px;
   border-radius: 14px;
   background: var(--well);
   border: 1px solid var(--line);
   color: var(--prose);
-  font-size: 16.5px;
-  line-height: 1.78;
+  font-size: 17px;
+  line-height: 1.85;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   -webkit-touch-callout: default;
 }
-.dd-select-blocks {
-  max-height: 48dvh;
-  overflow-y: auto;
-  display: grid;
-  gap: 8px;
-  padding-right: 2px;
-}
-.dd-app .dd-select-block {
-  display: grid;
-  grid-template-columns: 24px minmax(0, 1fr);
-  align-items: flex-start;
-  gap: 10px;
-  width: 100%;
-  padding: 11px 12px;
-  border-radius: 12px;
-  border: 1px solid var(--line);
-  background: var(--surface-2);
-  color: var(--prose);
-  text-align: left;
-  font-size: 14.5px;
-  line-height: 1.58;
-}
-.dd-select-check {
-  display: grid;
-  place-items: center;
-  width: 22px;
-  height: 22px;
-  margin-top: 1px;
-  border-radius: 7px;
-  background: var(--surface-3);
-  color: var(--muted);
-  font-size: 12px;
-  font-weight: 700;
-}
-.dd-select-block[aria-pressed="true"] .dd-select-check {
-  background: var(--accent-2);
-  color: #fff;
-}
-.dd-select-block-text {
-  min-width: 0;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-.dd-select-actions {
-  position: sticky;
-  bottom: 0;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 8px 0 2px;
-  background: var(--surface);
-}
-.dd-select-secondary {
-  flex: 1 1 auto;
-  min-height: 44px;
-  padding: 0 12px;
-  border-radius: 12px;
-  border: 1px solid var(--line-2);
-  background: var(--surface-2);
-  color: var(--icon);
-  font-size: 14px;
-  font-weight: 600;
-  white-space: nowrap;
-}
-.dd-select-primary {
-  flex: 1.35 1 auto;
-  min-height: 44px;
-  padding: 0 14px;
-  border-radius: 12px;
-  border: 0;
-  background: var(--accent-2);
-  color: #fff;
-  font-size: 14.5px;
-  font-weight: 700;
-  white-space: nowrap;
-}
-.dd-select-primary[data-copied] { background: var(--good-soft); color: var(--good-ink); border: 1px solid var(--good-line); }
-.dd-select-primary[data-failed] { background: var(--bad-solid); color: #fff; }
