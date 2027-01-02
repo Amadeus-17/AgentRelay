@@ -17,7 +17,10 @@ const methods = Object.freeze({
 const modes = new Set(['native_models', 'native_pending', 'native_model_send', 'native_interact', 'native_cancel']);
 const definitiveErrors = new Set([400, 401, 403, 404, 405, 409, 422, 501]);
 const resolvedStepStatuses = new Set(['CORTEX_STEP_STATUS_DONE', 'CORTEX_STEP_STATUS_RUNNING']);
-const finishedSteps = new Set([3, 6, 7, 'CORTEX_STEP_STATUS_DONE', 'CORTEX_STEP_STATUS_CANCELED', 'CORTEX_STEP_STATUS_ERROR']);
+const finishedSteps = new Set([
+  0, 3, 6, 7, 'CORTEX_STEP_STATUS_UNSPECIFIED', 'CORTEX_STEP_STATUS_DONE',
+  'CORTEX_STEP_STATUS_CANCELED', 'CORTEX_STEP_STATUS_ERROR', 'CORTEX_STEP_STATUS_CLEARED',
+]);
 const childKey = /^(?:subagent|child|nested)?(?:conversation|cascade)Id$/i;
 const maxBody = 256 * 1024 * 1024;
 
@@ -36,7 +39,7 @@ function activeChildren(steps, parentId) {
   }
   for (let i = steps.length - 1; i >= 0 && ids.size < 2; i--) {
     remaining = 512; // Avoid walking unbounded tool payloads even at shallow depth.
-    if (!finishedSteps.has(steps[i]?.status)) inspect(steps[i], 0);
+    if (!finishedSteps.has(steps[i]?.status || 0)) inspect(steps[i], 0);
   }
   return [...ids];
 }
@@ -174,13 +177,12 @@ export function createDesktopControls({ env = process.env, fetch = globalThis.fe
 
   async function pending(state, includeWaiting = false) {
     if (!state.count) return { entries: [], waitingApprovals: [] };
-    // Pending approval can precede the last 80 steps. Read a complete bounded
-    // snapshot up to 10,000 steps; never claim that a truncated scan found no pending approval.
-    if (state.count > 10_000) return;
-    const offset = 0;
-    const steps = Array.isArray(state.root.steps) && state.root.steps.length === state.count
-      ? state.root.steps
-      : await stepsFrom(state, offset, 10_000);
+    // Scan full trajectory when already embedded in memory or <= 4,000 steps;
+    // for ultra-long paged trajectories (> 4,000 steps), scan the latest 4,000-step tail
+    // so long-running conversations never hit a hard cliff at 10,000 steps.
+    const fullInMemory = Array.isArray(state.root.steps) && state.root.steps.length === state.count;
+    const offset = fullInMemory ? 0 : Math.max(0, state.count - 4_000);
+    const steps = fullInMemory ? state.root.steps : await stepsFrom(state, offset, 10_000);
     if (!steps) return;
     const entries = collectPendingInteractions(steps, state.root.trajectoryId, offset);
     if (!includeWaiting) return { entries, steps, offset };

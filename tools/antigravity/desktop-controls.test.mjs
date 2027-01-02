@@ -63,6 +63,24 @@ test('shows only direct active child waits and never routes replies across traje
   assert.equal(probes.length, 3);
 });
 
+test('native_pending skips child trajectory probes for cleared or unspecified steps', async () => {
+  const steps = [
+    ...[undefined, null, '', 0, 'CORTEX_STEP_STATUS_UNSPECIFIED'].map(status => ({ status, childCascadeId: randomUUID() })),
+    { status: 'CORTEX_STEP_STATUS_CLEARED', invokeSubagent: { subagentConversationId: randomUUID() } },
+  ];
+  const probes = [];
+  const host = createDesktopControls({ env, async fetch(url, init) {
+    if (url.endsWith('GetConversation')) return Response.json({ id: conversationId, state: { runState: 'RUN_STATE_RUNNING' } });
+    if (url.endsWith('GetCascadeTrajectory')) {
+      probes.push(JSON.parse(init.body).cascadeId);
+      return Response.json({ numTotalSteps: steps.length, trajectory: { cascadeId: conversationId, trajectoryId, steps } });
+    }
+    throw Error('Unexpected native method');
+  } });
+  assert.equal((await host.handle(request('native_pending'), permit)).status, 'applied');
+  assert.deepEqual(probes, [conversationId]);
+});
+
 test('requires the same verified active execution before issuing a scoped native cancellation', async () => {
   let currentExecution = executionId;
   let target = conversationId;
@@ -308,4 +326,55 @@ test('side conversations (GetConversation 404) use GetCascadeTrajectory status f
   const cancelled = await host.handle(request('native_cancel', { stateToken: runningPending.result.stateToken }), permit);
   assert.equal(cancelled.status, 'accepted');
   assert.equal(writes[1].method, 'CancelCascadeInvocation');
+});
+
+test('ultra-long conversations (> 10,000 steps) remain sendable and probeable without hitting a hard cliff', async () => {
+  const totalSteps = 10_021;
+  const stepOffsets = [];
+  const writes = [];
+  const updatedAt = '2027-01-02T13:20:24.001Z';
+  const host = createDesktopControls({ env, async fetch(url, init) {
+    const method = url.split('/').pop();
+    const body = JSON.parse(init.body);
+    if (method === 'GetConversation') {
+      return Response.json({ conversation: { id: conversationId, state: { runState: 'RUN_STATE_IDLE', updateTime: updatedAt } } });
+    }
+    if (method === 'GetAvailableModels') {
+      return Response.json({ response: {
+        models: { 'gemini-4-neon-high': { displayName: 'Gemini Neon (High)', model: 'MODEL_NEON_HIGH', recommended: true, maxTokens: 1000000 } },
+      } });
+    }
+    if (method === 'GetCascadeTrajectory') {
+      return Response.json({
+        numTotalSteps: totalSteps,
+        trajectory: {
+          cascadeId: conversationId,
+          trajectoryId,
+          executorMetadatas: [{ cascadeConfig: { plannerConfig: { modelName: 'gemini-4-neon-high' } } }],
+        },
+      });
+    }
+    if (method === 'GetCascadeTrajectorySteps') {
+      stepOffsets.push(body.stepOffset);
+      const remaining = totalSteps - body.stepOffset;
+      return Response.json({ steps: Array.from({ length: remaining }, () => ({ status: 'CORTEX_STEP_STATUS_DONE' })) });
+    }
+    if (method === 'SendUserCascadeMessage') {
+      writes.push(body);
+      return Response.json({});
+    }
+    assert.fail('Unexpected RPC: ' + method);
+  } });
+
+  const probed = await host.handle(request('native_pending'), permit);
+  assert.equal(probed.status, 'applied');
+  assert.equal(probed.result.runState, 'idle');
+  assert.ok(probed.result.stateToken);
+  assert.deepEqual(stepOffsets, [totalSteps - 4_000]);
+
+  const sent = await host.handle(request('native_model_send', {
+    model: 'gemini-4-neon-high', text: '继续执行', stateToken: probed.result.stateToken,
+  }), permit);
+  assert.equal(sent.status, 'accepted');
+  assert.equal(writes.length, 1);
 });
