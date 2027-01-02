@@ -6,6 +6,7 @@ import { ChoiceSheet } from './ChoiceSheet';
 import { ModelSheet } from './ModelSheet';
 import { PageBar } from './PageBar';
 import { ThemeToggle } from './ThemeToggle';
+import { TextSelectSheet } from './TextSelectSheet';
 import { ChatHistory } from './ChatHistory';
 import { GatewayRestartBanner } from './GatewayRestartBanner';
 import { QuestionCard } from '../../../gateway/src/client/components/QuestionDock';
@@ -225,6 +226,7 @@ function Conversation({ chat, onSwitchConversation, actions, link, agents, threa
   const [localError, setLocalError] = useState('');
   const [changedWhileRunning, setChangedWhileRunning] = useState(false);
   const [picker, setPicker] = useState<'model' | 'effort'>();
+  const [selectText, setSelectText] = useState<string | null>(null);
   const area = useRef<HTMLTextAreaElement>(null);
   const composer = useRef<HTMLDivElement>(null);
   const [slashOverride, setSlashOverride] = useState<boolean>();
@@ -269,6 +271,14 @@ function Conversation({ chat, onSwitchConversation, actions, link, agents, threa
     newerText.current = text;
     setDraft(text);
     actions.draftChanged?.(text);
+  }
+  function insertSnippet(snippet: string) {
+    const clean = snippet.trim();
+    if (!clean) return;
+    const next = draft.trim() ? `${draft}\n${clean}` : clean;
+    caret.current = next.length;
+    changeDraft(next);
+    area.current?.focus({ preventScroll: true });
   }
   function insertCommand(item: AgentCommand) {
     const insert = item.insertText ?? item.command + ' ';
@@ -506,8 +516,11 @@ function Conversation({ chat, onSwitchConversation, actions, link, agents, threa
       }}>
         <ChatHistory conversationRef={chat.thread.ref} cwd={chat.thread.cwd} messages={displayMessages} agent={chat.thread.agent} agentName={agentName}
           hasOlder={chat.hasOlder} loadingOlder={chat.loadingOlder} loading={chat.loading} ready={chat.ready ?? !chat.loading}
-          loadOlder={actions.loadOlder} loadDetails={actions.loadDetails} />
+          loadOlder={actions.loadOlder} loadDetails={actions.loadDetails}
+          onSelectText={setSelectText} onInsertDraft={canCompose ? insertSnippet : undefined} />
       </PreviewComposerProvider>)}
+    {selectText !== null && <TextSelectSheet text={selectText} onClose={() => setSelectText(null)}
+      onInsertDraft={canCompose ? snippet => { insertSnippet(snippet); setSelectText(null); } : undefined} />}
 
     <div className="dd-dock">
       {(chat.error || localError) && <p className="dd-notice" data-tone="error" role="alert">{chat.error || localError}</p>}

@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from 'react';
 
 const clipboard = registerPlugin<{ write(input: { text: string }): Promise<void> }>('RelayClipboard');
 
-async function copyText(text: string) {
+export async function copyText(text: string) {
   if (Capacitor.isPluginAvailable('RelayClipboard')) {
     await clipboard.write({ text });
     return;
@@ -29,7 +29,7 @@ async function copyText(text: string) {
 
 type CopyState = 'idle' | 'copied' | 'failed';
 
-export function CopyButton({ text, kind = 'reply' }: { text: string; kind?: 'reply' | 'code' }) {
+export function CopyButton({ text, kind = 'reply' }: { text: string; kind?: 'reply' | 'code' | 'user' }) {
   const [state, setState] = useState<CopyState>('idle');
   const generation = useRef(0);
   const timer = useRef<number | undefined>(undefined);
@@ -53,8 +53,9 @@ export function CopyButton({ text, kind = 'reply' }: { text: string; kind?: 'rep
   const copied = state === 'copied';
   const failed = state === 'failed';
   const code = kind === 'code';
-  const size = code ? 13 : 16;
-  const label = failed ? '复制失败，请重试' : (copied ? '已复制' : '复制') + (code ? '代码' : '回复');
+  const size = code ? 13 : 15;
+  const noun = code ? '代码' : kind === 'user' ? '消息' : '回复';
+  const label = failed ? '复制失败，请重试' : (copied ? '已复制' : '复制') + noun;
   return <button type="button" className={code ? 'dd-code-copy' : 'dd-reply-copy'}
     title={label} aria-label={label} aria-live="polite" data-copied={copied || undefined}
     data-failed={failed || undefined} onClick={() => void copy()}>

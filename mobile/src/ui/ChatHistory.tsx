@@ -8,10 +8,11 @@ import { questionIntro } from '../codex-async-questions';
 import { conversationKey, type ConversationRef } from '../conversation-ref';
 import { markdownHistoryImage } from '../history-media';
 import type { ReadingPosition } from '../reading-positions';
-import { AgentGlyph, BrainIcon, ChevronDown, ChevronRight, FileIcon, SparkIcon, TerminalIcon } from './icons';
+import { AgentGlyph, BrainIcon, ChevronDown, ChevronRight, FileIcon, SelectTextIcon, SparkIcon, TerminalIcon } from './icons';
 import type { AgentId, ChatActions, ChatMessageModel } from './types';
-import { CopyButton } from './CopyButton';
+import { CopyButton, copyText } from './CopyButton';
 import { HistoryFileLink, HistoryImage } from './HistoryImage';
+import { readContainedSelection } from './TextSelectSheet';
 
 function stepIcon(label?: string) {
   if (/命令|终端/.test(label ?? '')) return <TerminalIcon size={14} />;
@@ -27,9 +28,10 @@ interface ActivityProps {
   loadDetails?: ChatActions['loadDetails'];
   onToggle: (message: ChatMessageModel) => void;
   onRetry: (key: string) => void;
+  onSelectText?: (text: string) => void;
 }
 
-const Activity = memo(function Activity({ message, open, detail, loadDetails, onToggle, onRetry }: ActivityProps) {
+const Activity = memo(function Activity({ message, open, detail, loadDetails, onToggle, onRetry, onSelectText }: ActivityProps) {
   const thinking = message.kind === 'thinking';
   const text = message.detailText || message.text || message.commandPreview;
   const expandable = Boolean(text || (message.deferred && loadDetails));
@@ -39,9 +41,15 @@ const Activity = memo(function Activity({ message, open, detail, loadDetails, on
     : <span className="dd-detail-status" role="status">正在读取详情…</span>);
   const disclosure = expandable && (open ? <ChevronDown size={14} /> : <ChevronRight size={14} />);
   const toggle = { type: 'button' as const, 'aria-expanded': open, disabled: !expandable, onClick: () => onToggle(message) };
+  const detailActions = open && text && text.trim().length > 0 && <div className="dd-detail-actions">
+    <CopyButton text={text} kind="user" />
+    {onSelectText && <button type="button" className="dd-reply-copy" aria-label="自由选字" title="自由选字"
+      onClick={() => onSelectText(text)}><SelectTextIcon size={15} /><span>选字</span></button>}
+  </div>;
   if (thinking) return <>
     <button className="dd-think" {...toggle}><BrainIcon size={14} /><span>{label}</span>{disclosure}</button>
     {open && text && <div className="dd-think-body">{text}</div>}
+    {detailActions}
     {tip}
   </>;
   return <div className="dd-steps">
@@ -50,6 +58,7 @@ const Activity = memo(function Activity({ message, open, detail, loadDetails, on
       {(message.commandPreview || message.text) && <span>{message.commandPreview || message.text.split('\n', 1)[0]}</span>}{disclosure}
     </button>
     {open && text && <pre className="dd-step-detail">{text}</pre>}
+    {detailActions}
     {tip}
   </div>;
 });
@@ -64,25 +73,32 @@ function bottomThreshold(scrollHeight: number, clientHeight: number): number {
   return Math.max(2, Math.min(24, Math.round(Math.min(clientHeight * 0.03, scrollable))));
 }
 
-const Prose = memo(function Prose({ message, revealed, origin, cwd }: {
-  message: ChatMessageModel; revealed?: number; origin?: string; cwd?: string;
+const Prose = memo(function Prose({ message, revealed, origin, cwd, onSelectText }: {
+  message: ChatMessageModel; revealed?: number; origin?: string; cwd?: string; onSelectText?: (text: string) => void;
 }) {
   const renderImage = useCallback((src: string | undefined, alt: string) =>
     <HistoryImage origin={origin} source={src ? markdownHistoryImage(src, cwd) : undefined} alt={alt} />, [origin, cwd]);
   const renderLink = useCallback((link: MarkdownLink) =>
     <HistoryFileLink origin={origin} cwd={cwd} link={link} />, [origin, cwd]);
   if (message.kind === 'system') return <div className="dd-system-message" title={message.text}>{message.text}</div>;
-  if (message.kind === 'user') return <div className="dd-msg-user"><div>
-    {message.images?.length ? <div className="dd-user-images">
-      {message.images.map((source, index) => <HistoryImage key={index} origin={origin} source={source}
-        alt={'已发送的图片 ' + (index + 1)} />)}
-    </div> : null}
-    {message.text}
-    {message.delivery && <small className="dd-message-delivery" data-state={message.delivery} role="status">
-      {message.delivery === 'failed' && <b aria-hidden="true">!</b>}
-      {deliveryLabels[message.delivery]}
-    </small>}
-  </div></div>;
+  if (message.kind === 'user') return <>
+    <div className="dd-msg-user"><div>
+      {message.images?.length ? <div className="dd-user-images">
+        {message.images.map((source, index) => <HistoryImage key={index} origin={origin} source={source}
+          alt={'已发送的图片 ' + (index + 1)} />)}
+      </div> : null}
+      {message.text}
+      {message.delivery && <small className="dd-message-delivery" data-state={message.delivery} role="status">
+        {message.delivery === 'failed' && <b aria-hidden="true">!</b>}
+        {deliveryLabels[message.delivery]}
+      </small>}
+    </div></div>
+    {message.text.trim().length > 0 && <div className="dd-user-actions">
+      <CopyButton text={message.text} kind="user" />
+      {onSelectText && <button type="button" className="dd-reply-copy" aria-label="自由选字" title="自由选字"
+        onClick={() => onSelectText(message.text)}><SelectTextIcon size={15} /><span>选字</span></button>}
+    </div>}
+  </>;
   if (message.questionHistory) {
     const { groupId, questions } = message.questionHistory;
     const prose = questionIntro(message.text, questions);
@@ -108,7 +124,11 @@ const Prose = memo(function Prose({ message, revealed, origin, cwd }: {
   return <div className="dd-msg-agent dd-md" data-streaming={typing || message.streaming || undefined}>
     {typing ? <p className="dd-reply-typing">{replyPreview(message.text, revealed)}</p> :
       <MarkdownText text={message.text} assistant renderImage={renderImage} renderLink={renderLink} />}
-    {showCopy && <div className="dd-reply-actions"><CopyButton text={message.text} /></div>}
+    {showCopy && <div className="dd-reply-actions">
+      <CopyButton text={message.text} />
+      {onSelectText && <button type="button" className="dd-reply-copy" aria-label="自由选字" title="自由选字"
+        onClick={() => onSelectText(message.text)}><SelectTextIcon size={15} /><span>选字</span></button>}
+    </div>}
   </div>;
 });
 
@@ -206,13 +226,15 @@ interface HistoryProps {
   ready: boolean;
   loadOlder: ChatActions['loadOlder'];
   loadDetails?: ChatActions['loadDetails'];
+  onSelectText?: (text: string) => void;
+  onInsertDraft?: (text: string) => void;
 }
 
 export function ChatHistory(props: HistoryProps) {
   return <ChatHistoryPanel key={props.conversationRef ? conversationKey(props.conversationRef) : ''} {...props} />;
 }
 
-function ChatHistoryPanel({ conversationRef, cwd, messages, agent, agentName, hasOlder, loadingOlder, loading, ready, loadOlder, loadDetails }: HistoryProps) {
+function ChatHistoryPanel({ conversationRef, cwd, messages, agent, agentName, hasOlder, loadingOlder, loading, ready, loadOlder, loadDetails, onSelectText, onInsertDraft }: HistoryProps) {
   const scroller = useRef<HTMLDivElement>(null);
   const following = useRef(true);
   const [followOnAppend, setFollowOnAppend] = useState(true);
@@ -444,6 +466,31 @@ function ChatHistoryPanel({ conversationRef, cwd, messages, agent, agentName, ha
     return next;
   });
 
+  const [nativeSelection, setNativeSelection] = useState('');
+  const [selectionCopied, setSelectionCopied] = useState(false);
+  const selectionTimer = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(selectionTimer.current), []);
+  useEffect(() => {
+    const sync = () => {
+      if (document.querySelector('dialog[open]')) { setNativeSelection(''); return; }
+      setNativeSelection(readContainedSelection(scroller.current));
+    };
+    document.addEventListener('selectionchange', sync);
+    return () => document.removeEventListener('selectionchange', sync);
+  }, []);
+
+  const copyNativeSelection = () => {
+    const text = readContainedSelection(scroller.current) || nativeSelection;
+    if (!text) return;
+    window.clearTimeout(selectionTimer.current);
+    void copyText(text).then(() => {
+      window.getSelection()?.removeAllRanges();
+      setNativeSelection('');
+      setSelectionCopied(true);
+      selectionTimer.current = window.setTimeout(() => setSelectionCopied(false), 1500);
+    }, () => {});
+  };
+
   const userReading = () => {
     interacted.current = true;
   };
@@ -484,11 +531,29 @@ function ChatHistoryPanel({ conversationRef, cwd, messages, agent, agentName, ha
             </div>
             : row.message.kind === 'activity' || row.message.kind === 'thinking'
               ? <div className="dd-activity-entry"><Activity message={row.message} open={opened.has(row.message.key)} detail={details.get(row.message.key)}
-                onToggle={toggle} onRetry={requestDetails} loadDetails={loadDetails} /></div>
-              : <Prose message={row.message} revealed={reveal.get(row.message.key)} origin={conversationRef?.gateway} cwd={cwd} />}
+                onToggle={toggle} onRetry={requestDetails} loadDetails={loadDetails} onSelectText={onSelectText} /></div>
+              : <Prose message={row.message} revealed={reveal.get(row.message.key)} origin={conversationRef?.gateway} cwd={cwd} onSelectText={onSelectText} />}
         </div>;
       })}
     </div>}
     {!messages.length && <div className="dd-empty" role="status">{loading ? '正在读取对话…' : '这个对话还没有消息'}</div>}
+    {(nativeSelection || selectionCopied) && <div className="dd-selection-bar" role="region" aria-label="已选文本操作">
+      {selectionCopied && !nativeSelection
+        ? <span className="dd-selection-done" role="status">已复制选中内容</span>
+        : <>
+          <button type="button" className="dd-selection-btn" data-tone="primary"
+            onMouseDown={event => event.preventDefault()} onClick={copyNativeSelection}>
+            复制已选（{nativeSelection.length} 字）
+          </button>
+          {onInsertDraft && <button type="button" className="dd-selection-btn"
+            onMouseDown={event => event.preventDefault()} onClick={() => {
+              const snippet = readContainedSelection(scroller.current) || nativeSelection;
+              if (!snippet) return;
+              window.getSelection()?.removeAllRanges();
+              setNativeSelection('');
+              onInsertDraft(snippet);
+            }}>填入输入框</button>}
+        </>}
+    </div>}
   </div>;
 }
