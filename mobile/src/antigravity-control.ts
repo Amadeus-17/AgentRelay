@@ -49,7 +49,8 @@ function recordOperation(key: string, operation: PendingControl | null) {
 export function useAntigravityControl(origin: string, conversationId: string, revision: string | null,
   enabled: boolean, watch: boolean, confirmImages: (ids?: string[]) => void,
   onResult: (operation: PendingControl, receipt: AntigravityControlReceipt) => void,
-  onClearDraft?: (operation: PendingControl) => void) {
+  onClearDraft?: (operation: PendingControl) => void,
+  pollPendingEnabled = enabled) {
   const scope = enabled && revision ? JSON.stringify([origin, conversationId, revision]) : null;
   const operationKey = 'deskduo-antigravity-control:' + JSON.stringify([origin, conversationId]);
   const [sample, setSample] = useState<{ scope: string; value: AntigravityControlSnapshot }>();
@@ -148,7 +149,7 @@ export function useAntigravityControl(origin: string, conversationId: string, re
 
   const pendingId = pending?.opId;
   useEffect(() => {
-    if (!enabled || !pendingId) return;
+    if (!pollPendingEnabled || !pendingId) return;
     let active = true;
     let reading = false;
     const poll = async () => {
@@ -180,7 +181,7 @@ export function useAntigravityControl(origin: string, conversationId: string, re
     };
     void tick();
     return () => { active = false; window.clearTimeout(timer); };
-  }, [enabled, origin, conversationId, pendingId, pending?.since, pending?.status, reconcile, remember]);
+  }, [pollPendingEnabled, origin, conversationId, pendingId, pending?.since, pending?.status, reconcile, remember]);
 
   const submit = async (
     action: AntigravityControlAction,

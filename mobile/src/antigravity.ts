@@ -5,6 +5,7 @@ import { waitForInterrupt } from './interrupt';
 import { sidePaneFor } from './antigravity-side-pane';
 import { antigravityMessageProjection, antigravitySystemNote } from './antigravity-text';
 import { reconcileAntigravityHistory } from './antigravity-history-window';
+import { HistoryPagination } from './history-pagination';
 import { parseAntigravityQuota } from './antigravity-quota';
 import { useAntigravityControl } from './antigravity-control';
 import { antigravityObservedModelLabel, useAntigravityModelSettings } from './antigravity-models';
@@ -286,6 +287,31 @@ function resultNotice(op: AntigravityOperation): string {
   return op.status === 'state_changed' ? '电脑上的任务已变化，草稿已保留。' : '桌面未能处理这条消息，草稿已保留。';
 }
 
+export function matchesSubmittedDraft(
+  draftText: string,
+  draftRevision: number,
+  expected?: { text?: string; draftText?: string; draftRevision?: number },
+): boolean {
+  const trimmed = draftText.trim();
+  if (!trimmed || !expected) return false;
+  if (expected.draftRevision !== undefined) {
+    if (draftRevision === expected.draftRevision) return true;
+    // After a WebView reload editRevision resets to 0; fall back to exact text match only when unedited.
+    if (draftRevision !== 0) return false;
+  }
+  return trimmed === expected.text?.trim()
+    || (expected.draftText !== undefined && trimmed === expected.draftText.trim());
+}
+
+export function shouldHideSubmittedDraft(
+  draftText: string,
+  draftRevision: number,
+  pendingSend?: { status: string; text?: string; draftText?: string; draftRevision?: number },
+): boolean {
+  if (!pendingSend || pendingSend.status !== 'accepted') return false;
+  return matchesSubmittedDraft(draftText, draftRevision, pendingSend);
+}
+
 export function useAntigravityConversation(ref: ConversationRef, thread: ThreadSummaryModel, connected: boolean,
   status: AntigravityStatus | undefined, channel: CodexChannel): { chat: ChatModel; actions: ChatActions } {
   const { gateway: origin, conversationId } = ref;
@@ -316,7 +342,8 @@ export function useAntigravityConversation(ref: ConversationRef, thread: ThreadS
   const notFoundTimer = useRef<number | undefined>(undefined);
   const loadedRef = useRef(false);
   loadedRef.current = loaded;
-  const seen = useRef(new Set<string>());
+  const pagination = useRef(new HistoryPagination());
+  useEffect(() => { pagination.current.reset(); }, [origin, conversationId]);
   const [metrics, setMetrics] = useState<Pick<ChatModel, 'contextUsage' | 'tokensPerSecond'>>({});
   const [lastInvocation, setLastInvocation] = useState<ChatModel['lastInvocation']>();
   const [accountQuota, setAccountQuota] = useState<ChatModel['accountQuota']>();
@@ -373,11 +400,12 @@ export function useAntigravityConversation(ref: ConversationRef, thread: ThreadS
   }, [canRead, origin, conversationId]);
 
   const read = useCallback(async (before?: string) => {
-    if (!canRead) return;
+    if (!canRead || (before && !pagination.current.accepts(before))) return;
     if (request.current) { if (!before) refreshAgain.current = true; return; }
     const token = Symbol();
     request.current = token;
     const revision = stateRevision.current;
+    const anchor = before ? pagination.current.anchor : undefined;
     pendingSideChanges.current.clear();
     setLoading(true);
     try {
@@ -408,9 +436,9 @@ export function useAntigravityConversation(ref: ConversationRef, thread: ThreadS
           ...(shown ? [{ key: item.id, kind: item.kind, text, at }] : []),
         ];
       });
-      setMessages(old => reconcileAntigravityHistory(old, incoming, Boolean(before)));
-      if (before) seen.current.add(before);
-      if (before || !seen.current.size) setCursor(page.nextCursor && !seen.current.has(page.nextCursor) ? page.nextCursor : null);
+      setMessages(old => reconcileAntigravityHistory(old, incoming, Boolean(before), anchor));
+      pagination.current.accept(incoming.map(item => item.key), before, page.nextCursor ?? null, !loadedRef.current && !before);
+      setCursor(pagination.current.cursor);
       setError('');
       notFoundRetries.current = 0;
       window.clearTimeout(notFoundTimer.current);
@@ -446,19 +474,16 @@ export function useAntigravityConversation(ref: ConversationRef, thread: ThreadS
 
   const clearSubmittedDraft = useCallback((expectedText?: string, expectedDraftText?: string, expectedRevision?: number) => {
     const state = draft.get();
-    const cur = state.text.trim();
-    if (!cur) return;
-    if (expectedRevision !== undefined) {
-      if (draft.revision() === expectedRevision) draft.edit('');
-      return;
-    }
-    if (cur === expectedText?.trim() || (expectedDraftText !== undefined && cur === expectedDraftText.trim())) {
+    if (matchesSubmittedDraft(state.text, draft.revision(), {
+      text: expectedText, draftText: expectedDraftText, draftRevision: expectedRevision,
+    })) {
       draft.edit('');
     }
   }, [draft]);
 
   const stopResult = useRef<AntigravityOperation['status'] | undefined>(undefined);
   const idleSend = useRef<ChatActions['send'] | undefined>(undefined);
+  const pollControlPending = connected && status?.capabilities.conversationControl === true;
   const control = useAntigravityControl(origin, conversationId, session?.revision ?? session?.nativeRevision ?? conversationId,
     controlEnabled, watchControl, draft.confirmImages, (operation, receipt) => {
       if (operation.action === 'stop') stopResult.current = receipt.status;
@@ -482,7 +507,7 @@ export function useAntigravityConversation(ref: ConversationRef, thread: ThreadS
         clearSubmittedDraft(operation.text, operation.draftText, operation.draftRevision);
         draft.acknowledge();
       }
-    });
+    }, pollControlPending);
 
   const previousTail = useRef<ChatMessageModel[]>([]);
   useEffect(() => {
@@ -904,6 +929,9 @@ export function useAntigravityConversation(ref: ConversationRef, thread: ThreadS
     ...unsettled.filter(op => op.status === 'unknown' || (op.mode !== 'queue' && noticeTime >= op.since + 10_000)).map(pendingNotice)].filter(Boolean).join(' ');
   const sidePane = sidePaneFor(thread, sideContext);
   const sideTitle = sidePane?.isSide && sidePane.items.find(item => item.id === conversationId)?.title;
+  const activePendingSend = (control.pending?.action === 'send_model' ? control.pending : undefined)
+    ?? (pending.message?.mode !== 'stop_next' ? pending.message : undefined);
+  const hideSubmittedDraft = shouldHideSubmittedDraft(current.text, draft.revision(), activePendingSend);
   return { actions, chat: {
     sidePane, commands: status?.commands,
     thread: { ...thread, title: sideTitle || thread.title, state: effectiveState === 'unknown' ? 'idle' : effectiveState ?? thread.state },
@@ -913,7 +941,7 @@ export function useAntigravityConversation(ref: ConversationRef, thread: ThreadS
     ready: connected && verified, steerLabel, stopLabel: canStopImmediate ? '立即停止' : '下一步停止',
     stopBlocked, stopHint, lastInvocation, accountQuota, model: modelLabel,
     modelSettings, usageModel: currentModelId ?? undefined, ...metrics,
-    draft: current.text, draftImages: current.images, imageOrigin: origin, working: current.working || control.working ||
+    draft: hideSubmittedDraft ? '' : current.text, draftImages: current.images, imageOrigin: origin, working: current.working || control.working ||
       unsettled.some(op => op.status !== 'unknown' && (op.mode !== 'queue' || !op.submitted)),
     uncertain: current.uncertain || control.uncertain || unsettled.some(op => op.status === 'unknown'),
     capabilities: { send: !waiting && Boolean(!running && (canSendIdle || canSendNative || idleRoute) || canInterruptWait || canSteer || canQueue), steer, queue,

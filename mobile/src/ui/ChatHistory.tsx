@@ -419,13 +419,20 @@ function ChatHistoryPanel({ conversationRef, cwd, messages, agent, agentName, ha
       if (!initialPositioned.current) return;
       if (!interacted.current) {
         pinToEnd(root);
-      } else if (height !== oldHeight && following.current && root.scrollHeight - oldHeight - root.scrollTop <= bottomThreshold(root.scrollHeight, oldHeight)) {
+      } else if (height !== oldHeight && oldHeight > 0 && following.current && height < oldHeight
+        && root.scrollHeight - oldHeight - root.scrollTop <= bottomThreshold(root.scrollHeight, oldHeight)) {
+        observedTop.current = root.scrollTop;
         virtual.scrollToEnd();
+        const maxTop = Math.max(0, root.scrollHeight - height);
+        if (maxTop > root.scrollTop) {
+          root.scrollTop = maxTop;
+          observedTop.current = root.scrollTop;
+        }
       }
     });
     observer.observe(root);
-    // Direct DOM updates can resize the list without a React render.
-    if (hasRows && root.firstElementChild) observer.observe(root.firstElementChild);
+    // Only observe list height before user interaction so expanding steps/images while reading never triggers redundant reflows.
+    if (hasRows && !interacted.current && root.firstElementChild) observer.observe(root.firstElementChild);
     return () => observer.disconnect();
   }, [hasRows, pinToEnd, virtual]);
 
